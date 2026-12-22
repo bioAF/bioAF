@@ -5,9 +5,11 @@ scientist reads (launch, list, detail, Stop), that the outputs saved at Stop car
 that no association is guessed for a node that recorded none.
 """
 
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
+
+from tests.support.work_node_clouds import adapter_double
 import pytest_asyncio
 from sqlalchemy import event, select
 
@@ -225,7 +227,7 @@ async def test_stop_keeps_the_experiment_and_saved_outputs_carry_it(
     await session.commit()
     node_id, experiment_id, project_id = node.id, project_experiment.id, seed_project.id
 
-    adapter = MagicMock(name="work node adapter")
+    adapter = adapter_double()
     adapter.terminate_vm = AsyncMock(
         return_value=TerminationResult(
             output_files=[

@@ -80,6 +80,10 @@ def _launch_may_still_run(session_id: int, runner: dict | None) -> bool:
     return not container_restarted(runner, now)
 
 
+class _NotLaunched(Exception):
+    """The launch was refused before anything was sent; its failure is already recorded on the row."""
+
+
 def _request_from_adapter(entry: dict):
     """An adapter's journal entry (``journal_entry``) as a typed launch request."""
     from app.platform.work_node_journal import LaunchRequest
@@ -287,9 +291,28 @@ class WorkNodeService:
         # Build environment label for MOTD
         env_label = f"{env_version.environment.name} v{env_version.version_number}.{env_version.build_number}"
 
-        # Launch via GCE adapter
+        # Launch via the Work Node adapter
         try:
             adapter = get_work_node_adapter()
+            # The image is pinned before anything is reserved or sent (step 11): the recorded, verified build,
+            # or a legacy reference that resolves to exactly one owned image. Never the newest namesake.
+            from app.services.work_node_images import ImageUnverifiable, resolve_launch_image
+
+            try:
+                image = await resolve_launch_image(adapter, env_version)
+            except ImageUnverifiable as exc:
+                from app.adapters.failure_classification import FAILURE_REASON_UNKNOWN
+
+                compute_session.status = "failed"
+                compute_session.failure_reason = FAILURE_REASON_UNKNOWN
+                compute_session.failure_message = (
+                    "This environment's work node image could not be verified, so nothing was launched. "
+                    "Rebuild the environment version, then launch again."
+                )
+                logger.warning(
+                    "Work node %d not launched: image %s (%s)", compute_session.id, exc.reason, env_version.id
+                )
+                raise _NotLaunched from None
             vm_spec: dict = {
                 "session_id": compute_session.id,
                 # The session's organization, so the readiness poller can scope its update to it.
@@ -298,7 +321,7 @@ class WorkNodeService:
                 "machine_type": machine_type,
                 "gce_machine_type": mt.get("gce_machine_type", machine_type),
                 "ec2_instance_type": mt.get("ec2_instance_type", machine_type),
-                "image_uri": env_version.image_uri,
+                **image.as_spec(),
                 "input_files": input_files_spec,
                 "heartbeat_token": heartbeat_token,
                 "session_credentials": {
@@ -433,6 +456,8 @@ class WorkNodeService:
             # transition to the background readiness poll, do not overwrite it.
             if result.access_url:
                 compute_session.access_url = result.access_url
+        except _NotLaunched:
+            pass
         except Exception as e:
             from app.adapters.failure_classification import classify_gce_vm_failure
 

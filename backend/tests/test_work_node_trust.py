@@ -9,6 +9,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from tests.support.work_node_clouds import adapter_double
+
 from app.platform.work_node_journal import coerce_requests
 import pytest_asyncio
 from sqlalchemy import select, text
@@ -77,7 +79,7 @@ async def test_launch_commits_encrypted_sync_key_and_host_identity_before_the_pr
             provider_details={"gcp_project_id": "proj", "provider_instance_id": "1234567890123"},
         )
 
-    adapter = MagicMock()
+    adapter = adapter_double()
     adapter.launch_vm = AsyncMock(side_effect=fake_launch)
     with patch("app.services.work_node_service.get_work_node_adapter", return_value=adapter):
         response = await _launch(client, comp_bio_token, seed_project, seed_environment)
@@ -138,7 +140,7 @@ async def test_each_provider_request_is_journalled_and_committed_before_the_laun
             ).scalar_one()
         raise RuntimeError("connection reset")
 
-    adapter = MagicMock()
+    adapter = adapter_double()
     adapter.launch_vm = AsyncMock(side_effect=fake_launch)
     with patch("app.services.work_node_service.get_work_node_adapter", return_value=adapter):
         await _launch(client, comp_bio_token, seed_project, seed_environment)
@@ -183,7 +185,7 @@ async def durable_node(session, comp_bio_user):
 
 @pytest.fixture
 def adapter():
-    adapter = MagicMock(name="work node adapter")
+    adapter = adapter_double()
     adapter.terminate_vm = AsyncMock(return_value=TerminationResult())
     with (
         patch("app.services.work_node_service.get_work_node_adapter", return_value=adapter),

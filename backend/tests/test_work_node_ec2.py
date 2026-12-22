@@ -37,6 +37,9 @@ def _vm_spec(**over) -> dict:
         "machine_type": "n2-standard-4",
         "ec2_instance_type": "m5.xlarge",
         "image_uri": "bioaf-worknode-bench-env-v1-1",
+        # The service pins the verified image before the adapter is called (step 11).
+        "image_id": "ami-new",
+        "image_verified": True,
         "input_files": [{"file_id": 1, "gcs_uri": "s3://bioaf-raw-5f6286/a.fastq.gz", "relative_path": "a.fastq.gz"}],
         "heartbeat_token": "tok",
         "session_credentials": {"username": "scientist", "password_hash": "$2b$xx"},
@@ -77,7 +80,8 @@ async def test_ec2_launch_runs_instance_with_resolved_ami_and_networking():
     assert info.status.value == "starting"
 
     kwargs = ec2.run_instances.call_args.kwargs
-    assert kwargs["ImageId"] == "ami-new"  # most recent AMI for the name
+    assert kwargs["ImageId"] == "ami-new"  # the image the service pinned, never a name lookup
+    ec2.describe_images.assert_not_called()
     assert kwargs["InstanceType"] == "m5.xlarge"
     ni = kwargs["NetworkInterfaces"][0]
     assert ni["SubnetId"] == "subnet-abc"
@@ -111,29 +115,40 @@ async def test_ec2_launch_requires_image_uri():
             await p.provision(_vm_spec(image_uri=""))
 
 
-def test_resolve_ami_id_passthrough_and_lookup():
+@pytest.mark.asyncio
+async def test_inspect_image_reports_every_owned_namesake_and_reads_a_pinned_image_by_id():
     p = _aws_provider()
+    p._aws_config["aws_account_id"] = "123456789012"
     ec2 = MagicMock()
-    # A raw ami-id passes through without a lookup.
-    assert p._resolve_ami_id(ec2, "ami-12345") == "ami-12345"
-    ec2.describe_images.assert_not_called()
-
-    # A name resolves to the most-recent matching AMI.
     ec2.describe_images.return_value = {
         "Images": [
-            {"ImageId": "ami-a", "CreationDate": "2026-01-01T00:00:00Z"},
-            {"ImageId": "ami-b", "CreationDate": "2026-06-18T00:00:00Z"},
+            {"ImageId": "ami-a", "Name": "n", "OwnerId": "123456789012", "Public": False, "State": "available"},
+            {"ImageId": "ami-b", "Name": "n", "OwnerId": "123456789012", "Public": False, "State": "available"},
         ]
     }
-    assert p._resolve_ami_id(ec2, "bioaf-worknode-x-v1-1") == "ami-b"
+    with patch.object(p, "_client", return_value=ec2):
+        by_name = await p.inspect_image({"image_uri": "bioaf-worknode-x-v1-1"})
+        assert [f.image_id for f in by_name] == ["ami-a", "ami-b"]
+        assert ec2.describe_images.call_args.kwargs == {
+            "Owners": ["self"],
+            "Filters": [{"Name": "name", "Values": ["bioaf-worknode-x-v1-1"]}],
+        }
+        await p.inspect_image({"image_uri": "bioaf-worknode-x-v1-1", "image_id": "ami-a"})
+        assert ec2.describe_images.call_args.kwargs == {"ImageIds": ["ami-a"], "Owners": ["self"]}
 
 
-def test_resolve_ami_id_not_found_raises():
+@pytest.mark.asyncio
+async def test_inspect_image_distinguishes_absent_from_unreadable():
+    from tests.support.work_node_clouds import client_error
+
     p = _aws_provider()
     ec2 = MagicMock()
-    ec2.describe_images.return_value = {"Images": []}
-    with pytest.raises(ValidationError, match="image not found"):
-        p._resolve_ami_id(ec2, "bioaf-worknode-missing-v1-1")
+    ec2.describe_images.side_effect = client_error("InvalidAMIID.NotFound", 400, "DescribeImages")
+    with patch.object(p, "_client", return_value=ec2):
+        assert await p.inspect_image({"image_uri": "ami-0123"}) == []
+    ec2.describe_images.side_effect = client_error("RequestLimitExceeded", 503, "DescribeImages")
+    with patch.object(p, "_client", return_value=ec2):
+        assert await p.inspect_image({"image_uri": "ami-0123"}) is None
 
 
 def test_ec2_startup_script_uses_aws_s3_not_gsutil():

@@ -483,6 +483,49 @@ class GceVmInstance(VmInstance):
             machine_type=machine_type,
         )
 
+    async def inspect_image(self, reference: dict) -> list | None:
+        """The GCE image a launch reference names, as neutral facts (see ``vm_image_policy``).
+
+        GCE boots an image by name, and a name is unique within a project, so this reads the named image
+        and reports its immutable ID for the caller to compare with the recorded one. None: unreadable.
+        """
+        from app.platform.vm_image_policy import VmImageFacts
+
+        if self.is_local:
+            return [VmImageFacts(image_id="local-image", name="local", owned=True, private=True, available=True)]
+        from google.api_core.exceptions import NotFound
+        from google.cloud import compute_v1
+
+        await self.load_gcp_config()
+        uri = reference.get("image_uri") or ""
+        project_cfg = (self._gcp_config or {}).get("gcp_project_id", "")
+        parts = uri.split("/")
+        if len(parts) < 5 or parts[0] != "projects" or parts[2:4] != ["global", "images"]:
+            logger.warning("Work node image reference %r is not a GCE image URI", uri)
+            return []
+        project, name = parts[1], parts[4]
+
+        def read():
+            client = compute_v1.ImagesClient(credentials=self._get_gcp_credentials())
+            return client.get(project=project, image=name)
+
+        try:
+            image = await asyncio.to_thread(read)
+        except NotFound:
+            return []
+        except Exception as exc:
+            logger.warning("Could not read the work node image %s: %s", name, type(exc).__name__)
+            return None
+        return [
+            VmImageFacts(
+                image_id=str(image.id),
+                name=image.name,
+                owned=bool(project_cfg) and project == project_cfg,
+                private=True,
+                available=str(image.status) == "READY",
+            )
+        ]
+
     # -- GCE API implementations --
 
     async def _gce_launch_vm(self, vm_spec: dict) -> dict:

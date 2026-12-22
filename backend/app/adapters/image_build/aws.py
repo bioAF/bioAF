@@ -30,6 +30,7 @@ import logging
 from typing import Any
 
 from app.adapters.image_build.base import (
+    VmImageFacts,
     CAPABILITY_FILE,
     MAX_EVIDENCE_BYTES,
     BuildResult,
@@ -192,6 +193,7 @@ class CodeBuildImageBuildProvider(ImageBuildProvider):
         build_vars: dict[str, str],
         timeout: str,
         build_sa: str | None = None,
+        idempotency_key: str | None = None,
     ) -> str:
         region = config["region"]
         project = config["codebuild_project"]
@@ -206,7 +208,10 @@ class CodeBuildImageBuildProvider(ImageBuildProvider):
         env_overrides += [{"name": f"PKR_VAR_{k}", "value": v, "type": "PLAINTEXT"} for k, v in build_vars.items()]
 
         cb = self._client(region)
+        # A retried StartBuild after a lost reply returns this submission's build, not a second one.
+        token = {"idempotencyToken": idempotency_key} if idempotency_key else {}
         result = cb.start_build(
+            **token,
             projectName=project,
             buildspecOverride=_PACKER_BUILDSPEC,
             # Packer drives a separate builder EC2 instance, so the CodeBuild
@@ -218,6 +223,51 @@ class CodeBuildImageBuildProvider(ImageBuildProvider):
         build_id = result.get("build", {}).get("id", "")
         logger.info("Started CodeBuild Packer AMI build %s for image %s", build_id, image_name)
         return build_id
+
+    def _ec2_client(self, region: str):
+        """The bounded EC2 client used to read the AMIs a build produced (ambient creds)."""
+        import boto3
+
+        from botocore.config import Config
+
+        bounded = Config(connect_timeout=10, read_timeout=30, retries={"mode": "standard", "total_max_attempts": 3})
+        return boto3.client("ec2", region_name=region or None, config=bounded)
+
+    @staticmethod
+    def _facts(image: dict, account_id: str) -> VmImageFacts:
+        return VmImageFacts(
+            image_id=image.get("ImageId", ""),
+            name=image.get("Name", ""),
+            owned=bool(account_id) and image.get("OwnerId") == account_id,
+            private=image.get("Public") is False,
+            available=image.get("State") == "available",
+        )
+
+    def inspect_vm_image(self, credentials: Any, config: dict, image_name: str) -> list[VmImageFacts] | None:
+        try:
+            images = (
+                self._ec2_client(config["region"])
+                .describe_images(Owners=["self"], Filters=[{"Name": "name", "Values": [image_name]}])
+                .get("Images", [])
+            )
+        except Exception as e:
+            logger.warning("Could not read AMIs named %s: %s", image_name, type(e).__name__)
+            return None
+        return [self._facts(i, config.get("account_id") or "") for i in images]
+
+    def inspect_vm_image_id(self, credentials: Any, config: dict, image_id: str) -> VmImageFacts | None:
+        try:
+            images = (
+                self._ec2_client(config["region"])
+                .describe_images(ImageIds=[image_id], Owners=["self"])
+                .get("Images", [])
+            )
+        except Exception as e:
+            logger.warning("Could not read AMI %s: %s", image_id, type(e).__name__)
+            return None
+        if len(images) != 1:
+            return None
+        return self._facts(images[0], config.get("account_id") or "")
 
     def check_build_status(self, credentials: Any, config: dict, build_id: str) -> str:
         try:

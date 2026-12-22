@@ -4,9 +4,11 @@ TDD: write failing tests first, then implement.
 """
 
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
+
+from tests.support.work_node_clouds import adapter_double
 import pytest_asyncio
 from sqlalchemy import func, select, text, update
 
@@ -257,7 +259,7 @@ async def test_launch_passes_configured_boot_disk_to_vm_spec(
     )
     await session.commit()
 
-    mock_adapter = MagicMock()
+    mock_adapter = adapter_double()
     mock_adapter.launch_vm = AsyncMock(
         return_value=VmInfo(
             instance_name="bioaf-worknode-1",
@@ -326,7 +328,7 @@ async def test_launch_does_not_clobber_running_status_set_during_launch(
             provider_details={"gcp_project_id": "proj"},
         )
 
-    mock_adapter = MagicMock()
+    mock_adapter = adapter_double()
     mock_adapter.launch_vm = AsyncMock(side_effect=fake_launch)
 
     with patch(
@@ -984,7 +986,7 @@ async def nodes(session, admin_user, comp_bio_user):
 def provider():
     """The work node adapter and the event bus, so a test can prove whether termination was
     reached and whether a stopped event went out."""
-    adapter = MagicMock(name="work node adapter")
+    adapter = adapter_double()
     adapter.terminate_vm = AsyncMock(return_value=TerminationResult())
     with (
         patch("app.services.work_node_service.get_work_node_adapter", return_value=adapter),

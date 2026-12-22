@@ -5,10 +5,12 @@ that needs it, and installed only into that user's own authorized_keys.
 """
 
 from datetime import datetime, timezone
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, patch
 
 import asyncssh
 import pytest
+
+from tests.support.work_node_clouds import adapter_double
 
 from app.platform.work_node_journal import coerce_requests
 import pytest_asyncio
@@ -126,7 +128,7 @@ async def test_a_misleading_stopped_record_with_a_live_instance_still_blocks_rep
     node = _node(comp_bio_user, "stopped", gce_instance_name="bioaf-worknode-2")
     session.add(node)
     await session.commit()
-    adapter = MagicMock()
+    adapter = adapter_double()
     adapter.inventory_instances = AsyncMock(
         return_value=[ManagedInstance(name="bioaf-worknode-2", session_id=str(node.id))]
     )
@@ -141,7 +143,7 @@ async def test_an_unavailable_inventory_blocks_replacement(client, session, comp
 
     session.add(_node(comp_bio_user, "stopped", gce_instance_name="bioaf-worknode-3"))
     await session.commit()
-    adapter = MagicMock()
+    adapter = adapter_double()
     adapter.inventory_instances = AsyncMock(side_effect=InventoryUnavailable("denied"))
     with patch("app.services.session_credential_service.get_work_node_adapter", return_value=adapter):
         response = await client.post("/api/auth/me/ssh-key/generate", headers=_bearer(comp_bio_token))
@@ -155,7 +157,7 @@ async def test_replacement_succeeds_once_affected_nodes_are_confirmed_gone(
     session.add(_node(comp_bio_user, "stopped", gce_instance_name="bioaf-worknode-4"))
     await session.commit()
     before = keyed_user.ssh_public_key
-    adapter = MagicMock()
+    adapter = adapter_double()
     adapter.inventory_instances = AsyncMock(return_value=[])
     with patch("app.services.session_credential_service.get_work_node_adapter", return_value=adapter):
         response = await client.post("/api/auth/me/ssh-key/generate", headers=_bearer(comp_bio_token))
@@ -284,7 +286,7 @@ async def test_launch_records_the_login_key_fingerprint(client, session, comp_bi
     await session.commit()
     from app.adapters.models import ServiceState, VmInfo
 
-    adapter = MagicMock()
+    adapter = adapter_double()
     adapter.launch_vm = AsyncMock(
         return_value=VmInfo(instance_name="bioaf-worknode-x", zone="z", status=ServiceState.STARTING)
     )
@@ -321,7 +323,7 @@ async def test_a_failed_launch_without_a_recorded_instance_is_checked_before_rep
     )
     session.add(node)
     await session.commit()
-    adapter = MagicMock()
+    adapter = adapter_double()
     adapter.inventory_instances = AsyncMock(return_value=[])
 
     async def generate(state):

@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import asyncio
 import io
-import json
 import logging
 import tarfile
 import time
@@ -29,12 +28,12 @@ from app.models.environment_version import EnvironmentVersion
 from app.services.audit_service import log_action
 from app.services.post_commit_events import defer_event
 from app.services.event_types import ENVIRONMENT_BUILD_COMPLETED
-from app.platform.cloud_provider import get_cloud_provider
 from app.services.image_build_platform import resolve_image_credentials, resolve_image_platform
 from app.services.notebook_image_service import (
-    _get_credentials,
+    _get_credentials,  # noqa: F401  (re-exported; test_image_build_credentials pins the one implementation)
     _read_config,
 )
+from app.services.work_node_images import vm_image_submission
 
 logger = logging.getLogger("bioaf.environment_build")
 
@@ -62,10 +61,6 @@ variable "zone" {
 }
 
 variable "image_name" {
-  type = string
-}
-
-variable "environment_yml_gcs" {
   type = string
 }
 
@@ -141,12 +136,16 @@ build {
     ]
   }
 
-  # Download environment.yml from the bucket and create conda env. The download
-  # command is filled in by the storage adapter (cloud-selected CLI) at build time.
+  # Ship environment.yml from this attempt's own build archive (step 11): the builder reads no
+  # object another submission could replace, then create the conda env.
+  provisioner "file" {
+    source      = "environment.yml"
+    destination = "/tmp/environment.yml"
+  }
+
   provisioner "shell" {
     inline = [
       "export PATH=/opt/conda/bin:$PATH",
-      "__DOWNLOAD_ENV_YML__",
       "conda env create -f /tmp/environment.yml",
       "conda clean -afy",
       "rm /tmp/environment.yml",
@@ -181,8 +180,7 @@ build {
 #     (from the CodeBuild workspace), so the builder needs NO S3/IAM access.
 #   - awscli + S3 output sync replace the GCS staging tooling (the runtime sync
 #     runs from the work-node startup script in the EC2 launch provider, 8b-launch).
-#   - force_deregister/force_delete_snapshot so a rebuild can reuse the AMI name. The build role
-#     may remove only images and snapshots tagged as this installation's at CreateImage (plan 04B).
+#   - Each submission names its own AMI, so the template never deregisters or deletes an image.
 # Packer reads its inputs from PKR_VAR_* env vars the CodeBuild build sets.
 PACKER_VM_TEMPLATE_AWS = """\
 packer {
@@ -232,10 +230,8 @@ source "amazon-ebs" "work_node" {
   ssh_username    = "ubuntu"
   ami_name        = var.image_name
 
-  # A rebuild reuses the deterministic AMI name, so deregister the prior one. Only an image this
-  # installation tagged at creation (run_tags reach CreateImage) can be removed.
-  force_deregister      = true
-  force_delete_snapshot = true
+  # Every submission names its own AMI (step 11), so no build deregisters or deletes an existing
+  # image or snapshot: earlier ready builds and running nodes keep theirs.
 
   # The pre-created builder group (image_build module), so Packer creates no security group.
   security_group_filter {
@@ -335,16 +331,34 @@ build {
 """
 
 
-def _get_vm_image_name(env_name: str, version_number: int, build_number: int) -> str:
-    """Construct GCE image name for a work node environment."""
-    safe_name = env_name.lower().replace(" ", "-").replace("_", "-")
-    return f"bioaf-worknode-{safe_name}-v{version_number}-{build_number}"
+# GCE image names: lowercase letter first, then up to 62 of [-a-z0-9], not ending in a hyphen. AMI names
+# allow more, so the GCE rule is the one shared name rule.
+_VM_IMAGE_NAME_MAX = 63
+_VM_ATTEMPT_SUFFIX = 12
 
 
-def _get_vm_image_uri(project_id: str, env_name: str, version_number: int, build_number: int) -> str:
-    """Construct GCE image self-link URI."""
-    name = _get_vm_image_name(env_name, version_number, build_number)
-    return f"projects/{project_id}/global/images/{name}"
+def vm_image_name(env_name: str, version_number: int, build_number: int, attempt_id: str) -> str:
+    """The image one Work Node build submission produces: readable, then the submission's own suffix.
+
+    ``bioaf-worknode-<env>-v<version>-<build>-<attempt>``. The attempt suffix makes every submission's
+    image distinct, retries of one build included, so no build can replace or be mistaken for another's.
+    The readable part is shortened to fit; it never decides uniqueness.
+    """
+    import re
+
+    if not (len(attempt_id) == 32 and all(c in "0123456789abcdef" for c in attempt_id)):
+        raise ValueError("A build attempt ID is a 32-character lowercase hex string")
+    tail = f"-v{version_number}-{build_number}-{attempt_id[:_VM_ATTEMPT_SUFFIX]}"
+    readable = re.sub(r"[^a-z0-9-]+", "-", _safe_image_name(env_name)).strip("-") or "env"
+    head = "bioaf-worknode-"
+    room = _VM_IMAGE_NAME_MAX - len(head) - len(tail)
+    readable = readable[:room].rstrip("-") or "env"
+    return f"{head}{readable}{tail}"
+
+
+def _gce_image_uri(project_id: str, image_name: str) -> str:
+    """The GCE image's project-relative URI (the representation ``image_uri`` readers expect)."""
+    return f"projects/{project_id}/global/images/{image_name}"
 
 
 # Template for wrapping a conda environment.yml in a Dockerfile (pipeline Environments).
@@ -398,19 +412,6 @@ def _parse_work_node_conda_name(content: str) -> str:
             "(not a Dockerfile). Edit the environment definition and rebuild."
         )
     return data.get("name", "bioaf")
-
-
-def _render_packer_vm_template(adapter, env_yml_uri: str) -> str:
-    """The GCE work-node Packer template with its environment.yml download filled in.
-
-    The download is the storage adapter's copy command with the URI as one quoted literal, built
-    here rather than from ``${var.environment_yml_gcs}``: Packer substitutes a variable into the
-    shell line as raw text, so an environment name reached the shell unquoted. The command is then
-    escaped as an HCL string (quotes, backslashes, and the ``${``/``%{`` template sequences).
-    """
-    command = adapter.cli_copy_in(env_yml_uri, "/tmp/environment.yml")
-    hcl = json.dumps(command)[1:-1].replace("${", "$${").replace("%{", "%%{")
-    return PACKER_VM_TEMPLATE.replace("__DOWNLOAD_ENV_YML__", hcl)
 
 
 def _safe_image_name(env_name: str) -> str:
@@ -646,19 +647,26 @@ async def upload_build_context(context_uri: str, data) -> None:
         await get_storage_adapter().upload_file(context_uri, body, content_type="application/gzip")
 
 
+def vm_build_context_path(attempt: BuildContextAttempt) -> str:
+    """The bucket-relative object of one Work Node build submission's archive."""
+    return attempt.object_path().replace("/source.tar.gz", "/work_node_image.tar.gz")
+
+
 async def _upload_vm_build_context(
     working_bucket: str,
     version: EnvironmentVersion,
-    env_name: str,
-    template: str = PACKER_VM_TEMPLATE_AWS,
+    *,
+    attempt: BuildContextAttempt,
+    template: str,
 ) -> str:
-    """Create a tar.gz with the Packer template (``work_node.pkr.hcl``) + environment.yml and upload it.
+    """Publish this submission's archive (``work_node.pkr.hcl`` + ``environment.yml``) create-only.
 
-    The image-build backend extracts this context and runs ``packer build`` on the template (CodeBuild ships
-    ``environment.yml`` to the builder with a ``file`` provisioner; the GCE template downloads it from storage).
-    Returns the storage object path (bucket-relative).
+    The key is the attempt's own (``BuildContextAttempt``), so no other submission, retry or rebuild
+    can replace the bytes this build reads, and an occupied key is refused rather than overwritten.
+    Admitted like any background write. Returns the bucket-relative object path.
     """
     from app.adapters.registry import get_storage_adapter
+    from app.services.storage_write_admission import background_write
 
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as tar:
@@ -672,14 +680,12 @@ async def _upload_vm_build_context(
             info.mtime = int(time.time())
             tar.addfile(info, io.BytesIO(data))
 
-    buf.seek(0)
-    safe_name = _safe_image_name(env_name)
-    object_path = f"builds/{safe_name}/v{version.version_number}/work_node_image.tar.gz"
+    object_path = vm_build_context_path(attempt)
     adapter = get_storage_adapter()
     context_uri = adapter.build_uri(working_bucket, object_path)
-    await upload_build_context(context_uri, buf)
+    async with background_write("environment build context"):
+        await adapter.write_bytes_create_only(context_uri, buf.getvalue(), content_type="application/gzip")
     logger.info("Uploaded Work Node image build context to %s", context_uri)
-
     return object_path
 
 
@@ -746,6 +752,67 @@ async def _release_unpollable(session: AsyncSession, version: EnvironmentVersion
         entity_id=version.id,
         action="build_failed",
         details={"build_id": None, "version_number": version.version_number, "reason": "build_id_missing"},
+    )
+    return True
+
+
+async def _settle_vm_image(session: AsyncSession, version: EnvironmentVersion, build_id: str) -> bool:
+    """Apply a successful Work Node build's image verification. True when the row changed.
+
+    Verified: ready, with the image's immutable ID recorded. Rejected (missing, ambiguous, foreign,
+    public): failed, the evidence kept. Unreadable: read again, failed after ``MAX_INSPECTIONS``.
+    Every write rechecks, under the row lock, that the version still records this build.
+    """
+    from app.services import work_node_images as images
+
+    submission = dict(version.vm_image or {})
+    if submission.get("build_id") != build_id or submission.get("state") != images.SUBMITTED:
+        return False
+    platform = await resolve_image_platform(session)
+    credentials = await resolve_image_credentials(session, platform)
+    found = await asyncio.to_thread(
+        get_image_build_provider().inspect_vm_image, credentials, platform.config, submission["image_name"]
+    )
+    verdict = images.judge(found)
+    if not await _still_current(session, version, build_id):
+        return False
+    if verdict.outcome == "unknown":
+        submission["inspections"] = int(submission.get("inspections") or 0) + 1
+        if submission["inspections"] < images.MAX_INSPECTIONS:
+            version.vm_image = submission
+            return True
+        verdict = images.Verdict("rejected", reason="image_unverifiable")
+    if verdict.outcome == "verified" and verdict.facts is not None:
+        version.vm_image = images.verified_record(submission, verdict.facts)
+        version.status = "ready"
+        logger.info("Build %s produced verified image %s for version %d", build_id, verdict.facts.image_id, version.id)
+        await log_action(
+            session,
+            user_id=None,
+            entity_type="environment_version",
+            entity_id=version.id,
+            action="build_succeeded",
+            details={
+                "build_id": build_id,
+                "version_number": version.version_number,
+                "image_id": verdict.facts.image_id,
+                "image_name": submission["image_name"],
+            },
+        )
+        return True
+    reason = verdict.reason or "image_unverifiable"
+    version.vm_image = images.rejected_record(submission, reason)
+    version.status = "failed"
+    logger.error(
+        "Build %s succeeded but its image cannot be used (%s); version %d failed", build_id, reason, version.id
+    )
+    await log_action(
+        session,
+        user_id=None,
+        entity_type="environment_version",
+        entity_id=version.id,
+        action="build_failed",
+        details={"build_id": build_id, "version_number": version.version_number, "reason": reason},
     )
     return True
 
@@ -931,161 +998,98 @@ class EnvironmentBuildService:
         user_id: int,
         environment_id: int,
     ) -> str:
-        """Build a work-node VM image via Packer (ADR-043), through the ImageBuild seam on both clouds.
+        """Build a Work Node VM image via Packer (ADR-043) through the ImageBuild seam, one flow on both clouds.
 
-        GCP builds a GCE image (Cloud Build), AWS an EC2 AMI (CodeBuild, ``_build_vm_image_aws``). Where the
-        builder runs is the image-build backend's choice, not this service's.
+        GCP builds a GCE image (Cloud Build), AWS an EC2 AMI (CodeBuild); the BAL owns the builder and its
+        identity. Every submission gets its own attempt: its own create-only archive (template and
+        definition), its own image name and, where the builder deduplicates, its own idempotency key. The
+        submission is recorded in ``vm_image``; only the poller's verification of the owned image it
+        produced makes the version ready.
         """
-        if await get_cloud_provider(session) == "aws":
-            return await EnvironmentBuildService._build_vm_image_aws(
-                session, env, version, org_id, user_id, environment_id
-            )
-
         if version.definition_format != "conda":
             raise ValidationError("Work node environments only support conda definition format")
 
-        project_id = await _read_config(session, "gcp_project_id")
-        region = await _read_config(session, "gcp_region")
-        working_bucket = await _read_config(session, "working_bucket_name")
+        platform = await resolve_image_platform(session)
+        if platform.cloud_provider == "aws":
+            platform.require_target()
+            platform.require_build_service()
+        else:
+            if not platform.config.get("project_id"):
+                raise ValidationError("GCP project not configured")
+            if not platform.config.get("region"):
+                raise ValidationError("GCP region not configured")
 
-        if not project_id or project_id == "null":
-            raise ValidationError("GCP project not configured")
-        if not region or region == "null":
-            raise ValidationError("GCP region not configured")
+        working_bucket = await _read_config(session, "working_bucket_name")
         if not working_bucket or working_bucket == "null":
             raise ValidationError("Working bucket not configured")
 
-        # Extract conda env name from the YAML
         conda_env_name = _parse_work_node_conda_name(version.definition_content)
 
-        # environment.yml in storage (the GCE template downloads it), and the template in the build context.
+        attempt = BuildContextAttempt(
+            organization_id=org_id,
+            environment_id=env.id,
+            version_id=version.id,
+            version_number=version.version_number,
+            build_number=version.build_number,
+        )
+        image_name = vm_image_name(env.name, version.version_number, version.build_number, attempt.attempt_id)
+
         from app.adapters.registry import get_storage_adapter
 
-        credentials = await _get_credentials(session)
-        adapter = get_storage_adapter()
+        template = PACKER_VM_TEMPLATE_AWS if platform.cloud_provider == "aws" else PACKER_VM_TEMPLATE
+        object_path = await _upload_vm_build_context(working_bucket, version, attempt=attempt, template=template)
+        context_uri = get_storage_adapter().build_uri(working_bucket, object_path)
 
-        safe_name = env.name.lower().replace(" ", "-").replace("_", "-")
-        env_yml_path = f"builds/{safe_name}/v{version.version_number}/environment.yml"
-        env_yml_gcs = adapter.build_uri(working_bucket, env_yml_path)
-        # The template's download command is filled from the storage adapter (the build VM has the cloud CLI).
-        packer_template = _render_packer_vm_template(adapter, env_yml_gcs)
-        from app.services.storage_write_admission import background_write
+        credentials = await resolve_image_credentials(session, platform)
+        build_vars = {"conda_env_name": conda_env_name}
+        if platform.cloud_provider == "aws":
+            build_vars.update(
+                region=platform.config["region"],
+                image_name=image_name,
+                installation_id=installation_id(platform.config.get("account_id"), platform.config["region"]) or "",
+            )
+            build_sa = None
+            image_uri = image_name  # the AMI name, as readers have always seen it
+        else:
+            build_sa = platform.build_sa or getattr(credentials, "service_account_email", None)
+            image_uri = _gce_image_uri(platform.config["project_id"], image_name)
 
-        async with background_write("environment definition"):
-            await adapter.write_text(env_yml_gcs, version.definition_content, content_type="text/yaml")
-        object_path = await _upload_vm_build_context(working_bucket, version, env.name, template=packer_template)
-
-        # Build image name and URI
-        image_name = _get_vm_image_name(env.name, version.version_number, version.build_number)
-        image_uri = _get_vm_image_uri(project_id, env.name, version.version_number, version.build_number)
-
-        sa_email = await _read_config(session, "gcp_service_account_email")
-        if not sa_email or sa_email == "null":
-            sa_email = getattr(credentials, "service_account_email", None)
-
-        build_id = get_image_build_provider().submit_vm_image_build(
+        # Logged before submitting: if the reply is lost the build may still run. The archive above is the
+        # durable record of this attempt; its image name is derived from the attempt and is never promoted
+        # by a later submission.
+        logger.info(
+            "Submitting Work Node image build for environment version %d attempt %s from %s as %s",
+            version.id,
+            attempt.attempt_id,
+            context_uri,
+            image_name,
+        )
+        build_id = await asyncio.to_thread(
+            get_image_build_provider().submit_vm_image_build,
             credentials,
-            {"project_id": project_id, "region": region},
-            context_object_uri=adapter.build_uri(working_bucket, object_path),
+            platform.config,
+            context_object_uri=context_uri,
             image_name=image_name,
-            build_vars={"environment_yml_gcs": env_yml_gcs, "conda_env_name": conda_env_name},
+            build_vars=build_vars,
             timeout="3600s",
-            build_sa=sa_email,
+            build_sa=build_sa,
+            idempotency_key=attempt.attempt_id,
         )
 
-        # Update version record
         _require_build_id(build_id, version)
         version.status = "building"
         # A new build proves (or not) again; nothing is claimed while it runs (plan 03.5B).
         version.notebook_capability = None
         version.build_id = build_id
         version.image_uri = image_uri
-        await session.flush()
-
-        await log_action(
-            session,
-            user_id=user_id,
-            entity_type="environment_version",
-            entity_id=version.id,
-            action="build_vm_image",
-            details={
-                "environment_id": environment_id,
-                "version_number": version.version_number,
-                "build_id": build_id,
-                "image_name": image_name,
-            },
-        )
-
-        logger.info(
-            "Submitted Packer VM build %s for %s v%d",
-            build_id,
-            env.name,
-            version.version_number,
-        )
-        return build_id
-
-    @staticmethod
-    async def _build_vm_image_aws(
-        session: AsyncSession,
-        env: Environment,
-        version: EnvironmentVersion,
-        org_id: int,
-        user_id: int,
-        environment_id: int,
-    ) -> str:
-        """Build an EC2 AMI via CodeBuild + Packer (work node environments on AWS).
-
-        The AWS analog of the GCE-image build: routes the Packer build through the
-        ImageBuild seam's ``submit_vm_image_build`` (CodeBuild StartBuild of a
-        ``amazon-ebs`` template). The work-node ``image_uri`` is the deterministic
-        AMI *name* (the EC2 launch provider resolves name -> AMI id at launch),
-        mirroring how the GCP path stores a deterministic image self-link.
-        """
-        if version.definition_format != "conda":
-            raise ValidationError("Work node environments only support conda definition format")
-
-        platform = await resolve_image_platform(session)
-        platform.require_target()
-        platform.require_build_service()
-
-        working_bucket = await _read_config(session, "working_bucket_name")
-        if not working_bucket or working_bucket == "null":
-            raise ValidationError("Working bucket not configured")
-
-        conda_env_name = _parse_work_node_conda_name(version.definition_content)
-
-        # Deterministic AMI name (same naming as the GCE image); the launch
-        # provider resolves it to an AMI id via a name filter at launch time.
-        image_name = _get_vm_image_name(env.name, version.version_number, version.build_number)
-
-        # Upload the build context (Packer template + environment.yml) as a tar.gz.
-        from app.adapters.registry import get_storage_adapter
-
-        adapter = get_storage_adapter()
-        object_path = await _upload_vm_build_context(working_bucket, version, env.name)
-        context_uri = adapter.build_uri(working_bucket, object_path)
-
-        credentials = await resolve_image_credentials(session, platform)  # None on AWS (ambient creds)
-        build_id = get_image_build_provider().submit_vm_image_build(
-            credentials,
-            platform.config,
-            context_object_uri=context_uri,
+        version.vm_image = vm_image_submission(
+            platform.cloud_provider,
+            attempt_id=attempt.attempt_id,
             image_name=image_name,
-            build_vars={
-                "region": platform.config["region"],
-                "image_name": image_name,
-                "conda_env_name": conda_env_name,
-                "installation_id": installation_id(platform.config.get("account_id"), platform.config["region"]) or "",
-            },
-            timeout="3600s",
+            build_id=build_id,
+            location=platform.config.get("project_id") or platform.config.get("account_id") or "",
+            region=platform.config.get("region") or "",
         )
-
-        _require_build_id(build_id, version)
-        version.status = "building"
-        # A new build proves (or not) again; nothing is claimed while it runs (plan 03.5B).
-        version.notebook_capability = None
-        version.build_id = build_id
-        version.image_uri = image_name
         await session.flush()
 
         await log_action(
@@ -1099,15 +1103,10 @@ class EnvironmentBuildService:
                 "version_number": version.version_number,
                 "build_id": build_id,
                 "image_name": image_name,
+                "attempt_id": attempt.attempt_id,
             },
         )
-
-        logger.info(
-            "Submitted CodeBuild AMI build %s for %s v%d",
-            build_id,
-            env.name,
-            version.version_number,
-        )
+        logger.info("Submitted Work Node image build %s for %s v%d", build_id, env.name, version.version_number)
         return build_id
 
     @staticmethod
@@ -1146,6 +1145,13 @@ class EnvironmentBuildService:
 
             status = await check_build_status(session, build_id)
 
+            if status == "SUCCESS" and version.vm_image:
+                # A Work Node build: ready only with its verified, owned image (step 11).
+                if await _settle_vm_image(session, version, build_id):
+                    changed += 1
+                    if version.status == "ready":
+                        completed_versions.append(version)
+                continue
             if status == "SUCCESS":
                 if await _is_notebook_environment(session, version.environment_id):
                     from app.services.notebook_image_service import MAX_EVIDENCE_ATTEMPTS, check_build_result

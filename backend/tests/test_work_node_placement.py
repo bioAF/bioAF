@@ -58,6 +58,8 @@ def _spec(**over) -> dict:
         "gce_machine_type": "n2-standard-4",
         "ec2_instance_type": "m5.xlarge",
         "image_uri": "ami-0123456789abcdef0",
+        "image_id": "ami-0123456789abcdef0",
+        "image_verified": True,
         "gcp_project_id": "proj",
         "gcp_zone": "us-central1-b",
         "launch_attempt_id": "attempt-1",

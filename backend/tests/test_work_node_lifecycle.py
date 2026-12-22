@@ -17,7 +17,7 @@ from app.models.notebook_session import ComputeSession
 from app.settings_contract import ComputeMode
 from tests import test_work_nodes as _work_node_suite
 from tests.support.mode_adapters import build_mode_adapter
-from tests.support.work_node_clouds import FakeEc2
+from tests.support.work_node_clouds import adapter_double, FakeEc2
 
 seed_environment = _work_node_suite.seed_environment
 seed_platform_config = _work_node_suite.seed_platform_config
@@ -122,7 +122,7 @@ async def test_two_launches_at_a_limit_of_one_admit_exactly_one(
         await release.wait()
         return VmInfo(instance_name=f"vm-{vm_spec['session_id']}", zone="z", status=ServiceState.STARTING)
 
-    adapter = MagicMock()
+    adapter = adapter_double()
     adapter.launch_vm = AsyncMock(side_effect=slow_launch)
     version = seed_environment["ready_version"].id
     with patch("app.services.work_node_service.get_work_node_adapter", return_value=adapter):
@@ -165,7 +165,7 @@ async def test_a_key_replacement_during_a_launch_is_refused_once_the_launch_is_a
         await release.wait()
         return VmInfo(instance_name="vm-1", zone="z", status=ServiceState.STARTING)
 
-    adapter = MagicMock()
+    adapter = adapter_double()
     adapter.launch_vm = AsyncMock(side_effect=slow_launch)
     adapter.inventory_instances = AsyncMock(return_value=[])
     with (
@@ -310,7 +310,7 @@ async def test_journal_writes_merge_with_the_current_row_and_never_replace_a_new
         await vm_spec["record_launch_request"]({"key": "z1", "zone": "z1", "project": "p", "state": "created"})
         return VmInfo(instance_name="vm-1", zone="z1", status=ServiceState.STARTING)
 
-    adapter = MagicMock()
+    adapter = adapter_double()
     adapter.launch_vm = AsyncMock(side_effect=launch)
     with patch("app.services.work_node_service.get_work_node_adapter", return_value=adapter):
         node_id = await _launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)

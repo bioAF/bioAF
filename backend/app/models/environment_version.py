@@ -26,6 +26,10 @@ class EnvironmentVersion(Base):
     # (notebook_runtime.capability_from_build, from the build's own evidence and digest). Null: built
     # before the contract, or not a notebook.
     notebook_capability: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    # Step 11: a Work Node build's submission (attempt, image name, build ID) and, once verified, the
+    # immutable provider ID of the owned image it produced (``vm_image_evidence``). Null for other builds
+    # and for versions built before it.
+    vm_image: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     # The template revision this version's definition is, unmodified; null when user-managed.
     template_revision: Mapped[int | None] = mapped_column(Integer, nullable=True)
     created_by_user_id: Mapped[int] = mapped_column(Integer, ForeignKey("users.id"), nullable=False)

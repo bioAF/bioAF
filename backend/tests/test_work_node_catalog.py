@@ -4,9 +4,11 @@ The list, the launch validation, the stored allocation and the provider request 
 whose AWS mapping is smaller than what it advertises is unavailable on AWS, never shrunk.
 """
 
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
+
+from tests.support.work_node_clouds import adapter_double
 
 from app.adapters.models import ServiceState, VmInfo
 from tests import test_work_nodes as _work_node_suite
@@ -32,7 +34,7 @@ def _on(cloud: str):
 
 
 def _adapter():
-    adapter = MagicMock()
+    adapter = adapter_double()
     adapter.launch_vm = AsyncMock(
         return_value=VmInfo(instance_name="vm-1", zone="z", status=ServiceState.STARTING, provider_details={})
     )

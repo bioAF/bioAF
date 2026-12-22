@@ -15,6 +15,7 @@ import shlex
 from typing import Any
 
 from app.adapters.image_build.base import (
+    VmImageFacts,
     CAPABILITY_FILE,
     MAX_EVIDENCE_BYTES,
     BuildResult,
@@ -25,6 +26,7 @@ from app.adapters.image_build.base import (
 logger = logging.getLogger("bioaf.image_build")
 
 _CLOUD_BUILD_API = "https://cloudbuild.googleapis.com/v1"
+_COMPUTE_API = "https://compute.googleapis.com/compute/v1"
 # The Cloud Build docker builder, pinned and recorded in docker/image-inputs.json.
 DOCKER_BUILDER = "gcr.io/cloud-builders/docker@sha256:9204cf318cf3f461092572b5d92b0f9876cfcf681046352f8c086652836e3482"
 _EVIDENCE_STEP = 1
@@ -167,6 +169,7 @@ class GcpCloudBuildProvider(ImageBuildProvider):
         build_vars: dict[str, str],
         timeout: str,
         build_sa: str | None = None,
+        idempotency_key: str | None = None,
     ) -> str:
         """Cloud Build runs Packer (googlecompute) on the template in the context; the builder VM's zone is ours."""
         project_id = config["project_id"]
@@ -211,6 +214,37 @@ class GcpCloudBuildProvider(ImageBuildProvider):
             "Submitted Cloud Build Packer build %s for image %s (zone %s)", build_id, image_name, packer_vars["zone"]
         )
         return build_id
+
+    @staticmethod
+    def _image_facts(image: dict, project_id: str) -> VmImageFacts:
+        link = image.get("selfLink") or ""
+        return VmImageFacts(
+            image_id=str(image.get("id") or ""),
+            name=image.get("name") or "",
+            owned=f"/projects/{project_id}/global/images/" in link,
+            # A GCE image is private to its project unless IAM shares it; bioAF never shares one.
+            private=True,
+            available=image.get("status") == "READY",
+        )
+
+    def inspect_vm_image(self, credentials: Any, config: dict, image_name: str) -> list[VmImageFacts] | None:
+        import urllib.error
+
+        project_id = config["project_id"]
+        url = f"{_COMPUTE_API}/projects/{project_id}/global/images/{image_name}"
+        try:
+            image = authorized_request(credentials, "GET", url)
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                return []
+            return None
+        except Exception as e:
+            logger.warning("Could not read image %s: %s", image_name, type(e).__name__)
+            return None
+        return [self._image_facts(image, project_id)]
+
+    def inspect_vm_image_id(self, credentials: Any, config: dict, image_id: str) -> VmImageFacts | None:
+        return None  # GCE launches by name; the recorded ID is compared with the image read by name
 
     def check_build_status(self, credentials: Any, config: dict, build_id: str) -> str:
         project_id = config["project_id"]

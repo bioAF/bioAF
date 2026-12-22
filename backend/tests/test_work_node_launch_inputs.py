@@ -1,7 +1,7 @@
 """What a Work Node launch sends: the exact image, the exact shape and a user data payload that fits
 (step 11, stages 2, 3 and 5). The real adapters run against the cloud doubles."""
 
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -52,7 +52,6 @@ async def _send(provider, ec2, spec):
 
 
 @pytest.mark.asyncio
-@pytest.mark.xfail(strict=True, reason="stage 2: a legacy image name launches the newest namesake")
 async def test_a_legacy_image_name_with_two_namesakes_is_refused_not_resolved_to_the_newest():
     ec2 = FakeEc2(
         images=[
@@ -66,7 +65,6 @@ async def test_a_legacy_image_name_with_two_namesakes_is_refused_not_resolved_to
 
 
 @pytest.mark.asyncio
-@pytest.mark.xfail(strict=True, reason="stage 2: a raw AMI id is passed through without an ownership check")
 async def test_a_raw_image_id_that_is_not_an_owned_build_is_refused():
     ec2 = FakeEc2(images=[])
     with pytest.raises(ValidationError):
@@ -86,6 +84,8 @@ def _realistic_spec(input_count: int) -> dict:
     login_private, login_public = SessionCredentialService.generate_ssh_keypair("scientist@example.org")
     return _spec(
         image_uri="ami-0123456789abcdef0",
+        image_id="ami-0123456789abcdef0",
+        image_verified=True,
         ssh_private_key=private_pem,
         ssh_public_key=public_openssh,
         login_public_key=login_public,
@@ -121,3 +121,114 @@ def test_the_baseline_payload_for_fifty_inputs_is_over_the_limit():
 
     script = _build_ec2_startup_script(_realistic_spec(50))
     assert len(script.encode()) > 16 * 1024
+
+
+# -- The service pins the image before provisioning (both clouds) ----------------------------------
+
+from tests import test_work_nodes as _work_node_suite  # noqa: E402
+
+seed_environment = _work_node_suite.seed_environment
+seed_platform_config = _work_node_suite.seed_platform_config
+seed_project = _work_node_suite.seed_project
+seed_session_credentials = _work_node_suite.seed_session_credentials
+
+
+def _facts(image_id: str, *, owned=True, private=True, available=True):
+    from app.platform.vm_image_policy import VmImageFacts
+
+    return VmImageFacts(image_id=image_id, name="n", owned=owned, private=private, available=available)
+
+
+async def _service_launch(client, token, project_id, version_id):
+    return await client.post(
+        "/api/v1/work-nodes/sessions",
+        json={"project_id": project_id, "environment_version_id": version_id, "machine_type": "n2-standard-4"},
+        headers={"Authorization": f"Bearer {token}"},
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "recorded,found,sends",
+    [
+        ({"state": "verified", "image_id": "img-1", "image_name": "n"}, [_facts("img-1")], "img-1"),
+        ({"state": "verified", "image_id": "img-1", "image_name": "n"}, [_facts("img-2")], None),  # replaced
+        (None, [_facts("img-9")], "img-9"),  # a legacy version with one owned build match is pinned
+        (None, [_facts("img-8"), _facts("img-9")], None),  # never the newest of two namesakes
+        (None, [_facts("img-7", owned=False)], None),
+        (None, [], None),
+        (None, None, None),  # unreadable: never launched unverified
+    ],
+)
+async def test_a_launch_boots_only_the_recorded_or_uniquely_verified_owned_image(
+    client,
+    session,
+    comp_bio_token,
+    comp_bio_user,
+    seed_environment,
+    seed_project,
+    seed_session_credentials,
+    seed_platform_config,
+    recorded,
+    found,
+    sends,
+):
+    from app.adapters.models import ServiceState, VmInfo
+    from unittest.mock import MagicMock
+
+    version = seed_environment["ready_version"]
+    version.vm_image = recorded
+    await session.commit()
+    adapter = MagicMock()
+    adapter.inspect_image = AsyncMock(return_value=found)
+    adapter.launch_vm = AsyncMock(return_value=VmInfo(instance_name="vm", zone="z", status=ServiceState.STARTING))
+    with patch("app.services.work_node_service.get_work_node_adapter", return_value=adapter):
+        response = await _service_launch(client, comp_bio_token, seed_project.id, version.id)
+    if sends is None:
+        adapter.launch_vm.assert_not_awaited()
+        assert response.json()["status"] == "failed"
+        assert "image" in (response.json()["failure_message"] or "").lower()
+    else:
+        assert adapter.launch_vm.await_args.args[0]["image_id"] == sends
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "uri,reply,expected",
+    [
+        ("projects/proj/global/images/bioaf-worknode-a", "ready", [("4242", True, True)]),
+        ("projects/other/global/images/bioaf-worknode-a", "ready", [("4242", False, True)]),
+        ("projects/proj/global/images/bioaf-worknode-a", "pending", [("4242", True, False)]),
+        ("projects/proj/global/images/bioaf-worknode-a", "missing", []),
+        ("projects/proj/global/images/bioaf-worknode-a", "error", None),
+        ("bioaf-worknode-a", "ready", []),  # not a GCE image reference
+    ],
+)
+async def test_gce_inspect_image_reports_the_named_image_as_neutral_facts(uri, reply, expected):
+    from google.api_core.exceptions import NotFound, ServiceUnavailable
+    from google.cloud import compute_v1
+
+    from app.adapters.work_nodes.gce import GCEWorkNodeProvider
+
+    provider = build_mode_adapter(GCEWorkNodeProvider, mode=ComputeMode.KUBERNETES)
+    provider._gcp_config = {"gcp_project_id": "proj", "gcp_zone": "us-central1-b"}
+    images = MagicMock()
+    if reply == "missing":
+        images.get.side_effect = NotFound("no")
+    elif reply == "error":
+        images.get.side_effect = ServiceUnavailable("later")
+    else:
+        image = compute_v1.Image()
+        image.id = 4242
+        image.name = "bioaf-worknode-a"
+        image.status = "READY" if reply == "ready" else "PENDING"
+        images.get.return_value = image
+    with (
+        patch("google.cloud.compute_v1.ImagesClient", return_value=images),
+        patch.object(provider, "_get_gcp_credentials", return_value=MagicMock()),
+    ):
+        found = await provider.inspect_image({"image_uri": uri})
+    if expected is None:
+        assert found is None
+    else:
+        assert [(f.image_id, f.owned, f.available) for f in found] == expected

@@ -433,23 +433,44 @@ class Ec2VmInstance(VmInstance):
     def _clean(self, value) -> str:
         return value if value and value != "null" else ""
 
-    def _resolve_ami_id(self, ec2, image_uri: str) -> str:
-        """Resolve a deterministic AMI name to its current AMI id (most recent)."""
-        # image_uri is the AMI name the Packer build set (bioaf-worknode-...). If a
-        # raw ami-id was provided, pass it through.
-        if image_uri.startswith("ami-"):
-            return image_uri
-        resp = ec2.describe_images(
-            Owners=["self"],
-            Filters=[
-                {"Name": "name", "Values": [image_uri]},
-                {"Name": "state", "Values": ["available"]},
-            ],
-        )
-        images = sorted(resp.get("Images", []), key=lambda i: i.get("CreationDate", ""), reverse=True)
-        if not images:
-            raise ValidationError(f"Work-node image not found: {image_uri}. Build the environment image first.")
-        return images[0]["ImageId"]
+    async def inspect_image(self, reference: dict) -> list | None:
+        """The AMIs a launch reference names, as neutral facts (see ``vm_image_policy``).
+
+        A recorded build is read by its immutable ID; a legacy name by an owner-scoped name filter (every
+        namesake, so the caller can refuse ambiguity); a legacy raw ID by its ID. None: unreadable.
+        """
+        from app.platform.vm_image_policy import VmImageFacts
+
+        if self.is_local:
+            return [VmImageFacts(image_id="local-image", name="local", owned=True, private=True, available=True)]
+        await self.load_config()
+        account = self._clean((self._aws_config or {}).get("aws_account_id"))
+        image_id = reference.get("image_id")
+        uri = reference.get("image_uri") or ""
+        try:
+            ec2 = self._client("ec2")
+            if image_id or uri.startswith("ami-"):
+                resp = await asyncio.to_thread(lambda: ec2.describe_images(ImageIds=[image_id or uri], Owners=["self"]))
+            else:
+                resp = await asyncio.to_thread(
+                    lambda: ec2.describe_images(Owners=["self"], Filters=[{"Name": "name", "Values": [uri]}])
+                )
+        except Exception as exc:
+            code = (getattr(exc, "response", None) or {}).get("Error", {}).get("Code", "")
+            if code in ("InvalidAMIID.NotFound", "InvalidAMIID.Unavailable"):
+                return []
+            logger.warning("Could not read the work node image %s: %s", image_id or uri, type(exc).__name__)
+            return None
+        return [
+            VmImageFacts(
+                image_id=i.get("ImageId", ""),
+                name=i.get("Name", ""),
+                owned=bool(account) and i.get("OwnerId") == account,
+                private=i.get("Public") is False,
+                available=i.get("State") == "available",
+            )
+            for i in resp.get("Images", [])
+        ]
 
     async def _ec2_launch_vm(self, vm_spec: dict) -> VmInfo:
         """Create an EC2 instance for a work node."""
@@ -468,6 +489,10 @@ class Ec2VmInstance(VmInstance):
         image_uri = vm_spec.get("image_uri", "")
         if not image_uri:
             raise ValidationError("No image_uri provided for work node")
+        # Only the image the service verified and pinned (step 11): never a name lookup or a raw ID here.
+        ami_id = vm_spec.get("image_id") if vm_spec.get("image_verified") else None
+        if not ami_id:
+            raise ValidationError("The work node image was not verified, so nothing was launched.")
 
         boot_disk_gb = vm_spec.get("boot_disk_gb", 100)
         instance_label = f"bioaf-worknode-{session_id}"
@@ -477,7 +502,6 @@ class Ec2VmInstance(VmInstance):
         startup_script = _build_ec2_startup_script(vm_spec)
 
         ec2 = self._client("ec2")
-        ami_id = await asyncio.to_thread(self._resolve_ami_id, ec2, image_uri)
         owned = ownership_tags(cfg.get("aws_account_id"), cfg.get("aws_region"))
 
         run_kwargs: dict = {

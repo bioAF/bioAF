@@ -96,6 +96,7 @@ async def test_build_version_docker_on_aws_routes_through_ecr_codebuild(session,
     storage = MagicMock()
     storage.build_uri.side_effect = lambda b, k: f"s3://{b}/{k}"
     storage.upload_file = AsyncMock()
+    storage.write_bytes_create_only = AsyncMock()
 
     with (
         patch("app.adapters.registry.get_storage_adapter", return_value=storage),
@@ -299,6 +300,7 @@ async def test_build_version_work_node_on_aws_submits_codebuild_packer(session, 
     storage = MagicMock()
     storage.build_uri.side_effect = lambda b, k: f"s3://{b}/{k}"
     storage.upload_file = AsyncMock()
+    storage.write_bytes_create_only = AsyncMock()
 
     with (
         patch("app.adapters.registry.get_storage_adapter", return_value=storage),
@@ -316,14 +318,17 @@ async def test_build_version_work_node_on_aws_submits_codebuild_packer(session, 
     assert "packer build" in kwargs["buildspecOverride"]
     # Packer inputs are passed as PKR_VAR_* env overrides.
     env_vars = {e["name"]: e["value"] for e in kwargs["environmentVariablesOverride"]}
-    assert env_vars["PKR_VAR_image_name"] == "bioaf-worknode-bench-env-v1-1"
+    # Each submission names its own AMI (step 11): the readable name, then the attempt's own suffix.
+    assert re.fullmatch(r"bioaf-worknode-bench-env-v1-1-[0-9a-f]{12}", env_vars["PKR_VAR_image_name"])
     assert env_vars["PKR_VAR_region"] == "us-west-1"
     assert env_vars["PKR_VAR_conda_env_name"] == "bioaf-work"
-    # The work-node image_uri is the deterministic AMI name (launch resolves name->id).
+    # image_uri keeps its representation (the AMI name); the verified ID is recorded once the poller checks it.
     await session.refresh(version)
     assert version.status == "building"
     assert version.build_id == "bioaf-image-build:ami-run-1"
-    assert version.image_uri == "bioaf-worknode-bench-env-v1-1"
+    assert version.image_uri == env_vars["PKR_VAR_image_name"]
+    assert version.vm_image["image_name"] == env_vars["PKR_VAR_image_name"]
+    assert version.vm_image["state"] == "submitted"
 
 
 @pytest.mark.asyncio
@@ -358,13 +363,15 @@ async def test_build_version_work_node_on_aws_requires_conda(session, admin_user
         )
 
 
-def test_aws_packer_template_is_amazon_ebs_with_force_deregister():
-    """The AWS work-node Packer template builds an amazon-ebs AMI and is rebuild-safe."""
+def test_aws_packer_template_is_amazon_ebs_and_never_removes_an_existing_image():
+    """The AWS work-node Packer template builds an amazon-ebs AMI under its submission's own name and
+    never deregisters or deletes another image (step 11; the rebuild coverage is in
+    test_work_node_image_build.py)."""
     from app.services.environment_build_service import PACKER_VM_TEMPLATE_AWS
 
     assert 'source "amazon-ebs"' in PACKER_VM_TEMPLATE_AWS
-    # Rebuilds reuse the deterministic AMI name, so a prior AMI must be deregistered.
-    assert "force_deregister      = true" in PACKER_VM_TEMPLATE_AWS
+    assert "force_deregister" not in PACKER_VM_TEMPLATE_AWS
+    assert "force_delete_snapshot" not in PACKER_VM_TEMPLATE_AWS
     # environment.yml is shipped to the builder (no S3/IAM needed on the build box).
     assert 'provisioner "file"' in PACKER_VM_TEMPLATE_AWS
     assert "amazon/aws-cli" not in PACKER_VM_TEMPLATE_AWS  # builder uses OS awscli, not a container
@@ -422,6 +429,7 @@ async def test_a_work_node_image_build_carries_the_installation_identity(session
     storage = MagicMock()
     storage.build_uri.side_effect = lambda b, k: f"s3://{b}/{k}"
     storage.upload_file = AsyncMock()
+    storage.write_bytes_create_only = AsyncMock()
     with (
         patch("app.adapters.registry.get_storage_adapter", return_value=storage),
         patch.object(CodeBuildImageBuildProvider, "_client") as cb_mk,

@@ -363,3 +363,20 @@ def patch_gce(gce: FakeGce, provider) -> list:
 
 
 Behavior = Callable[..., Any]
+
+
+def adapter_double(name: str = "work node adapter"):
+    """A mocked Work Node adapter whose image inspection reports one verified, owned image.
+
+    Service tests that mock the adapter need this: a launch pins its image (``resolve_launch_image``)
+    before anything is reserved or sent.
+    """
+    from unittest.mock import AsyncMock, MagicMock
+
+    from app.platform.vm_image_policy import VmImageFacts
+
+    adapter = MagicMock(name=name)
+    adapter.inspect_image = AsyncMock(
+        return_value=[VmImageFacts(image_id="image-1", name="image", owned=True, private=True, available=True)]
+    )
+    return adapter

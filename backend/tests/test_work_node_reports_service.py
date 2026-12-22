@@ -10,6 +10,8 @@ from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+
+from tests.support.work_node_clouds import adapter_double
 import pytest_asyncio
 from sqlalchemy import select, text
 
@@ -65,7 +67,7 @@ async def node(session, comp_bio_user):
 
 
 def _adapter(result=None, side_effect=None):
-    adapter = MagicMock(name="work node adapter")
+    adapter = adapter_double()
     adapter.report_vm = AsyncMock(return_value=result, side_effect=side_effect)
     adapter.terminate_vm = AsyncMock()
     return adapter
@@ -413,7 +415,7 @@ async def test_reporting_needs_no_node_to_backend_callback_address(
     from app.adapters.models import ServiceState, VmInfo
     from app.adapters.work_nodes.gce import _build_startup_script
 
-    adapter = MagicMock()
+    adapter = adapter_double()
     adapter.launch_vm = AsyncMock(
         return_value=VmInfo(instance_name="bioaf-worknode-1", zone="us-central1-b", status=ServiceState.STARTING)
     )

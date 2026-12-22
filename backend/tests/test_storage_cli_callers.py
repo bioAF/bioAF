@@ -356,14 +356,15 @@ def _hcl_inline_commands(template: str) -> list[str]:
     return lines
 
 
-def test_environment_build_downloads_its_yml_literally(sh, tmp_path):
-    from app.services.environment_build_service import _render_packer_vm_template
+def test_environment_build_reads_its_definition_from_its_own_archive_never_from_storage():
+    """Step 11: the GCE template no longer downloads environment.yml by a storage command (the old
+    quoting concern is gone with the command); the definition ships in the attempt's own archive."""
+    from app.services.environment_build_service import PACKER_VM_TEMPLATE
 
-    uri = 'gs://work/builds/my "env" $(touch PWNED) ${x}/v1/environment.yml'
-    template = _render_packer_vm_template(GcsStorageProvider(), uri)
-    (download,) = [line for line in _hcl_inline_commands(template) if "environment.yml" in line and "cp" in line]
-    sh.run(_mapped(download, tmp_path, "/tmp/environment.yml"))
-    assert sh.calls() == [["storage", "cp", gcs_escape(uri), f"{tmp_path}/tmp_environment.yml"]]
+    lines = _hcl_inline_commands(PACKER_VM_TEMPLATE)
+    assert not [line for line in lines if "environment.yml" in line and ("cp" in line or "gs://" in line)]
+    assert 'provisioner "file"' in PACKER_VM_TEMPLATE
+    assert 'source      = "environment.yml"' in PACKER_VM_TEMPLATE
 
 
 # --- work-node VM startup scripts -----------------------------------------------------------

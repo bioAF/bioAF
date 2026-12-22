@@ -79,6 +79,7 @@ async def test_the_gcp_cloud_build_uses_the_pinned_packer_image_and_verifies_the
     storage = MagicMock()
     storage.build_uri.side_effect = lambda b, k: f"gs://{b}/{k}"
     storage.write_text = AsyncMock()
+    storage.write_bytes_create_only = AsyncMock()
     captured: dict = {}
 
     def fake_request(credentials, method, url, body=None):
@@ -89,8 +90,6 @@ async def test_the_gcp_cloud_build_uses_the_pinned_packer_image_and_verifies_the
         patch("app.adapters.registry.get_storage_adapter", return_value=storage),
         patch.object(ebs, "_get_credentials", AsyncMock(return_value=MagicMock())),
         patch("app.adapters.image_build.gcp.authorized_request", side_effect=fake_request),
-        patch.object(ebs, "_render_packer_vm_template", return_value="template"),
-        patch.object(ebs, "upload_build_context", AsyncMock()),
     ):
         await ebs.EnvironmentBuildService.build_version(
             session, admin_user.organization_id, admin_user.id, env.id, version.id

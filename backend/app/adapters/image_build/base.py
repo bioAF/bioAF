@@ -21,6 +21,8 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import Any
 
+from app.platform.vm_image_policy import VmImageFacts
+
 # Neutral build-status contract. Cloud Build returns these verbatim; other
 # backends map their native statuses onto this set. UNKNOWN is the off-contract
 # fallback a provider returns when it cannot read the status.
@@ -99,6 +101,7 @@ class ImageBuildProvider(ABC):
         build_vars: dict[str, str],
         timeout: str,
         build_sa: str | None = None,
+        idempotency_key: str | None = None,
     ) -> str:
         """Submit a Packer build that produces a VM image (a GCE image / EC2 AMI).
 
@@ -112,9 +115,21 @@ class ImageBuildProvider(ABC):
 
         VM-image builds are distinct from container builds (:meth:`submit_build`):
         the artifact is a machine image, not a registry image. A backend that
-        cannot build VM images raises.
+        cannot build VM images raises. ``idempotency_key`` identifies the submission
+        attempt where the builder deduplicates retried calls.
         """
         raise NotImplementedError("This image-build backend cannot build VM images")
+
+    def inspect_vm_image(self, credentials: Any, config: dict, image_name: str) -> list[VmImageFacts] | None:
+        """Every machine image under ``image_name`` in the installation's location, as neutral facts.
+
+        An empty list: the provider confirms there is none. None: it could not answer (never "none").
+        """
+        raise NotImplementedError("This image-build backend cannot inspect VM images")
+
+    def inspect_vm_image_id(self, credentials: Any, config: dict, image_id: str) -> VmImageFacts | None:
+        """The image with this immutable ID, or None when it cannot be confirmed (absent or unreadable)."""
+        raise NotImplementedError("This image-build backend cannot inspect VM images")
 
     @abstractmethod
     def check_build_status(self, credentials: Any, config: dict, build_id: str) -> str:
