@@ -86,3 +86,6 @@
 - Allow an SSH key replacement only once each recorded Work Node instance is proved terminated or absent by
   the provider itself, not from an empty listing; the update gate now treats a listed VM that carries a
   durable node's session tag but another identity as unsafe.
+- Launch an EC2 Work Node only from a complete deployment (Region, account, instance profile, and subnets
+  in that Region); settle a GCE launch only from its own attempt's VM and its own insert operation (kept
+  even when the answer was uncertain), never another attempt's under the same name.

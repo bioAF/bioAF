@@ -148,7 +148,18 @@ async def place(
 
 async def _record_answer(session_factory, node_id, org_id, attempt_id, key, outcome: RequestOutcome) -> None:
     if outcome.kind == "uncertain":
-        return  # stays "requested"
+        if not outcome.operation:
+            return  # stays "requested"
+        # Still "requested", but its own operation is kept: settlement reads exactly that one later.
+        pending = LaunchRequest(key=key, state="requested", operation=outcome.operation)
+        await records.update_journal(
+            session_factory,
+            node_id=node_id,
+            org_id=org_id,
+            attempt_id=attempt_id,
+            change=lambda journal: journal.with_request(pending),
+        )
+        return
     answer = LaunchRequest(
         key=key,
         state="created" if outcome.kind == "created" else "refused",
@@ -574,7 +585,9 @@ async def settled_outcome(adapter, node):
     if not journal.outstanding:
         return LaunchOutcome("none")
     try:
-        return await adapter.settle_launch(list(journal.requests), session_id=node.id)
+        return await adapter.settle_launch(
+            list(journal.requests), session_id=node.id, attempt_id=node.launch_attempt_id
+        )
     except Exception:
         logger.exception("Settling the launch of work node %s raised", node.id)
         return LaunchOutcome("unknown")
@@ -686,7 +699,7 @@ async def _discovery_round(adapter, session_factory, node, journal, now: datetim
     )
     if claimed is None:
         return
-    outcome = await adapter.settle_launch(list(journal.requests), session_id=node.id)
+    outcome = await adapter.settle_launch(list(journal.requests), session_id=node.id, attempt_id=node.launch_attempt_id)
     if outcome.state == "created" and outcome.instance is not None:
         if not await bind_found(session_factory, node, outcome.instance, journal=journal):
             return  # another launch's VM, or the row was bound meanwhile: never bound here

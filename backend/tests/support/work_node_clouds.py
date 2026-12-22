@@ -311,8 +311,15 @@ class FakeGce:
         inst.status = "RUNNING"
         inst.network_interfaces[0].access_configs[0].nat_i_p = ip
 
-    def get(self, project, zone, instance=None, disk=None):
+    def get(self, project, zone, instance=None, disk=None, operation=None):
         from google.api_core.exceptions import NotFound, ServiceUnavailable
+
+        if operation is not None:  # ZoneOperationsClient.get: one recorded operation by name
+            self.calls.append(("get_operation", {"project": project, "zone": zone, "operation": operation}))
+            for op in self.operations:
+                if op["zone"] == zone and f"operation-{zone}-{op['name']}" == operation:
+                    return _OpRow(op)
+            raise NotFound(f"{operation} not found")
 
         if disk is not None:  # DisksClient.get: the boot disk and the image it was made from
             from google.cloud import compute_v1

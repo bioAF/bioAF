@@ -398,3 +398,120 @@ async def test_gce_observation_reports_state_addresses_type_gpu_and_identity():
     assert running.identity_matches and not replaced.identity_matches
     assert unreadable.state == "unknown"
     assert gone.state == "absent"
+
+
+# -- Review round 2: the whole deployment is validated, and settlement is this attempt's own --------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"subnets": [("subnet-a", "us-east-1a")]},
+        {"subnets": [("subnet-a", "us-west-1a"), ("subnet-b", "us-east-1b")]},
+        {"drop": "aws_work_node_instance_profile"},
+        {"drop": "aws_account_id"},
+        {"drop": "aws_region"},
+    ],
+)
+async def test_ec2_never_launches_on_part_of_a_deployment_or_outside_its_region(change):
+    from app.exceptions import ValidationError
+
+    provider = _ec2_provider(change.get("subnets", [("subnet-a", "us-west-1a")]))
+    if "drop" in change:
+        provider._aws_config.pop(change["drop"])
+    with (
+        patch.object(provider, "load_config", AsyncMock(return_value=provider._aws_config)),
+        pytest.raises(ValidationError),
+    ):
+        await provider.launch_target(_spec())
+
+
+@pytest.mark.asyncio
+async def test_gce_settlement_never_takes_another_attempts_vm_under_the_fixed_name():
+    from google.cloud import compute_v1
+
+    gce = FakeGce()
+    resource = compute_v1.Instance()
+    resource.name = "bioaf-worknode-7"
+    resource.labels = {"bioaf-session": "7", "bioaf-launch": "attempt-old", "bioaf-managed": "true"}
+    gce._make("us-central1-b", resource)
+    provider = _gce_provider()
+    requests = [{"key": "us-central1-b", "zone": "us-central1-b", "project": "proj", "state": "requested"}]
+    patches = patch_gce(gce, provider)
+    with patches[0], patches[1], patches[2]:
+        outcome = await provider.settle_launch(requests, session_id=7, attempt_id="attempt-1")
+    assert outcome.state == "unknown"
+
+
+@pytest.mark.asyncio
+async def test_gce_settlement_reads_the_recorded_operation_and_ignores_older_inserts():
+    from datetime import datetime, timedelta, timezone
+    from unittest.mock import MagicMock
+
+    provider = _gce_provider()
+    sent = datetime.now(timezone.utc)
+    older_failed = MagicMock(status="DONE", error=MagicMock(), insert_time=(sent - timedelta(hours=1)).isoformat())
+    zone_ops = MagicMock()
+    zone_ops.list.return_value = [older_failed]
+    instances = MagicMock()
+    from google.api_core.exceptions import NotFound
+
+    instances.get.side_effect = NotFound("gone")
+    unanswered = {
+        "key": "us-central1-b",
+        "zone": "us-central1-b",
+        "location": "proj",
+        "state": "requested",
+        "sent_at": sent.isoformat(),
+    }
+    with (
+        patch("google.cloud.compute_v1.ZoneOperationsClient", return_value=zone_ops),
+        patch("google.cloud.compute_v1.InstancesClient", return_value=instances),
+        patch.object(provider, "_get_gcp_credentials", return_value=MagicMock()),
+    ):
+        # An earlier attempt's failed insert is not this request's answer: still unknown, never "none".
+        assert (await provider.settle_launch([unanswered], session_id=7)).state == "unknown"
+        zone_ops.get.return_value = MagicMock(status="DONE", error=MagicMock())
+        recorded = {**unanswered, "operation": "operation-77"}
+        assert (await provider.settle_launch([recorded], session_id=7)).state == "none"
+    assert zone_ops.get.call_args.kwargs["operation"] == "operation-77"
+
+
+@pytest.mark.asyncio
+async def test_an_uncertain_answer_keeps_its_operation_reference_for_settlement(session, comp_bio_user):
+    from app.database import async_session_factory
+    from app.models.notebook_session import ComputeSession
+    from app.platform.work_node_inventory import RequestOutcome
+    from app.platform.work_node_journal import LaunchRequest, read_journal
+    from app.services import work_node_lifecycle, work_node_records
+
+    node = ComputeSession(
+        user_id=comp_bio_user.id,
+        organization_id=comp_bio_user.organization_id,
+        session_type="ssh",
+        resource_profile="custom",
+        machine_type="n2-standard-4",
+        cpu_cores=4,
+        memory_gb=16,
+        status="starting",
+        launch_attempt_id="attempt-1",
+        provider_metadata={"launch_journal": {"version": 2}},
+    )
+    session.add(node)
+    await session.commit()
+    entry = LaunchRequest(key="us-central1-b", state="requested", zone="us-central1-b")
+    await work_node_records.open_request(
+        async_session_factory, node_id=node.id, org_id=node.organization_id, attempt_id="attempt-1", entry=entry
+    )
+    await work_node_lifecycle._record_answer(
+        async_session_factory,
+        node.id,
+        node.organization_id,
+        "attempt-1",
+        "us-central1-b",
+        RequestOutcome("uncertain", operation="operation-us-central1-b-x"),
+    )
+    await session.refresh(node)
+    (request,) = read_journal(node.provider_metadata).requests
+    assert (request.state, request.operation) == ("requested", "operation-us-central1-b-x")

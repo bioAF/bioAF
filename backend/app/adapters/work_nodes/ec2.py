@@ -263,13 +263,17 @@ class Ec2VmInstance(VmInstance):
             raise ValidationError("Work-node networking is not deployed. Deploy compute infrastructure first.")
         region = self._clean(cfg.get("aws_region"))
         account = self._clean(cfg.get("aws_account_id"))
-        raw = self._clean(cfg.get("aws_work_node_subnets"))
-        if not raw:
-            return LaunchTarget("ec2", account, region, (Placement(zone=None, subnet_id=subnet_id),))
         refused = ValidationError(
             "This installation's Work Node networking does not match one deployment. "
             "Refresh the compute deployment, then launch again."
         )
+        # The whole deployment, not only its network: the Region and account it lives in, and the instance
+        # profile every Work Node runs as. A launch never proceeds on part of one.
+        if not region or not account or not self._clean(cfg.get("aws_work_node_instance_profile")):
+            raise refused
+        raw = self._clean(cfg.get("aws_work_node_subnets"))
+        if not raw:
+            return LaunchTarget("ec2", account, region, (Placement(zone=None, subnet_id=subnet_id),))
         try:
             doc = json.loads(raw)
         except ValueError:
@@ -286,6 +290,8 @@ class Ec2VmInstance(VmInstance):
                 for s in subnets
             )
             or subnets[0]["id"] != subnet_id
+            # Every candidate is an Availability Zone of this deployment's Region (``us-west-1`` + a letter).
+            or not all(_zone_in_region(s["availability_zone"], region) for s in subnets)
         ):
             raise refused
         placements: list[Placement] = []
@@ -639,7 +645,7 @@ class Ec2VmInstance(VmInstance):
             logger.exception("Failed to list EC2 work nodes")
             return []
 
-    async def settle_launch(self, requests: list[dict], *, session_id: int):
+    async def settle_launch(self, requests: list[dict], *, session_id: int, attempt_id: str | None = None):
         """Settle a launch attempt from its recorded RunInstances requests (see LaunchOutcome).
 
         Refused by AWS: no instance from that request. Otherwise every instance launched with one of the
@@ -785,6 +791,12 @@ class Ec2VmInstance(VmInstance):
             )
             for d in _local_vms.values()
         ]
+
+
+def _zone_in_region(zone: str, region: str) -> bool:
+    """Whether ``zone`` is an Availability Zone name of ``region`` (the Region name and a zone letter)."""
+    suffix = zone[len(region) :] if zone.startswith(region) else ""
+    return len(suffix) == 1 and suffix.isalpha() and suffix.islower()
 
 
 class Ec2WorkNodeProvider(Ec2VmInstance, WorkNodeProvider):

@@ -749,13 +749,16 @@ class GceVmInstance(VmInstance):
             logger.exception("Failed to list GCE VMs")
             return []
 
-    async def settle_launch(self, requests: list[dict], *, session_id: int):
+    async def settle_launch(self, requests: list[dict], *, session_id: int, attempt_id: str | None = None):
         """Settle a launch attempt from its recorded zone requests (see LaunchOutcome).
 
-        Per zone: the VM under the attempt's fixed name is the answer when it exists. Otherwise the
-        zone's insert operations for that name decide: all finished with an error, no VM from it; one
-        finished cleanly, the VM is read again and bound (it may have been created after the first
-        read); one still running, no operation at all, or anything unreadable, unknown.
+        Per zone: the VM under the attempt's fixed name is the answer when it carries this session's and this
+        attempt's labels (a VM another attempt left under the name is never this launch's: unknown).
+        Otherwise this request's own insert operation decides: the one its answer recorded, read by name, or
+        (when the answer was lost) the name's insert operations created since the request was sent. All
+        finished with an error, no VM from it; one finished cleanly, the VM is read again and bound (it may
+        have been created after the first read); one still running, none at all, or anything unreadable,
+        unknown.
         """
         from app.platform.work_node_inventory import LaunchOutcome, ManagedInstance
         from app.platform.work_node_journal import coerce_requests
@@ -781,6 +784,10 @@ class GceVmInstance(VmInstance):
                 except NotFound:
                     return None
                 labels = dict(found.labels or {})
+                if labels.get("bioaf-session") != str(session_id) or (
+                    attempt_id is not None and labels.get("bioaf-launch") != attempt_id
+                ):
+                    raise _ForeignVm()
                 return LaunchOutcome(
                     "created",
                     ManagedInstance(
@@ -799,6 +806,10 @@ class GceVmInstance(VmInstance):
                 project, zone = req.location or "", req.zone or ""
                 try:
                     vm = read_vm(project, zone)
+                except _ForeignVm:
+                    logger.warning("VM %s in %s belongs to another launch; not this attempt's", name, zone)
+                    unknown = True
+                    continue
                 except Exception as exc:
                     logger.warning("Could not read VM %s in %s: %s", name, zone, type(exc).__name__)
                     unknown = True
@@ -808,11 +819,17 @@ class GceVmInstance(VmInstance):
                 target = f"https://www.googleapis.com/compute/v1/projects/{project}/zones/{zone}/instances/{name}"
                 query = f'(operationType = "insert") AND (targetLink = "{target}")'
                 try:
-                    found_ops = list(
-                        operations.list(
-                            request=compute_v1.ListZoneOperationsRequest(project=project, zone=zone, filter=query)
-                        )
-                    )
+                    if req.operation:
+                        # This request's own operation, recorded from its answer: never another attempt's.
+                        found_ops = [operations.get(project=project, zone=zone, operation=req.operation)]
+                    else:
+                        found_ops = [
+                            op
+                            for op in operations.list(
+                                request=compute_v1.ListZoneOperationsRequest(project=project, zone=zone, filter=query)
+                            )
+                            if _inserted_since(op, req.sent_at)
+                        ]
                 except Exception as exc:
                     logger.warning("Could not read insert operations in %s: %s", zone, type(exc).__name__)
                     unknown = True
@@ -926,6 +943,32 @@ def _finished_with_error(operation) -> bool:
         )
     except Exception:
         return False
+
+
+class _ForeignVm(Exception):
+    """The VM under a launch's fixed name carries another session's or attempt's labels."""
+
+
+# Clock skew allowed between the backend's record of a send and GCE's operation insert time.
+_INSERT_SKEW_SECONDS = 120
+
+
+def _inserted_since(op, sent_at: str | None) -> bool:
+    """Whether ``op`` may be the insert a request sent at ``sent_at`` started (not an earlier attempt's).
+    An operation or request without a readable time is kept: it can only make the outcome less certain."""
+    from datetime import datetime
+
+    from app.platform.work_node_journal import parse_time
+
+    sent = parse_time(sent_at)
+    raw = getattr(op, "insert_time", None)
+    if sent is None or not isinstance(raw, str) or not raw:
+        return True
+    try:
+        inserted = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return True
+    return (inserted - sent).total_seconds() >= -_INSERT_SKEW_SECONDS
 
 
 class GCEWorkNodeProvider(GceVmInstance, WorkNodeProvider):

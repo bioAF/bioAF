@@ -24,6 +24,7 @@ def _aws_provider() -> Ec2VmInstance:
     p = build_mode_adapter(Ec2VmInstance, mode=ComputeMode.KUBERNETES)
     p._aws_config = {
         "aws_region": "us-west-1",
+        "aws_account_id": "111122223333",
         "working_bucket_name": "bioaf-working-5f6286",
         "aws_work_node_subnet_id": "subnet-abc",
         "aws_work_node_security_group_id": "sg-xyz",
