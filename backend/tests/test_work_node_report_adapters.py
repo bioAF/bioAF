@@ -196,7 +196,13 @@ def _ec2_instance(state="running", public="1.2.3.4", private="10.20.0.5", sessio
         {"Key": "bioaf-user", "Value": "3"},
         {"Key": "bioaf-managed", "Value": "true"},
     ]
-    inst = {"InstanceId": "i-0abc", "State": {"Name": state}, "Tags": tags, "PrivateIpAddress": private}
+    inst = {
+        "InstanceId": "i-0abc",
+        "State": {"Name": state},
+        "Placement": {"AvailabilityZone": "us-west-1a"},
+        "Tags": tags,
+        "PrivateIpAddress": private,
+    }
     if public:
         inst["PublicIpAddress"] = public
     return {"Reservations": [{"Instances": [inst]}]}

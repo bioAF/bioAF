@@ -281,7 +281,9 @@ class Ec2VmInstance(VmInstance):
             raise refused
         raw = self._clean(cfg.get("aws_work_node_subnets"))
         if not raw:
-            return LaunchTarget("ec2", account, region, (Placement(zone=None, subnet_id=subnet_id),))
+            return LaunchTarget(
+                "ec2", account, region, (Placement(zone=None, subnet_id=subnet_id),), deployment=self._snapshot(cfg)
+            )
         try:
             doc = json.loads(raw)
         except ValueError:
@@ -309,7 +311,19 @@ class Ec2VmInstance(VmInstance):
                 continue
             zones.add(s["availability_zone"])
             placements.append(Placement(zone=s["availability_zone"], subnet_id=s["id"]))
-        return LaunchTarget("ec2", account, region, tuple(placements), network=doc["vpc_id"])
+        return LaunchTarget(
+            "ec2", account, region, tuple(placements), network=doc["vpc_id"], deployment=self._snapshot(cfg)
+        )
+
+    def _snapshot(self, cfg: dict) -> tuple[tuple[str, str], ...]:
+        """The deployment values a request is sent with, read once with the target."""
+        values = {
+            "security_group_id": self._clean(cfg.get("aws_work_node_security_group_id")),
+            "instance_profile": self._clean(cfg.get("aws_work_node_instance_profile")),
+            "account_id": self._clean(cfg.get("aws_account_id")),
+            "region": self._clean(cfg.get("aws_region")),
+        }
+        return tuple(sorted((k, v) for k, v in values.items() if v))
 
     async def offered_zones(self, vm_spec: dict, target) -> set[str] | None:
         """The candidate zones whose offerings include the requested instance type (one bounded lookup)."""
@@ -402,7 +416,16 @@ class Ec2VmInstance(VmInstance):
 
     def _run_kwargs(self, vm_spec: dict, placement, idempotency: str | None) -> dict:
         """The RunInstances request for one candidate placement (subnet), with its own ClientToken."""
-        cfg = self._aws_config or {}
+        # Only the deployment snapshot the target was read with (``vm_spec["deployment"]``), never a later read:
+        # subnet, security group, profile and ownership all come from the same deployment.
+        # A direct caller without one (the legacy ``launch_vm``) gets a single snapshot taken now.
+        snapshot = vm_spec.get("deployment") or dict(self._snapshot(self._aws_config or {}))
+        cfg = {
+            "aws_work_node_security_group_id": snapshot.get("security_group_id"),
+            "aws_work_node_instance_profile": snapshot.get("instance_profile"),
+            "aws_account_id": snapshot.get("account_id"),
+            "aws_region": snapshot.get("region"),
+        }
         security_group_id = self._clean(cfg.get("aws_work_node_security_group_id"))
         instance_profile = self._clean(cfg.get("aws_work_node_instance_profile"))
         if not placement.subnet_id or not security_group_id:

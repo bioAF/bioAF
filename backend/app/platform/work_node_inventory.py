@@ -71,6 +71,9 @@ class LaunchTarget:
     region: str
     placements: tuple[Placement, ...]
     network: str | None = None
+    # The rest of the one deployment snapshot a request is sent with (EC2: security group, instance profile),
+    # recorded with the target so nothing is re-read from configuration between candidates or attempts.
+    deployment: tuple[tuple[str, str], ...] = ()
 
     def to_dict(self) -> dict:
         doc = {
@@ -81,6 +84,8 @@ class LaunchTarget:
         }
         if self.network:
             doc["network"] = self.network
+        if self.deployment:
+            doc["deployment"] = dict(self.deployment)
         return doc
 
 
@@ -222,8 +227,8 @@ def target_mismatch(
         return "launch"
     if binding.get("user_id") is None or labels.get("bioaf-user") != str(binding["user_id"]):
         return "owner"
-    if binding.get("zone") and zone is not None and _tail(zone) != _tail(binding["zone"]):
-        return "deployment"
+    if binding.get("zone") and _tail(zone or "") != _tail(binding["zone"]):
+        return "deployment"  # a recorded zone needs the provider's own zone evidence, and the same zone
     if binding.get("zones") and _tail(zone or binding.get("zone")) not in binding["zones"]:
         return "deployment"
     if binding.get("subnets") and str(subnet or "") not in binding["subnets"]:

@@ -104,6 +104,8 @@ async def place(
     target: LaunchTarget,
 ) -> Placed:
     """Send one candidate request at a time, in order, and decide from each reply (the one loop)."""
+    # Every request carries the one deployment snapshot the target was read with.
+    vm_spec = {**vm_spec, "deployment": dict(target.deployment)}
     candidates = list(target.placements)
     if await adapter.incompatible_image(vm_spec, target):
         # The pinned image cannot boot on this machine, or that cannot be verified: nothing is sent anywhere.

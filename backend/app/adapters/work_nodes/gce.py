@@ -549,7 +549,8 @@ class GceVmInstance(VmInstance):
         if instance is _UNKNOWN:
             return InstanceObservation(state="unknown")
         if instance is None:
-            return InstanceObservation(state="absent", absence_proven=True)  # GCE NotFound is authoritative
+            # GCE's NotFound is authoritative only for the recorded project: read anywhere else, it proves nothing.
+            return InstanceObservation(state="absent", absence_proven=bool(binding.get("location")))
         from app.platform.work_node_inventory import target_mismatch
 
         labels = dict(instance.labels or {})

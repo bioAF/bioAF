@@ -713,3 +713,50 @@ async def test_listing_and_launch_share_one_availability_decision():
     assert await availability_on(adapter, resolved, target) == (False, "not_offered")
     await availability_on(adapter, resolved, target)
     assert adapter.offered_zones.await_count == 1  # cached for this exact target
+
+
+@pytest.mark.asyncio
+async def test_ec2_requests_use_the_targets_deployment_snapshot_not_a_later_configuration():
+    """Review round 4: subnet, security group and profile always come from one deployment read."""
+    from unittest.mock import AsyncMock
+
+    from app.services import work_node_lifecycle
+
+    ec2 = FakeEc2()
+    provider = _ec2_provider([("subnet-a", "us-west-1a")])
+    with patch.object(provider, "load_config", AsyncMock(return_value=provider._aws_config)):
+        target = await provider.launch_target(_spec())
+    provider._aws_config = {**provider._aws_config, "aws_work_node_security_group_id": "sg-refreshed"}
+    with (
+        patch.object(provider, "_client", return_value=ec2),
+        patch.object(work_node_lifecycle.records, "open_request", AsyncMock(return_value=True)),
+        patch.object(work_node_lifecycle.records, "update_journal", AsyncMock()),
+        patch.object(provider, "incompatible_image", AsyncMock(return_value=None)),
+        patch.object(provider, "offered_zones", AsyncMock(return_value=None)),
+    ):
+        await work_node_lifecycle.place(
+            provider,
+            None,
+            node_id=7,
+            org_id=1,
+            attempt_id="attempt-1",
+            vm_spec=_spec(native_machine_type="m5.xlarge"),
+            target=target,
+        )
+    (request,) = ec2.requests()
+    assert request["NetworkInterfaces"][0]["Groups"][0] == "sg-1"
+
+
+def test_an_instance_without_zone_evidence_is_not_the_recorded_target():
+    from app.platform.work_node_inventory import target_mismatch
+
+    binding = {
+        "provider_instance_id": "i-1",
+        "session_id": 7,
+        "user_id": 3,
+        "launch_attempt_id": "a",
+        "zone": "us-west-1a",
+    }
+    labels = {"bioaf-managed": "true", "bioaf-session": "7", "bioaf-user": "3", "bioaf-launch": "a"}
+    assert target_mismatch(binding, instance_id="i-1", labels=labels, zone=None) == "deployment"
+    assert target_mismatch(binding, instance_id="i-1", labels=labels, zone="us-west-1a") is None
