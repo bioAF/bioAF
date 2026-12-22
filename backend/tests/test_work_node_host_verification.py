@@ -25,6 +25,9 @@ from app.services.work_node_host_verification import (
 IDENTITY = generate_node_identity()
 FINGERPRINT = SessionCredentialService.key_fingerprint(IDENTITY.host_public_key)
 INSTALLATION = "111122223333-us-west-1"
+LAUNCHER = "arn:aws:iam::111122223333:role/bioaf-backend"
+GCE_LAUNCHER = "bioaf-backend@proj.iam.gserviceaccount.com"
+CREATED = "2026-12-21T10:00:00Z"
 
 
 def _ec2_instance(**over):
@@ -40,6 +43,7 @@ def _ec2_instance(**over):
         "InstanceId": "i-0abc",
         "State": {"Name": "running"},
         "PublicIpAddress": "34.0.0.9",
+        "NetworkInterfaces": [{"Attachment": {"DeviceIndex": 0, "AttachTime": "2026-12-21T10:00:20+00:00"}}],
         "Tags": [{"Key": k, "Value": v} for k, v in tags.items() if v is not None],
     }
     inst.update(over)
@@ -59,7 +63,7 @@ def _ec2(instance=None, events=None, describe_error=None, trail_error=None):
     return ec2, trail
 
 
-def _run_instances_event(instance_id="i-0abc", tags=None, error=None):
+def _run_instances_event(instance_id="i-0abc", tags=None, error=None, by=LAUNCHER, at=CREATED):
     tags = tags or {
         "bioaf-session": "7",
         "bioaf-user": "3",
@@ -68,6 +72,8 @@ def _run_instances_event(instance_id="i-0abc", tags=None, error=None):
     }
     detail = {
         "eventName": "RunInstances",
+        "eventTime": at,
+        "userIdentity": {"type": "AssumedRole", "sessionContext": {"sessionIssuer": {"arn": by}}},
         "requestParameters": {
             "tagSpecificationSet": {
                 "items": [{"resourceType": "instance", "tags": [{"key": k, "value": v} for k, v in tags.items()]}]
@@ -118,7 +124,14 @@ def test_ec2_verification_refuses_altered_missing_or_foreign_evidence(instance, 
 def test_ec2_verification_with_the_database_down_uses_the_original_creation_event():
     ec2, trail = _ec2(events=[_run_instances_event()])
     result = verify_ec2(
-        ec2, trail, instance_id="i-0abc", installation=INSTALLATION, binding=None, session_id=7, user_id=3
+        ec2,
+        trail,
+        instance_id="i-0abc",
+        installation=INSTALLATION,
+        binding=None,
+        session_id=7,
+        user_id=3,
+        launcher=LAUNCHER,
     )
     assert result.verified and result.fingerprint == FINGERPRINT
     kwargs = trail.lookup_events.call_args.kwargs
@@ -163,7 +176,14 @@ def test_ec2_verification_with_the_database_down_uses_the_original_creation_even
 def test_ec2_provider_only_verification_refuses_missing_ambiguous_or_conflicting_history(events, trail_error):
     ec2, trail = _ec2(events=events, trail_error=trail_error)
     result = verify_ec2(
-        ec2, trail, instance_id="i-0abc", installation=INSTALLATION, binding=None, session_id=7, user_id=3
+        ec2,
+        trail,
+        instance_id="i-0abc",
+        installation=INSTALLATION,
+        binding=None,
+        session_id=7,
+        user_id=3,
+        launcher=LAUNCHER,
     )
     assert not result.verified
 
@@ -176,6 +196,7 @@ def _gce_instance(instance_id=4242, host_key=IDENTITY.host_public_key, launch="a
     inst.id = instance_id
     inst.status = "RUNNING"
     inst.labels = {"bioaf-session": "7", "bioaf-user": "3", "bioaf-launch": launch, "bioaf-managed": "true"}
+    inst.creation_timestamp = "2026-12-21T02:00:05.123-08:00"
     metadata = compute_v1.Metadata()
     metadata.items = [compute_v1.Items(key="startup-script", value="#!/bin/bash secret")]
     if host_key:
@@ -205,8 +226,10 @@ GCE_BINDING = {
 }
 
 
-def _insert_op(target_id=4242, status="DONE", error=None):
+def _insert_op(target_id=4242, status="DONE", error=None, by=GCE_LAUNCHER, at="2026-12-21T02:00:00.000-08:00"):
     op = MagicMock()
+    op.user = by
+    op.insert_time = at
     op.operation_type = "insert"
     op.status = status
     op.error = error
@@ -241,7 +264,15 @@ def test_gce_verification_from_the_recorded_binding_derives_the_fingerprint_loca
 def test_gce_verification_refuses_unprotected_replaced_or_unproven_identity(instance, operations, binding):
     instances, ops = _gce(instance, operations)
     result = verify_gce(
-        instances, ops, project="proj", zone="us-central1-b", name="bioaf-worknode-7", binding=binding, session_id=7
+        instances,
+        ops,
+        project="proj",
+        zone="us-central1-b",
+        name="bioaf-worknode-7",
+        binding=binding,
+        session_id=7,
+        user_id=3,
+        launcher=GCE_LAUNCHER,
     )
     assert not result.verified
 
@@ -249,7 +280,15 @@ def test_gce_verification_refuses_unprotected_replaced_or_unproven_identity(inst
 def test_gce_verification_with_the_database_down_uses_the_insert_operation():
     instances, ops = _gce(operations=[_insert_op()])
     result = verify_gce(
-        instances, ops, project="proj", zone="us-central1-b", name="bioaf-worknode-7", binding=None, session_id=7
+        instances,
+        ops,
+        project="proj",
+        zone="us-central1-b",
+        name="bioaf-worknode-7",
+        binding=None,
+        session_id=7,
+        user_id=3,
+        launcher=GCE_LAUNCHER,
     )
     assert result.verified and result.fingerprint == FINGERPRINT
 
@@ -330,6 +369,8 @@ def test_the_cli_prints_only_the_verified_target_and_exits_by_outcome(capsys):
             "i-0abc",
             "--installation",
             INSTALLATION,
+            "--launcher",
+            LAUNCHER,
         ]
     )
     ec2, trail = _ec2(events=[_run_instances_event()])
@@ -356,3 +397,78 @@ def test_the_cli_prints_only_the_verified_target_and_exits_by_outcome(capsys):
         and out["fingerprint"] == FINGERPRINT
         and set(out) == {"verified", "reason", "fingerprint", "address", "instance_id"}
     )
+
+
+def _ec2_down(ec2, trail, **kw):
+    args = dict(instance_id="i-0abc", installation=INSTALLATION, binding=None, session_id=7, user_id=3)
+    args.update(kw)
+    return verify_ec2(ec2, trail, **args)
+
+
+def test_ec2_provider_only_verification_reads_every_page_of_the_history():
+    ec2, trail = _ec2()
+    pages = [
+        {"Events": [{"EventName": "CreateTags"}], "NextToken": "t1"},
+        {"Events": [_run_instances_event()]},
+    ]
+    trail.lookup_events.side_effect = pages
+    assert _ec2_down(ec2, trail, launcher=LAUNCHER).verified
+    assert trail.lookup_events.call_args_list[1].kwargs["NextToken"] == "t1"
+
+
+@pytest.mark.parametrize(
+    "event,instance,launcher",
+    [
+        (_run_instances_event(by="arn:aws:iam::111122223333:role/someone-else"), None, LAUNCHER),
+        (_run_instances_event(), None, None),  # the backend's identity was not given
+        (_run_instances_event(at="2026-12-20T10:00:00Z"), None, LAUNCHER),  # another moment
+        (_run_instances_event(), _ec2_instance(NetworkInterfaces=[]), LAUNCHER),
+    ],
+)
+def test_ec2_provider_only_verification_requires_the_backend_launcher_and_the_creation_moment(
+    event, instance, launcher
+):
+    ec2, trail = _ec2(instance, events=[event])
+    assert not _ec2_down(ec2, trail, launcher=launcher).verified
+
+
+@pytest.mark.parametrize(
+    "op,instance,user_id,launcher",
+    [
+        (_insert_op(by="someone@proj.iam.gserviceaccount.com"), None, 3, GCE_LAUNCHER),
+        (_insert_op(), None, 3, None),
+        (_insert_op(at="2026-12-20T02:00:00.000-08:00"), None, 3, GCE_LAUNCHER),
+        (_insert_op(), None, 4, GCE_LAUNCHER),  # another owner
+        (_insert_op(), None, None, GCE_LAUNCHER),  # the owner is required
+        (_insert_op(), _gce_instance(launch=""), 3, GCE_LAUNCHER),  # no launch label
+    ],
+)
+def test_gce_provider_only_verification_requires_the_owner_launcher_launch_and_creation_moment(
+    op, instance, user_id, launcher
+):
+    instances, ops = _gce(instance, [op])
+    result = verify_gce(
+        instances,
+        ops,
+        project="proj",
+        zone="us-central1-b",
+        name="bioaf-worknode-7",
+        binding=None,
+        session_id=7,
+        user_id=user_id,
+        launcher=launcher,
+    )
+    assert not result.verified
+
+
+def test_gce_verification_from_the_binding_refuses_another_owner():
+    instances, ops = _gce()
+    result = verify_gce(
+        instances,
+        ops,
+        project="proj",
+        zone="us-central1-b",
+        name="bioaf-worknode-7",
+        binding={**GCE_BINDING, "user_id": 4},
+    )
+    assert not result.verified and "owner" in result.reason

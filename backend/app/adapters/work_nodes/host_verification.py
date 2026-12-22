@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 
 from app.platform.ssh_fingerprint import key_fingerprint
 
@@ -25,6 +26,30 @@ def _refuse(reason: str) -> Verification:
     return Verification(False, reason=reason)
 
 
+# The creation record and the instance must describe the same moment: a VM made later under the same
+# identity is not the one the record proves.
+CREATION_SKEW = timedelta(minutes=10)
+# CloudTrail answers at most 50 events a page; a history longer than this is not read in part.
+MAX_TRAIL_PAGES = 20
+
+
+def _time(value) -> datetime | None:
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def _same_moment(a, b) -> bool:
+    first, second = _time(a), _time(b)
+    return first is not None and second is not None and abs(first - second) <= CREATION_SKEW
+
+
 def clients(provider: str, region: str | None = None):
     """The read-only clients the operator tool uses with the operator's own cloud credentials."""
     if provider == "ec2":
@@ -39,14 +64,33 @@ def clients(provider: str, region: str | None = None):
 # -- EC2 ---------------------------------------------------------------------------------------------
 
 
-def _ec2_creation(trail, instance_id: str) -> dict | None | str:
-    """The tags the one successful RunInstances call that made ``instance_id`` set, or a refusal reason."""
+def _trail_events(trail, instance_id: str) -> list | str:
+    events: list = []
+    token = None
+    for _ in range(MAX_TRAIL_PAGES):
+        kwargs = {
+            "LookupAttributes": [{"AttributeKey": "ResourceName", "AttributeValue": instance_id}],
+            "MaxResults": 50,
+        }
+        if token:
+            kwargs["NextToken"] = token
+        answer = trail.lookup_events(**kwargs)
+        events.extend(answer.get("Events", []))
+        token = answer.get("NextToken")
+        if not token:
+            return events
+    return "creation history is too long to read completely"
+
+
+def _ec2_creation(trail, instance_id: str, *, launcher: str) -> dict | str:
+    """The one successful RunInstances call that made ``instance_id``, made by ``launcher`` (the backend's
+    role ARN): its tags and time. Otherwise a refusal reason. Every page of the history is read."""
     try:
-        events = trail.lookup_events(
-            LookupAttributes=[{"AttributeKey": "ResourceName", "AttributeValue": instance_id}], MaxResults=50
-        ).get("Events", [])
+        events = _trail_events(trail, instance_id)
     except Exception:
         return "creation history unreadable (denied or unavailable)"
+    if isinstance(events, str):
+        return events
     found = []
     for event in events:
         if event.get("EventName") != "RunInstances":
@@ -67,12 +111,17 @@ def _ec2_creation(trail, instance_id: str) -> dict | None | str:
         for spec in ((detail.get("requestParameters") or {}).get("tagSpecificationSet") or {}).get("items", []):
             if spec.get("resourceType") == "instance":
                 tags.update({t.get("key"): t.get("value") for t in spec.get("tags", [])})
-        found.append(tags)
+        identity = detail.get("userIdentity") or {}
+        issuer = ((identity.get("sessionContext") or {}).get("sessionIssuer") or {}).get("arn")
+        found.append({"tags": tags, "by": issuer or identity.get("arn"), "at": detail.get("eventTime")})
     if not found:
         return "no successful creation is recorded (history missing, expired or denied)"
     if len(found) > 1:
         return "creation history is ambiguous"
-    return found[0]
+    (creation,) = found
+    if not launcher or creation["by"] != launcher:
+        return "the original creation was not made by this installation's backend"
+    return creation
 
 
 def verify_ec2(
@@ -84,8 +133,14 @@ def verify_ec2(
     binding: dict | None,
     session_id: int | None = None,
     user_id: int | None = None,
+    launcher: str | None = None,
 ) -> Verification:
-    """Verify an EC2 Work Node against its binding (database readable) or its creation event (database down)."""
+    """Verify an EC2 Work Node against its binding (database readable) or its creation event (database down).
+
+    With the database down, ``launcher`` (the installation backend's role ARN) must have made the instance,
+    and the creation event's time must be the instance's own creation (its primary interface's attachment).
+    """
+    created_at = None
     if binding is not None:
         if binding.get("provider_instance_id") and binding["provider_instance_id"] != instance_id:
             return _refuse("identity: the recorded instance ID differs")
@@ -100,9 +155,10 @@ def verify_ec2(
     else:
         if session_id is None or user_id is None:
             return _refuse("identity: the session and owner are required")
-        created = _ec2_creation(trail, instance_id)
-        if isinstance(created, str) or created is None:
-            return _refuse(f"identity: {created}")
+        creation = _ec2_creation(trail, instance_id, launcher=launcher or "")
+        if isinstance(creation, str):
+            return _refuse(f"identity: {creation}")
+        created, created_at = creation["tags"], creation["at"]
         expected = {
             "bioaf-session": str(session_id),
             "bioaf-user": str(user_id),
@@ -111,8 +167,9 @@ def verify_ec2(
         if (
             created.get("bioaf-session") != expected["bioaf-session"]
             or created.get("bioaf-user") != expected["bioaf-user"]
+            or not expected["bioaf-launch"]
         ):
-            return _refuse("identity: the original creation was for another session or owner")
+            return _refuse("identity: the original creation was for another session, owner or launch")
         fingerprint = created.get("bioaf-host-key-sha256")
         if not fingerprint:
             return _refuse("fingerprint: the original creation published no host key fingerprint")
@@ -123,6 +180,13 @@ def verify_ec2(
         return _refuse("identity: the instance cannot be read")
     if instance.get("InstanceId") != instance_id:
         return _refuse("identity: another instance answered")
+    if binding is None:
+        primary = next(
+            (n for n in instance.get("NetworkInterfaces") or [] if (n.get("Attachment") or {}).get("DeviceIndex") == 0),
+            None,
+        )
+        if primary is None or not _same_moment((primary.get("Attachment") or {}).get("AttachTime"), created_at):
+            return _refuse("identity: the instance was not made by the recorded creation")
     tags = {t["Key"]: t["Value"] for t in instance.get("Tags", [])}
     if tags.get("bioaf:installation") != installation:
         return _refuse("identity: the instance is not this installation's")
@@ -136,8 +200,9 @@ def verify_ec2(
 # -- GCE ---------------------------------------------------------------------------------------------
 
 
-def _gce_creation(operations, *, project: str, zone: str, name: str) -> str | int:
-    """The numeric ID the one successful insert of ``name`` created, or a refusal reason."""
+def _gce_creation(operations, *, project: str, zone: str, name: str, launcher: str) -> dict | str:
+    """The one successful insert of ``name``, made by ``launcher`` (the backend's service account): the ID it
+    created and when. Otherwise a refusal reason."""
     from google.cloud import compute_v1
 
     target = f"https://www.googleapis.com/compute/v1/projects/{project}/zones/{zone}/instances/{name}"
@@ -160,7 +225,10 @@ def _gce_creation(operations, *, project: str, zone: str, name: str) -> str | in
         return "no successful creation is recorded (history missing, expired or denied)"
     if len(done) > 1:
         return "creation history is ambiguous"
-    return int(done[0].target_id)
+    (op,) = done
+    if not launcher or str(op.user or "") != launcher:
+        return "the original creation was not made by this installation's backend"
+    return {"id": int(op.target_id), "at": op.insert_time}
 
 
 def verify_gce(
@@ -172,21 +240,30 @@ def verify_gce(
     name: str,
     binding: dict | None,
     session_id: int | None = None,
+    user_id: int | None = None,
+    launcher: str | None = None,
 ) -> Verification:
-    """Verify a GCE Work Node against its binding (database readable) or its insert operation (database down)."""
+    """Verify a GCE Work Node against its binding (database readable) or its insert operation (database down).
+
+    With the database down, ``launcher`` (the installation backend's service account) must have made the
+    VM, at the VM's own creation time, for this session and owner.
+    """
+    created_at = None
     if binding is not None:
         expected_id = str(binding.get("provider_instance_id") or "")
         expected_session = str(binding["session_id"])
+        expected_owner = str(binding["user_id"])
         recorded_key = binding.get("host_public_key")
         if not expected_id or not recorded_key:
             return _refuse("identity: the binding has no immutable ID or host key")
     else:
-        if session_id is None:
-            return _refuse("identity: the session is required")
-        created = _gce_creation(operations, project=project, zone=zone, name=name)
+        if session_id is None or user_id is None:
+            return _refuse("identity: the session and owner are required")
+        created = _gce_creation(operations, project=project, zone=zone, name=name, launcher=launcher or "")
         if isinstance(created, str):
             return _refuse(f"identity: {created}")
-        expected_id, expected_session, recorded_key = str(created), str(session_id), None
+        expected_id, expected_session, recorded_key = str(created["id"]), str(session_id), None
+        expected_owner, created_at = str(user_id), created["at"]
     try:
         instance = instances.get(project=project, zone=zone, instance=name)
     except Exception:
@@ -196,6 +273,12 @@ def verify_gce(
     labels = dict(instance.labels or {})
     if labels.get("bioaf-session") != expected_session or labels.get("bioaf-managed") != "true":
         return _refuse("identity: the VM's session differs")
+    if labels.get("bioaf-user") != expected_owner:
+        return _refuse("identity: the VM's owner differs")
+    if binding is None and (
+        not labels.get("bioaf-launch") or not _same_moment(instance.creation_timestamp, created_at)
+    ):
+        return _refuse("identity: the VM was not made by the recorded creation")
     if (
         binding is not None
         and binding.get("launch_attempt_id")

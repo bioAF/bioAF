@@ -51,13 +51,20 @@ python -m app.cli.verify_work_node_host --database --organization <org> --sessio
 
 ## Application and database down
 
-Leave out `--database`. The tool reads the original creation from the provider and requires it to be
-the one successful creation for that session and owner:
+Leave out `--database`. The tool reads the original creation from the provider (every page of the
+instance's CloudTrail history, or the zone's insert operations) and requires all of the following:
+
+- It is the one successful creation of that instance, for that session, owner and a launch.
+- It was made by `--launcher`, the identity bioAF's backend launches Work Nodes as. On AWS this is the
+  IAM role ARN of the application VM's instance profile. On GCP it is the email of the service account
+  the backend uses. Take it from your installation's records, not from the Work Node in question.
+- Its time is the instance's own creation: the EC2 primary network interface's attachment time, or the
+  GCE VM's creation timestamp, within 10 minutes.
 
 ```sh
-python -m app.cli.verify_work_node_host --session <id> --owner <user> \
+python -m app.cli.verify_work_node_host --session <id> --owner <user> --launcher <role-arn> \
   --provider ec2 --region <region> --instance-id <i-...> --installation <account>-<region>
-python -m app.cli.verify_work_node_host --session <id> --owner <user> \
+python -m app.cli.verify_work_node_host --session <id> --owner <user> --launcher <service-account-email> \
   --provider gce --project <project> --zone <zone> --name bioaf-worknode-<id>
 ```
 

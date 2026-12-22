@@ -37,6 +37,11 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--project", help="GCP project")
     p.add_argument("--zone", help="GCE zone")
     p.add_argument("--name", help="GCE VM name")
+    p.add_argument(
+        "--launcher",
+        help="without --database: the installation backend's identity that launches Work Nodes "
+        "(its IAM role ARN on AWS, its service account email on GCP)",
+    )
     return p
 
 
@@ -72,6 +77,7 @@ def run(args, *, ec2=None, trail=None, instances=None, operations=None, binding=
             binding=binding,
             session_id=args.session,
             user_id=args.owner,
+            launcher=args.launcher,
         )
     if instances is None or operations is None:
         from app.adapters.work_nodes.host_verification import clients
@@ -85,6 +91,8 @@ def run(args, *, ec2=None, trail=None, instances=None, operations=None, binding=
         name=args.name,
         binding=binding,
         session_id=args.session,
+        user_id=args.owner,
+        launcher=args.launcher,
     )
 
 
