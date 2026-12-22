@@ -644,3 +644,18 @@ async def test_a_restart_during_readiness_resumes_it_with_the_original_deadline(
             for task in await _readiness_tasks():
                 await asyncio.wait_for(task, 5)
             assert (await _fresh(node_id)).status == "running"
+
+
+@pytest.mark.asyncio
+async def test_a_refusal_found_before_sending_fails_the_launch_with_its_own_message(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config
+):
+    from app.exceptions import ValidationError
+
+    ec2 = FakeEc2()
+    async with _cloud(session, "aws", ec2) as adapter:
+        with patch.object(adapter, "_run_kwargs", side_effect=ValidationError("Choose fewer input files.")):
+            node_id = await _launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+    row = await _fresh(node_id)
+    assert (row.status, row.failure_message) == ("failed", "Choose fewer input files.")
+    assert not ec2.requests()

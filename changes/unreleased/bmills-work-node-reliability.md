@@ -5,6 +5,9 @@
   otherwise the launch is refused and rebuilding the version fixes it. Nothing is rebuilt or rewritten
   automatically.
 
+- **AWS installations: run the installer's IAM reconciliation.** It stops the application and the roles it
+  creates from changing or removing a Work Node's identity tags after launch, or deleting all tags at once.
+
 ### Work Nodes
 
 - Give every Work Node image build its own image and its own build archive. A retry or rebuild never
@@ -21,5 +24,13 @@
 - Publish every deployed AWS public subnet as a Work Node placement candidate (`work_node_subnets`,
   a new compute output that changes no resources). Until the compute deployment is refreshed, the one
   existing subnet stays the only candidate.
+- Start AWS Work Nodes with many input files: the startup script is sent compressed, and a launch that still
+  cannot fit is refused with a clear message before anything is created.
+- Publish each AWS Work Node's host key fingerprint in a tag fixed at launch, and require instance metadata
+  session tokens. An operator can verify a node's SSH host with bioAF down
+  ([runbook](docs/operations/work-node-host-verification.md)).
+- Try the next zone only when the cloud confirms the previous one has no capacity; on AWS this now uses
+  every deployed zone. An unanswered request is never retried elsewhere: it is reconciled, and a VM that
+  appears later is recorded for the operator instead of being started.
 - Keep a Work Node's reported SSH policy and launch record when they arrive while the node is still
   launching.

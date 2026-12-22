@@ -745,3 +745,33 @@ def test_the_app_reads_usage_metrics_only_in_its_own_region(app):
 def test_observing_quota_grants_no_change_or_increase(app, action):
     assert not allowed(app, Request(action, "*"))
     assert not allowed(app, Request(action, _quota_arn("ec2", "L-34B43A08")))
+
+
+# --- Work Node identity tags (step 11): the host key fingerprint and launch tags are set at creation only ---
+
+WORK_NODE_IDENTITY_TAGS = ["bioaf-host-key-sha256", "bioaf-session", "bioaf-user", "bioaf-launch"]
+
+
+@pytest.mark.parametrize("key", WORK_NODE_IDENTITY_TAGS)
+def test_work_node_identity_tags_cannot_be_changed_or_removed_after_creation(app, boundary, build_role, key):
+    instance = f"{EC2}:instance/i-1"
+    change = {**OWNED, "aws:TagKeys": [key], f"aws:RequestTag/{key}": "forged"}
+    remove = {**OWNED, "aws:TagKeys": [key]}
+    for policies in (app, [boundary], build_role):
+        assert decide(policies, Request("ec2:CreateTags", instance, change)) == "explicit_deny"
+        assert decide(policies, Request("ec2:DeleteTags", instance, remove)) == "explicit_deny"
+
+
+def test_a_bulk_tag_deletion_without_named_keys_is_refused(app, boundary, build_role):
+    """DeleteTags without Tags removes every tag (ownership and identity included); no key list is sent."""
+    for policies in (app, [boundary], build_role):
+        assert decide(policies, Request("ec2:DeleteTags", f"{EC2}:instance/i-1", OWNED)) == "explicit_deny"
+
+
+def test_work_node_identity_tags_are_still_set_at_launch(app):
+    at_launch = {
+        **TAGGED,
+        "ec2:CreateAction": "RunInstances",
+        "aws:TagKeys": [*WORK_NODE_IDENTITY_TAGS, "bioaf:installation"],
+    }
+    assert allowed(app, Request("ec2:CreateTags", f"{EC2}:instance/i-new", at_launch))

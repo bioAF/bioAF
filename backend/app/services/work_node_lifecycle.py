@@ -74,6 +74,8 @@ class Placed:
     reason: str | None = None
     sent: int = 0
     local: bool = False
+    # A refusal raised before anything was sent carries its own user-facing message.
+    message: str | None = None
 
 
 def candidate_key(attempt_id: str, index: int) -> str:
@@ -126,7 +128,7 @@ async def place(
         except ValidationError as exc:
             # Refused before anything was sent (configuration, unverified image): nothing can exist.
             logger.warning("Work node %s request %s not sent: %s", node_id, key, exc)
-            outcome = RequestOutcome("refused", reason="invalid_configuration", detail="not_sent")
+            outcome = RequestOutcome("refused", reason="invalid_configuration", detail=f"not_sent:{exc}")
         except Exception as exc:
             # A failure the adapter did not classify is no proof either way: the request stays outstanding.
             logger.warning("Work node %s request %s raised %s; kept unresolved", node_id, key, type(exc).__name__)
@@ -138,7 +140,8 @@ async def place(
             logger.info("Work node %s: no capacity in %s, trying the next zone", node_id, key)
             continue
         if outcome.kind == "refused":
-            return Placed("refused", reason=outcome.reason, sent=sent)
+            message = outcome.detail[len("not_sent:") :] if (outcome.detail or "").startswith("not_sent:") else None
+            return Placed("refused", reason=outcome.reason, sent=sent, message=message)
         return Placed("uncertain", sent=sent)
     return Placed("exhausted", sent=sent)
 
@@ -171,6 +174,8 @@ def failure_for(placed: Placed, *, machine_type: str, region: str) -> tuple[str,
             f"No {machine_type} capacity is available in any {region} zone right now. "
             "Try again later or choose a different machine type.",
         )
+    if placed.kind == "refused" and placed.message:
+        return FAILURE_REASON_UNKNOWN, placed.message
     if placed.kind == "refused":
         return _REFUSAL_FAILURES.get(
             placed.reason or "",

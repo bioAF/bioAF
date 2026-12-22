@@ -20,6 +20,7 @@ providers); no explicit credentials object is threaded.
 """
 
 import asyncio
+import gzip
 import logging
 import posixpath
 import uuid
@@ -331,6 +332,36 @@ def _build_ec2_startup_script(vm_spec: dict) -> str:
     return "\n".join(lines)
 
 
+# EC2 limits raw user data to 16 KB (before base64). The script is sent gzip-compressed, which the
+# Ubuntu image's cloud-init decodes; a payload that still does not fit is refused before sending.
+EC2_USER_DATA_LIMIT = 16 * 1024
+
+
+def _host_key_fingerprint(public_key: str | None) -> str | None:
+    """OpenSSH SHA256 fingerprint of a public key line (``SHA256:<base64>``), or None."""
+    import base64
+    import hashlib
+
+    if not public_key:
+        return None
+    try:
+        blob = base64.b64decode(public_key.split()[1])
+    except (IndexError, ValueError):
+        return None
+    return "SHA256:" + base64.b64encode(hashlib.sha256(blob).digest()).decode().rstrip("=")
+
+
+def encode_user_data(script: str) -> bytes:
+    """The bytes RunInstances is sent for ``script``: gzip (deterministic), within EC2's limit, or refused."""
+    payload = gzip.compress(script.encode(), compresslevel=9, mtime=0)
+    if len(payload) > EC2_USER_DATA_LIMIT:
+        raise ValidationError(
+            "This work node has too many input files to start on AWS in one launch. "
+            "Choose fewer input files, then launch again."
+        )
+    return payload
+
+
 # The one documented RunInstances refusal that proves a zone has no capacity for this request (step 11):
 # only this one lets placement move to another zone.
 _CAPACITY_REFUSAL = "InsufficientInstanceCapacity"
@@ -597,7 +628,7 @@ class Ec2VmInstance(VmInstance):
             "MaxCount": 1,
             # The service generated and committed the sync key and host identity before this call;
             # only their public halves (and the node's own host key) are in the spec.
-            "UserData": _build_ec2_startup_script(vm_spec),
+            "UserData": encode_user_data(_build_ec2_startup_script(vm_spec)),
             "BlockDeviceMappings": [
                 {
                     "DeviceName": "/dev/sda1",
@@ -633,6 +664,13 @@ class Ec2VmInstance(VmInstance):
                         {"Key": "bioaf-user", "Value": str(user_id)},
                         {"Key": "bioaf-managed", "Value": "true"},
                         {"Key": "bioaf-launch", "Value": str(vm_spec.get("launch_attempt_id") or "")},
+                        # Only the host key's OpenSSH SHA256 fingerprint (never the key or user data): an
+                        # operator verifies the node against it with bioAF down. Fixed at creation (IAM).
+                        *(
+                            [{"Key": "bioaf-host-key-sha256", "Value": fingerprint}]
+                            if (fingerprint := _host_key_fingerprint(vm_spec.get("host_public_key")))
+                            else []
+                        ),
                         *owned,
                     ],
                 },
@@ -644,6 +682,13 @@ class Ec2VmInstance(VmInstance):
         }
         if instance_profile:
             run_kwargs["IamInstanceProfile"] = {"Name": instance_profile}
+        # Instance metadata: session tokens required (IMDSv2) and one network hop, set explicitly rather than
+        # assumed from an account default; the node's own processes use it, nothing beyond the host can.
+        run_kwargs["MetadataOptions"] = {
+            "HttpTokens": "required",
+            "HttpEndpoint": "enabled",
+            "HttpPutResponseHopLimit": 1,
+        }
         # One stable token per candidate request: AWS returns this request's instance, never a second one,
         # and the instance can be found by it. Tokens are zonal, so each subnet has its own.
         if idempotency:

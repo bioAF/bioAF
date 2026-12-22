@@ -7269,6 +7269,14 @@
    ],
    "route": "committed_reset_candidate"
   },
+  "test_work_node_host_verification.py": {
+   "category": "single_connection",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session"
+   ],
+   "route": "rollback_candidate"
+  },
   "test_work_node_image_build.py": {
    "category": "single_connection",
    "evidence": [

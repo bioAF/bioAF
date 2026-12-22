@@ -7,6 +7,7 @@ syncs outputs via ``aws s3``. boto3 is mocked at the provider ``_client`` seam, 
 these are DB-free and run locally per the repo conventions.
 """
 
+import gzip
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -92,9 +93,10 @@ async def test_ec2_launch_runs_instance_with_resolved_ami_and_networking():
     tags = {t["Key"]: t["Value"] for t in kwargs["TagSpecifications"][0]["Tags"]}
     assert tags["bioaf-managed"] == "true"
     assert tags["bioaf-session"] == "7"
-    # User-data is the startup script (staged via aws s3, not gsutil).
-    assert "aws s3 cp" in kwargs["UserData"]
-    assert "gsutil" not in kwargs["UserData"]
+    # User-data is the startup script (staged via aws s3, not gsutil), sent gzip-compressed (step 11).
+    user_data = gzip.decompress(kwargs["UserData"]).decode()
+    assert "aws s3 cp" in user_data
+    assert "gsutil" not in user_data
 
 
 @pytest.mark.asyncio
@@ -357,8 +359,9 @@ async def test_ec2_launch_installs_the_launch_host_key_and_tags_the_attempt():
         )
 
     kwargs = ec2.run_instances.call_args.kwargs
-    assert "/etc/ssh/bioaf_host_ed25519_key" in kwargs["UserData"]
-    assert identity.sync_public_key in kwargs["UserData"]
+    user_data = gzip.decompress(kwargs["UserData"]).decode()
+    assert "/etc/ssh/bioaf_host_ed25519_key" in user_data
+    assert identity.sync_public_key in user_data
     tags = {t["Key"]: t["Value"] for t in kwargs["TagSpecifications"][0]["Tags"]}
     assert tags["bioaf-launch"] == "attempt-9"
     assert kwargs["ClientToken"] == "attempt-9-0"

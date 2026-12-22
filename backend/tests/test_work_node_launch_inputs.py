@@ -106,13 +106,56 @@ def _realistic_spec(input_count: int) -> dict:
 
 
 @pytest.mark.asyncio
-@pytest.mark.xfail(strict=True, reason="stage 5: raw EC2 user data exceeds 16 KB with ordinary inputs")
 async def test_ec2_user_data_for_fifty_inputs_fits_the_provider_limit():
+    import gzip
+
+    from app.adapters.work_nodes.ec2 import _build_ec2_startup_script
+    from app.platform.work_node_inventory import Placement
+
     ec2 = FakeEc2(images=[{"ImageId": "ami-0123456789abcdef0", "Name": "x"}])
-    await _send(_ec2_provider(), ec2, _realistic_spec(50))
+    spec = _realistic_spec(50)
+    provider = _ec2_provider()
+    with patch.object(provider, "_client", return_value=ec2):
+        outcome = await provider.send_request(
+            spec, Placement(zone="us-west-1a", subnet_id="subnet-a"), idempotency="a-0"
+        )
+    assert outcome.kind == "created"
     sent = ec2.requests()[0]["UserData"]
-    raw = sent if isinstance(sent, bytes) else sent.encode()
-    assert len(raw) <= 16 * 1024
+    assert isinstance(sent, bytes) and len(sent) <= 16 * 1024  # bytes actually sent, before base64
+    # cloud-init decodes a gzip payload to the exact script, which keeps every input.
+    assert gzip.decompress(sent).decode() == _build_ec2_startup_script(spec)
+
+
+@pytest.mark.asyncio
+async def test_ec2_user_data_that_cannot_fit_is_refused_before_anything_is_sent():
+    import os
+
+    from app.platform.work_node_inventory import Placement
+
+    spec = _realistic_spec(1)
+    # Incompressible content (random names) far past what any encoding fits in 16 KB.
+    spec["input_files"] = [
+        {"file_id": i, "gcs_uri": f"s3://bioaf-raw/{os.urandom(24).hex()}", "relative_path": os.urandom(24).hex()}
+        for i in range(400)
+    ]
+    ec2 = FakeEc2()
+    provider = _ec2_provider()
+    with patch.object(provider, "_client", return_value=ec2), pytest.raises(ValidationError, match="too many"):
+        await provider.send_request(spec, Placement(zone="us-west-1a", subnet_id="subnet-a"), idempotency="a-0")
+    assert not ec2.requests()
+
+
+def test_a_payload_exactly_at_the_limit_is_sent_and_one_byte_over_is_not():
+    from app.adapters.work_nodes.ec2 import EC2_USER_DATA_LIMIT, encode_user_data
+
+    assert EC2_USER_DATA_LIMIT == 16 * 1024
+    with patch("app.adapters.work_nodes.ec2.gzip.compress", side_effect=lambda b, **k: b"x" * EC2_USER_DATA_LIMIT):
+        assert len(encode_user_data("script")) == EC2_USER_DATA_LIMIT
+    with patch(
+        "app.adapters.work_nodes.ec2.gzip.compress", side_effect=lambda b, **k: b"x" * (EC2_USER_DATA_LIMIT + 1)
+    ):
+        with pytest.raises(ValidationError):
+            encode_user_data("script")
 
 
 def test_the_baseline_payload_for_fifty_inputs_is_over_the_limit():
@@ -231,3 +274,31 @@ async def test_gce_inspect_image_reports_the_named_image_as_neutral_facts(uri, r
         assert found is None
     else:
         assert [(f.image_id, f.owned, f.available) for f in found] == expected
+
+
+@pytest.mark.asyncio
+async def test_ec2_publishes_only_the_host_key_fingerprint_and_requires_imdsv2():
+    from app.adapters.work_nodes.node_ssh import generate_node_identity
+    from app.platform.work_node_inventory import Placement
+    from app.services.session_credential_service import SessionCredentialService
+
+    identity = generate_node_identity()
+    spec = _spec(
+        image_id="ami-0123456789abcdef0",
+        image_verified=True,
+        host_private_key=identity.host_private_key,
+        host_public_key=identity.host_public_key,
+    )
+    ec2 = FakeEc2()
+    provider = _ec2_provider()
+    with patch.object(provider, "_client", return_value=ec2):
+        await provider.send_request(spec, Placement(zone="us-west-1a", subnet_id="subnet-a"), idempotency="a-0")
+    sent = ec2.requests()[0]
+    tags = {t["Key"]: t["Value"] for t in sent["TagSpecifications"][0]["Tags"]}
+    assert tags["bioaf-host-key-sha256"] == SessionCredentialService.key_fingerprint(identity.host_public_key)
+    assert identity.host_public_key.split()[1] not in str(sent["TagSpecifications"])
+    assert sent["MetadataOptions"] == {
+        "HttpTokens": "required",
+        "HttpEndpoint": "enabled",
+        "HttpPutResponseHopLimit": 1,
+    }
