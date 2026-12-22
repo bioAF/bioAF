@@ -169,6 +169,67 @@ async def _apply_placement(
     # "uncertain": the request stays outstanding and is reconciled; "stopped": the Stop owns the node.
 
 
+def _staged(uri: str, node_id: int) -> bool:
+    return f"/work-node-saves/{int(node_id)}/" in uri
+
+
+async def _publish_recovered(storage, node, files, work: dict) -> tuple[dict, int]:
+    """Publish each recovered copy at ``sessions/<id>/outputs/<path>`` in the results store.
+
+    Create-only from the pinned version; an existing destination (a lost reply's earlier publication) is
+    adopted only when its bytes match the verified save. Returns ({path: published URI}, unsafe count): a
+    copy with no results store, or a conflicting destination, stays where it is for the operator.
+    """
+    from app.adapters.models import DestinationExists, ObjectIdentity
+
+    published = dict(work.get("published") or {})
+    results_bucket = (await _config_value("results_bucket_name")) or ""
+    unsafe = 0
+    for f in files:
+        if not _staged(f["uri"], node.id) or f["path"] in published:
+            continue
+        if not results_bucket:
+            unsafe += 1
+            continue
+        dest = storage.build_uri(results_bucket, f"sessions/{node.id}/outputs/{f['path']}")
+        source = ObjectIdentity(uri=f["uri"], size_bytes=f["size"], version=f["version"])
+        try:
+            await storage.copy_create_only(f["uri"], dest, source_identity=source)
+        except DestinationExists:
+            current = await storage.object_identity(dest)
+            digest = current.native_md5 or (await storage.stream_md5(current)).hex
+            if current.size_bytes != f["size"] or (f.get("md5") and digest != f["md5"]):
+                logger.warning("Work node %d output %s: a different object holds its destination", node.id, f["path"])
+                unsafe += 1
+                continue
+        published[f["path"]] = dest
+    return published, unsafe
+
+
+async def _clean_recovery_prefixes(storage, node) -> None:
+    """Remove this save's recovery copies once their published copies are registered.
+
+    Only objects under ``work-node-saves/<session>/`` (no other writer uses them) and only the exact version
+    found, after the VM is confirmed gone (no node can write there any more); a later arrival from an
+    already-submitted request is removed by the next pass. A failure leaves the work owed.
+    """
+    working_bucket = (await _config_value("working_bucket_name")) or ""
+    if not working_bucket:
+        return
+    prefix = storage.build_uri(working_bucket, f"work-node-saves/{int(node.id)}/")
+    for obj in await storage.list_objects(prefix):
+        identity = await storage.object_identity(obj.storage_uri)
+        await storage.delete_if_unchanged(identity)
+
+
+async def _config_value(key: str) -> str | None:
+    from app.database import async_session_factory
+
+    async with async_session_factory() as db:
+        value = (await PlatformConfigService.get(db, key) or "").strip()
+    return value if value and value != "null" else None
+
+
 class _NotLaunched(Exception):
     """The launch was refused before anything was sent; its failure is already recorded on the row."""
 
@@ -912,7 +973,7 @@ class WorkNodeService:
             )
         ).scalar_one_or_none()
         work = dict((node.provider_metadata or {}).get("file_work") or {}) if node else {}
-        if node is None or work.get("state") != "pending":
+        if node is None or work.get("state") not in ("pending", "cleanup"):
             return True
         working_bucket = (await PlatformConfigService.get(session, "working_bucket_name") or "").strip()
         try:
@@ -928,8 +989,17 @@ class WorkNodeService:
                 except Exception as exc:
                     # The committed inventory is registered anyway; late writes are reconciled on a retry.
                     listing_failed = type(exc).__name__
+            # A copy verified under a recovery prefix is published at the session's own path first (never
+            # registered where it was staged): create-only from its pinned version, in the results store.
+            published, unsafe = await _publish_recovered(storage, node, committed.values(), work)
+            if unsafe:
+                raise RuntimeError(f"{unsafe} recovered output(s) have no safe destination yet")
             entries = [
-                {"filename": f["path"].rsplit("/", 1)[-1], "gcs_uri": f["uri"], "size_bytes": f["size"]}
+                {
+                    "filename": f["path"].rsplit("/", 1)[-1],
+                    "gcs_uri": published.get(f["path"], f["uri"]),
+                    "size_bytes": f["size"],
+                }
                 for f in committed.values()
             ] + [
                 {"filename": o.filename, "gcs_uri": o.storage_uri, "size_bytes": o.size_bytes}
@@ -959,6 +1029,16 @@ class WorkNodeService:
             if listing_failed is not None:
                 await session.commit()  # keep what was registered and moved; only the listing is retried
                 raise RuntimeError(f"listing {listing_failed}")
+            await merge_metadata(
+                session,
+                node_id=node.id,
+                org_id=node.organization_id,
+                key="file_work",
+                value={**work, "published": published, "state": "cleanup"},
+            )
+            await session.commit()
+            work = {**work, "published": published, "state": "cleanup"}
+            await _clean_recovery_prefixes(storage, node)
             await merge_metadata(
                 session, node_id=node.id, org_id=node.organization_id, key="file_work", value={**work, "state": "done"}
             )
@@ -1125,7 +1205,7 @@ class WorkNodeService:
                     select(ComputeSession.id, ComputeSession.organization_id).where(
                         ComputeSession.session_type == "ssh",
                         ComputeSession.status == "stopped",
-                        ComputeSession.provider_metadata["file_work"]["state"].astext == "pending",
+                        ComputeSession.provider_metadata["file_work"]["state"].astext.in_(("pending", "cleanup")),
                     )
                 )
             ).all()

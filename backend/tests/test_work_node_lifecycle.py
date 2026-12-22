@@ -765,3 +765,57 @@ async def test_a_new_node_awaits_its_first_report_instead_of_reading_as_current(
     assert row.status == "running"
     assert row.heartbeat_at is None  # only an authenticated reply sets it
     assert report_status(row, datetime.now(timezone.utc)) == "awaiting"
+
+
+@pytest.mark.asyncio
+async def test_a_save_recovered_on_fresh_prefixes_is_published_never_registered_as_staging_and_cleaned_up(
+    session, comp_bio_user, tmp_path
+):
+    from app.models.file import File
+    from app.services import work_node_copy
+
+    ec2 = FakeEc2()
+    node = await _running_ec2_node(session, comp_bio_user, ec2)
+    await _seed(session, results_bucket_name="bioaf-results")
+    adapter = _ec2_adapter()
+    with _local_node(tmp_path, tmp_path / "objects") as local:
+        (local.root / "a.txt").write_bytes(b"alpha")
+        (local.root / "d").mkdir()
+        (local.root / "d" / "b.txt").write_bytes(b"beta")
+
+        def cli_copy_out_file(local_path, uri):
+            import sys
+
+            from app.platform.shell_args import shell_join
+
+            dest = local.fs.path(uri)
+            program = "import os, shutil, sys\nos.makedirs(os.path.dirname(sys.argv[2]), exist_ok=True)\nshutil.copyfile(*sys.argv[1:3])\n"
+            return shell_join([sys.executable, "-c", program, local_path, dest])
+
+        with (
+            patch.object(adapter, "_client", return_value=ec2),
+            patch.object(adapter, "output_sync_command", return_value="sleep 30"),  # the directory sync hangs
+            patch.object(local.store, "cli_copy_out_file", side_effect=cli_copy_out_file),
+            patch.object(work_node_copy, "COPY_TIMEOUT", 1),
+            patch.object(work_node_copy, "TERMINATE_GRACE", 0.2),
+            patch("app.services.work_node_service.get_work_node_adapter", return_value=adapter),
+        ):
+            status = await _stop(comp_bio_user, node.id)
+        row = await _fresh(node.id)
+        assert status == "stopped", row.provider_metadata.get("stop")
+        assert row.provider_metadata["file_work"]["state"] == "done"
+        from app.database import async_session_factory
+
+        async with async_session_factory() as db:
+            uris = sorted(
+                (await db.execute(select(File.storage_uri).where(File.source_notebook_session_id == node.id)))
+                .scalars()
+                .all()
+            )
+        assert uris == [
+            f"gs://bioaf-results/sessions/{node.id}/outputs/a.txt",
+            f"gs://bioaf-results/sessions/{node.id}/outputs/d/b.txt",
+        ]
+        assert await local.store.read_bytes(uris[0]) == b"alpha"
+        # Nothing of this save remains under its recovery prefixes.
+        assert not await local.store.list_objects(f"gs://bioaf-working/work-node-saves/{node.id}/")
