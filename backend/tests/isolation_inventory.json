@@ -7249,6 +7249,17 @@
    ],
    "route": "rollback_candidate"
   },
+  "test_work_node_acceptance.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:client",
+    "fixture:db_engine",
+    "fixture:session",
+    "async_session_factory",
+    "http requests use their own sessions"
+   ],
+   "route": "committed_reset_candidate"
+  },
   "test_work_node_build_zone.py": {
    "category": "no_database",
    "evidence": [],
