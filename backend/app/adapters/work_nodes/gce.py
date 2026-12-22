@@ -298,21 +298,26 @@ class GceVmInstance(VmInstance):
 
         def read():
             client = compute_v1.ImagesClient(credentials=self._get_gcp_credentials())
-            return client.get(project=project, image=name)
+            found = client.get(project=project, image=name)
+            policy = client.get_iam_policy(project=project, resource=name)
+            return found, list(policy.bindings or [])
 
         try:
-            image = await asyncio.to_thread(read)
+            image, bindings = await asyncio.to_thread(read)
         except NotFound:
             return []
         except Exception as exc:
+            # The image or its IAM policy cannot be read: unverifiable, never assumed private.
             logger.warning("Could not read the work node image %s: %s", name, type(exc).__name__)
             return None
+        from app.platform.vm_image_policy import shared_publicly
+
         return [
             VmImageFacts(
                 image_id=str(image.id),
                 name=image.name,
                 owned=bool(project_cfg) and project == project_cfg,
-                private=True,
+                private=not shared_publicly(bindings),
                 available=str(image.status) == "READY",
             )
         ]

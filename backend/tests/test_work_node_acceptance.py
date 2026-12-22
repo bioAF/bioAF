@@ -209,6 +209,7 @@ async def test_one_work_node_from_build_to_registered_outputs(
             image = compute_v1.Image()
             image.id, image.name, image.status = int(rebuilt_image), rebuilt_name, "READY"
             images = MagicMock()
+            images.get_iam_policy.return_value = compute_v1.Policy()  # not shared
             images.get.return_value = image
             cloud_patches = [
                 *patch_gce(fake, adapter),

@@ -54,3 +54,15 @@ def judge(found: list[VmImageFacts] | None, *, expected_id: str | None = None) -
     if not facts.available:
         return Verdict("unknown")
     return Verdict("verified", facts=facts)
+
+
+PUBLIC_MEMBERS = ("allUsers", "allAuthenticatedUsers")
+
+
+def shared_publicly(bindings) -> bool:
+    """Whether an image's IAM policy bindings (dicts or objects with ``members``) share it publicly."""
+    for binding in bindings or []:
+        members = binding.get("members") if isinstance(binding, dict) else getattr(binding, "members", None)
+        if any(m in PUBLIC_MEMBERS for m in members or []):
+            return True
+    return False

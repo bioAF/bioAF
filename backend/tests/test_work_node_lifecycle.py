@@ -477,6 +477,7 @@ async def _cloud(session, cloud: str, fake):
         image = compute_v1.Image()
         image.id, image.name, image.status = 9, "bioaf-worknode-test-v1-1", "READY"
         images = MagicMock()
+        images.get_iam_policy.return_value = compute_v1.Policy()  # not shared
         images.get.return_value = image
         patches = [*patch_gce(fake, adapter), patch("google.cloud.compute_v1.ImagesClient", return_value=images)]
     adapter._delete_poll_interval = 0

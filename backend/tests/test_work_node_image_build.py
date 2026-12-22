@@ -125,6 +125,10 @@ class Cloud:
             if method == "GET" and "/builds/" in url:
                 build_id = url.rsplit("/", 1)[-1]
                 return {"status": self.status.get(build_id, "WORKING")}
+            if method == "GET" and url.endswith("/getIamPolicy"):
+                name = url.rsplit("/", 2)[-2]
+                shared = any(i.get("_public") for i in self.images.get(name) or [])
+                return {"bindings": [{"role": "roles/compute.imageUser", "members": ["allUsers"]}]} if shared else {}
             if method == "GET" and "/global/images/" in url:
                 name = url.rsplit("/", 1)[-1]
                 found = self.images.get(name) or []
@@ -164,6 +168,7 @@ class Cloud:
                 "selfLink": f"https://www.googleapis.com/compute/v1/projects/{owner or 'bioaf-test'}/global/images/"
                 f"{submission.image_name}",
                 "labels": {"bioaf-managed": "true"},
+                "_public": public,  # shared through the image's IAM policy
             }
         self.images.setdefault(submission.image_name, []).append(image)
 
@@ -315,9 +320,7 @@ async def test_a_successful_build_without_a_unique_owned_private_image_never_bec
     if case == "foreign_owner":
         cloud.produce(submission, image_id="ami-0bad" if cloud.name == "aws" else "1", owner="999999999999")
     elif case == "public":
-        if cloud.name == "gcp":
-            pytest.skip("GCE images are private to their project")
-        cloud.produce(submission, image_id="ami-0pub", public=True)
+        cloud.produce(submission, image_id="ami-0pub" if cloud.name == "aws" else "7", public=True)
     elif case == "two_images":
         if cloud.name == "gcp":
             pytest.skip("GCE image names are unique within a project")

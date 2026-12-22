@@ -255,6 +255,7 @@ async def test_gce_inspect_image_reports_the_named_image_as_neutral_facts(uri, r
     provider = build_mode_adapter(GCEWorkNodeProvider, mode=ComputeMode.KUBERNETES)
     provider._gcp_config = {"gcp_project_id": "proj", "gcp_zone": "us-central1-b"}
     images = MagicMock()
+    images.get_iam_policy.return_value = compute_v1.Policy()  # not shared
     if reply == "missing":
         images.get.side_effect = NotFound("no")
     elif reply == "error":
@@ -302,3 +303,48 @@ async def test_ec2_publishes_only_the_host_key_fingerprint_and_requires_imdsv2()
         "HttpEndpoint": "enabled",
         "HttpPutResponseHopLimit": 1,
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("member", ["allUsers", "allAuthenticatedUsers"])
+async def test_gce_inspect_image_reports_a_publicly_shared_image_as_not_private(member):
+    from google.cloud import compute_v1
+
+    from app.adapters.work_nodes.gce import GCEWorkNodeProvider
+
+    provider = build_mode_adapter(GCEWorkNodeProvider, mode=ComputeMode.KUBERNETES)
+    provider._gcp_config = {"gcp_project_id": "proj", "gcp_zone": "us-central1-b"}
+    image = compute_v1.Image()
+    image.id, image.name, image.status = 4242, "bioaf-worknode-a", "READY"
+    policy = compute_v1.Policy()
+    policy.bindings = [compute_v1.Binding(role="roles/compute.imageUser", members=[member])]
+    images = MagicMock()
+    images.get.return_value = image
+    images.get_iam_policy.return_value = policy
+    with (
+        patch("google.cloud.compute_v1.ImagesClient", return_value=images),
+        patch.object(provider, "_get_gcp_credentials", return_value=MagicMock()),
+    ):
+        (found,) = await provider.inspect_image({"image_uri": "projects/proj/global/images/bioaf-worknode-a"})
+    assert found.private is False
+
+
+@pytest.mark.asyncio
+async def test_gce_inspect_image_is_unverifiable_when_its_policy_cannot_be_read():
+    from google.api_core.exceptions import Forbidden
+    from google.cloud import compute_v1
+
+    from app.adapters.work_nodes.gce import GCEWorkNodeProvider
+
+    provider = build_mode_adapter(GCEWorkNodeProvider, mode=ComputeMode.KUBERNETES)
+    provider._gcp_config = {"gcp_project_id": "proj", "gcp_zone": "us-central1-b"}
+    image = compute_v1.Image()
+    image.id, image.name, image.status = 4242, "bioaf-worknode-a", "READY"
+    images = MagicMock()
+    images.get.return_value = image
+    images.get_iam_policy.side_effect = Forbidden("no")
+    with (
+        patch("google.cloud.compute_v1.ImagesClient", return_value=images),
+        patch.object(provider, "_get_gcp_credentials", return_value=MagicMock()),
+    ):
+        assert await provider.inspect_image({"image_uri": "projects/proj/global/images/bioaf-worknode-a"}) is None

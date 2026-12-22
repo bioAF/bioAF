@@ -216,14 +216,15 @@ class GcpCloudBuildProvider(ImageBuildProvider):
         return build_id
 
     @staticmethod
-    def _image_facts(image: dict, project_id: str) -> VmImageFacts:
+    def _image_facts(image: dict, project_id: str, *, private: bool) -> VmImageFacts:
         link = image.get("selfLink") or ""
         return VmImageFacts(
             image_id=str(image.get("id") or ""),
             name=image.get("name") or "",
             owned=f"/projects/{project_id}/global/images/" in link,
-            # A GCE image is private to its project unless IAM shares it; bioAF never shares one.
-            private=True,
+            # Read from the image's own IAM policy: private unless it is shared with allUsers or
+            # allAuthenticatedUsers.
+            private=private,
             available=image.get("status") == "READY",
         )
 
@@ -241,7 +242,15 @@ class GcpCloudBuildProvider(ImageBuildProvider):
         except Exception as e:
             logger.warning("Could not read image %s: %s", image_name, type(e).__name__)
             return None
-        return [self._image_facts(image, project_id)]
+        try:
+            policy = authorized_request(credentials, "GET", f"{url}/getIamPolicy")
+        except Exception as e:
+            # Whether it is shared cannot be read: unverifiable, never assumed private.
+            logger.warning("Could not read the IAM policy of image %s: %s", image_name, type(e).__name__)
+            return None
+        from app.platform.vm_image_policy import shared_publicly
+
+        return [self._image_facts(image, project_id, private=not shared_publicly(policy.get("bindings")))]
 
     def inspect_vm_image_id(self, credentials: Any, config: dict, image_id: str) -> VmImageFacts | None:
         return None  # GCE launches by name; the recorded ID is compared with the image read by name
