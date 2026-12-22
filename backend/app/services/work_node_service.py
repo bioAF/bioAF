@@ -435,8 +435,9 @@ class WorkNodeService:
             data_mount_paths=input_file_ids or [],
             github_repo_ids=github_repo_ids or [],
             resource_profile="custom",
-            cpu_cores=mt["cpu"],
-            memory_gb=mt["memory_gb"],
+            # The resolved machine's own size, the same figures the catalog listed and the allocation records.
+            cpu_cores=machine.native_cpu,
+            memory_gb=machine.native_memory,
             status="pending",
             started_at=datetime.now(timezone.utc),
             heartbeat_token=heartbeat_token,

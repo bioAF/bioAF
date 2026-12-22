@@ -228,3 +228,26 @@ def test_every_catalog_mapping_resolves_to_a_known_native_shape_on_both_clouds()
                 assert resolved.native_memory >= mt["memory_gb"] or provider == "gcp"
                 assert resolved.gpu_count == (1 if mt.get("gpu") else 0)
     assert resolve_machine("not-a-machine", "aws") is None
+
+
+@pytest.mark.asyncio
+async def test_the_aws_t4_is_listed_and_recorded_at_the_size_it_launches(
+    client, comp_bio_token, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config
+):
+    listed = await _machine_types(client, comp_bio_token, "aws")
+    assert listed["n1-standard-8-nvidia-tesla-t4"]["memory_gb"] == 32  # g4dn.2xlarge: 32 GiB, not GCE's 30
+    adapter = _adapter()
+    with _on("aws"), patch("app.services.work_node_service.get_work_node_adapter", return_value=adapter):
+        response = await client.post(
+            "/api/v1/work-nodes/sessions",
+            json={
+                "project_id": seed_project.id,
+                "environment_version_id": seed_environment["ready_version"].id,
+                "machine_type": "n1-standard-8-nvidia-tesla-t4",
+            },
+            headers={"Authorization": f"Bearer {comp_bio_token}"},
+        )
+    assert response.status_code == 200
+    body = response.json()
+    assert (body["cpu_cores"], body["memory_gb"]) == (8, 32)
+    assert body["allocation"]["memory"] == body["memory_gb"]
