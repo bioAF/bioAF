@@ -822,6 +822,21 @@ class S3StorageProvider(StorageProvider):
             on_progress=on_progress,
         )
 
+    async def range_sha256(self, identity: ObjectIdentity, offset: int, length: int) -> str:
+        from app.adapters.storage.digest import ordered_range_sha256
+
+        if offset < 0 or length < 0 or offset + length > identity.size_bytes:
+            raise ValueError("range outside the object")
+        if self.is_local:
+            read, close = await asyncio.to_thread(
+                self._local_fs().open_version_at, identity.uri, identity.version, offset
+            )
+        else:
+            creds = await self._get_credentials()
+            body = await asyncio.to_thread(self._s3_open_version, identity, creds, byte_range=(offset, length))
+            read, close = body.read, body.close
+        return await ordered_range_sha256(read, close, uri=identity.uri, length=length)
+
     async def read_version(self, identity: ObjectIdentity, *, max_bytes: int) -> bytes:
         if identity.size_bytes > max_bytes:
             raise ValueError(f"{identity.uri} is larger than {max_bytes} bytes")
@@ -1829,13 +1844,16 @@ class S3StorageProvider(StorageProvider):
             uri=uri, size_bytes=resp.get("ContentLength") or 0, version=version, native_md5=_trusted_md5(resp)
         )
 
-    def _s3_open_version(self, identity: ObjectIdentity, creds):
-        """One ordered GET of exactly the identified version: by VersionId, else conditional on the ETag."""
+    def _s3_open_version(self, identity: ObjectIdentity, creds, *, byte_range: tuple[int, int] | None = None):
+        """One ordered GET of exactly the identified version (optionally one byte range): by VersionId, else
+        conditional on the ETag."""
         from botocore.exceptions import ClientError
 
         bucket, key = self._parse_uri(identity.uri)
         kind, _, value = identity.version.partition(":")
         kwargs = {"VersionId": value} if kind == "versionid" else {"IfMatch": value}
+        if byte_range is not None and byte_range[1] > 0:
+            kwargs["Range"] = f"bytes={byte_range[0]}-{byte_range[0] + byte_range[1] - 1}"
         try:
             resp = self._get_s3_client(creds).get_object(Bucket=bucket, Key=key, **kwargs)
         except ClientError as e:

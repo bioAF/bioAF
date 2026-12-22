@@ -275,3 +275,14 @@ async def test_a_lost_claim_stops_before_any_deletion(cloud):
     with pytest.raises(work_node_stop.ClaimLost):
         await _release(provider, patches, _node(cloud, instance), claim=claim)
     assert not _deletes(cloud, fake)
+
+
+@pytest.mark.asyncio
+async def test_partial_save_progress_is_kept_for_the_next_attempt():
+    provider, fake, instance, patches = _ec2_cloud()
+    partial = {"big.bin": {"ident": "1:2:3:4", "size": 10, "version": "v", "ranges": [[0, 5, "ab"]]}}
+    result, _, claim = await _release(
+        provider, patches, _node("aws", instance), save=work_node_stop.SaveResult(False, "save_failed", checks=partial)
+    )
+    assert result.stop_failure == "save_failed"
+    assert claim.stored[-1]["checks"] == partial and not _deletes("aws", fake)

@@ -37,6 +37,9 @@ from app.adapters.work_nodes.node_ssh import (
 logger = logging.getLogger("bioaf.work_nodes.stop")
 
 OUTPUTS = "/outputs"
+# Files whose bytes must be streamed back and are larger than this are proved in ranges of this size, so a
+# single large file makes progress across attempts.
+RANGE_BYTES = 64 * 1024 * 1024
 # One attempt: 45 minutes to resolve the target, sync, verify and commit the save, 5 more to release.
 SAVE_BUDGET = timedelta(minutes=45)
 ATTEMPT_BUDGET = timedelta(minutes=50)
@@ -103,6 +106,33 @@ for raw in sys.stdin.buffer.read().split(b"\0"):
         os.close(fd)
     out.write(h.hexdigest().encode() + b"  " + raw + b"\0")
 """
+
+
+_RANGE_DIGEST = r"""
+import hashlib, os, stat, sys
+root, rel, ident, offset, length = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), int(sys.argv[5])
+fd = os.open(os.path.join(root, rel), os.O_RDONLY | os.O_NOFOLLOW)
+def current():
+    s = os.fstat(fd)
+    return "%d:%d:%d:%d" % (s.st_dev, s.st_ino, s.st_ctime_ns, s.st_mtime_ns), s
+now, st = current()
+if not stat.S_ISREG(st.st_mode) or now != ident: sys.exit(4)
+os.lseek(fd, offset, os.SEEK_SET)
+h = hashlib.sha256(); left = length
+while left:
+    chunk = os.read(fd, min(left, 8 << 20))
+    if not chunk: sys.exit(5)
+    h.update(chunk); left -= len(chunk)
+if current()[0] != ident: sys.exit(4)
+sys.stdout.write(h.hexdigest())
+"""
+
+
+def range_digest_command(rel: str, ident: str, offset: int, length: int, root: str, python: str) -> str:
+    """SHA-256 of one byte range of ``rel``, refused (exit 4) unless the file is still ``ident``."""
+    from app.platform.shell_args import shell_join
+
+    return shell_join([python, "-I", "-c", _RANGE_DIGEST, root, rel, ident, str(offset), str(length)])
 
 
 def _python_command(program: str, root: str, python: str) -> str:
@@ -190,6 +220,8 @@ class SaveResult:
     files: tuple[SavedFile, ...] = ()
     present: bool = True
     detail: str | None = None
+    # Every check proved so far (complete or not), for a later attempt to reuse.
+    checks: dict = field(default_factory=dict)
 
     @property
     def total_bytes(self) -> int:
@@ -206,7 +238,18 @@ class Progress:
 
     renew: object = None  # async callable returning False when the claim is lost
     save_deadline: datetime = field(default_factory=lambda: _now() + SAVE_BUDGET)
+    # Persists checks proved so far (called at most once a minute, and once at the end).
+    checkpoint: object = None
     _last: datetime = field(default_factory=_now)
+    _saved: datetime = field(default_factory=_now)
+
+    async def save(self, checks: dict, *, force: bool = False) -> None:
+        if self.checkpoint is None or not (force or _now() - self._saved >= timedelta(minutes=1)):
+            return
+        result = self.checkpoint(checks)  # type: ignore[operator]
+        if hasattr(result, "__await__"):
+            await result
+        self._saved = _now()
 
     async def tick(self) -> None:
         if _now() >= self.save_deadline:
@@ -266,56 +309,97 @@ async def save_and_verify(
                 return SaveResult(False, STOP_SAVE_FAILED, detail="a stored file's size differs")
             identities[source.path] = identity
             await progress.tick()
-        reusable = {
-            s.path: previous[s.path]
+        checks: dict = {}
+        for path, check in previous.items():
+            source = next((x for x in sources if x.path == path), None)
+            if (
+                source is not None
+                and check.get("ident") == source.ident
+                and check.get("size") == source.size
+                and check.get("version") == identities[path].version
+            ):
+                checks[path] = check  # still the same bytes on both sides: reusable
+        saved: list[SavedFile] = []
+        whole = [
+            s.path
             for s in sources
-            if s.path in previous
-            and previous[s.path].get("ident") == s.ident
-            and previous[s.path].get("size") == s.size
-            and previous[s.path].get("version") == identities[s.path].version
-        }
-        needed = [s.path for s in sources if s.path not in reusable]
+            if not (checks.get(s.path) or {}).get("md5") and not _range_mode(s, identities[s.path], checks.get(s.path))
+        ]
         source_md5: dict[str, str] = {}
-        if needed:
-            stdin = b"".join(p.encode("utf-8", "surrogateescape") + b"\0" for p in needed)
+        if whole:
+            stdin = b"".join(p.encode("utf-8", "surrogateescape") + b"\0" for p in whole)
             status, out = await run_node_command(
                 address, command=digest_command(root, python), stdin=stdin, timeout=COMMAND_TIMEOUT, **keys
             )
             if status != 0:
-                return SaveResult(False, STOP_SAVE_FAILED, detail=f"digest exited {status}")
+                return SaveResult(False, STOP_SAVE_FAILED, detail=f"digest exited {status}", checks=checks)
             source_md5 = parse_digests(out)
-        saved = []
-        for source in sources:
-            identity = identities[source.path]
-            if source.path in reusable:
-                check = reusable[source.path]
-                saved.append(
-                    SavedFile(
-                        source.path,
-                        identity.uri,
-                        source.size,
-                        identity.version,
-                        check["md5"],
-                        check["method"],
-                        source.ident,
+        current = None
+        try:
+            for source in sources:
+                current = source
+                identity = identities[source.path]
+                check = checks.get(source.path) or {}
+                if check.get("md5"):
+                    saved.append(_saved(source, identity, check))
+                    continue
+                if _range_mode(source, identity, check):
+                    check = await _prove_ranges(
+                        source,
+                        identity,
+                        check,
+                        address=address,
+                        keys=keys,
+                        storage=storage,
+                        root=root,
+                        python=python,
+                        progress=progress,
+                        checks=checks,
                     )
-                )
-                continue
-            expected = source_md5.get(source.path)
-            if not expected:
-                return SaveResult(False, STOP_SAVE_FAILED, detail="a file could not be hashed on the node")
-            if identity.native_md5:
-                got, method = identity.native_md5, "native_md5"
-            else:
-                digest = await storage.stream_md5(identity, on_progress=lambda _n: progress.tick())
-                got, method = digest.hex, "stream_md5"
-            if got.lower() != expected:
-                return SaveResult(False, STOP_SAVE_FAILED, detail="a stored file's bytes differ")
-            saved.append(
-                SavedFile(source.path, identity.uri, source.size, identity.version, expected, method, source.ident)
+                    if check is None:
+                        return SaveResult(
+                            False, STOP_SAVE_FAILED, detail="a range of a stored file differs", checks=checks
+                        )
+                    checks[source.path] = check
+                    saved.append(_saved(source, identity, check))
+                    continue
+                expected = source_md5.get(source.path)
+                if not expected:
+                    return SaveResult(
+                        False, STOP_SAVE_FAILED, detail="a file could not be hashed on the node", checks=checks
+                    )
+                if identity.native_md5:
+                    got, method = identity.native_md5, "native_md5"
+                else:
+                    digest = await storage.stream_md5(identity, on_progress=lambda _n: progress.tick())
+                    got, method = digest.hex, "stream_md5"
+                if got.lower() != expected:
+                    return SaveResult(False, STOP_SAVE_FAILED, detail="a stored file's bytes differ", checks=checks)
+                checks[source.path] = {
+                    "ident": source.ident,
+                    "size": source.size,
+                    "version": identity.version,
+                    "md5": expected,
+                    "method": method,
+                }
+                saved.append(_saved(source, identity, checks[source.path]))
+                await progress.save(checks)
+                await progress.tick()
+        except TimeoutError:
+            if current is not None and current.path not in checks:
+                # A whole-file check cut off by the deadline is proved in ranges next time, native digest or not.
+                checks[current.path] = {
+                    "ident": current.ident,
+                    "size": current.size,
+                    "version": identities[current.path].version,
+                    "ranges": [],
+                }
+            await progress.save(checks, force=True)
+            return SaveResult(
+                False, STOP_SAVE_FAILED, detail="the save did not finish within its deadline", checks=checks
             )
-            await progress.tick()
-        return SaveResult(True, files=tuple(saved))
+        await progress.save(checks, force=True)
+        return SaveResult(True, files=tuple(saved), checks=checks)
     except ClaimLost:
         raise
     except TimeoutError:
@@ -331,11 +415,62 @@ async def save_and_verify(
 
 
 def verified_checks(result: SaveResult) -> dict:
-    """The per-file checks a later attempt may reuse (keyed by relative path)."""
-    return {
-        f.path: {"ident": f.ident, "size": f.size, "version": f.version, "md5": f.md5, "method": f.method}
-        for f in result.files
+    """The per-file checks a later attempt may reuse (keyed by relative path), complete or partial."""
+    return dict(result.checks)
+
+
+def _range_mode(source: SourceFile, identity, check: dict | None) -> bool:
+    if check is not None and "ranges" in check:
+        return True
+    return not identity.native_md5 and source.size > RANGE_BYTES
+
+
+def _saved(source: SourceFile, identity, check: dict) -> SavedFile:
+    method = check.get("method") or "sha256_ranges"
+    return SavedFile(
+        source.path, identity.uri, source.size, identity.version, check.get("md5") or "", method, source.ident
+    )
+
+
+async def _prove_ranges(
+    source, identity, check, *, address, keys, storage, root, python, progress, checks
+) -> dict | None:
+    """Prove ``source`` against its stored copy range by range (SHA-256 on both sides), from the first range
+    not yet proved for this same pair. None when a range differs; TimeoutError at the deadline."""
+    ranges = [list(r) for r in (check.get("ranges") or [])]
+    expected_next = 0
+    for r in ranges:  # earlier ranges must be ordered, gap free and non-overlapping
+        if r[0] != expected_next:
+            ranges, expected_next = [], 0
+            break
+        expected_next = r[0] + r[1]
+    check = {
+        "ident": source.ident,
+        "size": source.size,
+        "version": identity.version,
+        "ranges": ranges,
+        "method": "sha256_ranges",
     }
+    offset = expected_next
+    while offset < source.size:
+        length = min(RANGE_BYTES, source.size - offset)
+        status, out = await run_node_command(
+            address,
+            command=range_digest_command(source.path, source.ident, offset, length, root, python),
+            timeout=COMMAND_TIMEOUT,
+            **keys,
+        )
+        if status != 0:
+            return None
+        stored = await storage.range_sha256(identity, offset, length)
+        if out.decode().strip() != stored:
+            return None
+        check["ranges"].append([offset, length, stored])
+        checks[source.path] = check
+        offset += length
+        await progress.save(checks)
+        await progress.tick()
+    return check
 
 
 __all__ = [
@@ -440,7 +575,11 @@ async def release(node, *, adapter, storage, working_bucket: str, claim: StopCla
     address = _address(observation, node.sync_route)
     if not (working_bucket and address and node.sync_private_key and node.host_public_key):
         return StopResult(STOP_SAVE_FAILED, prefix=prefix)
-    progress = Progress(renew=claim.renew, save_deadline=claim.started_at + SAVE_BUDGET)
+
+    async def checkpoint(checks: dict) -> None:
+        await claim.store({**state, "checks": checks})
+
+    progress = Progress(renew=claim.renew, save_deadline=claim.started_at + SAVE_BUDGET, checkpoint=checkpoint)
     result = await save_and_verify(
         sync_command=adapter.output_sync_command(prefix),
         address=address,
@@ -453,6 +592,8 @@ async def release(node, *, adapter, storage, working_bucket: str, claim: StopCla
     )
     if not result.ok:
         logger.warning("Work node %s: save not proven (%s); keeping the VM", node.id, result.detail)
+        if result.checks:
+            await claim.store({**state, "checks": result.checks})  # progress kept for the next attempt
         return StopResult(STOP_SAVE_FAILED, prefix=prefix)
     save = {
         "vm": node.provider_instance_id or node.gce_instance_name,

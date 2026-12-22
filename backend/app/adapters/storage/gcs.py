@@ -829,6 +829,20 @@ class GcsStorageProvider(StorageProvider):
             on_progress=on_progress,
         )
 
+    async def range_sha256(self, identity: ObjectIdentity, offset: int, length: int) -> str:
+        from app.adapters.storage.digest import ordered_range_sha256
+
+        if offset < 0 or length < 0 or offset + length > identity.size_bytes:
+            raise ValueError("range outside the object")
+        if self.is_local:
+            read, close = await asyncio.to_thread(
+                self._local_fs().open_version_at, identity.uri, identity.version, offset
+            )
+        else:
+            creds = await self._get_credentials()
+            read, close = self._gcs_generation_reader(identity, creds, start=offset)
+        return await ordered_range_sha256(read, close, uri=identity.uri, length=length)
+
     async def read_version(self, identity: ObjectIdentity, *, max_bytes: int) -> bytes:
         if identity.size_bytes > max_bytes:
             raise ValueError(f"{identity.uri} is larger than {max_bytes} bytes")
@@ -1385,14 +1399,15 @@ class GcsStorageProvider(StorageProvider):
             uri=uri, size_bytes=blob.size or 0, version=f"generation:{blob.generation}", native_md5=native
         )
 
-    def _gcs_generation_reader(self, identity: ObjectIdentity, creds):
-        """Ordered ranged reads of exactly the identified generation; a replaced object is ObjectChanged."""
+    def _gcs_generation_reader(self, identity: ObjectIdentity, creds, *, start: int = 0):
+        """Ordered ranged reads of exactly the identified generation (from ``start``); a replaced object is
+        ObjectChanged."""
         from google.api_core.exceptions import Forbidden, NotFound, PreconditionFailed
 
         bucket, key = self._parse_uri(identity.uri)
         generation = int(identity.version.partition(":")[2])
         blob = self._get_gcs_client(creds).bucket(bucket).blob(key, generation=generation)
-        offset = 0
+        offset = start
 
         def read(n: int) -> bytes:
             nonlocal offset

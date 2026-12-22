@@ -207,3 +207,33 @@ def forward_source(file_obj, size_bytes: int | None):
     if size_bytes is not None and size_bytes > MAX_STREAM_UPLOAD_BYTES:
         raise ValueError(f"The stream is larger than the {MAX_STREAM_UPLOAD_BYTES} bytes bioAF streams to one object")
     return ForwardStream(file_obj, expected=size_bytes, limit=MAX_STREAM_UPLOAD_BYTES)
+
+
+async def ordered_range_sha256(
+    read: Callable[[int], bytes], close: Callable[[], None], *, uri: str, length: int, chunk_size: int = DIGEST_CHUNK_BYTES
+) -> str:
+    """SHA-256 of exactly ``length`` bytes from ``read`` (a reader already positioned at the range's start),
+    hashed in bounded chunks off the event loop. A short or long read is ObjectChanged."""
+    digest = hashlib.sha256()
+    done = 0
+
+    def step() -> int:
+        chunk = read(min(chunk_size, length - done))
+        if chunk:
+            digest.update(chunk)
+        return len(chunk)
+
+    try:
+        while done < length:
+            n = await asyncio.to_thread(step)
+            if n == 0:
+                break
+            done += n
+    finally:
+        try:
+            close()
+        except Exception:
+            pass
+    if done != length:
+        raise ObjectChanged(uri)
+    return digest.hexdigest()

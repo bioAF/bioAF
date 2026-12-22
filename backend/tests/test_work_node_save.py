@@ -179,3 +179,93 @@ async def test_a_later_attempt_reuses_unchanged_checks_and_rehashes_changed_file
     assert hashed["same.bin"].md5 == previous["same.bin"]["md5"]
     rehashed = [c.args[0].uri for c in streamed.call_args_list]
     assert rehashed == [PREFIX + "edited.bin"] or all("same.bin" not in u for u in rehashed)
+
+
+# -- Large files make progress in verified ranges (stage 6, "Reusing save progress") ----------------
+
+
+@pytest.mark.asyncio
+async def test_a_large_streamed_file_is_proved_in_gap_free_sha256_ranges(node):
+    import hashlib
+
+    data = os.urandom(5 * 1024 + 7)
+    _write(node.root, "big.bin", data)
+    with patch.object(work_node_stop, "RANGE_BYTES", 1024):
+        result = await _save(node)
+    assert result.ok, result.detail
+    (saved,) = result.files
+    assert saved.method == "sha256_ranges"
+    ranges = work_node_stop.verified_checks(result)["big.bin"]["ranges"]
+    assert [(r[0], r[1]) for r in ranges] == [(i * 1024, min(1024, len(data) - i * 1024)) for i in range(6)]
+    assert all(r[2] == hashlib.sha256(data[r[0] : r[0] + r[1]]).hexdigest() for r in ranges)
+
+
+@pytest.mark.asyncio
+async def test_an_interrupted_range_proof_keeps_its_ranges_and_the_next_attempt_finishes_from_there(node):
+    from datetime import datetime, timedelta, timezone
+
+    data = os.urandom(6 * 1024)
+    _write(node.root, "big.bin", data)
+    stored: list[dict] = []
+
+    class Deadline(work_node_stop.Progress):
+        ticks = 0
+
+        async def tick(self):
+            self.ticks += 1
+            if self.ticks > 4:
+                self.save_deadline = datetime.now(timezone.utc) - timedelta(seconds=1)
+            await super().tick()
+
+    progress = Deadline(checkpoint=lambda checks: stored.append(checks))
+    with patch.object(work_node_stop, "RANGE_BYTES", 1024):
+        first = await work_node_stop.save_and_verify(
+            sync_command=_sync_command(node),
+            address="10.0.0.5",
+            sync_private_key="sync-private",
+            host_public_key="ssh-ed25519 AAAAhost",
+            storage=node.store,
+            prefix_uri=PREFIX,
+            progress=progress,
+            root=str(node.root),
+            python=sys.executable,
+        )
+        assert (first.ok, first.reason) == (False, "save_failed")
+        partial = first.checks["big.bin"]["ranges"]
+        assert 1 <= len(partial) < 6
+        with patch.object(node.store, "range_sha256", wraps=node.store.range_sha256) as reads:
+            second = await work_node_stop.save_and_verify(
+                sync_command=_sync_command(node),
+                address="10.0.0.5",
+                sync_private_key="sync-private",
+                host_public_key="ssh-ed25519 AAAAhost",
+                storage=node.store,
+                prefix_uri=PREFIX,
+                previous=first.checks,
+                root=str(node.root),
+                python=sys.executable,
+            )
+    assert second.ok
+    assert {c.args[1] for c in reads.call_args_list} == {r * 1024 for r in range(len(partial), 6)}
+
+
+@pytest.mark.asyncio
+async def test_a_same_size_edit_invalidates_every_earlier_range(node):
+    data = os.urandom(3 * 1024)
+    _write(node.root, "big.bin", data)
+    with patch.object(work_node_stop, "RANGE_BYTES", 1024):
+        first = await _save(node)
+        _write(node.root, "big.bin", os.urandom(3 * 1024))
+        with patch.object(node.store, "range_sha256", wraps=node.store.range_sha256) as reads:
+            second = await work_node_stop.save_and_verify(
+                sync_command=_sync_command(node),
+                address="10.0.0.5",
+                sync_private_key="sync-private",
+                host_public_key="ssh-ed25519 AAAAhost",
+                storage=node.store,
+                prefix_uri=PREFIX,
+                previous=work_node_stop.verified_checks(first),
+                root=str(node.root),
+                python=sys.executable,
+            )
+    assert second.ok and len(reads.call_args_list) == 3

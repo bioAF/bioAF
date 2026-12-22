@@ -776,6 +776,14 @@ class StorageProvider(ABC):
         """
         raise NotImplementedError
 
+    async def range_sha256(self, identity: ObjectIdentity, offset: int, length: int) -> str:
+        """SHA-256 of exactly ``length`` bytes at ``offset`` of the object version ``identity`` names.
+
+        Reads in bounded chunks off the event loop; a replaced object, a short range or a size change raises
+        ObjectChanged. For proving a large saved file one range at a time (Work Node Stop).
+        """
+        raise NotImplementedError
+
     async def read_version(self, identity: ObjectIdentity, *, max_bytes: int) -> bytes:
         """Exactly the bytes of the object version ``identity`` names (a staged chunk), at most
         ``max_bytes`` of them (ValueError when the version is larger). A replaced object, or a version
