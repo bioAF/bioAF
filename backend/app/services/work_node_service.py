@@ -356,8 +356,15 @@ class WorkNodeService:
         from app.services.work_node_images import ImageUnverifiable, resolve_launch_image
 
         image_refusal: ImageUnverifiable | None = None
+        from app.services.image_build_platform import resolve_image_platform
+        from app.services.work_node_images import deployment_scope
+
         try:
-            pinned_image = await resolve_launch_image(get_work_node_adapter(), env_version)
+            pinned_image = await resolve_launch_image(
+                get_work_node_adapter(),
+                env_version,
+                scope=deployment_scope(await resolve_image_platform(session)),
+            )
         except ImageUnverifiable as exc:
             pinned_image, image_refusal = None, exc
 

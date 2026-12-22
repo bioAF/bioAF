@@ -550,3 +550,45 @@ async def test_an_attempt_replaced_during_image_inspection_never_becomes_ready(s
     row = await _version(version.id)
     assert row.status == "building"
     assert (row.vm_image or {})["attempt_id"] == "newer"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reply", ["ok", "lost"])
+async def test_a_submission_reserved_in_another_deployment_never_becomes_ready(session, admin_user, cloud, reply):
+    """Review round 3: an image under the attempt's name in this deployment is not another deployment's build."""
+    from sqlalchemy import text
+
+    env, version = await _work_node_env(session, admin_user.organization_id, admin_user.id, "Bench Env", "a")
+    await session.commit()
+    cloud.reply = reply
+    try:
+        build_id = await _build(session, cloud, admin_user.organization_id, admin_user.id, env, version)
+    except Exception:
+        build_id = None
+    await session.commit()
+    (submission,) = cloud.submissions
+    if build_id:
+        cloud.status[build_id] = "SUCCEEDED" if cloud.name == "aws" else "SUCCESS"
+    cloud.produce(submission, image_id="ami-0aaa" if cloud.name == "aws" else "777")
+    await session.execute(
+        text(
+            'UPDATE environment_versions SET vm_image = vm_image || \'{"region": "elsewhere-1"}\'::jsonb WHERE id = :id'
+        ),
+        {"id": version.id},
+    )
+    await session.commit()
+    session.expire_all()  # the poller reads the row as stored
+    await _poll(session, cloud)
+    await session.commit()
+    row = await _version(version.id)
+    assert row.status == "failed"
+    assert "deployment_changed" in str(row.vm_image)
+
+
+def test_a_launch_refuses_an_image_recorded_for_another_deployment():
+    from app.services.work_node_images import scope_mismatch
+
+    record = {"provider": "ec2", "location": "111122223333", "region": "us-west-1"}
+    assert scope_mismatch(record, {"provider": "ec2", "location": "111122223333", "region": "us-east-1"})
+    assert not scope_mismatch(record, {"provider": "ec2", "location": "111122223333", "region": "us-west-1"})
+    assert not scope_mismatch({"image_id": "legacy"}, {"provider": "ec2", "location": "1", "region": "r"})

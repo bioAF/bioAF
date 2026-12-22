@@ -770,6 +770,27 @@ async def _release_unpollable(session: AsyncSession, version: EnvironmentVersion
     return True
 
 
+async def _refuse_out_of_scope(session: AsyncSession, version: EnvironmentVersion, submission: dict, build_id) -> bool:
+    """A submission reserved in another deployment than the current one is never made ready here: whatever
+    an image of its name is in this deployment, it is not that build's. Failed, so it can be built again."""
+    from app.services import work_node_images as images
+
+    if not await _still_current(session, version, build_id, attempt_id=submission.get("attempt_id")):
+        return False
+    version.vm_image = images.rejected_record(submission, "deployment_changed")
+    version.status = "failed"
+    logger.error("Work Node image build for version %d belongs to another deployment; failed", version.id)
+    await log_action(
+        session,
+        user_id=None,
+        entity_type="environment_version",
+        entity_id=version.id,
+        action="build_failed",
+        details={"build_id": build_id, "version_number": version.version_number, "reason": "deployment_changed"},
+    )
+    return True
+
+
 async def _reconcile_submission(session: AsyncSession, version: EnvironmentVersion) -> bool:
     """Settle a submission whose reply was lost (``vm_image`` ``submitting``, no build ID). True when changed.
 
@@ -782,6 +803,8 @@ async def _reconcile_submission(session: AsyncSession, version: EnvironmentVersi
 
     submission = dict(version.vm_image or {})
     platform = await resolve_image_platform(session)
+    if images.scope_mismatch(submission, images.deployment_scope(platform)):
+        return await _refuse_out_of_scope(session, version, submission, None)
     credentials = await resolve_image_credentials(session, platform)
     found = await asyncio.to_thread(
         get_image_build_provider().inspect_vm_image, credentials, platform.config, submission["image_name"]
@@ -841,6 +864,8 @@ async def _settle_vm_image(session: AsyncSession, version: EnvironmentVersion, b
     if submission.get("build_id") != build_id or submission.get("state") != images.SUBMITTED:
         return False
     platform = await resolve_image_platform(session)
+    if images.scope_mismatch(submission, images.deployment_scope(platform)):
+        return await _refuse_out_of_scope(session, version, submission, build_id)
     credentials = await resolve_image_credentials(session, platform)
     found = await asyncio.to_thread(
         get_image_build_provider().inspect_vm_image, credentials, platform.config, submission["image_name"]

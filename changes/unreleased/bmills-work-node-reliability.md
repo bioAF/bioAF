@@ -126,3 +126,5 @@
 - Keep registering untagged shutdown captures of Work Nodes launched before this release (unless an
   interrupted copy wrote to their usual prefix), and register captures that arrive up to 15 minutes after
   the release.
+- Never make a Work Node image build ready, or boot its image, outside the provider, project or account and
+  Region its submission reserved.

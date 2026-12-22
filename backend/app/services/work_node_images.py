@@ -25,7 +25,16 @@ MAX_INSPECTIONS = 10
 
 PROVIDERS = {"aws": "ec2", "gcp": "gce"}
 
-__all__ = ["Verdict", "VmImageFacts", "judge", "launch_image", "resolve_launch_image", "vm_image_submission"]
+__all__ = [
+    "Verdict",
+    "VmImageFacts",
+    "deployment_scope",
+    "judge",
+    "launch_image",
+    "resolve_launch_image",
+    "scope_mismatch",
+    "vm_image_submission",
+]
 
 
 # How long a submission whose reply was lost may still produce its image: the build's own timeout (one
@@ -81,6 +90,26 @@ class LaunchImage:
         }
 
 
+def deployment_scope(platform) -> dict:
+    """The deployment an image build or launch runs in: provider, project or account, and region."""
+    return {
+        "provider": PROVIDERS.get(platform.cloud_provider, platform.cloud_provider),
+        "location": platform.config.get("project_id") or platform.config.get("account_id") or "",
+        "region": platform.config.get("region") or "",
+    }
+
+
+def scope_mismatch(record: dict | None, scope: dict | None) -> bool:
+    """Whether an image record was reserved or built in another deployment than ``scope``: the one check
+    for settlement, reconciliation and launch. A field the record does not carry (older records) is not
+    compared."""
+    if not record or not scope:
+        return False
+    return any(
+        record.get(k) and scope.get(k) and str(record[k]) != str(scope[k]) for k in ("provider", "location", "region")
+    )
+
+
 def launch_image(version) -> LaunchImage:
     """The image a launch of ``version`` must boot.
 
@@ -107,13 +136,15 @@ class ImageUnverifiable(Exception):
         self.reason = reason
 
 
-async def resolve_launch_image(adapter, version) -> LaunchImage:
+async def resolve_launch_image(adapter, version, *, scope: dict | None = None) -> LaunchImage:
     """The verified image a launch of ``version`` boots, pinned by ID before anything is sent.
 
     A recorded build is read again by its name and must still be the recorded image. A legacy reference
     must resolve to exactly one owned, private, available image. Anything else raises ImageUnverifiable;
     the launch is refused and a rebuild is the recovery.
     """
+    if scope_mismatch(version.vm_image, scope):
+        raise ImageUnverifiable("deployment_changed")  # built for another deployment: never booted here
     reference = launch_image(version)
     found = await adapter.inspect_image(reference.as_spec())
     verdict = judge(found, expected_id=reference.image_id)
