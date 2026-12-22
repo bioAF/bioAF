@@ -274,11 +274,14 @@ async def save_and_verify(
     root: str | None = None,
     python: str | None = None,
     locations: dict[str, str] | None = None,
+    partial: bool = False,
 ) -> SaveResult:
     """Sync ``root`` to ``prefix_uri`` and prove every regular file arrived intact (see module docstring).
 
     ``sync_command`` None: the copies already ran (the recovery path). ``locations``: where each file's copy
     is (relative path -> URI) instead of below ``prefix_uri``; a file with no location was not stored.
+    ``partial``: files with no copy are skipped rather than ending the check, so every stored copy is still
+    proved (and its check kept for a later attempt); the result is not ok while any file has no copy.
     """
     root = root or OUTPUTS
     python = python or NODE_PYTHON
@@ -308,15 +311,21 @@ async def save_and_verify(
                 if relative:
                     locations[relative] = obj.storage_uri
         identities = {}
+        missing = [x.path for x in sources if x.path not in locations]
+        if missing and not partial:
+            return SaveResult(False, STOP_SAVE_FAILED, detail="a file was not stored")
+        sources = [x for x in sources if x.path in locations]
         for source in sources:
-            uri = locations.get(source.path)
-            if uri is None:
-                return SaveResult(False, STOP_SAVE_FAILED, detail="a file was not stored")
+            uri = locations[source.path]
             identity = await storage.object_identity(uri)
             if identity.size_bytes != source.size:
-                return SaveResult(False, STOP_SAVE_FAILED, detail="a stored file's size differs")
+                if not partial:
+                    return SaveResult(False, STOP_SAVE_FAILED, detail="a stored file's size differs")
+                missing.append(source.path)  # this copy is not the file: another one is owed
+                continue
             identities[source.path] = identity
             await progress.tick()
+        sources = [x for x in sources if x.path in identities]
         checks: dict = {}
         for path, check in previous.items():
             source = next((x for x in sources if x.path == path), None)
@@ -324,6 +333,7 @@ async def save_and_verify(
                 source is not None
                 and check.get("ident") == source.ident
                 and check.get("size") == source.size
+                and check.get("uri") == identities[path].uri
                 and check.get("version") == identities[path].version
             ):
                 checks[path] = check  # still the same bytes on both sides: reusable
@@ -365,6 +375,10 @@ async def save_and_verify(
                         checks=checks,
                     )
                     if check is None:
+                        if partial:  # this copy is not the file: another one is owed, the rest still proved
+                            checks.pop(source.path, None)
+                            missing.append(source.path)
+                            continue
                         return SaveResult(
                             False, STOP_SAVE_FAILED, detail="a range of a stored file differs", checks=checks
                         )
@@ -382,10 +396,15 @@ async def save_and_verify(
                     digest = await storage.stream_md5(identity, on_progress=lambda _n: progress.tick())
                     got, method = digest.hex, "stream_md5"
                 if got.lower() != expected:
+                    if partial:
+                        checks.pop(source.path, None)
+                        missing.append(source.path)
+                        continue
                     return SaveResult(False, STOP_SAVE_FAILED, detail="a stored file's bytes differ", checks=checks)
                 checks[source.path] = {
                     "ident": source.ident,
                     "size": source.size,
+                    "uri": identity.uri,
                     "version": identity.version,
                     "md5": expected,
                     "method": method,
@@ -399,6 +418,7 @@ async def save_and_verify(
                 checks[current.path] = {
                     "ident": current.ident,
                     "size": current.size,
+                    "uri": identities[current.path].uri,
                     "version": identities[current.path].version,
                     "ranges": [],
                 }
@@ -407,6 +427,8 @@ async def save_and_verify(
                 False, STOP_SAVE_FAILED, detail="the save did not finish within its deadline", checks=checks
             )
         await progress.save(checks, force=True)
+        if missing:
+            return SaveResult(False, STOP_SAVE_FAILED, detail="a file was not stored", checks=checks)
         return SaveResult(True, files=tuple(saved), checks=checks)
     except ClaimLost:
         raise
@@ -455,6 +477,7 @@ async def _prove_ranges(
     check = {
         "ident": source.ident,
         "size": source.size,
+        "uri": identity.uri,
         "version": identity.version,
         "ranges": ranges,
         "method": "sha256_ranges",
@@ -859,6 +882,22 @@ async def save_with_recovery(
     python = python or NODE_PYTHON
     progress = progress or Progress()
     keys = {"sync_private_key": sync_private_key, "host_public_key": host_public_key}
+    previous = previous or {}
+    if _directory_sync_timed_out(operations.log):
+        # A directory sync that ran to its full timeout settles the method for this save, across attempts:
+        # one file per copy, keeping every copy an earlier attempt already verified.
+        return await _save_file_by_file(
+            adapter=adapter,
+            address=address,
+            keys=keys,
+            storage=storage,
+            operations=operations,
+            retired=None,
+            previous=previous,
+            progress=progress,
+            root=root,
+            python=python,
+        )
     op = await operations.reserve("dir")
     copy = sync_outputs_command(adapter.output_sync_command(op["prefix"]), outputs=root)
     outcome = await _run_wrapped(address, keys, op, copy, python=python)
@@ -877,11 +916,16 @@ async def save_with_recovery(
             python=python,
         )
     if outcome == "failed":
-        return SaveResult(False, STOP_SAVE_FAILED, detail="the sync failed")
+        return SaveResult(False, STOP_SAVE_FAILED, detail="the sync failed", checks=previous)
     # The destination may still receive writes from the interrupted command: retired before any replacement.
     await operations.mark(op, "retired", cause=outcome)
     if outcome == "unresolved":
-        return SaveResult(False, STOP_SAVE_FAILED, detail="the sync's outcome is unknown; retried on a fresh prefix")
+        return SaveResult(
+            False,
+            STOP_SAVE_FAILED,
+            detail="the sync's outcome is unknown; retried on a fresh prefix",
+            checks=previous,
+        )
     return await _save_file_by_file(
         adapter=adapter,
         address=address,
@@ -896,44 +940,72 @@ async def save_with_recovery(
     )
 
 
+def _directory_sync_timed_out(log: list) -> bool:
+    return any(o.get("kind") == "dir" and o.get("state") == "retired" and o.get("cause") == "timeout" for o in log)
+
+
+def _carried(previous: dict) -> dict[str, str]:
+    """Where an earlier attempt's checked copies are (path -> URI): reused when still the same bytes."""
+    return {path: check["uri"] for path, check in previous.items() if check.get("uri")}
+
+
+def _complete(check: dict | None, size: int) -> bool:
+    if not check:
+        return False
+    if check.get("md5"):
+        return True
+    return sum(int(r[1]) for r in check.get("ranges") or []) == size and check.get("method") == "sha256_ranges"
+
+
 async def _save_file_by_file(*, adapter, address, keys, storage, operations, retired, previous, progress, root, python):
     status, out = await run_node_command(
         address, command=inventory_command(root, python), timeout=COMMAND_TIMEOUT, **keys
     )
     if status != 0:
-        return SaveResult(False, STOP_SAVE_FAILED, detail=f"inventory exited {status}")
+        return SaveResult(False, STOP_SAVE_FAILED, detail=f"inventory exited {status}", checks=previous)
     present, sources = parse_inventory(out)
-    locations: dict[str, str] = {}
+    # Copies an earlier attempt checked (complete or in part) stay where they are; a copy that is no longer
+    # the same bytes is not reused (its check no longer matches) and the file is copied again.
+    locations: dict[str, str] = dict(_carried(previous))
     # Durable versions the interrupted sync already delivered are verified where they are.
-    try:
-        for obj in await storage.list_objects(retired["prefix"]):
-            relative = obj.storage_uri[len(retired["prefix"]) :]
-            if relative and _durable_version((await storage.object_identity(obj.storage_uri)).version):
-                locations[relative] = obj.storage_uri
-    except Exception:
-        locations = {}
+    if retired is not None:
+        try:
+            for obj in await storage.list_objects(retired["prefix"]):
+                relative = obj.storage_uri[len(retired["prefix"]) :]
+                if (
+                    relative
+                    and relative not in locations
+                    and _durable_version((await storage.object_identity(obj.storage_uri)).version)
+                ):
+                    locations[relative] = obj.storage_uri
+        except Exception:
+            locations = dict(_carried(previous))
+    prefix_uri = retired["prefix"] if retired is not None else operations.usual_prefix
     first = await save_and_verify(
         sync_command=None,
         address=address,
         sync_private_key=keys["sync_private_key"],
         host_public_key=keys["host_public_key"],
         storage=storage,
-        prefix_uri=retired["prefix"],
+        prefix_uri=prefix_uri,
         previous=previous,
         progress=progress,
         root=root,
         python=python,
         locations=locations,
+        partial=True,
     )
     if first.ok:
         return first
-    verified = set(first.checks)
+    checks = {**previous, **first.checks}
     relay = []
+    failed = 0
     for source in sources:
-        if source.path in verified and (
-            first.checks[source.path].get("md5") or first.checks[source.path].get("ranges") is not None
-        ):
+        if _complete(first.checks.get(source.path), source.size):
             continue
+        check = first.checks.get(source.path)
+        if check is not None and check.get("uri"):
+            continue  # a range proof in progress on a stored copy: resumed by the final check
         pending_relay = _relay_operation(operations, source)
         if pending_relay is not None:
             uri = await relay_file(
@@ -964,6 +1036,7 @@ async def _save_file_by_file(*, adapter, address, keys, storage, operations, ret
             locations[source.path] = uri
             continue
         await operations.mark(op, "retired", cause=outcome)
+        locations.pop(source.path, None)
         if outcome == "timeout":
             # This file qualifies for relay: its own copy ran to the full timeout and was ended.
             await operations.mark(op, "retired", cause=outcome, relay={"path": source.path, "ident": source.ident})
@@ -985,22 +1058,30 @@ async def _save_file_by_file(*, adapter, address, keys, storage, operations, ret
                 continue
             locations[source.path] = uri
             continue
-        return SaveResult(False, STOP_SAVE_FAILED, detail=f"a file's copy {outcome}", checks=first.checks)
-    if relay:
-        return SaveResult(False, STOP_SAVE_FAILED, detail=f"{len(relay)} relay(s) not finished", checks=first.checks)
-    return await save_and_verify(
+        failed += 1  # the other files are still copied and proved, so a later attempt keeps them
+    final = await save_and_verify(
         sync_command=None,
         address=address,
         sync_private_key=keys["sync_private_key"],
         host_public_key=keys["host_public_key"],
         storage=storage,
-        prefix_uri=retired["prefix"],
-        previous=first.checks,
+        prefix_uri=prefix_uri,
+        previous=checks,
         progress=progress,
         root=root,
         python=python,
         locations=locations,
+        partial=True,
     )
+    if final.ok and not (failed or relay):
+        return final
+    # Only what the final check proved (complete or in part) is kept: a copy found not to be the file is dropped.
+    kept = dict(final.checks)
+    if relay:
+        return SaveResult(False, STOP_SAVE_FAILED, detail=f"{len(relay)} relay(s) not finished", checks=kept)
+    if failed:
+        return SaveResult(False, STOP_SAVE_FAILED, detail=f"{failed} file copies failed", checks=kept)
+    return SaveResult(False, STOP_SAVE_FAILED, detail=final.detail, checks=kept)
 
 
 # -- Relay of one file whose own copy timed out ------------------------------------------------------

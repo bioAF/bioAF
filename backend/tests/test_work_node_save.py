@@ -494,3 +494,67 @@ async def test_a_lost_reply_is_settled_from_the_operation_record(recovering):
     with patch.object(work_node_stop, "run_node_command", side_effect=lose_first_reply):
         result = await _recover(recovering, _Adapter(recovering), ops)
     assert result.ok and result.files[0].uri == PREFIX + "a.txt"
+
+
+@pytest.mark.asyncio
+async def test_a_later_attempt_keeps_earlier_verified_copies_and_never_retries_a_timed_out_directory_sync(
+    recovering,
+):
+    _write(recovering.root, "a.txt", b"alpha")
+    _write(recovering.root, "b.txt", b"beta")
+    ops, log = _operations(recovering)
+    real = recovering.store.cli_copy_out_file.side_effect
+    failing = {"b.txt"}
+
+    def copy(local, uri):
+        return "exit 3" if any(local.endswith(p) for p in failing) else real(local, uri)
+
+    recovering.store.cli_copy_out_file.side_effect = copy
+    first = await _recover(recovering, _Adapter(recovering, hang_sync=True), ops)
+    assert not first.ok
+    a_copy = first.checks["a.txt"]["uri"]
+    copies = len([o for o in log[-1] if o.get("path") == "a.txt"])
+
+    # The next attempt: the same operation log and checks; b.txt copies now.
+    failing.clear()
+    later_ops, later_log = _operations(recovering, usual_allowed=False)
+    later_ops.log = json_copy(log[-1])
+    adapter = _Adapter(recovering, hang_sync=False)
+    adapter.output_sync_command = lambda prefix: pytest.fail("a timed-out directory sync is never retried")
+    later = await _recover(recovering, adapter, later_ops, previous=first.checks)
+    assert later.ok, later.detail
+    by_path = {f.path: f.uri for f in later.files}
+    assert by_path["a.txt"] == a_copy  # the earlier verified copy, not a new transfer
+    assert len([o for o in later_log[-1] if o.get("path") == "a.txt"]) == copies
+
+
+@pytest.mark.asyncio
+async def test_an_earlier_check_never_vouches_for_another_object_with_the_same_version(recovering):
+    _write(recovering.root, "a.txt", b"alpha")
+    ops, _ = _operations(recovering)
+    first = await _recover(recovering, _Adapter(recovering), ops)
+    assert first.ok
+    check = dict(first.checks["a.txt"])
+    check["uri"] = "gs://bioaf-working/elsewhere/a.txt"
+    later_ops, _ = _operations(recovering, usual_allowed=False)
+    later = await _recover(recovering, _Adapter(recovering), later_ops, previous={"a.txt": check})
+    assert later.ok and later.files[0].uri != check["uri"]
+    assert later.checks["a.txt"]["uri"] == later.files[0].uri
+
+
+@pytest.mark.asyncio
+async def test_a_carried_copy_that_is_no_longer_the_file_is_copied_again_and_the_rest_kept(recovering):
+    _write(recovering.root, "a.txt", b"alpha")
+    _write(recovering.root, "b.txt", b"beta")
+    ops, log = _operations(recovering)
+    first = await _recover(recovering, _Adapter(recovering, hang_sync=True), ops)
+    assert first.ok
+    _write(recovering.root, "a.txt", b"ALPHA")  # changed on the node since: same size, other bytes
+    later_ops, _ = _operations(recovering, usual_allowed=False)
+    later_ops.log = json_copy(log[-1])
+    later = await _recover(recovering, _Adapter(recovering), later_ops, previous=first.checks)
+    assert later.ok, later.detail
+    by_path = {f.path: f.uri for f in later.files}
+    assert by_path["b.txt"] == first.checks["b.txt"]["uri"]
+    assert by_path["a.txt"] != first.checks["a.txt"]["uri"]
+    assert await recovering.store.read_bytes(by_path["a.txt"]) == b"ALPHA"
