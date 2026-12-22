@@ -423,7 +423,16 @@ async def test_file_work_that_outlasts_its_budget_stays_owed_and_counts_one_atte
     with _store(tmp_path):
         node = await _released(session, comp_bio_user, [])
 
-        async def hang(*a, **kw):
+        async def hang(db, node_id, *, organization_id, pass_id=None):
+            from datetime import datetime, timezone
+
+            from app.services.work_node_records import claim_file_work
+
+            now = datetime.now(timezone.utc)
+            assert await claim_file_work(
+                db, node_id=node_id, org_id=organization_id, pass_id=pass_id, now=now, stale_before=now
+            )
+            await db.commit()  # claimed like a real pass, then it hangs
             await asyncio.sleep(10)
 
         with (
@@ -551,3 +560,73 @@ async def test_cleanup_ends_only_uploads_under_this_stops_recorded_copy_prefixes
         with patch.object(store, "abort_incomplete_uploads", AsyncMock(return_value=0)) as abort:
             assert await _settle(comp_bio_user, node.id)
         assert [c.args[0] for c in abort.await_args_list] == [op_prefix]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_second_move_keeps_the_first_and_a_retry_finishes_both(session, comp_bio_user, tmp_path):
+    """Review round 4: registration and completed moves survive a later move's failure."""
+    from app.exceptions import ConflictError
+    from app.services.file_organization import FileOrganizationService
+
+    await _config(session, working_bucket_name=WORKING, results_bucket_name=RESULTS)
+    with _store(tmp_path) as store:
+        node = await _released(session, comp_bio_user, [])
+        a = await _put(store, store.build_uri(WORKING, f"sessions/{node.id}/outputs/a.txt"), b"alpha")
+        b = await _put(store, store.build_uri(WORKING, f"sessions/{node.id}/outputs/b.txt"), b"beta")
+        node.provider_metadata = {"file_work": {"state": "pending", "files": [_entry("a.txt", a), _entry("b.txt", b)]}}
+        await session.commit()
+        real = FileOrganizationService.publish_copy
+        calls = {"n": 0}
+
+        async def fail_second(*args, **kw):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise ConflictError("transient")
+            return await real(*args, **kw)
+
+        with patch.object(FileOrganizationService, "publish_copy", side_effect=fail_second):
+            assert not await _settle(comp_bio_user, node.id)
+        assert len(await _registered(node.id)) == 2  # both registered, the first already moved
+        assert await _settle(comp_bio_user, node.id)
+        registered = await _registered(node.id)
+        assert sorted(registered) == sorted(
+            store.build_uri(RESULTS, f"sessions/{node.id}/outputs/{p}") for p in ("a.txt", "b.txt")
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_timed_out_pass_never_erases_its_successors_claim(session, comp_bio_user, tmp_path):
+    import asyncio
+    from datetime import datetime, timedelta, timezone
+
+    from app.database import async_session_factory
+    from app.services import work_node_service
+    from app.services.work_node_service import WorkNodeService
+
+    await _config(session, working_bucket_name=WORKING, results_bucket_name=RESULTS)
+    with _store(tmp_path):
+        node = await _released(session, comp_bio_user, [])
+        successor = {"id": "successor", "at": datetime.now(timezone.utc).isoformat()}
+
+        async def taken_over(db, node_id, *, organization_id, pass_id=None):
+            from sqlalchemy import text
+
+            async with async_session_factory() as other:
+                await other.execute(
+                    text(
+                        "UPDATE compute_sessions SET provider_metadata = jsonb_set(provider_metadata, "
+                        "'{file_work,pass}', CAST(:p AS jsonb)) WHERE id = :id"
+                    ),
+                    {"p": __import__("json").dumps(successor), "id": node_id},
+                )
+                await other.commit()
+            await asyncio.sleep(10)
+
+        with (
+            patch.object(work_node_service, "FILE_WORK_BUDGET", timedelta(seconds=0.3)),
+            patch.object(WorkNodeService, "settle_file_work", side_effect=taken_over),
+        ):
+            async with async_session_factory() as db:
+                assert not await WorkNodeService.bounded_file_work(db, node.id, organization_id=node.organization_id)
+        work = await _work(node.id)
+        assert work["pass"] == successor and not work.get("attempts")

@@ -164,6 +164,24 @@ class SessionOutputService:
         return entries, unsafe
 
     @staticmethod
+    async def registered_paths(db, session_id: int, organization_id: int) -> set[str]:
+        """The session-relative paths this session's outputs are already registered at (either store)."""
+        from sqlalchemy import select
+
+        from app.models.file import File
+
+        uris = (
+            await db.execute(
+                select(File.storage_uri).where(
+                    File.organization_id == organization_id,
+                    File.source_notebook_session_id == session_id,
+                    File.deleted_at.is_(None),
+                )
+            )
+        ).scalars()
+        return {p for p in (session_relative_path(u or "", session_id) for u in uris) if p}
+
+    @staticmethod
     async def still_verified(adapter, entries: list[dict]) -> list[str]:
         """The entries whose registered object is no longer the exact version verified (by filename)."""
         from app.adapters.models import StorageObjectNotFound

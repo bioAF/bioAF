@@ -1086,35 +1086,48 @@ class WorkNodeService:
         heartbeat pass. Cut off, the work stays owed (counted as one failed attempt) for the next pass."""
         import asyncio
 
-        from app.services.work_node_records import merge_metadata
+        import uuid
 
+        from app.services.work_node_records import write_file_work
+
+        pass_id = uuid.uuid4().hex
         try:
             return await asyncio.wait_for(
-                WorkNodeService.settle_file_work(session, node_id, organization_id=organization_id),
+                WorkNodeService.settle_file_work(session, node_id, organization_id=organization_id, pass_id=pass_id),
                 timeout=FILE_WORK_BUDGET.total_seconds(),
             )
         except TimeoutError:
             await session.rollback()
-            row = await session.get(ComputeSession, node_id)
+            row = (
+                await session.execute(
+                    select(ComputeSession)
+                    .where(ComputeSession.id == node_id, ComputeSession.organization_id == organization_id)
+                    .execution_options(populate_existing=True)
+                )
+            ).scalar_one_or_none()
             work = dict(((row.provider_metadata or {}) if row else {}).get("file_work") or {})
             attempts = int(work.get("attempts") or 0) + 1
             state = "pending" if attempts < MAX_FILE_WORK_ATTEMPTS else "exhausted"
             logger.warning(
                 "Output File work for work node %d ran out of time (attempt %d, %s)", node_id, attempts, state
             )
-            await merge_metadata(
+            # Only under this call's own pass: if a successor holds the work now, its claim and counts stand.
+            if await write_file_work(
                 session,
                 node_id=node_id,
                 org_id=organization_id,
-                key="file_work",
-                # The cut-off pass was this call's own: its claim is released with the outcome.
+                pass_id=pass_id,
                 value={**work, "state": state, "attempts": attempts, "last_error": "TimeoutError", "pass": None},
-            )
-            await session.commit()
+            ):
+                await session.commit()
+            else:
+                await session.rollback()
             return False
 
     @staticmethod
-    async def settle_file_work(session: AsyncSession, node_id: int, *, organization_id: int) -> bool:
+    async def settle_file_work(
+        session: AsyncSession, node_id: int, *, organization_id: int, pass_id: str | None = None
+    ) -> bool:
         """Register and move a released node's outputs from its committed inventory (step 11, 6.6).
 
         The work is durable (``provider_metadata["file_work"]``) from the moment the release is recorded,
@@ -1141,7 +1154,7 @@ class WorkNodeService:
 
         # One pass at a time (a Stop's own pass and a heartbeat pass may meet): every write of this pass is
         # guarded by its claim, so a displaced pass changes nothing.
-        pass_id = uuid.uuid4().hex
+        pass_id = pass_id or uuid.uuid4().hex
         now = datetime.now(timezone.utc)
         if not await claim_file_work(
             session,
@@ -1208,9 +1221,17 @@ class WorkNodeService:
                     unsafe += [f["path"] for f in staged]
             # The registration decision for saved files is the output service's (staged copies at their
             # publication only; a saved path only while it holds the saved version).
+            # Outputs an earlier pass registered (and perhaps moved) are done: the File is their owner now.
+            done_paths = await SessionOutputService.registered_paths(session, node.id, node.organization_id)
             saved, refused_saves = await SessionOutputService.saved_entries(
                 storage,
-                [] if late_only else [f for f in committed.values() if f["path"] not in unsafe],
+                []
+                if late_only
+                else [
+                    f
+                    for f in committed.values()
+                    if f["path"] not in unsafe and f"outputs/{f['path']}" not in done_paths
+                ],
                 published,
                 recovered=lambda f: _staged(f["uri"], node.id),
             )
@@ -1241,8 +1262,12 @@ class WorkNodeService:
                 if changed:
                     unsafe += changed
                     raise _OutputsChanged(f"{len(changed)} output(s) changed after verification")
-                results_bucket = (await PlatformConfigService.get(session, "results_bucket_name") or "").strip()
-                if working_bucket and results_bucket and results_bucket != "null":
+                # The registration is its own phase: committed before anything moves, so a failed move never
+                # takes back the Files (and their ownership) of copies already published.
+                await session.commit()
+            results_bucket = (await PlatformConfigService.get(session, "results_bucket_name") or "").strip()
+            if working_bucket and results_bucket and results_bucket != "null":
+                try:
                     node.gcs_output_prefix = await SessionOutputService.move_outputs_to_results_bucket(
                         session,
                         session_id=node.id,
@@ -1250,6 +1275,10 @@ class WorkNodeService:
                         results_bucket=results_bucket,
                         organization_id=node.organization_id,
                     )
+                except RuntimeError:
+                    # Some moved, some not: the moved ones are kept (committed), the rest stay owed.
+                    await session.commit()
+                    unsafe.append("relocation")
             work = {**work, "published": published or dict(work.get("published") or {})}
             if listing_failed is not None or unsafe:
                 # Keep what was registered, moved and published; the rest stays owed (verified copies kept).

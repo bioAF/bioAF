@@ -136,3 +136,5 @@
 - Include the node's boot in each saved file's identity, and open every path component beneath `/outputs`
   without following links, so a reboot or a directory swapped for a link is never taken for the saved file.
 - Run one File work pass at a time per Work Node: every write is guarded by the pass's own claim.
+- Commit a Work Node's output registration before moving it, keep completed moves when a later one fails, and
+  let a timed-out File work pass write only under its own claim.
