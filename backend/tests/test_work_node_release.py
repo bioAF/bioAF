@@ -667,8 +667,17 @@ async def _db_release(row, provider, patches, *, saver):
         )
         await db.commit()
     attempt = ((node.provider_metadata or {}).get("stop") or {}).get("attempt", {}).get("id")
+    from app.platform.work_node_inventory import binding_of
+    from app.services.work_node_records import binding_doc
+
     claim = work_node_stop.StopClaim(
-        async_session_factory, row.id, row.organization_id, held=held, attempt_id=attempt, vm=node.provider_instance_id
+        async_session_factory,
+        row.id,
+        row.organization_id,
+        held=held,
+        attempt_id=attempt,
+        vm=node.provider_instance_id,
+        binding=binding_doc(binding_of(node)),  # as _finish_stop sets it
     )
     with contextlib.ExitStack() as stack:
         for p in [
@@ -1186,3 +1195,44 @@ async def test_the_missing_save_obligation_is_recorded_in_the_same_write_as_the_
     again, saver, _ = await _release(provider, patches, restarted)
     assert again.stop_failure is None and again.evidence_gap == "vm_removed_before_save"
     saver.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_launch_evidence_changed_during_a_save_stops_the_release_before_deletion(session, comp_bio_user):
+    """Round 9 item 8: the journal's recorded instance changes while the save runs; every later Stop write is
+    guarded by the complete binding, so nothing is deleted and no release is recorded."""
+    from sqlalchemy import text
+
+    from app.database import async_session_factory
+
+    stop = {"attempt": {"id": "s1", "started_at": datetime.now(timezone.utc).isoformat()}}
+    row, provider, ec2, patches = await _stored_ec2_node(session, comp_bio_user, stop=stop)
+    async with async_session_factory() as db:
+        await db.execute(
+            text(
+                "UPDATE compute_sessions SET provider_metadata = provider_metadata || jsonb_build_object("
+                "'launch_journal', jsonb_build_object('version', 2, 'requests', jsonb_build_array(jsonb_build_object("
+                "'key', 'subnet-a', 'state', 'created', 'zone', 'us-west-1a', 'instance_id', CAST(:iid AS text))))) "
+                "WHERE id = :id"
+            ),
+            {"iid": row.provider_instance_id, "id": row.id},
+        )
+        await db.commit()
+
+    async def save_while_rebound(**kwargs):
+        async with async_session_factory() as db:
+            await db.execute(
+                text(
+                    "UPDATE compute_sessions SET provider_metadata = jsonb_set(provider_metadata, "
+                    "'{launch_journal,requests,0,instance_id}', '\"i-someone-else\"') WHERE id = :id"
+                ),
+                {"id": row.id},
+            )
+            await db.commit()
+        return work_node_stop.SaveResult(True)
+
+    with pytest.raises(work_node_stop.ClaimLost):
+        await _db_release(row, provider, patches, saver=AsyncMock(side_effect=save_while_rebound))
+    assert not _deletes("aws", ec2)
+    stored = (await _fresh_row(row.id)).provider_metadata["stop"]
+    assert "gone" not in stored and stored.get("delete") is None

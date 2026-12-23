@@ -247,8 +247,9 @@ def binding_of(node) -> dict:
         # The exact places requests were sent (zone and, on EC2, the subnet with it): the created request's
         # when one was answered "created", else every request that may have made a VM.
         "pairs": _request_pairs(node, placements),
-        # The recorded target document itself, which a write that depends on this binding guards on.
+        # The recorded target and requests themselves, which a write that depends on this binding guards on.
         "target_doc": target or None,
+        "requests_doc": ((getattr(node, "provider_metadata", None) or {}).get("launch_journal") or {}).get("requests"),
         # The row and its launch's journal must describe the same deployment: a binding they disagree on is
         # never interpreted (no observation of it, absent or present, is evidence of anything).
         "conflict": _binding_conflict(node, target, placements),

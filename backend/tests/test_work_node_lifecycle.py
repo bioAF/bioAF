@@ -1782,3 +1782,52 @@ async def test_a_work_node_launches_becomes_ready_and_stops_in_each_production_c
     assert row.provider_metadata["stop"]["gone"]["instance_id"] == row.provider_instance_id
     deletes = [c for c in fake.calls if c[0] in ("terminate_instances", "delete")]
     assert len(deletes) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_readiness_result_never_applies_after_the_recorded_requests_changed(session, comp_bio_user):
+    """Round 9 item 8: the readiness write is guarded by the complete binding, request evidence included."""
+    from datetime import timedelta
+
+    from app.database import async_session_factory
+    from app.platform.work_node_inventory import InstanceObservation, binding_of
+    from app.services import work_node_lifecycle
+
+    journal = {"version": 2, "requests": [{"key": "z", "state": "created", "zone": "z", "instance_id": "i-1"}]}
+    node_id = await _starting_row(session, comp_bio_user, journal)
+    await session.execute(
+        text(
+            "UPDATE compute_sessions SET gce_instance_name = 'vm', gce_zone = 'z', provider_instance_id = 'i-1' WHERE id = :id"
+        ),
+        {"id": node_id},
+    )
+    await session.commit()
+    binding = binding_of(await _fresh(node_id))
+
+    async def observe(_b):
+        async with async_session_factory() as db:
+            await db.execute(
+                text(
+                    "UPDATE compute_sessions SET provider_metadata = jsonb_set(provider_metadata, "
+                    "'{launch_journal,requests,0,instance_id}', '\"i-2\"') WHERE id = :id"
+                ),
+                {"id": node_id},
+            )
+            await db.commit()
+        return InstanceObservation(state="running", identity_matches=True, external_address="34.0.0.1")
+
+    adapter = MagicMock()
+    adapter.observe_instance = AsyncMock(side_effect=observe)
+    result = await work_node_lifecycle.observe_readiness(
+        adapter,
+        async_session_factory,
+        node_id=node_id,
+        org_id=comp_bio_user.organization_id,
+        attempt_id="attempt-1",
+        binding=binding,
+        deadline=work_node_lifecycle._now() + timedelta(minutes=5),
+        ssh_username="u",
+        allocation=None,
+    )
+    row = await _fresh(node_id)
+    assert result == "superseded" and (row.status, row.access_url) == ("starting", None)

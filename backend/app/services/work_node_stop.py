@@ -733,6 +733,9 @@ class StopClaim:
     # Set once known: the attempt this claim recorded, and the VM it is releasing.
     attempt_id: str | None = None
     vm: str | None = None
+    # The complete binding (``work_node_records.binding_doc``) this Stop acts on: every write, including the
+    # one before deletion and the release proof, changes nothing once the row's binding changed.
+    binding: dict | None = None
 
     def guard(self) -> dict:
         """The full claim guard every Stop write and the final record use: this claim, still fresh, inside its
@@ -747,6 +750,7 @@ class StopClaim:
             "deadline": self.started_at + ATTEMPT_BUDGET,
             "attempt_id": self.attempt_id,
             "vm": self.vm,
+            "binding": self.binding,
         }
 
     async def renew(self) -> bool:
@@ -872,7 +876,9 @@ def recorded_release(node, *, prefix: str) -> "StopResult | None":
         None,
         files=_files(committed) if committed else (),
         prefix=prefix,
-        evidence_gap=None if committed else ((state.get("gone") or {}).get("evidence_gap") or state.get("evidence_gap")),
+        evidence_gap=None
+        if committed
+        else ((state.get("gone") or {}).get("evidence_gap") or state.get("evidence_gap")),
     )
 
 

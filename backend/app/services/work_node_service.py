@@ -1013,6 +1013,10 @@ class WorkNodeService:
             try:
                 await session.refresh(node)
                 claim.vm = node.provider_instance_id or None
+                from app.platform.work_node_inventory import binding_of as _binding_of
+                from app.services.work_node_records import binding_doc
+
+                claim.binding = binding_doc(_binding_of(node))
                 outcome = await work_node_stop.release(
                     node,
                     adapter=get_work_node_adapter(),

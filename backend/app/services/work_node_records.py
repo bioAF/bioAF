@@ -299,20 +299,10 @@ async def transition(
     if binding is not None:
         # The binding the readiness observation was of: a VM bound since (or a replaced one) never gets this
         # observation's access published.
-        # The whole recorded target: the VM (name, zone, immutable ID), its project or account, and the
-        # launch's recorded target document (deployment, placements, image).
-        bound = (
-            " AND gce_instance_name IS NOT DISTINCT FROM :b_name AND gce_zone IS NOT DISTINCT FROM :b_zone"
-            " AND provider_instance_id IS NOT DISTINCT FROM :b_id AND gce_project_id IS NOT DISTINCT FROM :b_loc"
-            " AND (provider_metadata #> '{launch_journal,target}') IS NOT DISTINCT FROM CAST(:b_target AS jsonb)"
-        )
-        params.update(
-            b_name=binding.get("instance_name"),
-            b_zone=binding.get("zone"),
-            b_id=binding.get("provider_instance_id"),
-            b_loc=binding.get("location"),
-            b_target=json.dumps(binding["target_doc"]) if binding.get("target_doc") else None,
-        )
+        # The whole recorded binding the observation was of (``_BINDING_DOC``): VM, project, recorded target
+        # and requests. A row rebound or re-evidenced since never gets this observation's result.
+        bound = f" AND {_BINDING_HELD}"
+        params.update(binding=_doc(binding_doc(binding)))
     if failure_reason is not None or failure_message is not None:
         sets += ", failure_reason = :reason, failure_message = :msg"
         params.update(reason=failure_reason, msg=failure_message)
@@ -335,10 +325,38 @@ async def transition(
 
 
 # The holder's own claim, for its own attempt and bound VM (each guard applies once it is known).
+# The complete recorded binding of a row as one document: the VM (name, zone, project, immutable ID) and its
+# launch's recorded target and requests. ``binding_doc`` builds the same document in Python; a write guarded by
+# it changes nothing once any of these changed since the caller read the binding.
+_BINDING_DOC = (
+    "jsonb_build_object('name', gce_instance_name, 'zone', gce_zone, 'location', gce_project_id, "
+    "'id', provider_instance_id, 'target', provider_metadata #> '{launch_journal,target}', "
+    "'requests', provider_metadata #> '{launch_journal,requests}')"
+)
+_BINDING_HELD = f"(CAST(:binding AS jsonb) IS NULL OR {_BINDING_DOC} = CAST(:binding AS jsonb))"
+
+
+def binding_doc(binding: dict) -> dict:
+    """The document ``_BINDING_DOC`` computes, from a recorded binding (``binding_of``)."""
+    return {
+        "name": binding.get("instance_name"),
+        "zone": binding.get("zone"),
+        "location": binding.get("location"),
+        "id": binding.get("provider_instance_id"),
+        "target": binding.get("target_doc"),
+        "requests": binding.get("requests_doc"),
+    }
+
+
+def _doc(binding: dict | None) -> str | None:
+    return json.dumps(binding) if binding is not None else None
+
+
 _CLAIM_HELD = (
     "status = 'stopping' AND stop_claimed_at = :held "
     "AND (CAST(:attempt AS text) IS NULL OR provider_metadata #>> '{stop,attempt,id}' = CAST(:attempt AS text)) "
-    "AND (CAST(:vm AS text) IS NULL OR provider_instance_id = CAST(:vm AS text))"
+    "AND (CAST(:vm AS text) IS NULL OR provider_instance_id = CAST(:vm AS text)) "
+    f"AND {_BINDING_HELD}"
 )
 
 
@@ -350,7 +368,7 @@ _CLAIM_LIVE = (
 
 
 async def hold_stop_claim(
-    db, *, node_id: int, org_id: int, held, now, fresh_after, deadline, attempt_id=None, vm=None
+    db, *, node_id: int, org_id: int, held, now, fresh_after, deadline, attempt_id=None, vm=None, binding=None
 ) -> bool:
     """Lock the row in the caller's transaction while ``held`` is still this attempt's live claim (the same
     guard every Stop write uses), so the outcome is recorded only by the claim's current holder."""
@@ -365,6 +383,7 @@ async def hold_stop_claim(
             "deadline": deadline,
             "attempt": attempt_id,
             "vm": vm,
+            "binding": _doc(binding),
         },
     )
     return result.first() is not None
@@ -381,6 +400,7 @@ async def renew_stop_claim(
     deadline=None,
     attempt_id: str | None = None,
     vm: str | None = None,
+    binding: dict | None = None,
 ) -> object | None:
     """Move the claim's timestamp forward if ``held`` is still the claim; the new value, or None when lost.
 
@@ -400,6 +420,7 @@ async def renew_stop_claim(
                 "deadline": deadline,
                 "attempt": attempt_id,
                 "vm": vm,
+                "binding": _doc(binding),
             },
         )
         await db.commit()
@@ -417,6 +438,7 @@ async def write_stop_part(
     merge: bool = False,
     attempt_id: str | None = None,
     vm: str | None = None,
+    binding: dict | None = None,
     now=None,
     fresh_after=None,
     deadline=None,
@@ -445,6 +467,7 @@ async def write_stop_part(
                 "org": org_id,
                 "attempt": attempt_id,
                 "vm": vm,
+                "binding": _doc(binding),
                 "now": now,
                 "fresh_after": fresh_after,
                 "deadline": deadline,
@@ -465,6 +488,7 @@ async def append_stop_ranges(
     replace: bool = False,
     attempt_id: str | None = None,
     vm: str | None = None,
+    binding: dict | None = None,
     now=None,
     fresh_after=None,
     deadline=None,
@@ -494,6 +518,7 @@ async def append_stop_ranges(
                 "org": org_id,
                 "attempt": attempt_id,
                 "vm": vm,
+                "binding": _doc(binding),
                 "now": now,
                 "fresh_after": fresh_after,
                 "deadline": deadline,
@@ -512,6 +537,7 @@ async def write_stop_state(
     state: dict,
     attempt_id: str | None = None,
     vm: str | None = None,
+    binding: dict | None = None,
     now=None,
     fresh_after=None,
     deadline=None,
@@ -538,6 +564,7 @@ async def write_stop_state(
                 "org": org_id,
                 "attempt": attempt_id,
                 "vm": vm,
+                "binding": _doc(binding),
                 "now": now,
                 "fresh_after": fresh_after,
                 "deadline": deadline,
