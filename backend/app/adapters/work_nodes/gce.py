@@ -959,9 +959,12 @@ class GceVmInstance(VmInstance):
                         except Exception:
                             unknown = True
                             continue
+                        # Positive correlation only: one finished, successful insert of this request names exactly
+                        # this VM. A pending insert, a failed one, or one that names no VM proves nothing.
+                        if any(not _finished(op) for op in ops):
+                            unknown = True
+                            continue
                         targets = {str(getattr(op, "target_id", "") or "") for op in ops if not op.error} - {"", "0"}
-                        # Positive correlation only: one successful insert of this request names exactly this VM.
-                        # A failed insert, or one that names no VM, proves nothing about the VM under the name.
                         if targets != {str(vm.instance.provider_instance_id)}:
                             logger.warning(
                                 "Work node %s: no insert of this request names the VM under its name", session_id
@@ -974,7 +977,7 @@ class GceVmInstance(VmInstance):
                     if req.operation:
                         # This request's own operation, recorded from its answer: never another attempt's.
                         found_ops = [operations.get(project=project, zone=zone, operation=req.operation)]
-                        dated = True
+                        own = True
                     else:
                         listed = list(
                             operations.list(
@@ -982,8 +985,9 @@ class GceVmInstance(VmInstance):
                             )
                         )
                         found_ops = [op for op in listed if _inserted_since(op, req.sent_at)]
-                        # Without a recorded operation, only operations dated after the send can prove anything.
-                        dated = all(_dated(op) for op in found_ops) and req.sent_at is not None
+                        # Without a recorded operation, an insert of the same name is not provably this request's:
+                        # its success can still be correlated to the VM, but its failure never proves "none".
+                        own = False
                 except Exception as exc:
                     logger.warning("Could not read insert operations in %s: %s", zone, type(exc).__name__)
                     unknown = True
@@ -993,7 +997,7 @@ class GceVmInstance(VmInstance):
                     # that nothing was made (review 5): the outcome stays unknown.
                     unknown = True
                     continue
-                if any(str(getattr(op.status, "name", op.status)) != "DONE" for op in found_ops):
+                if any(not _finished(op) for op in found_ops):
                     unknown = True
                     continue
                 if req.state == "created" and not any(not op.error for op in found_ops):
@@ -1005,10 +1009,12 @@ class GceVmInstance(VmInstance):
                     # is bound, never discarded (creation is asynchronous). Its immutable ID must be the one
                     # that insert names.
                     targets = {str(getattr(op, "target_id", "") or "") for op in found_ops if not op.error} - {"", "0"}
-                    expected = req.instance_id or (next(iter(targets)) if len(targets) == 1 else None)
-                    if len(targets) > 1:
+                    # Exactly one immutable ID, named by the successful insert (and the same one the answer
+                    # recorded, when it recorded one): an insert naming no VM, or two, binds nothing.
+                    if len(targets) != 1 or (req.instance_id and targets != {str(req.instance_id)}):
                         unknown = True
                         continue
+                    expected = next(iter(targets))
                     try:
                         vm = read_vm(project, zone, expected)
                     except Exception as exc:
@@ -1020,8 +1026,8 @@ class GceVmInstance(VmInstance):
                     else:
                         unknown = True  # created and not readable now: never proof that nothing exists
                     continue
-                if not dated:
-                    unknown = True  # an undated failure may be another attempt's: not this request's answer
+                if not own:
+                    unknown = True  # a failure not recorded as this request's own may be another's: never "none"
                     continue
                 # Every insert for it finished with an error: no VM from this request.
             if len(found) > 1:
@@ -1132,6 +1138,11 @@ def _architecture(resource) -> str:
     raw = str(getattr(getattr(resource, "architecture", None), "name", getattr(resource, "architecture", "")) or "")
     raw = raw.upper()
     return "X86_64" if raw in ("", "ARCHITECTURE_UNSPECIFIED", "UNDEFINED_ARCHITECTURE") else raw
+
+
+def _finished(op) -> bool:
+    """Whether a GCE operation has finished (``DONE``): a pending one proves nothing yet."""
+    return str(getattr(op.status, "name", op.status)) == "DONE"
 
 
 class _ForeignVm(Exception):

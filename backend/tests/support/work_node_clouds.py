@@ -408,7 +408,8 @@ class _OpRow:
     def __init__(self, op: dict):
         self.status = op["status"]
         self.error = _OpError(op["error"]) if op["error"] else None
-        self.target_id = 0
+        self.target_id = op.get("target_id", 0)
+        self.insert_time = op.get("insert_time", "")
 
 
 class _OpError:

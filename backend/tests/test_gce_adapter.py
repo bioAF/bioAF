@@ -247,9 +247,11 @@ def _op(status="DONE", error=None, target_id=4242):
     return op
 
 
-async def _settle(requests, ops=None, instance=None, ops_error=None, instance_reads=None):
+async def _settle(requests, ops=None, instance=None, ops_error=None, instance_reads=None, own_op=None):
     provider = _launch_provider()
     zone_ops = MagicMock()
+    if own_op is not None:
+        zone_ops.get.return_value = own_op  # the request's own recorded operation
     if ops_error:
         zone_ops.list.side_effect = ops_error
     else:
@@ -305,8 +307,12 @@ async def test_gce_a_failed_insert_operation_settles_as_no_vm():
     }
     failed = _op(error=MagicMock(errors=[MagicMock()]))
     failed.insert_time = "2026-12-22T10:00:05+00:00"
-    outcome, _ = await _settle([request], ops=[failed])
+    # Review round 7: only the request's own recorded operation proves it made nothing. A failed insert of
+    # the same name found by listing, even dated after the send, may be another request's.
+    outcome, _ = await _settle([{**request, "operation": "op-own"}], own_op=failed)
     assert outcome.state == "none"
+    outcome, _ = await _settle([request], ops=[failed])
+    assert outcome.state == "unknown"
     undated = _op(error=MagicMock(errors=[MagicMock()]))
     undated.insert_time = ""
     outcome, _ = await _settle([REQ], ops=[undated])
@@ -450,3 +456,48 @@ async def test_gce_an_insert_from_before_the_send_never_proves_absence():
     failed.insert_time = "2026-12-22T09:59:55+00:00"  # five seconds before this request was sent
     outcome, _ = await _settle([request], ops=[failed])
     assert outcome.state == "unknown"
+
+
+@pytest.mark.asyncio
+async def test_gce_a_pending_insert_naming_the_vm_never_binds_it():
+    """Review round 7: correlation needs a finished, successful insert; a pending one proves nothing yet."""
+    outcome, _ = await _settle(
+        [REQ], ops=[_op(status="RUNNING", target_id=555)], instance=_gce_instance(instance_id=555)
+    )
+    assert outcome.state == "unknown"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("targets", [[0], [555, 556]])
+async def test_gce_a_late_vm_is_bound_only_by_exactly_one_named_immutable_id(targets):
+    """Review round 7: after a first read found no VM, a successful insert naming no VM, or two inserts
+    naming different VMs, never bind whatever is under the name now."""
+    from google.api_core.exceptions import NotFound
+
+    reads = [NotFound("not yet"), _gce_instance(instance_id=555)]
+    outcome, _ = await _settle([REQ], ops=[_op(target_id=t) for t in targets], instance_reads=reads)
+    assert outcome.state == "unknown"
+
+
+@pytest.mark.asyncio
+async def test_gce_a_late_vm_must_be_the_one_the_answer_recorded():
+    from google.api_core.exceptions import NotFound
+
+    reads = [NotFound("not yet"), _gce_instance(instance_id=555)]
+    outcome, _ = await _settle(
+        [
+            {
+                "key": "us-central1-b",
+                "zone": "us-central1-b",
+                "location": "proj",
+                "state": "created",
+                "instance_id": "999",
+            }
+        ],
+        ops=[_op(target_id=555)],
+        instance_reads=reads,
+    )
+    assert outcome.state == "unknown"
+    reads = [NotFound("not yet"), _gce_instance(instance_id=555)]
+    outcome, _ = await _settle([REQ], ops=[_op(target_id=555)], instance_reads=reads)
+    assert outcome.state == "created" and outcome.instance.provider_instance_id == "555"

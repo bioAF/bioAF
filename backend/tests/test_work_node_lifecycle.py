@@ -1318,3 +1318,64 @@ async def test_a_created_answer_without_an_immutable_id_records_none_and_is_reco
     )
     (request,) = read_journal((await _fresh(node_id)).provider_metadata).requests
     assert (request.state, request.instance_id) == ("created", None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("own", [False, True], ids=["listed_by_name", "its_own_operation"])
+async def test_a_gce_launch_settles_no_vm_only_from_its_own_failed_insert(session, comp_bio_user, own):
+    """Through advance_launches: an unanswered request is settled "no VM" (and the launch failed) only from
+    its own recorded insert operation. A failed insert of the same name found by listing, dated after the
+    send, may be another request's: the launch stays unresolved and nothing is concluded."""
+    from datetime import datetime, timedelta, timezone
+
+    from app.adapters.work_nodes.gce import GCEWorkNodeProvider
+    from app.database import async_session_factory
+    from app.services import work_node_lifecycle
+
+    gce = FakeGce()
+    sent = datetime.now(timezone.utc) - timedelta(minutes=1)  # inside its readiness window
+    zone = "us-central1-b"
+    request = {"key": zone, "zone": zone, "location": "proj", "state": "requested", "sent_at": sent.isoformat()}
+    node_id = await _starting_row(
+        session,
+        comp_bio_user,
+        {
+            "version": 2,
+            "requests": [request],
+            "runner": {"process": "gone"},
+            "reserved_at": sent.isoformat(),
+            "target": {"provider": "gce", "location": "proj", "region": "us-central1", "placements": [{"zone": zone}]},
+        },
+    )
+    name = f"bioaf-worknode-{node_id}"
+    gce.operations.append(
+        {
+            "zone": zone,
+            "name": name,
+            "status": "DONE",
+            "error": "ZONE_RESOURCE_POOL_EXHAUSTED",
+            "insert_time": (sent + timedelta(seconds=5)).isoformat(),
+        }
+    )
+    if own:
+        async with async_session_factory() as db:
+            await db.execute(
+                text(
+                    "UPDATE compute_sessions SET provider_metadata = jsonb_set(provider_metadata, "
+                    "'{launch_journal,requests,0,operation}', to_jsonb(CAST(:op AS text))) WHERE id = :id"
+                ),
+                {"op": f"operation-{zone}-{name}", "id": node_id},
+            )
+            await db.commit()
+    provider = build_mode_adapter(GCEWorkNodeProvider, mode=ComputeMode.KUBERNETES)
+    provider._gcp_config = {"gcp_project_id": "proj"}
+    with contextlib.ExitStack() as stack:
+        for p in patch_gce(gce, provider):
+            stack.enter_context(p)
+        stack.enter_context(patch.object(work_node_lifecycle, "runner_may_still_run", return_value=False))
+        await work_node_lifecycle.advance_launches(provider, async_session_factory)
+    row = await _fresh(node_id)
+    if own:
+        assert row.status == "failed"
+    else:
+        assert row.status == "starting", (row.failure_reason, row.provider_metadata)  # unresolved
