@@ -2011,3 +2011,30 @@ async def test_a_settled_vm_is_never_bound_once_the_journal_recorded_another_imm
     assert row.gce_instance_name is None and row.provider_instance_id is None
     assert not read_journal(row.provider_metadata).discovery.ended
     readiness.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_a_gce_launch_is_settled_in_its_recorded_project_after_the_configured_project_changed(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config
+):
+    """Round 10 item 4: discovery and its verification read the VM where the launch recorded it was sent, not
+    the installation's current default project."""
+    from google.api_core.exceptions import DeadlineExceeded
+
+    from app.database import async_session_factory
+    from app.services import work_node_lifecycle
+
+    gce = FakeGce(zone_behaviors={"us-central1-b": ("made", DeadlineExceeded("no answer"))})
+    async with _cloud(session, "gcp", gce) as adapter:
+        node_id = await _launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+        assert (await _fresh(node_id)).gce_instance_name is None  # the reply was lost
+        await _seed(session, gcp_project_id="another-project")
+        adapter._gcp_config = None  # the next read picks up the changed configuration
+        with (
+            patch.object(work_node_lifecycle, "runner_may_still_run", return_value=False),
+            patch.object(work_node_lifecycle, "start_readiness"),
+        ):
+            await work_node_lifecycle.advance_launches(adapter, async_session_factory)
+    row = await _fresh(node_id)
+    ((_zone, name),) = gce.instances
+    assert row.gce_instance_name == name and row.gce_project_id == "test-project"

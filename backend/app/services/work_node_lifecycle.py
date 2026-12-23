@@ -718,13 +718,20 @@ def settlement_binding(node, instance) -> dict:
         organization_id=getattr(node, "organization_id", None),
         gce_instance_name=instance.name,
         gce_zone=instance.zone or node.gce_zone,
-        gce_project_id=node.gce_project_id,
+        # Where the launch recorded it was sent (its target's project or account), when the row has none yet.
+        gce_project_id=node.gce_project_id or _recorded_location(node),
         provider_instance_id=str(instance.provider_instance_id or "") or None,
         launch_attempt_id=node.launch_attempt_id,
         sync_route=getattr(node, "sync_route", None),
         provider_metadata=node.provider_metadata,
     )
     return binding_of(row)
+
+
+def _recorded_location(node) -> str | None:
+    from app.platform.work_node_inventory import binding_of
+
+    return (binding_of(node).get("target_doc") or {}).get("location") or None
 
 
 async def _verified_settlement(adapter, node, instance) -> bool:

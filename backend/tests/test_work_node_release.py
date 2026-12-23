@@ -1297,3 +1297,17 @@ async def test_any_binding_fact_changed_during_a_save_stops_the_release_before_d
         await _db_release(row, provider, patches, saver=AsyncMock(side_effect=save_while_changed))
     assert not _deletes("aws", ec2)
     assert "gone" not in (await _fresh_row(row.id)).provider_metadata["stop"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["", "insert"])
+async def test_a_gce_operation_that_is_not_this_vms_delete_never_settles_its_deletion(kind):
+    """Round 10 item 4: an operation with a missing or other type is no evidence about the deletion."""
+    provider, fake, instance, patches = _gce_cloud()
+    _, metadata = _outstanding_deletion("gcp", instance, operation="operation-own-delete")
+    _gce_delete_operation(fake, instance, name="operation-own-delete", error="PERMISSION_DENIED")
+    fake.operations[-1]["type"] = kind
+    result, saver, _ = await _release(provider, patches, _node("gcp", instance, metadata=metadata))
+    assert result.stop_failure == "delete_unconfirmed"
+    saver.assert_not_awaited()
+    assert not _deletes("gcp", fake)

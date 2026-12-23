@@ -239,11 +239,14 @@ async def test_gce_launch_installs_host_key_labels_attempt_and_returns_instance_
 # -- Recorded launch requests and their settled outcome (review 3, item 4) ----------------------
 
 
-def _op(status="DONE", error=None, target_id=4242):
+def _op(status="DONE", error=None, target_id=4242, operation_type="insert", name="bioaf-worknode-7"):
+    """A zone operation as GCE reports it: its type and the VM it targets are part of the evidence."""
     op = MagicMock()
     op.status = status
     op.error = error
     op.target_id = target_id
+    op.operation_type = operation_type
+    op.target_link = f"https://www.googleapis.com/compute/v1/projects/proj/zones/us-central1-b/instances/{name}"
     return op
 
 
@@ -526,3 +529,26 @@ def test_the_gce_double_accepts_only_what_the_sdk_accepts():
                 allowed |= set(inspect.signature(getattr(client, name)).parameters) - {"self"}
         double = set(inspect.signature(getattr(FakeGce, name)).parameters) - {"self"}
         assert double <= allowed, (name, double - allowed)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("evidence", ["a_delete", "another_vm", "no_type"])
+async def test_gce_only_an_insert_of_this_vm_is_evidence_about_a_request(evidence):
+    """Round 10 item 4: the request's own recorded operation must be an insert of exactly this VM; a failed
+    delete, or a failed insert of another VM, never proves the launch made nothing."""
+    request = {
+        "key": "us-central1-b",
+        "zone": "us-central1-b",
+        "location": "proj",
+        "state": "requested",
+        "operation": "op-own",
+    }
+    kind = {
+        "a_delete": {"operation_type": "delete"},
+        "another_vm": {"name": "bioaf-worknode-8"},
+        "no_type": {"operation_type": ""},
+    }[evidence]
+    outcome, _ = await _settle([request], own_op=_op(error=MagicMock(errors=[MagicMock()]), **kind))
+    assert outcome.state == "unknown"
+    outcome, _ = await _settle([request], own_op=_op(error=MagicMock(errors=[MagicMock()])))
+    assert outcome.state == "none"  # the positive control: this VM's own failed insert

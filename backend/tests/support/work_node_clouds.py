@@ -282,7 +282,9 @@ class FakeGce:
         name = instance_resource.name
         if isinstance(behavior, tuple) and behavior[0] == "made":
             self._make(zone, instance_resource)
-            self.operations.append({"zone": zone, "name": name, "status": "DONE", "error": None})
+            # As GCE reports it: the insert names the VM it made (its immutable ID).
+            made = self.instances[(zone, name)].id
+            self.operations.append({"zone": zone, "name": name, "status": "DONE", "error": None, "target_id": made})
             raise behavior[1]
         if isinstance(behavior, Exception):
             raise behavior
@@ -296,6 +298,7 @@ class FakeGce:
             self.pending[(zone, name)] = instance_resource
         else:
             self._make(zone, instance_resource)
+            op_row["target_id"] = self.instances[(zone, name)].id
         self.operations.append(op_row)
         return FakeGceOperation(self, zone, name, behavior)
 
@@ -359,7 +362,7 @@ class FakeGce:
             self.calls.append(("get_operation", {"project": project, "zone": zone, "operation": operation}))
             for op in self.operations:
                 if op["zone"] == zone and (op.get("op_name") or f"operation-{zone}-{op['name']}") == operation:
-                    return _OpRow(op)
+                    return _OpRow(op, self.project)
             raise NotFound(f"{operation} not found")
 
         if disk is not None:  # DisksClient.get: the boot disk and the image it was made from
@@ -375,6 +378,8 @@ class FakeGce:
                 found_disk.source_image_id = image_id
             return found_disk
         self.calls.append(("get", {"project": project, "zone": zone, "instance": instance}))
+        if project != self.project:
+            raise NotFound(f"{instance} not found in {project}")  # another project has no such VM
         if self.get_failures:
             self.get_failures -= 1
             raise ServiceUnavailable("try later")
@@ -424,6 +429,8 @@ class FakeGce:
         from google.cloud import compute_v1
 
         if isinstance(request, compute_v1.ListInstancesRequest) or request is None:
+            if (request.project if request is not None else project) != self.project:
+                return iter([])
             zone = request.zone if request is not None else zone
             flt = request.filter if request is not None else ""
             self.calls.append(("list_instances", {"zone": zone, "filter": flt}))
@@ -440,7 +447,7 @@ class FakeGce:
                 continue
             if f'operationType = "{op.get("type", "insert")}"' not in (request.filter or ""):
                 continue
-            row = _OpRow(op)
+            row = _OpRow(op, self.project)
             rows.append(row)
         return iter(rows)
 
@@ -449,13 +456,16 @@ class FakeGce:
 
 
 class _OpRow:
-    def __init__(self, op: dict):
+    def __init__(self, op: dict, project: str = "proj"):
         self.status = op["status"]
         self.error = _OpError(op["error"]) if op["error"] else None
         self.target_id = op.get("target_id", 0)
         self.insert_time = op.get("insert_time", "")
         self.user = op.get("user", "")
         self.operation_type = op.get("type", "insert")
+        self.target_link = (
+            f"https://www.googleapis.com/compute/v1/projects/{project}/zones/{op['zone']}/instances/{op['name']}"
+        )
 
 
 class _OpError:

@@ -694,7 +694,8 @@ class GceVmInstance(VmInstance):
             return "unknown"
         recorded = str(binding.get("provider_instance_id") or "")
         project, zone = binding.get("location") or "", binding.get("zone") or ""
-        if not (recorded and project and zone):
+        name = str(binding.get("instance_name") or "")
+        if not (recorded and project and zone and name):
             return "unknown"
 
         def read() -> str:
@@ -702,7 +703,9 @@ class GceVmInstance(VmInstance):
 
             operations = compute_v1.ZoneOperationsClient(credentials=self._get_gcp_credentials())
             op = operations.get(project=project, zone=zone, operation=operation)
-            if str(getattr(op, "operation_type", "") or "") not in ("", "delete"):
+            if str(getattr(op, "operation_type", "") or "") != "delete":
+                return "unknown"  # only this VM's own delete operation is evidence about its deletion
+            if not str(getattr(op, "target_link", "") or "").endswith(f"/zones/{zone}/instances/{name}"):
                 return "unknown"
             if str(getattr(op, "target_id", "") or "") != recorded or not _finished(op):
                 return "unknown"
@@ -961,13 +964,12 @@ class GceVmInstance(VmInstance):
                     found = instances.get(project=project, zone=zone, instance=name)
                 except NotFound:
                     return None
-                labels = dict(found.labels or {})
-                if labels.get("bioaf-session") != str(session_id) or (
-                    attempt_id is not None and labels.get("bioaf-launch") != attempt_id
-                ):
-                    raise _ForeignVm()
+                # Facts only: whether this VM is the launch's is decided by the shared identity owner
+                # (``settled_outcome`` verifies every created answer through ``target_mismatch``). A request
+                # whose own answer recorded another immutable ID is not answered by this VM (correlation).
                 if recorded_id and str(found.id) != str(recorded_id):
-                    raise _ForeignVm()  # the request's answer named another VM: this one is not it
+                    return LaunchOutcome("unknown")
+                labels = dict(found.labels or {})
                 return LaunchOutcome(
                     "created",
                     ManagedInstance(
@@ -987,16 +989,18 @@ class GceVmInstance(VmInstance):
             for req in coerce_requests(requests):
                 if req.state == "refused":
                     continue  # GCE finished this request's operation with an error
-                project, zone = req.location or "", req.zone or ""
+                # Where this request was sent: its own recorded project, else the launch's recorded target
+                # (never the current configuration).
+                project = req.location or str((deployment or {}).get("location") or "")
+                zone = req.zone or ""
                 try:
                     vm = read_vm(project, zone, req.instance_id)
-                except _ForeignVm:
-                    logger.warning("VM %s in %s belongs to another launch; not this attempt's", name, zone)
-                    unknown = True
-                    continue
                 except Exception as exc:
                     logger.warning("Could not read VM %s in %s: %s", name, zone, type(exc).__name__)
                     unknown = True
+                    continue
+                if vm is not None and vm.state == "unknown":
+                    unknown = True  # the VM under the name is not the one this request's answer recorded
                     continue
                 target = f"https://www.googleapis.com/compute/v1/projects/{project}/zones/{zone}/instances/{name}"
                 query = f'(operationType = "insert") AND (targetLink = "{target}")'
@@ -1021,6 +1025,7 @@ class GceVmInstance(VmInstance):
                         except Exception:
                             unknown = True
                             continue
+                        ops = [op for op in ops if _is_insert_of(op, target)]
                         # Positive correlation only: one finished, successful insert of this request names exactly
                         # this VM. A pending insert, a failed one, or one that names no VM proves nothing.
                         if any(not _finished(op) for op in ops):
@@ -1054,6 +1059,8 @@ class GceVmInstance(VmInstance):
                     logger.warning("Could not read insert operations in %s: %s", zone, type(exc).__name__)
                     unknown = True
                     continue
+                # Only an insert of exactly this VM is evidence (a delete, or an insert of another VM, never is).
+                found_ops = [op for op in found_ops if _is_insert_of(op, target)]
                 if not found_ops:
                     # No VM and no operation for a request that never got an answer is not proof
                     # that nothing was made (review 5): the outcome stays unknown.
@@ -1202,13 +1209,18 @@ def _architecture(resource) -> str:
     return "X86_64" if raw in ("", "ARCHITECTURE_UNSPECIFIED", "UNDEFINED_ARCHITECTURE") else raw
 
 
+def _is_insert_of(op, target_link: str) -> bool:
+    """Whether ``op`` is an insert operation of exactly the VM at ``target_link``: the only operation that is
+    evidence about a launch request (a missing type or target is no evidence)."""
+    return (
+        str(getattr(op, "operation_type", "") or "") == "insert"
+        and str(getattr(op, "target_link", "") or "") == target_link
+    )
+
+
 def _finished(op) -> bool:
     """Whether a GCE operation has finished (``DONE``): a pending one proves nothing yet."""
     return str(getattr(op.status, "name", op.status)) == "DONE"
-
-
-class _ForeignVm(Exception):
-    """The VM under a launch's fixed name carries another session's or attempt's labels."""
 
 
 # Clock skew allowed between the backend's record of a send and GCE's operation insert time (an operation

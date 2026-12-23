@@ -455,7 +455,14 @@ async def test_gce_settlement_reads_the_recorded_operation_and_ignores_older_ins
 
     provider = _gce_provider()
     sent = datetime.now(timezone.utc)
-    older_failed = MagicMock(status="DONE", error=MagicMock(), insert_time=(sent - timedelta(hours=1)).isoformat())
+    link = "https://www.googleapis.com/compute/v1/projects/proj/zones/us-central1-b/instances/bioaf-worknode-7"
+    older_failed = MagicMock(
+        status="DONE",
+        error=MagicMock(),
+        insert_time=(sent - timedelta(hours=1)).isoformat(),
+        operation_type="insert",
+        target_link=link,
+    )
     zone_ops = MagicMock()
     zone_ops.list.return_value = [older_failed]
     instances = MagicMock()
@@ -476,7 +483,9 @@ async def test_gce_settlement_reads_the_recorded_operation_and_ignores_older_ins
     ):
         # An earlier attempt's failed insert is not this request's answer: still unknown, never "none".
         assert (await provider.settle_launch([unanswered], session_id=7)).state == "unknown"
-        zone_ops.get.return_value = MagicMock(status="DONE", error=MagicMock())
+        zone_ops.get.return_value = MagicMock(
+            status="DONE", error=MagicMock(), operation_type="insert", target_link=link
+        )
         recorded = {**unanswered, "operation": "operation-77"}
         assert (await provider.settle_launch([recorded], session_id=7)).state == "none"
     assert zone_ops.get.call_args.kwargs["operation"] == "operation-77"
