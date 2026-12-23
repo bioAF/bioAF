@@ -147,3 +147,16 @@
 - Make a Work Node image build that was in flight across the upgrade ready only with its verified image.
 - Copy a single Work Node file by streaming it from a node program that opens it beneath `/outputs` and
   checks its identity before and after, never by a path the storage CLI resolves itself.
+- Keep a Work Node launch's account and Region separate everywhere, read and act only in the recorded
+  deployment, and refuse a node whose record and launch journal disagree.
+- Refuse a launch once its pinned GCE image is replaced; correlate GCE settlement with each insert's target
+  VM ID; complete failed, partially bound launches through bounded discovery.
+- Require reservation ownership and installation evidence in EC2 host verification, and keep image builders out
+  of Work Node inventory.
+- Refuse downloading a File whose stored object is no longer the version it was registered as.
+- Reconcile an unanswered deletion before saving or deleting again, reserve time for every Stop's final
+  record, and record release proof for simulated Stops so key replacement works after them.
+- Read the provider for key replacement without holding the credential lock, publish output copies without
+  holding the File lock, and upload image build archives after the version lock is released.
+- Never end uploads under the shared usual prefix, isolate a retired copy's objects before trusting them, and
+  write Stop progress as independent bounded pages.

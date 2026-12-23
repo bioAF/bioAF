@@ -54,7 +54,7 @@ installed on an unexpected image: treat that as a possible credential exposure.
 | Reason | Meaning | Retry |
 | --- | --- | --- |
 | `save_failed` | `/outputs` was not proven saved: a copy, a listing page, a checksum or the deadline failed, a file was written, changed or removed after the save was proven (checked again just before deletion), or the launch's storage generation is no longer the installation's. VM and disk kept. | bioAF retries in the background up to 3 failed attempts, then only Retry stop. Progress (checked files and ranges) is kept between attempts. |
-| `delete_unconfirmed` | Saved, and the deletion was asked for, but the provider has not proved this exact VM gone. Proof is the VM itself reported `terminated` with its recorded identity, or (GCE, in the recorded project) "not found". An EC2 "not found" is never proof, however long after the termination: it can answer for a running instance. | Retry stop. For 30 minutes after an accepted deletion nothing is saved or deleted again; after that, if the same verified VM is still running, the deletion is settled as lapsed and the VM is saved and deleted again. An EC2 VM that drops out of listings without ever being seen `terminated` stays here: confirm it is gone in the console, then delete the node's record by hand. |
+| `delete_unconfirmed` | Saved, and the deletion was asked for, but the provider has not proved this exact VM gone. Proof is the VM itself reported `terminated` with its recorded identity, or (GCE, in the recorded project) "not found". An EC2 "not found" is never proof, however long after the termination: it can answer for a running instance. | Retry stop. For 30 minutes after an accepted deletion nothing is saved or deleted again; after that, if the same verified VM is still running, the deletion is settled as lapsed and the VM is saved and deleted again. An unanswered deletion request is treated the same way (it may have been accepted), so it is never sent twice blindly. An EC2 VM that drops out of listings without ever being seen `terminated` stays here, holding its admission and key: never delete or edit the node's record, its launch journal or its Stop state. Confirm the termination from the instance's `TerminateInstances` CloudTrail event and its absence from the console, record the instance ID and both findings in the support ticket, and escalate to bioAF support. |
 | `state_unknown` | The VM or the launch could not be read, or the VM under the name is not the recorded target: its immutable ID, the `bioaf-managed`, `bioaf-session`, `bioaf-launch`, `bioaf-user` and (EC2) `bioaf:installation` labels, the launch's provider, account or project, Region, zones, subnets and network (VPC on EC2), and, while running, the pinned image. EC2 VMs are read in the Region their launch recorded. A node bound without an immutable ID is completed from its launch's own settlement first; until that succeeds nothing is contacted or deleted. | Retry stop once the provider answers; for a conflicting VM see above. |
 
 Each attempt is bounded: up to 45 minutes to save and verify, 5 more to release. A long save renews its
@@ -100,8 +100,13 @@ Late objects under `sessions/<id>/` (outside the saved inventory) are registered
 node's shutdown-capture tags (`bioaf-capture=shutdown`, `bioaf-capture-session=<id>`), which the node's
 shutdown capture writes. Anything else there (for example what an interrupted, retired copy left behind) is
 not registered and stays where it is. Nodes launched before this release write untagged captures; their late
-objects still register as before, unless an interrupted copy ever wrote to the node's usual prefix (its
-leftovers would be indistinguishable), in which case they stay for the operator.
+objects still register as before only after one clean release (no failed, retried or interrupted Stop, and
+exactly one finished directory sync on the usual prefix); otherwise they stay for the operator.
+
+A registered output is only ever downloaded as the version it was registered with: if the object at its name
+was replaced since, the download answers 409 and the bytes stay where they are for the operator to inspect.
+Late objects that arrive under `work-node-saves/<session>/` during the late window are added to
+`file_work.retained`.
 
 After the inventory is registered and moved, `file_work.state` is `late` for 15 minutes from the release:
 each pass registers shutdown captures that arrived since. Then it is `done`.
