@@ -342,7 +342,7 @@ class Ec2VmInstance(VmInstance):
         base = self._clean(cfg.get("aws_work_node_security_group_id"))
         values = {
             "security_group_id": base,
-            "security_group_ids": ",".join(sorted(_request_groups(base, vm_spec or {}))) if base else None,
+            "security_group_ids": ",".join(_request_groups(base, vm_spec or {})) if base else None,
             "instance_profile": self._clean(cfg.get("aws_work_node_instance_profile")),
             "account_id": self._clean(cfg.get("aws_account_id")),
             "region": self._clean(cfg.get("aws_region")),
@@ -494,7 +494,7 @@ class Ec2VmInstance(VmInstance):
                     "SubnetId": placement.subnet_id,
                     "Groups": (snapshot.get("security_group_ids") or "").split(",")
                     if snapshot.get("security_group_ids")
-                    else sorted(_request_groups(security_group_id, vm_spec)),
+                    else _request_groups(security_group_id, vm_spec),
                     "AssociatePublicIpAddress": True,
                     "DeleteOnTermination": True,
                 }
@@ -940,12 +940,13 @@ def _zone_in_region(zone: str, region: str) -> bool:
     return len(suffix) == 1 and suffix.isalpha() and suffix.islower()
 
 
-def _request_groups(base: str | None, vm_spec: dict) -> set[str]:
-    """The security groups one Work Node request attaches: the Work Node group, and the backend sync group
-    when the node is reached over the private route."""
-    groups = {base} if base else set()
-    if vm_spec.get("sync_route") == "private-v1" and vm_spec.get("backend_sync_security_group"):
-        groups.add(str(vm_spec["backend_sync_security_group"]))
+def _request_groups(base: str | None, vm_spec: dict) -> list[str]:
+    """The security groups one Work Node request attaches, in order: the Work Node group, then the backend
+    sync group when the node is reached over the private route."""
+    groups = [base] if base else []
+    sync = str(vm_spec.get("backend_sync_security_group") or "")
+    if vm_spec.get("sync_route") == "private-v1" and sync and sync not in groups:
+        groups.append(sync)
     return groups
 
 

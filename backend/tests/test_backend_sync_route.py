@@ -179,7 +179,7 @@ async def test_ec2_private_route_nodes_join_the_sync_group_and_sync_over_the_pri
             idempotency="a-0",
         )
     groups = ec2.run_instances.call_args.kwargs["NetworkInterfaces"][0]["Groups"]
-    assert groups == ["sg-xyz", "sg-0sync"]
+    assert groups == ["sg-xyz", "sg-0sync"]  # the Work Node group first, then the sync group, each once
     # The save over the private address: test_work_node_release.py (both adapters).
 
 
