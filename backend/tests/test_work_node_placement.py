@@ -883,3 +883,53 @@ async def test_a_launch_revalidates_offerings_instead_of_reusing_the_listing_cac
     spec = {"machine_type": "n2-standard-4", "native_machine_type": "n2-standard-4"}
     await work_node_lifecycle._offered(adapter, spec, target)
     assert adapter.offered_zones.await_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "doc",
+    [
+        # One subnet listed under two zones: two candidates would share one journal entry.
+        _subnets_doc(("subnet-a", "us-west-1a"), ("subnet-a", "us-west-1c")),
+        _subnets_doc(("subnet-a", "us-west-1a"), ("", "us-west-1c")),  # a blank subnet
+        _subnets_doc(("subnet-a", "us-west-1a"), ("  ", "us-west-1c")),
+        _subnets_doc(("subnet-a", "us-west-1a"), ("subnet-b", "")),  # a blank zone
+        _subnets_doc(("subnet-a", "us-west-1a"), vpc=""),  # no VPC to check every VM against
+        _subnets_doc(("subnet-a", "us-west-1a"), vpc="  "),
+    ],
+)
+async def test_a_candidate_document_that_cannot_identify_each_request_refuses_the_launch(doc):
+    from app.exceptions import ValidationError
+
+    with pytest.raises(ValidationError):
+        await _ec2_target({"aws_work_node_subnets": doc})
+
+
+@pytest.mark.asyncio
+async def test_candidates_sharing_one_request_key_send_nothing_and_record_nothing():
+    """Through place(): two candidates with one key would share one journal entry, so a paid VM's request
+    could be overwritten by another's answer. Nothing is opened or sent."""
+    from unittest.mock import MagicMock
+
+    from app.platform.work_node_inventory import LaunchTarget, Placement
+    from app.services import work_node_lifecycle
+
+    adapter = MagicMock()
+    adapter.offered_zones = AsyncMock(return_value=None)
+    adapter.incompatible_image = AsyncMock(return_value=None)
+    adapter.send_request = AsyncMock()
+    opened = AsyncMock(return_value=True)
+    target = LaunchTarget(
+        "ec2",
+        "111122223333",
+        "us-west-1",
+        (Placement(zone="us-west-1a", subnet_id="subnet-a"), Placement(zone="us-west-1c", subnet_id="subnet-a")),
+        network="vpc-1",
+    )
+    with patch.object(work_node_lifecycle.records, "open_request", opened):
+        placed = await work_node_lifecycle.place(
+            adapter, None, node_id=1, org_id=1, attempt_id="a", vm_spec={}, target=target
+        )
+    assert (placed.kind, placed.reason) == ("refused", "invalid_configuration")
+    adapter.send_request.assert_not_awaited()
+    opened.assert_not_awaited()

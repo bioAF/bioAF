@@ -295,12 +295,19 @@ class Ec2VmInstance(VmInstance):
             not isinstance(doc, dict)
             or doc.get("version") != 1
             or not isinstance(doc.get("vpc_id"), str)
+            or not doc["vpc_id"].strip()
             or not isinstance(subnets, list)
             or not subnets
             or not all(
-                isinstance(s, dict) and isinstance(s.get("id"), str) and isinstance(s.get("availability_zone"), str)
+                isinstance(s, dict)
+                and isinstance(s.get("id"), str)
+                and s["id"].strip()
+                and isinstance(s.get("availability_zone"), str)
+                and s["availability_zone"].strip()
                 for s in subnets
             )
+            # Each subnet is one request's identity (its journal key): one subnet named twice is not one deployment.
+            or len({s["id"] for s in subnets}) != len(subnets)
             or subnets[0]["id"] != subnet_id
             # Every candidate is an Availability Zone of this deployment's Region (``us-west-1`` + a letter).
             or not all(_zone_in_region(s["availability_zone"], region) for s in subnets)

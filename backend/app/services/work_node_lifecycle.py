@@ -106,6 +106,12 @@ async def place(
     """Send one candidate request at a time, in order, and decide from each reply (the one loop)."""
     # Every request carries the one deployment snapshot the target was read with.
     vm_spec = {**vm_spec, "deployment": dict(target.deployment)}
+    keys = [p.key or str(i) for i, p in enumerate(target.placements)]
+    if len(set(keys)) != len(keys):
+        # Each request is one journal entry, by key: two candidates sharing one could overwrite a created
+        # VM's answer with another's. Nothing is opened or sent.
+        logger.warning("Work node %s: launch candidates share a request key; nothing sent", node_id)
+        return Placed("refused", reason="invalid_configuration")
     candidates = list(target.placements)
     offered = await _offered(adapter, vm_spec, target)
     if offered is not None:
