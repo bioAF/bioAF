@@ -1832,3 +1832,91 @@ async def test_a_readiness_result_never_applies_after_the_recorded_requests_chan
     )
     row = await _fresh(node_id)
     assert result == "superseded" and (row.status, row.access_url) == ("starting", None)
+
+
+# -- Round 10: one launch never sends two requests that could each make a VM ----------------------------
+
+
+async def _captured_placement(session, cloud, fake, user, seed_environment, seed_project):
+    """Launch once (through the real service and adapter) and capture the placement it ran."""
+    from app.services import work_node_lifecycle
+
+    captured: dict = {}
+    real = work_node_lifecycle.place
+
+    async def capture(adapter, session_factory, **kw):
+        captured.update(adapter=adapter, session_factory=session_factory, **kw)
+        return await real(adapter, session_factory, **kw)
+
+    with patch.object(work_node_lifecycle, "place", side_effect=capture):
+        node_id = await _launch(user, seed_environment["ready_version"].id, seed_project.id)
+    return node_id, captured
+
+
+def _sends(cloud, fake):
+    return [c for c in fake.calls if c[0] == ("run_instances" if cloud == "aws" else "insert")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+async def test_placement_reentered_after_a_lost_reply_never_sends_another_request(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config, cloud
+):
+    """Round 10 item 1: the first request made a VM but its reply was lost (the journal keeps `requested`).
+    Placement entered again for the same launch, even with other zones still offered, sends nothing."""
+    from botocore.exceptions import ReadTimeoutError
+    from google.api_core.exceptions import DeadlineExceeded
+
+    from app.services import work_node_lifecycle
+
+    if cloud == "aws":
+        fake: Any = FakeEc2(run_behaviors=[("lost", ReadTimeoutError(endpoint_url="https://ec2"))])
+    else:
+        fake = FakeGce(zone_behaviors={"us-central1-b": ("made", DeadlineExceeded("no answer"))})
+    async with _cloud(session, cloud, fake):
+        node_id, placement = await _captured_placement(
+            session, cloud, fake, comp_bio_user, seed_environment, seed_project
+        )
+        assert len(_sends(cloud, fake)) == 1
+        again = await work_node_lifecycle.place(**placement)
+        both = await asyncio.gather(work_node_lifecycle.place(**placement), work_node_lifecycle.place(**placement))
+    assert len(_sends(cloud, fake)) == 1
+    assert again.sent == 0 and all(p.sent == 0 for p in both)
+    assert len(fake.instances) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+async def test_two_concurrent_placements_of_one_launch_send_one_request(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config, cloud
+):
+    """Round 10 item 1: the send decision is made against the locked journal, so concurrent placements of
+    the same launch (each with the same candidates) send one request between them."""
+    from botocore.exceptions import ReadTimeoutError
+    from google.api_core.exceptions import DeadlineExceeded
+
+    from app.database import async_session_factory
+    from app.services import work_node_lifecycle
+
+    if cloud == "aws":
+        fake: Any = FakeEc2(run_behaviors=[("lost", ReadTimeoutError(endpoint_url="https://ec2"))] * 3)
+    else:
+        fake = FakeGce(zone_behaviors={"us-central1-b": ("made", DeadlineExceeded("no answer"))})
+    async with _cloud(session, cloud, fake):
+        node_id, placement = await _captured_placement(
+            session, cloud, fake, comp_bio_user, seed_environment, seed_project
+        )
+        # As if this launch had sent nothing yet: its requests cleared, the cloud emptied.
+        async with async_session_factory() as db:
+            await db.execute(
+                text(
+                    "UPDATE compute_sessions SET provider_metadata = jsonb_set(provider_metadata, "
+                    "'{launch_journal,requests}', '[]'::jsonb) WHERE id = :id"
+                ),
+                {"id": node_id},
+            )
+            await db.commit()
+        fake.instances.clear()
+        fake.calls.clear()
+        await asyncio.gather(work_node_lifecycle.place(**placement), work_node_lifecycle.place(**placement))
+    assert len(_sends(cloud, fake)) == 1

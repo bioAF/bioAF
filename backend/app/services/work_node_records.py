@@ -14,7 +14,7 @@ import logging
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.platform.work_node_journal import JOURNAL_KEY, LaunchJournal, LaunchRequest, read_journal
+from app.platform.work_node_journal import JournalError, JOURNAL_KEY, LaunchJournal, LaunchRequest, read_journal
 
 logger = logging.getLogger("bioaf.work_nodes.records")
 
@@ -104,45 +104,6 @@ async def write_journal(session_factory, *, node_id: int, org_id: int, attempt_i
         return bool(result.rowcount)
 
 
-async def record_request(
-    session_factory, *, node_id: int, org_id: int, attempt_id: str, entry: LaunchRequest
-) -> LaunchJournal | None:
-    """Merge one request into the row's current journal, in its own committed transaction.
-
-    The row is locked for the read-merge-write, so concurrent entries and other metadata keys are
-    never lost. Returns the stored journal, or None when the row no longer belongs to this attempt.
-    """
-    async with session_factory() as db:
-        row = (
-            await db.execute(
-                text(
-                    f"SELECT provider_metadata FROM compute_sessions WHERE {_GUARD} AND launch_attempt_id = :attempt FOR UPDATE"
-                ),
-                {"id": node_id, "org": org_id, "attempt": attempt_id},
-            )
-        ).first()
-        if row is None:
-            await db.rollback()
-            logger.warning("Work node %s no longer belongs to launch %s; request not recorded", node_id, attempt_id)
-            return None
-        current = read_journal(row.provider_metadata)
-        if current is None:
-            from app.platform.work_node_journal import JOURNAL_VERSION
-
-            current = LaunchJournal(version=JOURNAL_VERSION)
-        merged = current.with_request(entry)
-        await db.execute(
-            text(
-                "UPDATE compute_sessions SET provider_metadata = "
-                "COALESCE(provider_metadata, '{}'::jsonb) || jsonb_build_object(CAST(:key AS text), CAST(:doc AS jsonb)) "
-                f"WHERE {_GUARD}"
-            ),
-            {"key": JOURNAL_KEY, "doc": json.dumps(merged.to_dict()), "id": node_id, "org": org_id},
-        )
-        await db.commit()
-        return merged
-
-
 async def _locked_journal(db: AsyncSession, *, node_id: int, org_id: int, attempt_id: str, extra: str = ""):
     """The row's status, stop claim and journal, locked for a read-merge-write; None when not this attempt."""
     row = (
@@ -180,10 +141,33 @@ async def open_request(session_factory, *, node_id: int, org_id: int, attempt_id
         if row is None or row.status != "starting" or row.stop_claimed_at is not None or row.gce_instance_name:
             await db.rollback()
             return False
-        journal = read_journal(row.provider_metadata) or LaunchJournal(version=2)
+        try:
+            journal = read_journal(row.provider_metadata) or LaunchJournal(version=2)
+        except JournalError:
+            await db.rollback()
+            return False  # unreadable launch evidence: nothing more is ever sent on it
+        if not may_send(journal, entry):
+            await db.rollback()
+            logger.warning("Work node %s: request %s refused by its launch journal; not sent", node_id, entry.key)
+            return False
         await _store_journal(db, node_id=node_id, org_id=org_id, journal=journal.with_request(entry))
         await db.commit()
         return True
+
+
+def may_send(journal: LaunchJournal, entry: LaunchRequest) -> bool:
+    """The one send decision, made against the locked journal: a launch sends a new request only while every
+    earlier request was answered with a capacity refusal (nothing was made, another zone may be tried), and
+    never a candidate (or idempotency token) it already sent. An outstanding request, a created answer or
+    any other refusal ends sending."""
+    from app.platform.work_node_journal import REFUSAL_CAPACITY
+
+    for request in journal.requests:
+        if request.state != "refused" or request.reason != REFUSAL_CAPACITY:
+            return False
+        if request.key == entry.key or (entry.idempotency and request.idempotency == entry.idempotency):
+            return False
+    return True
 
 
 async def update_journal(
