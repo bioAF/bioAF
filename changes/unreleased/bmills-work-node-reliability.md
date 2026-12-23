@@ -180,8 +180,9 @@
   own recorded operation.
 - Prove File work ownership again after each remote copy, at each relocation's commit and before every
   cleanup deletion.
-- Settle an outstanding Work Node deletion only from the provider's record of it (GCE delete operations, EC2
-  CloudTrail events), never on elapsed time. The AWS app policy gains read-only `cloudtrail:LookupEvents`.
+- Settle an outstanding Work Node deletion only from its own recorded provider operation (GCE), never on
+  elapsed time or an unrelated failure; an EC2 deletion whose reply was lost stays `delete_unconfirmed` for
+  the operator. The app policy gains no CloudTrail access.
 - Refuse downloads of a registered version the store cannot pin, and serve File content only as its
   registered version.
 - Track each launch discovery round's in-flight read, bound every settlement read, apply readiness results
@@ -189,3 +190,15 @@
 - Bound relay abandonment and settle a Stop's launch within the attempt's remaining time; commit a legacy
   build's record before inspecting its image; decide machine availability in one place for the listing and
   every launch.
+- Judge every Work Node VM identity by the complete recorded target (exact placement, deployment snapshot,
+  project, immutable ID), for observations, settlement, readiness writes and GCE absence.
+- Record and read release proof through one validated check for live Stop, interrupted and expired Stop
+  recovery and key replacement; a proven release finishes the Stop before any retry counting.
+- Validate persisted save proof (range bounds, digests, coverage) and rebuild it by one rule across attempts.
+- Keep Work Node claims alive through slow relay waits and final revalidation; prove File work ownership
+  before each relay cancellation; release each build's row before polling the next build.
+- Settle partial and unbound launches as the launch's one in-flight read within the Stop's remaining time.
+- Serve a File only as its recorded version; a File whose evidence a move left unproven is kept but shown or
+  downloaded only when its bytes are proven again. S3 Files recorded by ETag download as the matching
+  immutable version.
+- Recognize simulated Work Nodes recorded before simulated launches were marked.
