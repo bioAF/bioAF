@@ -457,3 +457,31 @@ async def test_key_replacement_reads_the_provider_with_no_credential_lock_held(
     with patch("app.services.session_credential_service.get_work_node_adapter", return_value=adapter):
         response = await client.post("/api/auth/me/ssh-key/generate", headers=_bearer(comp_bio_token))
     assert response.status_code == 200 and unlocked
+
+
+@pytest.mark.asyncio
+async def test_a_launch_committed_during_the_provider_check_refuses_the_replacement(
+    client, session, comp_bio_token, comp_bio_user, keyed_user
+):
+    """Review round 6: the snapshot is taken before the provider is read and compared under the lock."""
+    from app.database import async_session_factory
+    from app.platform.work_node_inventory import InstanceObservation
+
+    session.add(_node(comp_bio_user, "stopped", gce_instance_name="i-9", provider_instance_id="i-9"))
+    await session.commit()
+
+    async def inventory_while_a_launch_commits():
+        async with async_session_factory() as other:
+            other.add(_node(comp_bio_user, "starting"))
+            await other.commit()
+        return []
+
+    adapter = adapter_double()
+    adapter.inventory_instances = AsyncMock(side_effect=inventory_while_a_launch_commits)
+    adapter.observe_instance = AsyncMock(return_value=InstanceObservation(state="terminated", identity_matches=True))
+    before = keyed_user.ssh_public_key
+    with patch("app.services.session_credential_service.get_work_node_adapter", return_value=adapter):
+        response = await client.post("/api/auth/me/ssh-key/generate", headers=_bearer(comp_bio_token))
+    assert response.status_code == 409
+    await session.refresh(keyed_user)
+    assert keyed_user.ssh_public_key == before

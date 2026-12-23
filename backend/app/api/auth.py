@@ -393,9 +393,11 @@ async def generate_ssh_key(request: Request, session: AsyncSession = Depends(get
         raise HTTPException(400, "Set up session credentials first before generating an SSH key")
     decided_on = None
     if existing.ssh_private_key or existing.ssh_public_key:
-        # The provider is read with no lock held; under the lock only the database is checked again.
-        await SessionCredentialService.assert_key_replaceable(session, user_id, org_id)
+        # The database state is captured first, then the provider is read with no lock held; under the lock the
+        # database must still be exactly that state (a launch committed during the provider read refuses).
         decided_on = await SessionCredentialService.key_state(session, user_id, org_id)
+        await session.commit()
+        await SessionCredentialService.assert_key_replaceable(session, user_id, org_id)
         await session.commit()
 
     cred = await SessionCredentialService.lock_for_user(session, user_id)
