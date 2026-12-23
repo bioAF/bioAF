@@ -185,8 +185,14 @@ def _binding_conflict(node, target: dict, placements: list[dict]) -> str | None:
     row_location, row_zone = node.gce_project_id, node.gce_zone
     if target.get("location") and row_location and str(row_location) != str(target["location"]):
         return "location"
-    zones = {str(p["zone"]) for p in placements if p.get("zone")}
-    if zones and row_zone and str(row_zone) not in zones:
+    # The zone must be one a request was actually sent to (the one answered "created", when one was), never
+    # merely a candidate of the deployment.
+    journal = (getattr(node, "provider_metadata", None) or {}).get("launch_journal") or {}
+    requests = [r for r in journal.get("requests") or [] if isinstance(r, dict) and r.get("state") != "refused"]
+    created = {str(r["zone"]) for r in requests if r.get("state") == "created" and r.get("zone")}
+    sent = {str(r["zone"]) for r in requests if r.get("zone")}
+    allowed = created or sent or {str(p["zone"]) for p in placements if p.get("zone")}
+    if allowed and row_zone and str(row_zone) not in allowed:
         return "zone"
     return None
 

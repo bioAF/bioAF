@@ -613,3 +613,21 @@ async def test_a_vm_removed_before_its_save_keeps_both_the_release_proof_and_the
     result, _, claim = await _release(provider, patches, _node(cloud, instance))
     final = claim.stored[-1]
     assert final["gone"]["vm"] == instance["id"] and final["evidence_gap"] == "vm_removed_before_save"
+
+
+@pytest.mark.asyncio
+async def test_a_row_moved_to_another_candidate_zone_than_its_created_request_is_never_released():
+    """Review round 6: the zone must be the successful request's, not any candidate of the deployment."""
+    provider, fake, instance, patches = _gce_cloud()
+    node = _node("gcp", instance)
+    node.gce_zone = "us-central1-f"  # a candidate, but not where the VM was created
+    node.provider_metadata = {
+        "launch_journal": {
+            "version": 2,
+            "target": {"placements": [{"zone": "us-central1-b"}, {"zone": "us-central1-f"}]},
+            "requests": [{"key": "us-central1-b", "zone": "us-central1-b", "state": "created"}],
+        }
+    }
+    result, saver, claim = await _release(provider, patches, node)
+    assert result.stop_failure == "state_unknown"
+    assert not any("gone" in s for s in claim.stored) and not _deletes("gcp", fake)
