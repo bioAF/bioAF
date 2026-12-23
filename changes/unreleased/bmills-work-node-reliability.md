@@ -202,3 +202,11 @@
   downloaded only when its bytes are proven again. S3 Files recorded by ETag download as the matching
   immutable version.
 - Recognize simulated Work Nodes recorded before simulated launches were marked.
+- Accept a Work Node VM's complete security-group set (including the private backend sync group) and a
+  legacy single-subnet placement; list GCE VMs by ID through the SDK's request type.
+- Guard readiness and every Stop write by the complete recorded binding; coordinate settlement reads apart
+  from the launch journal for as long as each read's budget; treat EC2 terminations refused after SDK retries
+  as possibly accepted.
+- Commit each environment build's completion event with its ready state.
+- Let positive verification restore access to a File a move left unproven; compare recorded and current
+  versions in the storage BAL so unchanged S3 Files recorded by ETag download.
