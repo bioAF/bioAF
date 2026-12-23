@@ -578,3 +578,87 @@ async def test_a_resumed_stops_partial_binding_settlement_never_outlasts_its_att
             await WorkNodeService.stop_work_node(db, node.id, comp_bio_user.id, org_id=comp_bio_user.organization_id)
         assert time.monotonic() - began < 3.5
     assert (await _fresh(node.id)).status == "stop_failed"
+
+
+@pytest.mark.asyncio
+async def test_a_stop_of_a_launch_with_an_unreadable_journal_ends_state_unknown(session, comp_bio_user):
+    """Round 9 item 6: an unsupported journal version never strands a Stop in `stopping`: it ends
+    stop_failed/state_unknown, the journal kept as it was."""
+    from app.database import async_session_factory
+    from app.services.work_node_service import WorkNodeService
+
+    journal = {"version": 99, "requests": [{"key": "z", "state": "requested"}]}
+    node = await _row(session, comp_bio_user, status="running", metadata={"launch_journal": journal})
+    await session.execute(
+        text("UPDATE compute_sessions SET gce_instance_name = NULL, provider_instance_id = NULL WHERE id = :id"),
+        {"id": node.id},
+    )
+    await session.commit()
+    with patch("app.services.work_node_service.get_work_node_adapter") as adapter:
+        adapter.return_value.is_local = False
+        async with async_session_factory() as db:
+            await WorkNodeService.stop_work_node(db, node.id, comp_bio_user.id, org_id=comp_bio_user.organization_id)
+    row = await _fresh(node.id)
+    assert (row.status, row.stop_failure) == ("stop_failed", "state_unknown")
+    assert row.provider_metadata["launch_journal"] == journal
+
+
+@pytest.mark.asyncio
+async def test_a_read_marker_lasts_as_long_as_the_read_it_covers(session, comp_bio_user):
+    """Round 9 item 12: a Stop's settlement may take its whole budget; no other worker starts a read until
+    that budget (plus the margin) has passed."""
+    import asyncio
+
+    from app.database import async_session_factory
+    from app.services import work_node_lifecycle, work_node_records as records
+
+    node = await _row(session, comp_bio_user, status="starting", metadata={"launch_journal": {"version": 2}})
+    budget = 300.0
+    now = datetime.now(timezone.utc)
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def settle(_t):
+        started.set()
+        await release.wait()
+
+    task = asyncio.create_task(
+        work_node_lifecycle.coordinated_settlement(async_session_factory, node, settle, budget=budget)
+    )
+    await started.wait()
+    later = now + timedelta(seconds=budget - 1)
+    assert not await records.claim_settlement_marker(
+        async_session_factory, node_id=node.id, org_id=node.organization_id, token="other", now=later, until=later
+    )
+    release.set()
+    await task
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", ["gce", "ec2"])
+async def test_a_baseline_simulated_node_without_an_immutable_id_stops_in_local_mode(session, comp_bio_user, backend):
+    """Round 9 item 13: simulated nodes from before this release recorded a name and no immutable ID or
+    journal; Stop releases them as simulated, never attempting a cloud settlement first."""
+    from app.adapters.work_nodes.ec2 import Ec2WorkNodeProvider
+    from app.adapters.work_nodes.gce import GCEWorkNodeProvider
+    from app.database import async_session_factory
+    from app.services.work_node_service import WorkNodeService
+    from app.settings_contract import ComputeMode
+    from tests.support.mode_adapters import build_mode_adapter
+
+    node = await _row(session, comp_bio_user, status="running")
+    await session.execute(
+        text(
+            "UPDATE compute_sessions SET gce_instance_name = 'bioaf-worknode-local-ab12cd34', "
+            "provider_instance_id = NULL, launch_attempt_id = NULL WHERE id = :id"
+        ),
+        {"id": node.id},
+    )
+    await session.commit()
+    local = build_mode_adapter(GCEWorkNodeProvider if backend == "gce" else Ec2WorkNodeProvider, mode=ComputeMode.LOCAL)
+    with patch("app.services.work_node_service.get_work_node_adapter", return_value=local):
+        async with async_session_factory() as db:
+            await WorkNodeService.stop_work_node(db, node.id, comp_bio_user.id, org_id=comp_bio_user.organization_id)
+    row = await _fresh(node.id)
+    assert (row.status, row.stop_failure) == ("stopped", None)
+    assert row.provider_metadata["stop"]["gone"]["state"] == "simulated"

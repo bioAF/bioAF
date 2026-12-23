@@ -1454,13 +1454,13 @@ async def test_a_later_round_never_starts_while_an_earlier_rounds_read_is_in_fli
         gate.set()
         await first
     stored = read_journal((await _fresh(node_id)).provider_metadata)
-    assert stored.discovery.rounds == 1 and stored.discovery.in_flight is None  # cleared when it finished
+    assert stored.discovery.rounds == 1
+    assert "settlement_read" not in (await _fresh(node_id)).provider_metadata  # cleared when it finished
 
 
 @pytest.mark.asyncio
 async def test_a_discovery_read_is_bounded_and_its_round_released(session, comp_bio_user):
     from app.database import async_session_factory
-    from app.platform.work_node_journal import read_journal
     from app.services import work_node_lifecycle
 
     node_id, node, journal = await _unbound_launch(session, comp_bio_user)
@@ -1480,8 +1480,8 @@ async def test_a_discovery_read_is_bounded_and_its_round_released(session, comp_
             ),
             timeout=5,
         )
-    stored = read_journal((await _fresh(node_id)).provider_metadata)
-    assert stored.discovery.in_flight is None and (await _fresh(node_id)).status == "starting"
+    row = await _fresh(node_id)
+    assert "settlement_read" not in row.provider_metadata and row.status == "starting"
 
 
 @pytest.mark.asyncio

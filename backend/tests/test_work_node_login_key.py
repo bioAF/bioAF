@@ -532,8 +532,8 @@ async def test_replacement_never_settles_a_launch_while_another_read_is_in_fligh
                     "version": 2,
                     "runner": {"process": "gone"},
                     "requests": [{"key": "z", "state": "requested", "zone": "z"}],
-                    "discovery": {"in_flight": f"someone {until}"},
-                }
+                },
+                "settlement_read": {"token": "someone", "until": until},
             },
         )
     )
@@ -549,3 +549,39 @@ async def test_replacement_never_settles_a_launch_while_another_read_is_in_fligh
         response = await client.post("/api/auth/me/ssh-key/generate", headers=_bearer(comp_bio_token))
     assert response.status_code == 409
     adapter.settle_launch.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_refused_replacement_never_rewrites_a_legacy_launch_journal(
+    client, session, comp_bio_token, comp_bio_user, keyed_user
+):
+    """Round 9 item 5: key replacement is a read-only safety check; coordinating its settlement read never
+    rewrites launch evidence (a version 1 journal stays exactly as recorded)."""
+    from sqlalchemy import select
+
+    from app.models.notebook_session import ComputeSession
+    from app.platform.work_node_inventory import LaunchOutcome
+
+    legacy = {
+        "requests": [{"key": "z", "state": "requested", "zone": "z", "project": "p"}],
+        "runner": {"process": "gone"},
+    }
+    node = _node(comp_bio_user, "failed", launch_attempt_id="attempt-1", provider_metadata={"launch_journal": legacy})
+    session.add(node)
+    await session.commit()
+    adapter = adapter_double()
+    adapter.inventory_instances = AsyncMock(return_value=[])
+    adapter.settle_launch = AsyncMock(return_value=LaunchOutcome("unknown"))
+    with (
+        patch("app.services.session_credential_service.get_work_node_adapter", return_value=adapter),
+        patch("app.services.work_node_service.get_work_node_adapter", return_value=adapter),
+        patch("app.services.work_node_lifecycle.runner_may_still_run", return_value=False),
+    ):
+        response = await client.post("/api/auth/me/ssh-key/generate", headers=_bearer(comp_bio_token))
+    assert response.status_code == 409
+    from app.database import async_session_factory
+
+    async with async_session_factory() as db:
+        stored = (await db.execute(select(ComputeSession).where(ComputeSession.id == node.id))).scalar_one()
+    assert stored.provider_metadata["launch_journal"] == legacy
+    assert "settlement_read" not in stored.provider_metadata

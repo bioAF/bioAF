@@ -94,9 +94,6 @@ class Discovery:
     rounds: int = 0
     next_check: str | None = None
     ended: str | None = None
-    # The round whose provider read is in flight: "<token> <until ISO time>". No other round is claimed
-    # before it is released or its time (longer than its bounded read) has passed.
-    in_flight: str | None = None
 
 
 @dataclass(frozen=True)
@@ -247,7 +244,6 @@ def _read_v2(doc: dict) -> LaunchJournal:
         rounds=int(discovery_raw.get("rounds") or 0),
         next_check=discovery_raw.get("next_check"),
         ended=discovery_raw.get("ended"),
-        in_flight=discovery_raw.get("in_flight") if isinstance(discovery_raw.get("in_flight"), str) else None,
     )
     runner = doc.get("runner") if isinstance(doc.get("runner"), dict) else None
     return LaunchJournal(

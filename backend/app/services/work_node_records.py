@@ -545,3 +545,54 @@ async def write_stop_state(
         )
         await db.commit()
         return bool(result.rowcount)
+
+
+# -- The launch's one in-flight settlement read --------------------------------------------------------
+#
+# Kept apart from the launch journal: claiming or releasing it never rewrites launch evidence (a read-only
+# safety check coordinates through it too), and an unreadable journal never prevents it.
+
+
+async def claim_settlement_marker(session_factory, *, node_id: int, org_id: int, token: str, now, until) -> bool:
+    """Record ``token`` as the launch's in-flight read until ``until``, unless another read's marker is
+    still unexpired. One guarded statement."""
+    async with session_factory() as db:
+        result = await db.execute(
+            text(
+                "UPDATE compute_sessions SET provider_metadata = jsonb_set(COALESCE(provider_metadata, '{}'::jsonb), "
+                "'{settlement_read}', jsonb_build_object('token', CAST(:token AS text), 'until', CAST(:until AS text)), "
+                f"true) WHERE {_GUARD} AND (provider_metadata -> 'settlement_read' IS NULL "
+                "OR CAST(provider_metadata #>> '{settlement_read,until}' AS timestamptz) <= CAST(:now AS timestamptz))"
+            ),
+            {"token": token, "until": until.isoformat(), "now": now, "id": node_id, "org": org_id},
+        )
+        await db.commit()
+        return bool(result.rowcount)
+
+
+async def holds_settlement_marker(session_factory, *, node_id: int, org_id: int, token: str, now) -> bool:
+    async with session_factory() as db:
+        row = (
+            await db.execute(
+                text(
+                    f"SELECT 1 FROM compute_sessions WHERE {_GUARD} "
+                    "AND provider_metadata #>> '{settlement_read,token}' = :token "
+                    "AND CAST(provider_metadata #>> '{settlement_read,until}' AS timestamptz) > CAST(:now AS timestamptz)"
+                ),
+                {"token": token, "now": now, "id": node_id, "org": org_id},
+            )
+        ).first()
+        return row is not None
+
+
+async def release_settlement_marker(session_factory, *, node_id: int, org_id: int, token: str) -> None:
+    """Remove the marker, only while it is still ``token``'s."""
+    async with session_factory() as db:
+        await db.execute(
+            text(
+                "UPDATE compute_sessions SET provider_metadata = provider_metadata - 'settlement_read' "
+                f"WHERE {_GUARD} AND provider_metadata #>> '{{settlement_read,token}}' = :token"
+            ),
+            {"token": token, "id": node_id, "org": org_id},
+        )
+        await db.commit()

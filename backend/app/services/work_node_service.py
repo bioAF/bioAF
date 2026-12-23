@@ -986,7 +986,17 @@ class WorkNodeService:
             unresolved = await WorkNodeService._bind_unrecorded_launch(session, node, budget=_settlement_budget(claim))
             if unresolved:
                 outcome = work_node_stop.StopResult(unresolved)
-        if released is None and node.gce_instance_name and not node.provider_instance_id and not outcome.stop_failure:
+        from app.platform.work_node_inventory import binding_of
+
+        # A simulated node has no VM to settle (baseline ones never recorded an immutable ID): released below.
+        simulated = bool(binding_of(node).get("simulated"))
+        if (
+            released is None
+            and not simulated
+            and node.gce_instance_name
+            and not node.provider_instance_id
+            and not outcome.stop_failure
+        ):
             from app.services.work_node_lifecycle import complete_partial_binding, coordinated_settlement
 
             adapter = get_work_node_adapter()

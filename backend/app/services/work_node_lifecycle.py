@@ -421,8 +421,8 @@ DISCOVERY_INTERVAL = timedelta(minutes=1)
 DISCOVERY_MAX_ROUNDS = 60
 # One settlement read of the provider (discovery, partial binding, a Stop's settlement) never waits longer.
 SETTLE_READ_TIMEOUT = 120.0
-# How long a claimed discovery round holds off the next one: past its bounded read and the writes after it.
-DISCOVERY_IN_FLIGHT = timedelta(seconds=SETTLE_READ_TIMEOUT + 60)
+# Added to a read's own budget for the marker's lifetime (``read_marker_lifetime``): the writes after it.
+READ_MARKER_MARGIN = 60.0
 
 # Readiness observers running in this process (node ids), so this process never starts a second one.
 _OBSERVING: set[int] = set()
@@ -826,47 +826,34 @@ async def bind_found(session_factory, node, instance, *, journal=None) -> bool:
     )
 
 
-def _in_flight_until(discovery) -> datetime | None:
-    token, _, until = (discovery.in_flight or "").partition(" ")
-    return parse_time(until) if token else None
+def read_marker_lifetime(budget: float) -> timedelta:
+    """How long a claimed read holds off every other one: its own budget plus a margin for the writes after
+    it. The one rule for discovery rounds and Stop or key-replacement reads alike."""
+    return timedelta(seconds=max(0.0, budget) + READ_MARKER_MARGIN)
 
 
-async def claim_settlement_read(session_factory, node, now: datetime) -> str | None:
-    """Claim the launch's one in-flight settlement read for a Stop (outside the per-minute schedule and the
-    discovery bound, which pace automatic discovery only): never while another read is in flight. The token,
-    or None. Released with ``_release_round``."""
+async def _claim_read(session_factory, node, now: datetime, *, budget: float) -> str | None:
     import uuid
 
-    from app.platform.work_node_journal import read_journal
-
     token = uuid.uuid4().hex
-
-    def claim(j):
-        flight = _in_flight_until(j.discovery)
-        if flight is not None and now < flight:
-            return None
-        return replace(
-            j, discovery=replace(j.discovery, in_flight=f"{token} {(now + DISCOVERY_IN_FLIGHT).isoformat()}")
-        )
-
-    if read_journal(node.provider_metadata) is None:
-        return None
-    claimed = await records.update_journal(
+    claimed = await records.claim_settlement_marker(
         session_factory,
         node_id=node.id,
         org_id=node.organization_id,
-        attempt_id=node.launch_attempt_id,
-        change=claim,
+        token=token,
+        now=now,
+        until=now + read_marker_lifetime(budget),
     )
-    return token if claimed is not None else None
+    return token if claimed else None
 
 
 async def coordinated_settlement(session_factory, node, settle, *, budget: float) -> object:
-    """Run one Stop-time settlement (``settle(timeout)``) as the launch's one in-flight read, within
-    ``budget`` seconds: None when another read is in flight or no budget remains (unresolved)."""
+    """Run one settlement read (``settle(timeout)``) as the launch's one in-flight read, within ``budget``
+    seconds (the marker lasts as long: ``read_marker_lifetime``): None when another read is in flight or no
+    budget remains (unresolved). Never writes the launch journal."""
     if budget <= 0:
         return None
-    token = await claim_settlement_read(session_factory, node, _now())
+    token = await _claim_read(session_factory, node, _now(), budget=budget)
     if token is None:
         return None
     try:
@@ -879,10 +866,8 @@ async def coordinated_settlement(session_factory, node, settle, *, budget: float
 
 async def _claim_discovery_round(session_factory, node, journal, now: datetime) -> str | None:
     """Claim this minute's bounded discovery round (one provider read per round, at most
-    ``DISCOVERY_MAX_ROUNDS`` within ``DISCOVERY_WINDOW``), against the locked journal: the round's token, or
-    None. Never while an earlier round's read is in flight (``Discovery.in_flight``), whoever runs it."""
-    import uuid
-
+    ``DISCOVERY_MAX_ROUNDS`` within ``DISCOVERY_WINDOW``): the round's token, or None. The read itself is the
+    launch's one in-flight read (``_claim_read``), whoever runs it."""
     from app.platform.work_node_journal import Discovery
 
     discovery = journal.discovery
@@ -893,26 +878,22 @@ async def _claim_discovery_round(session_factory, node, journal, now: datetime) 
     due = parse_time(discovery.next_check)
     if due is not None and now < due:
         return None
-    held = _in_flight_until(discovery)
-    if held is not None and now < held:
-        return None
     if now >= cutoff or discovery.rounds >= DISCOVERY_MAX_ROUNDS:
         await _end_discovery(session_factory, node, "exhausted")
         logger.warning("Work node %s: discovery ended without proof; outstanding work kept for the operator", node.id)
         return None
-    token = uuid.uuid4().hex
+    token = await _claim_read(session_factory, node, now, budget=SETTLE_READ_TIMEOUT)
+    if token is None:
+        return None  # another read is in flight
 
-    # Persist the round (count, next check and its in-flight marker) before reading, so a restart never
-    # repeats or resets it. Decided against the locked journal: a round another worker claimed (or ended)
-    # since it was read here is never claimed again, so each round reads the provider at most once.
+    # Persist the round (count and next check) before reading, so a restart never repeats or resets it.
+    # Decided against the locked journal: a round another worker claimed (or ended) since it was read here is
+    # never claimed again, so each round reads the provider at most once.
     def claim(j):
         current = j.discovery
         if current.ended or current.rounds != discovery.rounds or current.next_check != discovery.next_check:
             return None
         if current.rounds >= DISCOVERY_MAX_ROUNDS or now >= cutoff:
-            return None
-        flight = _in_flight_until(current)
-        if flight is not None and now < flight:
             return None
         return replace(
             j,
@@ -921,7 +902,6 @@ async def _claim_discovery_round(session_factory, node, journal, now: datetime) 
                 rounds=current.rounds + 1,
                 next_check=(now + DISCOVERY_INTERVAL).isoformat(),
                 ended=None,
-                in_flight=f"{token} {(now + DISCOVERY_IN_FLIGHT).isoformat()}",
             ),
         )
 
@@ -932,38 +912,22 @@ async def _claim_discovery_round(session_factory, node, journal, now: datetime) 
         attempt_id=node.launch_attempt_id,
         change=claim,
     )
-    return token if claimed is not None else None
+    if claimed is None:
+        await _release_round(session_factory, node, token)
+        return None
+    return token
 
 
 async def _holds_round(session_factory, node, token: str) -> bool:
-    """Whether ``token``'s round is still the one in flight, inside its time (read fresh)."""
-    from app.platform.work_node_journal import JournalError, read_journal
-
-    async with session_factory() as db:
-        row = await db.get(type(node), node.id)
-        try:
-            journal = read_journal(row.provider_metadata) if row is not None else None
-        except JournalError:
-            return False
-    if journal is None or not (journal.discovery.in_flight or "").startswith(token + " "):
-        return False
-    until = _in_flight_until(journal.discovery)
-    return until is not None and _now() < until
+    """Whether ``token``'s read is still the one in flight, inside its time (read fresh)."""
+    return await records.holds_settlement_marker(
+        session_factory, node_id=node.id, org_id=node.organization_id, token=token, now=_now()
+    )
 
 
 async def _release_round(session_factory, node, token: str) -> None:
-    """End ``token``'s in-flight marker (only its own), so the next round may be claimed when it is due."""
-    await records.update_journal(
-        session_factory,
-        node_id=node.id,
-        org_id=node.organization_id,
-        attempt_id=node.launch_attempt_id,
-        change=lambda j: (
-            replace(j, discovery=replace(j.discovery, in_flight=None))
-            if (j.discovery.in_flight or "").startswith(token + " ")
-            else None
-        ),
-    )
+    """End ``token``'s in-flight marker (only its own)."""
+    await records.release_settlement_marker(session_factory, node_id=node.id, org_id=node.organization_id, token=token)
 
 
 async def _discovery_round(adapter, session_factory, node, journal, now: datetime) -> None:
