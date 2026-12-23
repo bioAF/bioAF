@@ -625,20 +625,25 @@ class GceVmInstance(VmInstance):
             current = client.get(project=project, zone=zone, instance=name)
             if not binding.get("provider_instance_id") or str(current.id) != str(binding["provider_instance_id"]):
                 raise RuntimeError("the VM under the name is not the recorded one")
-            sent.append(True)
-            operation = client.delete(project=project, zone=zone, instance=name)
-            operation.result(timeout=120)
+            from google.api_core.exceptions import ClientError as GoogleClientError
 
+            sent.append(True)
+            try:
+                operation = client.delete(project=project, zone=zone, instance=name)
+            except GoogleClientError:
+                answered.append("refused")  # the delete request itself was refused: nothing was deleted
+                raise
+            operation.result(timeout=120)  # a failed status lookup here is no answer about the deletion
+
+        answered: list[str] = []
         try:
             await asyncio.to_thread(delete)
             return True
         except Exception as exc:
-            from google.api_core.exceptions import ClientError as GoogleClientError
-
             logger.warning("Deletion of work node %s not confirmed by its operation: %s", name, type(exc).__name__)
-            # Refused before anything was sent, or answered with a client error: not deleted. Anything else
-            # after the request went out (a timeout, a lost answer, a server error) may have deleted it.
-            if not sent or isinstance(exc, GoogleClientError):
+            # Refused before anything was sent, or the delete request itself refused: not deleted. Anything
+            # after the request was accepted (a timeout, a status lookup that failed) may have deleted it.
+            if not sent or answered:
                 return False
             return None
 

@@ -738,8 +738,10 @@ def _termination_accepted_at(state: dict, vm: str | None) -> datetime | None:
 
     if state.get("delete") not in ("accepted", "sent") or not vm or (state.get("save") or {}).get("vm") != vm:
         return None
-    # A deletion sent without a recorded answer may have been accepted: it is reconciled the same way.
-    return parse_time(state.get("delete_accepted_at") or state.get("delete_sent_at"))
+    # Each deletion is judged by its own record: an accepted one by its acceptance, a sent one without a
+    # recorded answer by its own send (never an earlier deletion's acceptance).
+    stamp = state.get("delete_accepted_at") if state.get("delete") == "accepted" else state.get("delete_sent_at")
+    return parse_time(stamp)
 
 
 async def _confirm_gone(adapter, binding: dict):
@@ -919,6 +921,7 @@ async def _release(node, *, adapter, storage, working_bucket: str, claim: StopCl
         raise ClaimLost()
     # Recorded before the request is sent: a reply that is lost leaves a deletion that may have happened, and
     # it is reconciled (never repeated, nothing saved again) before any later effect.
+    state = {k: v for k, v in state.items() if k not in ("delete_accepted_at",)}  # an earlier deletion's answer
     state = {**state, "delete": "sent", "delete_sent_at": _now().isoformat()}
     await claim.store(state)
     try:

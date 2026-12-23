@@ -631,3 +631,21 @@ async def test_a_row_moved_to_another_candidate_zone_than_its_created_request_is
     result, saver, claim = await _release(provider, patches, node)
     assert result.stop_failure == "state_unknown"
     assert not any("gone" in s for s in claim.stored) and not _deletes("gcp", fake)
+
+
+@pytest.mark.asyncio
+async def test_a_newer_unanswered_deletion_is_judged_by_its_own_send_never_an_earlier_acceptance():
+    """Review round 6: immediate retries after an unanswered deletion never save and delete again."""
+    provider, fake, instance, patches = _ec2_cloud()
+    old = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
+    saved = {"vm": instance["id"], "files": [], "count": 0}
+    state = {
+        "save": saved,
+        "delete": "sent",
+        "delete_accepted_at": old,  # an earlier deletion's acceptance, long past the settle window
+        "delete_sent_at": datetime.now(timezone.utc).isoformat(),
+    }
+    result, saver, _ = await _release(provider, patches, _node("aws", instance, metadata={"stop": state}))
+    assert result.stop_failure == "delete_unconfirmed"
+    saver.assert_not_awaited()
+    assert not _deletes("aws", fake)
