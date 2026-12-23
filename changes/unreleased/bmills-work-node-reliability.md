@@ -169,3 +169,23 @@
   judge each deletion by its own record.
 - Tag image builders by role so Work Node inventory excludes only them; bound the copy wrapper's wait and
   report timeouts explicitly; store range proofs as appended pages with the attempt that produced them.
+- Bind each range proof to the file version and stored copy it proves, and never let a full Stop write drop
+  or restore proof pages.
+- Never read or release a VM whose immutable ID no request of its launch recorded, or that another Work Node
+  backend (including local mode) bound; refuse EC2 deployments whose candidates cannot each identify one
+  request.
+- Make one delivery decision for the attempt that copied a file and every successor, and set aside the
+  origin of any delivery a final check disproves.
+- Settle a GCE request only from finished inserts naming exactly one VM, and conclude "no VM" only from its
+  own recorded operation.
+- Prove File work ownership again after each remote copy, at each relocation's commit and before every
+  cleanup deletion.
+- Settle an outstanding Work Node deletion only from the provider's record of it (GCE delete operations, EC2
+  CloudTrail events), never on elapsed time. The AWS app policy gains read-only `cloudtrail:LookupEvents`.
+- Refuse downloads of a registered version the store cannot pin, and serve File content only as its
+  registered version.
+- Track each launch discovery round's in-flight read, bound every settlement read, apply readiness results
+  only to the binding they observed, and advance launches off the heartbeat.
+- Bound relay abandonment and settle a Stop's launch within the attempt's remaining time; commit a legacy
+  build's record before inspecting its image; decide machine availability in one place for the listing and
+  every launch.
