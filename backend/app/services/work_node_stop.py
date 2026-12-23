@@ -607,7 +607,10 @@ def reusable_proof(check: dict, size: int) -> dict | None:
     if check.get("md5") or check.get("method") in _DIGEST_METHODS:
         return dict(check) if digest_proof(check) else None
     if "ranges" in check:
-        return {**check, "ranges": proven_ranges(check, size)}
+        # Range proof only under its own method: ranges recorded under any other (or none) prove nothing and
+        # are proved again from the start.
+        ranges = proven_ranges(check, size) if check.get("method") == "sha256_ranges" else []
+        return {**check, "ranges": ranges, "method": "sha256_ranges"}
     return None
 
 

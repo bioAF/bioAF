@@ -1588,3 +1588,40 @@ async def test_a_relay_waiting_for_its_slot_never_outlasts_the_claim(node):
         assert uri is None and time.monotonic() - started < 5
     finally:
         slot.release()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", [None, "", "stream_md5", "sha1_ranges"])
+async def test_persisted_ranges_without_the_range_method_never_certify_a_stored_copy(node, method):
+    """Round 9 item 9: well-formed, complete ranges whose check lacks the sha256_ranges method are not range
+    proof: the stored side is read, and a differing copy is never certified."""
+    import hashlib
+
+    _write(node.root, "a.bin", b"good")
+    first = await _save(node)
+    check = dict(work_node_stop.verified_checks(first)["a.bin"])
+    await node.store.write_bytes(check["uri"], b"evil")
+    stored = await node.store.object_identity(check["uri"])
+    previous = {
+        "a.bin": {
+            "ident": check["ident"],
+            "size": 4,
+            "uri": check["uri"],
+            "version": stored.version,
+            "ranges": [[0, 4, hashlib.sha256(b"good").hexdigest()]],
+            **({"method": method} if method is not None else {}),
+        }
+    }
+    result = await work_node_stop.save_and_verify(
+        sync_command=None,
+        address="10.0.0.5",
+        sync_private_key="sync-private",
+        host_public_key="ssh-ed25519 AAAAhost",
+        storage=node.store,
+        prefix_uri=PREFIX,
+        previous=previous,
+        root=str(node.root),
+        python=sys.executable,
+        locations={"a.bin": check["uri"]},
+    )
+    assert not result.ok
