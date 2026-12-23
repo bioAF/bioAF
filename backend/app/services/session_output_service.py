@@ -220,6 +220,7 @@ class SessionOutputService:
         results_bucket: str,
         files: list[dict],
         previous: dict | None = None,
+        guard=None,
     ) -> tuple[dict[str, dict], list[str]]:
         """Publish verified recovery copies at ``sessions/<id>/outputs/<path>`` in the results store.
 
@@ -246,6 +247,8 @@ class SessionOutputService:
 
         async with admitted(db, error=StorageWritesPaused, message=STORAGE_PAUSED):
             for f in files:
+                if guard is not None:
+                    await guard()  # ownership re-proved before every publication
                 path = f["path"]
                 dest = adapter.build_uri(results_bucket, f"sessions/{int(session_id)}/outputs/{path}")
                 earlier = previous.get(path)
@@ -420,6 +423,7 @@ class SessionOutputService:
         results_bucket: str,
         *,
         organization_id: int,
+        guard=None,
     ) -> str:
         """Move each of the session's registered outputs to the same session path in the results store.
 
@@ -460,6 +464,8 @@ class SessionOutputService:
         )
         moved = kept = 0
         for file_id in file_ids:
+            if guard is not None:
+                await guard()  # the caller's ownership, proved before each file's copy (a loss stops the batch)
             try:
                 # Phase 1, no lock held: read the File and publish its create-only copy (the remote wait).
                 file = (
@@ -500,6 +506,8 @@ class SessionOutputService:
                         db, locked, destination=destination, previous=previous, proven_copy=proven
                     )
                     moved += 1
+                # Each relocation is committed by itself: no File stays locked while the next one is copied.
+                await db.commit()
             except Exception as exc:
                 kept += 1
                 logger.warning(

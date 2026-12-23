@@ -1261,6 +1261,7 @@ class WorkNodeService:
                         results_bucket=results_bucket,
                         files=staged,
                         previous=dict(work.get("published") or {}),
+                        guard=require_pass,
                     )
                     unsafe += refused
                 else:
@@ -1324,6 +1325,7 @@ class WorkNodeService:
                         working_bucket=working_bucket,
                         results_bucket=results_bucket,
                         organization_id=node.organization_id,
+                        guard=require_pass,
                     )
                 except RuntimeError:
                     # Some moved, some not: the moved ones are kept (committed), the rest stay owed.

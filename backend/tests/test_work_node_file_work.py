@@ -787,3 +787,47 @@ async def test_an_output_copy_is_published_with_no_file_row_lock_held(session, c
         with patch.object(FileOrganizationService, "publish_copy", side_effect=check_unlocked):
             assert await _settle(comp_bio_user, node.id)
         assert unlocked
+
+
+@pytest.mark.asyncio
+async def test_a_pass_displaced_mid_batch_publishes_nothing_more_and_no_file_stays_locked(
+    session, comp_bio_user, tmp_path
+):
+    """Review round 6: ownership is proved before each file's effect; each move commits by itself."""
+    from datetime import datetime, timezone
+
+    from app.database import async_session_factory
+    from app.services.file_organization import FileOrganizationService
+
+    await _config(session, working_bucket_name=WORKING, results_bucket_name=RESULTS)
+    with _store(tmp_path) as store:
+        node = await _released(session, comp_bio_user, [])
+        a = await _put(store, store.build_uri(WORKING, f"sessions/{node.id}/outputs/a.txt"), b"alpha")
+        b = await _put(store, store.build_uri(WORKING, f"sessions/{node.id}/outputs/b.txt"), b"beta")
+        node.provider_metadata = {"file_work": {"state": "pending", "files": [_entry("a.txt", a), _entry("b.txt", b)]}}
+        await session.commit()
+        real = FileOrganizationService.publish_copy
+        published: list[int] = []
+        locked_during_second: list[bool] = []
+
+        async def first_then_lose_ownership(db, file, **kw):
+            if published:
+                async with async_session_factory() as other:
+                    try:
+                        await other.execute(
+                            text("SELECT id FROM files WHERE id = :id FOR UPDATE NOWAIT"), {"id": published[0]}
+                        )
+                        locked_during_second.append(False)
+                    except Exception:
+                        locked_during_second.append(True)
+                    await other.rollback()
+            result = await real(db, file, **kw)
+            published.append(file.id)
+            if len(published) == 1:
+                await _set_work(node.id, **{"pass": {"id": "successor", "at": datetime.now(timezone.utc).isoformat()}})
+            return result
+
+        with patch.object(FileOrganizationService, "publish_copy", side_effect=first_then_lose_ownership):
+            assert not await _settle(comp_bio_user, node.id)
+        assert len(published) == 1  # the displaced pass published nothing after losing ownership
+        assert not any(locked_during_second)
