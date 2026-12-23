@@ -183,7 +183,9 @@ async def _record_answer(session_factory, node_id, org_id, attempt_id, key, outc
         state="created" if outcome.kind == "created" else "refused",
         reason=outcome.reason,
         operation=outcome.operation,
-        instance_id=(outcome.instance.provider_instance_id or outcome.instance.name) if outcome.instance else None,
+        # Only the provider's own immutable ID: a name never stands in for it (a missing ID stays missing and
+        # is recovered from correlated evidence later).
+        instance_id=(outcome.instance.provider_instance_id or None) if outcome.instance else None,
         answered_at=_now().isoformat(),
     )
     await records.update_journal(

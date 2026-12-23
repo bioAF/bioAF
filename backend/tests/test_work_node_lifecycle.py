@@ -1288,3 +1288,33 @@ async def test_a_failed_partial_launch_still_has_its_binding_completed_within_bo
     row = await _fresh(node_id)
     assert (row.status, row.provider_instance_id) == ("failed", "77")
     assert adapter.settle_launch.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_a_created_answer_without_an_immutable_id_records_none_and_is_recovered(session, comp_bio_user):
+    """Review round 6: the VM name never stands in for a missing ID, so the correct VM is still recognized."""
+    from app.database import async_session_factory
+    from app.platform.work_node_inventory import ManagedInstance, RequestOutcome
+    from app.platform.work_node_journal import LaunchRequest, read_journal
+    from app.services import work_node_lifecycle, work_node_records
+
+    node_id = await _starting_row(session, comp_bio_user, {"version": 2})
+    entry = LaunchRequest(key="us-central1-b", state="requested", zone="us-central1-b")
+    await work_node_records.open_request(
+        async_session_factory,
+        node_id=node_id,
+        org_id=comp_bio_user.organization_id,
+        attempt_id="attempt-1",
+        entry=entry,
+    )
+    vm = ManagedInstance(name="bioaf-worknode-x", session_id=str(node_id), zone="us-central1-b")  # ID unread
+    await work_node_lifecycle._record_answer(
+        async_session_factory,
+        node_id,
+        comp_bio_user.organization_id,
+        "attempt-1",
+        "us-central1-b",
+        RequestOutcome("created", instance=vm),
+    )
+    (request,) = read_journal((await _fresh(node_id)).provider_metadata).requests
+    assert (request.state, request.instance_id) == ("created", None)
