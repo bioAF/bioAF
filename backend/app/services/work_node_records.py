@@ -202,8 +202,10 @@ async def bind_instance(
     zone: str | None,
     location: str | None,
     provider_instance_id: str | None,
+    expected: dict | None = None,
 ) -> bool:
-    """Fill the row's missing VM binding from a correlated create. Never overwrites a recorded binding:
+    """Fill the row's missing VM binding from a correlated create, only while the row's binding is still
+    ``expected`` (``binding_doc``) when given: the evidence the settlement read was decided on. Never overwrites a recorded binding:
     any identity already recorded (instance name, or an immutable ID recorded without one) must agree.
 
     Independent of status: a late reply adds matching evidence (so a Stop can find the VM) without
@@ -216,9 +218,11 @@ async def bind_instance(
                 "gce_project_id = COALESCE(:location, gce_project_id), "
                 "provider_instance_id = COALESCE(:iid, provider_instance_id) "
                 f"WHERE {_GUARD} AND launch_attempt_id = :attempt AND gce_instance_name IS NULL "
-                "AND (provider_instance_id IS NULL OR provider_instance_id = CAST(:iid AS text))"
+                "AND (provider_instance_id IS NULL OR provider_instance_id = CAST(:iid AS text)) "
+                f"AND {_BINDING_HELD}"
             ),
             {
+                "binding": _doc(expected),
                 "name": instance_name,
                 "zone": zone,
                 "location": location,
@@ -233,7 +237,14 @@ async def bind_instance(
 
 
 async def complete_binding(
-    session_factory, *, node_id: int, org_id: int, attempt_id: str, instance_name: str, provider_instance_id: str
+    session_factory,
+    *,
+    node_id: int,
+    org_id: int,
+    attempt_id: str,
+    instance_name: str,
+    provider_instance_id: str,
+    expected: dict | None = None,
 ) -> bool:
     """Fill the immutable ID of a binding recorded without one (its name was recorded, its ID could not be
     read), only for the same launch attempt and the same name, and only while no ID is recorded."""
@@ -242,9 +253,16 @@ async def complete_binding(
             text(
                 "UPDATE compute_sessions SET provider_instance_id = :iid "
                 f"WHERE {_GUARD} AND launch_attempt_id = :attempt AND gce_instance_name = :name "
-                "AND provider_instance_id IS NULL"
+                f"AND provider_instance_id IS NULL AND {_BINDING_HELD}"
             ),
-            {"iid": provider_instance_id, "name": instance_name, "id": node_id, "org": org_id, "attempt": attempt_id},
+            {
+                "iid": provider_instance_id,
+                "name": instance_name,
+                "id": node_id,
+                "org": org_id,
+                "attempt": attempt_id,
+                "binding": _doc(expected),
+            },
         )
         await db.commit()
         return bool(result.rowcount)
@@ -314,7 +332,8 @@ async def transition(
 # it changes nothing once any of these changed since the caller read the binding.
 _BINDING_DOC = (
     "jsonb_build_object('name', gce_instance_name, 'zone', gce_zone, 'location', gce_project_id, "
-    "'id', provider_instance_id, 'target', provider_metadata #> '{launch_journal,target}', "
+    "'id', provider_instance_id, 'attempt', launch_attempt_id, 'user', user_id, 'route', sync_route, "
+    "'target', provider_metadata #> '{launch_journal,target}', "
     "'requests', provider_metadata #> '{launch_journal,requests}')"
 )
 _BINDING_HELD = f"(CAST(:binding AS jsonb) IS NULL OR {_BINDING_DOC} = CAST(:binding AS jsonb))"
@@ -327,6 +346,9 @@ def binding_doc(binding: dict) -> dict:
         "zone": binding.get("zone"),
         "location": binding.get("location"),
         "id": binding.get("provider_instance_id"),
+        "attempt": binding.get("launch_attempt_id"),
+        "user": binding.get("user_id"),
+        "route": binding.get("sync_route"),
         "target": binding.get("target_doc"),
         "requests": binding.get("requests_doc"),
     }

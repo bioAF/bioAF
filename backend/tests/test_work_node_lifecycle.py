@@ -1950,3 +1950,64 @@ async def test_one_malformed_journal_never_stops_the_heartbeat_from_advancing_ot
         await work_node_lifecycle.advance_launches(adapter, async_session_factory)
     assert adapter.settle_launch.await_count == 1  # the good launch's discovery round ran
     assert (await _fresh(good)).status == "starting"
+
+
+@pytest.mark.asyncio
+async def test_a_settled_vm_is_never_bound_once_the_journal_recorded_another_immutable_id(session, comp_bio_user):
+    """Round 10 item 2: settlement decided on the journal as read; a journal that records another immutable ID
+    meanwhile is a different binding: nothing is bound, discovery does not end, readiness does not start."""
+    from datetime import datetime, timezone
+
+    from app.database import async_session_factory
+    from app.platform.work_node_inventory import InstanceObservation, LaunchOutcome, ManagedInstance
+    from app.platform.work_node_journal import read_journal
+    from app.services import work_node_lifecycle
+
+    now = datetime.now(timezone.utc).isoformat()
+    node_id = await _starting_row(
+        session,
+        comp_bio_user,
+        {
+            "version": 2,
+            "runner": {"process": "gone"},
+            "reserved_at": now,
+            "requests": [{"key": "us-central1-b", "state": "requested", "zone": "us-central1-b", "sent_at": now}],
+        },
+    )
+
+    async def settle_while_rejournaled(*a, **kw):
+        async with async_session_factory() as db:
+            await db.execute(
+                text(
+                    "UPDATE compute_sessions SET provider_metadata = jsonb_set(provider_metadata, "
+                    "'{launch_journal,requests,0,instance_id}', to_jsonb(CAST('999' AS text))) WHERE id = :id"
+                ),
+                {"id": node_id},
+            )
+            await db.commit()
+        return LaunchOutcome(
+            "created",
+            ManagedInstance(
+                name="bioaf-worknode-x",
+                session_id=str(node_id),
+                zone="us-central1-b",
+                provider_instance_id="77",
+                launch_attempt_id="attempt-1",
+            ),
+        )
+
+    adapter = MagicMock()
+    adapter.settle_launch = AsyncMock(side_effect=settle_while_rejournaled)
+    adapter.observe_instance = AsyncMock(return_value=InstanceObservation(state="running", identity_matches=True))
+    node = await _fresh(node_id)
+    with (
+        patch.object(work_node_lifecycle, "runner_may_still_run", return_value=False),
+        patch.object(work_node_lifecycle, "start_readiness") as readiness,
+    ):
+        await work_node_lifecycle._discovery_round(
+            adapter, async_session_factory, node, read_journal(node.provider_metadata), work_node_lifecycle._now()
+        )
+    row = await _fresh(node_id)
+    assert row.gce_instance_name is None and row.provider_instance_id is None
+    assert not read_journal(row.provider_metadata).discovery.ended
+    readiness.assert_not_called()

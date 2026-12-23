@@ -684,3 +684,47 @@ async def test_a_stop_of_a_bound_vm_with_an_unreadable_journal_keeps_it_and_its_
     row = await _fresh(node.id)
     assert (row.status, row.stop_failure) == ("stop_failed", "state_unknown")
     assert row.sync_private_key == "sync-private"
+
+
+@pytest.mark.asyncio
+async def test_a_vm_replaced_while_a_recorded_release_is_recovered_is_never_marked_stopped(session, comp_bio_user):
+    """Round 10 item 2: recovery of an existing release proof is recorded only for the binding it began on;
+    a replacement bound meanwhile is never marked stopped and keeps its sync credential."""
+    from app.database import async_session_factory
+    from app.services import work_node_stop
+    from app.services.work_node_service import STOP_CLAIM_TTL, WorkNodeService
+
+    node = await _row(
+        session,
+        comp_bio_user,
+        status="stopping",
+        claimed=datetime.now(timezone.utc) - STOP_CLAIM_TTL - timedelta(seconds=5),
+    )
+    node.provider_metadata = {"stop": {"gone": _proved(node)}}
+    node.sync_private_key = "sync-private"
+    await session.commit()
+
+    async def rebind_now():
+        async with async_session_factory() as db:
+            await db.execute(
+                text("UPDATE compute_sessions SET provider_instance_id = 'i-replacement' WHERE id = :id"),
+                {"id": node.id},
+            )
+            await db.commit()
+
+    real_begin = work_node_stop.begin_attempt
+
+    async def begin_then_rebind(n, claim, *, resuming):
+        attempt = await real_begin(n, claim, resuming=resuming)
+        await rebind_now()  # the replacement is bound while this Stop recovers the old VM's release
+        return attempt
+
+    with (
+        patch("app.services.work_node_service.get_work_node_adapter") as adapter,
+        patch.object(work_node_stop, "begin_attempt", side_effect=begin_then_rebind),
+        patch.object(WorkNodeService, "bounded_file_work", AsyncMock()),
+    ):
+        adapter.return_value.is_local = False
+        await WorkNodeService._background_stop(node.id, node.organization_id, "stopping")
+    row = await _fresh(node.id)
+    assert row.status != "stopped" and row.sync_private_key == "sync-private"

@@ -959,6 +959,11 @@ class WorkNodeService:
             held=node.stop_claimed_at,  # type: ignore[arg-type]
         )
         claim.takeover = old_status == "stopping"
+        from app.platform.work_node_inventory import binding_of as _bound
+        from app.services.work_node_records import binding_doc as _doc_of
+
+        # Every write of this Stop, the final record included, is guarded by the complete binding it began on.
+        claim.binding = _doc_of(_bound(node))
         # Durable release evidence first (the one check, ``released_record``): a VM already proven gone is a
         # finished release whatever the attempts before it, never another failure or an exhausted retry.
         prefix = (

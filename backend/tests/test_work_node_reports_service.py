@@ -443,3 +443,33 @@ async def test_reporting_needs_no_node_to_backend_callback_address(
     script = _build_startup_script(vm_spec)
     assert "crontab" not in script
     assert "/heartbeat" not in script
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change",
+    [
+        "UPDATE compute_sessions SET provider_instance_id = 'i-replacement' WHERE id = :id",
+        "UPDATE compute_sessions SET gce_instance_name = 'vm-replacement' WHERE id = :id",
+        "UPDATE compute_sessions SET sync_route = CASE WHEN sync_route = 'public' THEN 'private-v1' ELSE 'public' END "
+        "WHERE id = :id",
+    ],
+    ids=["immutable_id", "name", "route"],
+)
+async def test_a_report_for_a_vm_rebound_while_it_was_read_records_nothing(node, change):
+    """Round 10 item 2: the report completes only for the binding it read; a replacement VM never receives
+    the old VM's heartbeat or SSH policy result."""
+    before = await _row(node.id)
+
+    async def rebind_then_answer(*a, **kw):
+        async with _factory()() as s:
+            await s.execute(text(change), {"id": node.id})
+            await s.commit()
+        return NodeReportResult(outcome="reported", ssh_policy_status="applied")
+
+    await _round(_adapter(side_effect=rebind_then_answer))
+    row = await _row(node.id)
+    assert row.heartbeat_at == before.heartbeat_at
+    assert (row.provider_metadata or {}).get("ssh_policy_status") == (before.provider_metadata or {}).get(
+        "ssh_policy_status"
+    )

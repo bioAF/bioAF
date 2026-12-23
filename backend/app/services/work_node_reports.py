@@ -165,8 +165,15 @@ async def _complete(factory, target: _Target, outcome: str, policy: str | None, 
                 select(ComputeSession).where(ComputeSession.id == target.id, _same_launch(target)).with_for_update()
             )
         ).scalar_one_or_none()
-        if node is None or node.status not in ELIGIBLE_STATUSES:
-            # Stopped, failed or replaced while the report was in flight: a late reply changes nothing.
+        from app.platform.work_node_inventory import binding_of
+        from app.services.work_node_records import binding_doc
+
+        if (
+            node is None
+            or node.status not in ELIGIBLE_STATUSES
+            or binding_doc(binding_of(node)) != binding_doc(target.binding)
+        ):
+            # Stopped, failed, replaced or rebound while the report was in flight: a late reply changes nothing.
             await session.rollback()
             return
         if outcome == REPORT_REPORTED:

@@ -761,6 +761,7 @@ async def complete_partial_binding(adapter, session_factory, node, *, timeout: f
         attempt_id=node.launch_attempt_id,
         instance_name=instance.name,
         provider_instance_id=str(instance.provider_instance_id),
+        expected=_settled_on(node),
     )
 
 
@@ -823,7 +824,16 @@ async def bind_found(session_factory, node, instance, *, journal=None) -> bool:
         zone=instance.zone,
         location=location,
         provider_instance_id=instance.provider_instance_id,
+        expected=_settled_on(node),
     )
+
+
+def _settled_on(node) -> dict:
+    """The complete binding a settlement read was decided on (the row as read before it): a write that
+    records the settled VM changes nothing once any of it changed meanwhile."""
+    from app.platform.work_node_inventory import binding_of
+
+    return records.binding_doc(binding_of(node))
 
 
 def read_marker_lifetime(budget: float) -> timedelta:
