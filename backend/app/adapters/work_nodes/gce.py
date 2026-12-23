@@ -1053,8 +1053,8 @@ class GceVmInstance(VmInstance):
         for _zone, scoped in pages:
             for instance in getattr(scoped, "instances", None) or []:
                 labels = dict(instance.labels or {})
-                if not labels.get("bioaf-session"):
-                    continue  # a managed VM that is no Work Node (an image builder): not inventory
+                if labels.get("bioaf-role") == "image-builder":
+                    continue  # positively an image builder; anything unclassified stays for the safety checks
                 found.append(
                     ManagedInstance(
                         name=instance.name,

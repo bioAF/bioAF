@@ -839,7 +839,19 @@ async def test_ec2_inventory_never_lists_an_image_builder():
     ec2.get_paginator.return_value.paginate.return_value = [
         {
             "Reservations": [
-                {"Instances": [{"InstanceId": "i-packer", "Tags": [{"Key": "bioaf-managed", "Value": "true"}]}]},
+                {
+                    "Instances": [
+                        {
+                            "InstanceId": "i-packer",
+                            "Tags": [
+                                {"Key": "bioaf-managed", "Value": "true"},
+                                {"Key": "bioaf-role", "Value": "image-builder"},
+                            ],
+                        }
+                    ]
+                },
+                # Review round 6: a managed instance with no session and no role is kept (unclassified).
+                {"Instances": [{"InstanceId": "i-unknown", "Tags": [{"Key": "bioaf-managed", "Value": "true"}]}]},
                 {
                     "Instances": [
                         {
@@ -853,7 +865,7 @@ async def test_ec2_inventory_never_lists_an_image_builder():
     ]
     with patch.object(provider, "_client", return_value=ec2):
         listed = await provider.inventory_instances()
-    assert [i.name for i in listed] == ["i-node"]
+    assert [i.name for i in listed] == ["i-unknown", "i-node"]
 
 
 @pytest.mark.asyncio

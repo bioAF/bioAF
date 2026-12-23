@@ -837,8 +837,8 @@ class Ec2VmInstance(VmInstance):
             for reservation in page.get("Reservations", []):
                 for inst in reservation.get("Instances", []):
                     tags = {t["Key"]: t["Value"] for t in inst.get("Tags", [])}
-                    if not tags.get("bioaf-session"):
-                        continue  # a managed instance that is no Work Node (an image builder): not inventory
+                    if tags.get("bioaf-role") == "image-builder":
+                        continue  # positively an image builder; anything unclassified stays for the safety checks
                     found.append(
                         ManagedInstance(
                             name=inst["InstanceId"],

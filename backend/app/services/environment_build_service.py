@@ -74,6 +74,11 @@ source "googlecompute" "work_node" {
   project_id   = var.project_id
   zone         = var.zone
   machine_type = "e2-standard-4"
+  # The builder VM names its role, so Work Node inventory excludes exactly it (nothing else).
+  labels = {
+    bioaf-managed = "true"
+    bioaf-role    = "image-builder"
+  }
 
   # Ubuntu 26.04 (OpenSSH 10.x, hybrid ML-KEM key exchange by default), the same family the installer resolves
   # for application hosts (installer/host_os_policy.sh). Older images and running nodes are unchanged.
@@ -245,6 +250,8 @@ source "amazon-ebs" "work_node" {
   run_tags = {
     "bioaf:installation" = var.installation_id
     bioaf-managed        = "true"
+    # The builder instance names its role, so Work Node inventory excludes exactly it (nothing else).
+    bioaf-role = "image-builder"
   }
   run_volume_tags = {
     "bioaf:installation" = var.installation_id
