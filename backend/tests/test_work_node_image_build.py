@@ -765,3 +765,40 @@ async def test_a_legacy_builds_image_is_inspected_with_no_row_lock_held(session,
     ):
         await _poll(session, cloud)
     assert seen.get("unlocked")
+
+
+@pytest.mark.asyncio
+async def test_polling_releases_each_builds_row_before_the_next_builds_provider_read(session, admin_user, cloud):
+    """Round 8 item 14: with two builds in progress, the first build's recorded change is committed before
+    the second build's status is read from the provider: no version stays locked across that wait."""
+    from sqlalchemy import text
+
+
+    env_a, a = await _work_node_env(session, admin_user.organization_id, admin_user.id, "Env A", "a")
+    build_a = await _build(session, cloud, admin_user.organization_id, admin_user.id, env_a, a)
+    env_b, b = await _work_node_env(session, admin_user.organization_id, admin_user.id, "Env B", "b")
+    build_b = await _build(session, cloud, admin_user.organization_id, admin_user.id, env_b, b)
+    await session.commit()
+    cloud.status[build_a] = "FAILED" if cloud.name == "aws" else "FAILURE"  # A changes (failed)
+    cloud.status[build_b] = "IN_PROGRESS" if cloud.name == "aws" else "WORKING"
+    from app.services import notebook_image_service
+
+    real = notebook_image_service.check_build_status
+    seen = {}
+
+    async def probe(db, build_id):
+        if build_id == build_b:
+            from app.database import async_session_factory
+
+            async with async_session_factory() as other:
+                await other.execute(
+                    text("SELECT id FROM environment_versions WHERE id = :id FOR UPDATE NOWAIT"), {"id": a.id}
+                )
+                seen["unlocked"] = True
+                await other.rollback()
+        return await real(db, build_id)
+
+    with patch.object(notebook_image_service, "check_build_status", side_effect=probe):
+        await _poll(session, cloud)
+    await session.commit()
+    assert seen.get("unlocked")

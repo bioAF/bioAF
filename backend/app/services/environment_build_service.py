@@ -1333,7 +1333,11 @@ class EnvironmentBuildService:
 
         changed = 0
         completed_versions: list[EnvironmentVersion] = []
-        for version in building_versions:
+        for index, version in enumerate(building_versions):
+            if index:
+                # Each build's recorded change is committed before the next build's provider read: no version
+                # row stays locked across another build's remote wait.
+                await session.commit()
             build_id = version.build_id
             if not build_id:
                 if (version.vm_image or {}).get("state") == "submitting":
