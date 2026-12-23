@@ -477,7 +477,10 @@ async def test_a_retried_move_whose_source_is_gone_keeps_the_remaining_copy(
     assert _live(fake, destination, adapter) == TRACE_ORIGINAL
     await session.refresh(trace)
     assert trace.storage_uri == destination
-    await _served_only_when_proven(client, admin_token, session, trace)
+    # Owner decision (2026-12-23): the source is gone and nothing proves the copy's bytes, so the File is kept
+    # and points at it, but is not shown until it is verified again.
+    content = await client.get(f"/api/files/{trace.id}/content", headers=_auth(admin_token))
+    assert content.status_code == 409 and TRACE_ORIGINAL not in content.content
     if readiness == "awaiting":
         assert (await _retry(session, trace)).ready_at is None
 
@@ -523,7 +526,13 @@ async def test_an_inconclusive_comparison_keeps_every_copy(
     assert retried.status_code == 200, retried.text
     await session.refresh(trace)
     assert trace.storage_uri == destination
-    await _served_only_when_proven(client, admin_token, session, trace)
+    content = await client.get(f"/api/files/{trace.id}/content", headers=_auth(admin_token))
+    if fault == "timeout":
+        # The source was still there: the retried move proved its copy, so the File is shown.
+        assert (content.status_code, content.content) == (200, TRACE_ORIGINAL)
+    else:
+        # The source vanished before the copy could be proved: kept, not shown until verified again.
+        assert content.status_code == 409
 
 
 @pytest.mark.parametrize("when", ["before-the-worker-retries", "after-a-restart"])
@@ -1204,23 +1213,29 @@ async def test_a_failed_file_delete_logs_no_object_path_or_provider_text(
     assert audits == 1
 
 
-async def _served_only_when_proven(client, token, session, trace):
-    """Owner decision (2026-12-23, Work Node reliability round 8): a File whose evidence a move left unproven
-    is kept and pointed at, but shown only when its bytes are positively proven to be the recorded ones;
-    otherwise refused (409) until it is verified again. Served bytes are always the original."""
-    from app.adapters.registry import get_storage_adapter
-    from app.services.file_verification_service import recorded_bytes_evidence, recorded_version
+@pytest.mark.parametrize("readiness", ["ready", "awaiting"])
+async def test_a_file_whose_copy_is_verified_again_is_shown_again(
+    client, admin_token, session, run, store, monkeypatch, admin_user, readiness
+):
+    """Round 9 item 7: an unproven copy is refused only until positive verification of its current version
+    (the verifier's observation of that object): then the File is shown again, as its bytes."""
+    from app.services.file_verification_service import VERIFIED, current_record
 
-    content = await client.get(f"/api/files/{trace.id}/content", headers=_auth(token))
-    recorded = await recorded_version(session, trace)
-    proven = recorded.identity is not None or (
-        recorded.invalidated
-        and await recorded_bytes_evidence(
-            session, trace, await get_storage_adapter().object_identity(trace.storage_uri)
-        )
-        is True
-    )
-    if proven or not recorded.invalidated:
-        assert (content.status_code, content.content) == (200, TRACE_ORIGINAL)
+    adapter, fake = store
+    if readiness == "ready":
+        trace = await _ready_trace(session, run, store)
     else:
-        assert content.status_code == 409
+        trace = await _unready_trace(session, run, store, monkeypatch, _timed_out)
+    other = await _experiment(session, admin_user, "Retry Target")
+    destination = await _interrupted_copy(session, store, trace, other.id)
+    await adapter.delete(trace.storage_uri)
+    assert (await _link(client, admin_token, trace.id, other.id)).status_code == 200
+    await session.refresh(trace)
+    assert (await client.get(f"/api/files/{trace.id}/content", headers=_auth(admin_token))).status_code == 409
+    # The verifier observes the copy now at the File's name (the fields FileVerificationService.begin records).
+    live = await adapter.object_identity(destination)
+    record = await current_record(session, trace.id)
+    record.status, record.observed_uri, record.observed_object_version = VERIFIED, destination, live.version
+    await session.commit()
+    content = await client.get(f"/api/files/{trace.id}/content", headers=_auth(admin_token))
+    assert (content.status_code, content.content) == (200, TRACE_ORIGINAL)

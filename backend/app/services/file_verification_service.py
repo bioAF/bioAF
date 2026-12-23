@@ -215,7 +215,9 @@ async def recorded_bytes_evidence(session: AsyncSession, file: File, identity: "
     if record is None:
         return None
     resolved = (record.discovery_context or {}).get(_RESOLVED_IDENTITY) or {}
-    if resolved.get("uri") == identity.uri and resolved.get("version"):
+    # A resolved identity a move left unproven names no version: it is no evidence either way, and the
+    # observation or checksum below can still prove (or disprove) the bytes.
+    if resolved.get("uri") == identity.uri and resolved.get("version") and resolved["version"] != _UNPROVEN:
         return resolved["version"] == identity.version
     if record.status == VERIFIED and record.observed_uri == identity.uri and record.observed_object_version:
         return record.observed_object_version == identity.version
