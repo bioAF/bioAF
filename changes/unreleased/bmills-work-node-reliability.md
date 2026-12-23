@@ -210,3 +210,14 @@
 - Commit each environment build's completion event with its ready state.
 - Let positive verification restore access to a File a move left unproven; compare recorded and current
   versions in the storage BAL so unchanged S3 Files recorded by ETag download.
+- Decide every Work Node launch request against the locked journal, so one launch never sends a second
+  request while another may have made a VM.
+- Guard every binding write, Stop, recovery and report completion with one complete binding fingerprint
+  (VM, project, launch attempt, owner, route, recorded target and requests).
+- Read launch evidence only through the versioned reader; a malformed journal is never acted on and never
+  stops other launches from advancing.
+- Settle GCE launches in their recorded project from this VM's own insert or delete operation only.
+- Run each readiness window from the live request's send.
+- Stage Work Node inputs only as their recorded version, refusing a File whose stored copy changed.
+- Keep the provider digest recorded at registration, so a copy a move could not prove is shown again when
+  its digest matches; download unchanged S3 objects written before versioning as their pinned null version.
