@@ -1216,6 +1216,13 @@ class WorkNodeProvider(ABC):
         """
         return False
 
+    async def settle_deletion(self, binding: dict, *, sent_at: str | None) -> str:
+        """What the provider's own record proves about the deletion of the bound instance sent at ``sent_at``:
+        ``"accepted"`` (a deletion of this immutable ID succeeded), ``"refused"`` (this installation's own
+        deletion of it after ``sent_at`` was refused, and none succeeded) or ``"unknown"``. Elapsed time is
+        never evidence; anything unreadable is unknown. Never raises."""
+        return "unknown"
+
     @abstractmethod
     async def get_vm_status(self, instance_name: str, zone: str) -> VmStatus:
         """Get VM status and external IP."""

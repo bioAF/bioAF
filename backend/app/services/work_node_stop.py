@@ -750,10 +750,6 @@ CHECKPOINT_PAGE = 200
 # Time kept at the end of every attempt for recording its outcome under the claim.
 FINAL_RECORD_RESERVE = timedelta(minutes=2)
 
-# How long an accepted deletion is waited for before it is settled as lapsed (the provider accepted it, but
-# the VM is still there): only then may a later attempt save and delete again.
-DELETE_SETTLE_WINDOW = timedelta(minutes=30)
-
 
 def _termination_accepted_at(state: dict, vm: str | None) -> datetime | None:
     """When this VM's termination was accepted, from the Stop record (None if it was not, or not this VM)."""
@@ -849,13 +845,16 @@ async def _release(node, *, adapter, storage, working_bucket: str, claim: StopCl
         logger.warning("Work node %s: its VM is not listed, and nothing proves it terminated", node.id)
         return StopResult(STOP_DELETE_UNCONFIRMED if accepted_at else STOP_STATE_UNKNOWN, prefix=prefix)
     if accepted_at is not None and not proves_released(observation):
-        # Still verifiably there after an accepted deletion. Within the settle window nothing is saved or
-        # deleted again; after it, and only while the same verified VM is running, the deletion is settled as
-        # lapsed and this attempt may save and delete again.
-        if _now() < accepted_at + DELETE_SETTLE_WINDOW or observation.state != "running":
+        # Still verifiably there after a deletion that may have been accepted. Nothing is saved or deleted
+        # again until the provider's own record of that deletion settles it as refused: elapsed time is never
+        # evidence that it lapsed (addendum rule 4). Accepted or unknown, it stays outstanding.
+        settled = await asyncio.wait_for(
+            adapter.settle_deletion(binding, sent_at=state.get("delete_sent_at")), timeout=_bounded(120)
+        )
+        if settled != "refused" or observation.state != "running":
             return StopResult(STOP_DELETE_UNCONFIRMED, prefix=prefix)
-        logger.warning("Work node %s: its accepted deletion lapsed (the VM is still running)", node.id)
-        state = {**state, "delete": "lapsed"}
+        logger.warning("Work node %s: its deletion was refused (the VM is still running)", node.id)
+        state = {**state, "delete": "refused", "delete_refused_at": _now().isoformat()}
         await claim.store(state)
     if observation.state in ("absent", "terminated"):
         await claim.store_part("gone", _gone_record(vm, observation))

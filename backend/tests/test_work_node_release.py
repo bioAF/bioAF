@@ -555,19 +555,6 @@ async def test_an_unproven_absence_after_the_settle_window_is_never_recorded_as_
 
 
 @pytest.mark.asyncio
-async def test_a_verified_running_vm_after_the_settle_window_is_saved_and_deleted_again():
-    provider, fake, instance, patches = _ec2_cloud()
-    saved = {"vm": instance["id"], "files": [], "count": 0}
-    accepted = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
-    node = _node(
-        "aws", instance, metadata={"stop": {"save": saved, "delete": "accepted", "delete_accepted_at": accepted}}
-    )
-    result, saver, claim = await _release(provider, patches, node)
-    saver.assert_awaited()
-    assert claim.stored[0]["delete"] == "lapsed"
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("cloud", ["aws", "gcp"])
 async def test_a_binding_whose_row_and_journal_disagree_is_never_observed_released_or_deleted(cloud):
     """Review round 5: an absence read against another project or zone than the launch recorded proves nothing."""
@@ -648,7 +635,7 @@ async def test_a_newer_unanswered_deletion_is_judged_by_its_own_send_never_an_ea
     state = {
         "save": saved,
         "delete": "sent",
-        "delete_accepted_at": old,  # an earlier deletion's acceptance, long past the settle window
+        "delete_accepted_at": old,  # an earlier deletion's acceptance, hours before this send
         "delete_sent_at": datetime.now(timezone.utc).isoformat(),
     }
     result, saver, _ = await _release(provider, patches, _node("aws", instance, metadata={"stop": state}))
@@ -889,3 +876,97 @@ async def test_a_local_mode_launch_records_its_binding_as_simulated(cloud):
     assert target["simulated"] is True
     node = _node(cloud, instance, metadata={"launch_journal": {"target": target}})
     assert binding_of(node)["simulated"] is True
+
+
+def _outstanding_deletion(cloud, instance, *, ago=timedelta(hours=2), state="accepted"):
+    sent = datetime.now(timezone.utc) - ago
+    stop = {
+        "save": {"vm": instance["id"], "files": [], "count": 0},
+        "delete": state,
+        "delete_sent_at": sent.isoformat(),
+        **({"delete_accepted_at": sent.isoformat()} if state == "accepted" else {}),
+    }
+    return sent, {"stop": stop}
+
+
+def _refuse_deletion(cloud, fake, instance, sent, *, role=None, before=False):
+    at = sent - timedelta(minutes=1) if before else sent + timedelta(seconds=5)
+    if cloud == "aws":
+        fake.terminate_event(instance["id"], at=at, error="UnauthorizedOperation", role=role)
+    else:
+        fake.operations.append(
+            {
+                "zone": instance["zone"],
+                "name": instance["name"],
+                "type": "delete",
+                "status": "DONE",
+                "error": "PERMISSION_DENIED",
+                "target_id": int(instance["id"]),
+                "user": role or fake.caller,
+                "insert_time": at.isoformat(),
+            }
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+@pytest.mark.parametrize("state", ["accepted", "sent"])
+async def test_an_outstanding_deletion_is_never_repeated_on_elapsed_time(cloud, state):
+    """Review round 7 (addendum rule 4): hours after a deletion that may have been accepted, the same
+    verified VM still running is never saved or deleted again without the provider's record settling it."""
+    provider, fake, instance, patches = CLOUDS[cloud]()
+    _, metadata = _outstanding_deletion(cloud, instance, state=state)
+    result, saver, claim = await _release(provider, patches, _node(cloud, instance, metadata=metadata))
+    assert result.stop_failure == "delete_unconfirmed"
+    saver.assert_not_awaited()
+    assert not _deletes(cloud, fake) and not any(s.get("delete") == "refused" for s in claim.stored)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+@pytest.mark.parametrize("evidence", ["another_caller", "before_the_send", "unreadable"])
+async def test_only_this_installations_own_refused_deletion_after_the_send_settles_it(cloud, evidence):
+    provider, fake, instance, patches = CLOUDS[cloud]()
+    sent, metadata = _outstanding_deletion(cloud, instance)
+    if evidence == "another_caller":
+        _refuse_deletion(cloud, fake, instance, sent, role="someone-else")
+    elif evidence == "before_the_send":
+        _refuse_deletion(cloud, fake, instance, sent, before=True)
+    elif cloud == "aws":
+        fake.trail_error = client_error("AccessDeniedException", 400)
+    else:
+        patches = [*patches, patch.object(fake, "list", side_effect=Forbidden("denied"))]
+    result, saver, _ = await _release(provider, patches, _node(cloud, instance, metadata=metadata))
+    assert result.stop_failure == "delete_unconfirmed"
+    saver.assert_not_awaited()
+    assert not _deletes(cloud, fake)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+async def test_a_deletion_the_provider_records_as_refused_is_saved_and_deleted_again(cloud):
+    """The positive control: this installation's own refused deletion, after the send, settles it; the
+    running VM is saved again and deleted."""
+    provider, fake, instance, patches = CLOUDS[cloud]()
+    sent, metadata = _outstanding_deletion(cloud, instance)
+    _refuse_deletion(cloud, fake, instance, sent)
+    result, saver, claim = await _release(provider, patches, _node(cloud, instance, metadata=metadata))
+    saver.assert_awaited_once()
+    assert _deletes(cloud, fake)
+    assert any(s.get("delete") == "refused" for s in claim.stored)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+async def test_a_succeeded_deletion_in_the_record_is_never_repeated(cloud):
+    provider, fake, instance, patches = CLOUDS[cloud]()
+    sent, metadata = _outstanding_deletion(cloud, instance)
+    _refuse_deletion(cloud, fake, instance, sent)
+    if cloud == "aws":
+        fake.terminate_event(instance["id"], at=sent + timedelta(seconds=9))
+    else:
+        fake.operations.append({**fake.operations[-1], "error": None})
+    result, saver, _ = await _release(provider, patches, _node(cloud, instance, metadata=metadata))
+    assert result.stop_failure == "delete_unconfirmed"
+    saver.assert_not_awaited()
+    assert not _deletes(cloud, fake)

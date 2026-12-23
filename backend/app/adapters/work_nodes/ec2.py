@@ -663,6 +663,68 @@ class Ec2VmInstance(VmInstance):
                 return False
             return None
 
+    async def settle_deletion(self, binding: dict, *, sent_at: str | None) -> str:
+        """From the bound instance's TerminateInstances events in CloudTrail (see WorkNodeProvider): one that
+        succeeded is "accepted"; "refused" only when this installation's own call (its role), made after the
+        send, was refused and none succeeded. CloudTrail delivers events minutes late: until the call appears,
+        unknown. A denied or unreadable history is unknown."""
+        import json
+
+        from app.platform.work_node_inventory import foreign_binding
+        from app.platform.work_node_journal import parse_time
+
+        if foreign_binding(binding, backend="ec2", simulated=self.is_local) or self.is_local:
+            return "unknown"
+        instance_id, sent = str(binding.get("provider_instance_id") or ""), parse_time(sent_at)
+        if not (instance_id and sent):
+            return "unknown"
+
+        def read() -> str:
+            caller = self._client("sts", region=binding.get("region")).get_caller_identity().get("Arn") or ""
+            # arn:aws:sts::<account>:assumed-role/<role>/<session>: the role this installation calls as.
+            role = caller.split(":assumed-role/", 1)[1].split("/", 1)[0] if ":assumed-role/" in caller else ""
+            trail = self._client("cloudtrail", region=binding.get("region"))
+            events, token = [], None
+            for _ in range(_TRAIL_PAGES):
+                kwargs = {
+                    "LookupAttributes": [{"AttributeKey": "ResourceName", "AttributeValue": instance_id}],
+                    "StartTime": sent,
+                    "MaxResults": 50,
+                }
+                if token:
+                    kwargs["NextToken"] = token
+                answer = trail.lookup_events(**kwargs)
+                events.extend(answer.get("Events") or [])
+                token = answer.get("NextToken")
+                if not token:
+                    break
+            else:
+                return "unknown"  # a history too long to read completely proves nothing
+            refused = False
+            for event in events:
+                if event.get("EventName") != "TerminateInstances":
+                    continue
+                detail = json.loads(event.get("CloudTrailEvent") or "{}")
+                named = [
+                    i.get("instanceId")
+                    for i in ((detail.get("requestParameters") or {}).get("instancesSet") or {}).get("items", [])
+                ]
+                if instance_id not in named:
+                    continue
+                if not detail.get("errorCode"):
+                    return "accepted"
+                issuer = ((detail.get("userIdentity") or {}).get("sessionContext") or {}).get("sessionIssuer") or {}
+                at = parse_time(detail.get("eventTime"))
+                if role and issuer.get("userName") == role and at is not None and at >= sent:
+                    refused = True
+            return "refused" if refused else "unknown"
+
+        try:
+            return await asyncio.to_thread(read)
+        except Exception as exc:
+            logger.warning("Deletion of work node %s could not be settled: %s", instance_id, type(exc).__name__)
+            return "unknown"
+
     async def readiness_failure(self, binding: dict, last_state: str | None) -> tuple[str, str]:
         """Why a bound instance did not become ready: (failure_reason, message) for the user."""
         from app.adapters.failure_classification import FAILURE_REASON_UNKNOWN
@@ -910,6 +972,10 @@ def _zone_in_region(zone: str, region: str) -> bool:
     """Whether ``zone`` is an Availability Zone name of ``region`` (the Region name and a zone letter)."""
     suffix = zone[len(region) :] if zone.startswith(region) else ""
     return len(suffix) == 1 and suffix.isalpha() and suffix.islower()
+
+
+# CloudTrail pages read when settling a deletion (50 events each): a longer history is left unknown.
+_TRAIL_PAGES = 20
 
 
 class Ec2WorkNodeProvider(Ec2VmInstance, WorkNodeProvider):

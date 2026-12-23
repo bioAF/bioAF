@@ -13,6 +13,7 @@ from __future__ import annotations
 import builtins
 
 import itertools
+from datetime import datetime, timezone
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
@@ -55,6 +56,44 @@ class FakeEc2:
     # Termination is reported in this many DescribeInstances reads after TerminateInstances.
     terminate_after_reads: int = 0
     owner_id: str = "111122223333"
+    # CloudTrail (the same double answers the cloudtrail and sts clients): events, and the app's role.
+    trail_events: list[dict] = field(default_factory=list)
+    trail_error: Exception | None = None
+    caller_role: str = "bioaf-app"
+
+    def get_caller_identity(self):
+        return {"Arn": f"arn:aws:sts::{self.account}:assumed-role/{self.caller_role}/session"}
+
+    def lookup_events(self, **kwargs):
+        """CloudTrail LookupEvents by ResourceName, from ``StartTime`` (event time)."""
+        import json as _json
+
+        self.calls.append(("lookup_events", kwargs))
+        if self.trail_error:
+            raise self.trail_error
+        wanted = kwargs["LookupAttributes"][0]["AttributeValue"]
+        start = kwargs.get("StartTime")
+        out = []
+        for detail in self.trail_events:
+            named = [i["instanceId"] for i in detail["requestParameters"]["instancesSet"]["items"]]
+            if wanted not in named:
+                continue
+            if start is not None and datetime.fromisoformat(detail["eventTime"]) < start:
+                continue
+            out.append({"EventName": detail["eventName"], "CloudTrailEvent": _json.dumps(detail)})
+        return {"Events": out}
+
+    def terminate_event(self, instance_id: str, *, at, error: str | None = None, role: str | None = None) -> None:
+        """A TerminateInstances event as CloudTrail records it."""
+        detail = {
+            "eventName": "TerminateInstances",
+            "eventTime": at.isoformat(),
+            "requestParameters": {"instancesSet": {"items": [{"instanceId": instance_id}]}},
+            "userIdentity": {"sessionContext": {"sessionIssuer": {"userName": role or self.caller_role}}},
+        }
+        if error:
+            detail["errorCode"] = error
+        self.trail_events.append(detail)
 
     def run_instances(self, **kwargs):
         self.calls.append(("run_instances", kwargs))
@@ -258,6 +297,8 @@ class FakeGce:
     _ids: Any = field(default_factory=lambda: itertools.count(4242))
     pending: dict[tuple[str, str], Any] = field(default_factory=dict)
     delete_error: Exception | None = None
+    # The service account the adapter's credentials act as (a delete operation's ``user``).
+    caller: str = "bioaf-app@proj.iam.gserviceaccount.com"
 
     # InstancesClient
     def insert(self, project, zone, instance_resource):
@@ -371,7 +412,19 @@ class FakeGce:
         self.calls.append(("delete", {"project": project, "zone": zone, "instance": instance}))
         if self.delete_error:
             raise self.delete_error
-        self.instances.pop((zone, instance), None)
+        gone = self.instances.pop((zone, instance), None)
+        self.operations.append(
+            {
+                "zone": zone,
+                "name": instance,
+                "type": "delete",
+                "status": "DONE",
+                "error": None,
+                "target_id": getattr(gone, "id", 0),
+                "user": self.caller,
+                "insert_time": datetime.now(timezone.utc).isoformat(),
+            }
+        )
         op = FakeGceOperation(self, zone, instance, "ok")
         return op
 
@@ -396,6 +449,8 @@ class FakeGce:
                 continue
             if f"/instances/{op['name']}" not in (request.filter or ""):
                 continue
+            if f'operationType = "{op.get("type", "insert")}"' not in (request.filter or ""):
+                continue
             row = _OpRow(op)
             rows.append(row)
         return iter(rows)
@@ -410,6 +465,7 @@ class _OpRow:
         self.error = _OpError(op["error"]) if op["error"] else None
         self.target_id = op.get("target_id", 0)
         self.insert_time = op.get("insert_time", "")
+        self.user = op.get("user", "")
 
 
 class _OpError:
@@ -428,7 +484,7 @@ def patch_gce(gce: FakeGce, provider) -> list:
         patch("google.cloud.compute_v1.InstancesClient", return_value=gce),
         patch("google.cloud.compute_v1.ZoneOperationsClient", return_value=gce),
         patch("google.cloud.compute_v1.DisksClient", return_value=gce),
-        patch.object(provider, "_get_gcp_credentials", return_value=MagicMock()),
+        patch.object(provider, "_get_gcp_credentials", return_value=MagicMock(service_account_email=gce.caller)),
         patch("google.cloud.compute_v1.MachineTypesClient", return_value=gce),
         patch("google.cloud.compute_v1.AcceleratorTypesClient", return_value=gce),
     ]

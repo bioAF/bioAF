@@ -133,7 +133,7 @@ JSON
         # must carry this installation's tag (Ec2ChangeOwned), so only bioAF's own templates qualify.
         cat <<JSON
 {"Version":"2012-10-17","Statement":[
-{"Sid":"Read","Effect":"Allow","Action":["ec2:Describe*","ec2:GetInstanceTypesFromInstanceRequirements","ec2:GetManagedPrefixListEntries","eks:Describe*","eks:List*","autoscaling:Describe*","iam:Get*","iam:List*","logs:Describe*","ecr:GetAuthorizationToken","ecr:Describe*","codebuild:BatchGet*","ce:GetCostAndUsage","s3:ListAllMyBuckets","sts:GetCallerIdentity"],"Resource":"*"},
+{"Sid":"Read","Effect":"Allow","Action":["ec2:Describe*","ec2:GetInstanceTypesFromInstanceRequirements","ec2:GetManagedPrefixListEntries","eks:Describe*","eks:List*","autoscaling:Describe*","iam:Get*","iam:List*","logs:Describe*","ecr:GetAuthorizationToken","ecr:Describe*","codebuild:BatchGet*","ce:GetCostAndUsage","s3:ListAllMyBuckets","sts:GetCallerIdentity","cloudtrail:LookupEvents"],"Resource":"*"},
 {"Sid":"Data","Effect":"Allow","Action":"s3:*","Resource":["arn:aws:s3:::bioaf-*","arn:aws:s3:::bioaf-*/*"],"Condition":{"StringEquals":{"aws:ResourceAccount":"${a}"}}},
 {"Sid":"Ec2CreateOwnedNetwork","Effect":"Allow","Action":["ec2:CreateVpc","ec2:CreateInternetGateway","ec2:CreateLaunchTemplate"],"Resource":["${ec2}:vpc/*","${ec2}:internet-gateway/*","${ec2}:launch-template/*"],"Condition":{${tagged}}},
 {"Sid":"Ec2CreateOwnedPeering","Effect":"Allow","Action":"ec2:CreateVpcPeeringConnection","Resource":"${ec2}:vpc-peering-connection/*","Condition":{${tagged}}},
