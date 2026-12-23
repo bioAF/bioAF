@@ -37,10 +37,10 @@ class Claim:
             raise work_node_stop.ClaimLost()
         self.stored.append(json.loads(json.dumps(state)))
 
-    async def append_ranges(self, file_path, ranges, *, replace=False):
+    async def append_ranges(self, file_path, ranges, *, replace=False, identity=None):
         current = json.loads(json.dumps(self.stored[-1])) if self.stored else {}
         pages = [] if replace else list((current.get("ranges") or {}).get(file_path) or [])
-        current.setdefault("ranges", {})[file_path] = [*pages, {"ranges": ranges}]
+        current.setdefault("ranges", {})[file_path] = [*pages, {**(identity or {}), "ranges": ranges}]
         self.stored.append(current)
 
     async def store_part(self, key, value, *, merge=False):
@@ -655,3 +655,163 @@ async def test_a_newer_unanswered_deletion_is_judged_by_its_own_send_never_an_ea
     assert result.stop_failure == "delete_unconfirmed"
     saver.assert_not_awaited()
     assert not _deletes("aws", fake)
+
+
+async def _db_release(row, provider, patches, *, saver):
+    """``release`` with the real Stop claim against the stored row: every state write is the database's."""
+    import contextlib
+
+    from app.database import async_session_factory
+    from sqlalchemy import select
+
+    from app.models.notebook_session import ComputeSession
+
+    async with async_session_factory() as db:
+        node = (await db.execute(select(ComputeSession).where(ComputeSession.id == row.id))).scalar_one()
+    held = datetime.now(timezone.utc)
+    async with async_session_factory() as db:
+        await db.execute(
+            __import__("sqlalchemy").text("UPDATE compute_sessions SET stop_claimed_at = :t WHERE id = :id"),
+            {"t": held, "id": row.id},
+        )
+        await db.commit()
+    attempt = ((node.provider_metadata or {}).get("stop") or {}).get("attempt", {}).get("id")
+    claim = work_node_stop.StopClaim(
+        async_session_factory, row.id, row.organization_id, held=held, attempt_id=attempt, vm=node.provider_instance_id
+    )
+    with contextlib.ExitStack() as stack:
+        for p in [
+            *patches,
+            patch.object(work_node_stop, "save_with_recovery", saver),
+            patch.object(work_node_stop, "revalidate_save", AsyncMock(return_value=None)),
+            patch.object(work_node_stop, "DELETE_POLL_INTERVAL", 0),
+            patch.object(work_node_stop, "DELETE_POLLS", 3),
+        ]:
+            stack.enter_context(p)
+        result = await work_node_stop.release(
+            node, adapter=provider, storage=Storage(), working_bucket="bioaf-working", claim=claim
+        )
+    async with async_session_factory() as db:
+        stored = (await db.execute(select(ComputeSession).where(ComputeSession.id == row.id))).scalar_one()
+    return result, stored
+
+
+async def _stored_ec2_node(session, user, *, stop):
+    from app.models.notebook_session import ComputeSession
+
+    ec2 = FakeEc2()
+    row = ComputeSession(
+        user_id=user.id,
+        organization_id=user.organization_id,
+        session_type="ssh",
+        resource_profile="custom",
+        machine_type="m5.xlarge",
+        cpu_cores=4,
+        memory_gb=16,
+        status="stopping",
+        gce_zone="us-west-1a",
+        launch_attempt_id="attempt-1",
+        sync_route="public",
+        sync_private_key="sync-private",
+        host_public_key="ssh-ed25519 AAAAhost",
+        provider_metadata={"stop": stop},
+    )
+    session.add(row)
+    await session.commit()
+    inst = ec2._make(
+        {
+            "TagSpecifications": [
+                {
+                    "ResourceType": "instance",
+                    "Tags": [
+                        {"Key": "bioaf-session", "Value": str(row.id)},
+                        {"Key": "bioaf-launch", "Value": "attempt-1"},
+                        {"Key": "bioaf-user", "Value": str(user.id)},
+                        {"Key": "bioaf-managed", "Value": "true"},
+                    ],
+                }
+            ],
+            "InstanceType": "m5.xlarge",
+        },
+        "attempt-1-0",
+        "subnet-a",
+    )
+    ec2.boot(inst["InstanceId"], "34.0.0.9")
+    row.provider_instance_id = inst["InstanceId"]
+    row.gce_instance_name = inst["InstanceId"]
+    await session.commit()
+    provider = build_mode_adapter(Ec2WorkNodeProvider, mode=ComputeMode.KUBERNETES)
+    provider._aws_config = {"aws_region": "us-west-1", "aws_account_id": "111122223333"}
+    return row, provider, ec2, [patch.object(provider, "_client", return_value=ec2)]
+
+
+@pytest.mark.asyncio
+async def test_range_proofs_of_an_earlier_version_of_a_file_never_prove_its_current_version(session, comp_bio_user):
+    """Through release: proofs recorded for one version of a file (ident A) are never offered as proofs of the
+    version that replaced it (ident B), whether the next write is a checkpoint or a full state write."""
+    old = {"ident": "A", "size": 10, "uri": "s3://w/big.bin", "version": "v1", "ranges": [], "method": "sha256_ranges"}
+    stop = {
+        "attempt": {"id": "s1", "started_at": datetime.now(timezone.utc).isoformat()},
+        "checks": {"big.bin": old},
+        "ranges": {
+            "big.bin": [
+                {"attempt": "s0", "ident": "A", "uri": "s3://w/big.bin", "version": "v1", "ranges": [[0, 5, "a0"]]}
+            ]
+        },
+    }
+    row, provider, ec2, patches = await _stored_ec2_node(session, comp_bio_user, stop=stop)
+    changed = {**old, "ident": "B", "ranges": []}
+
+    async def first(**kwargs):
+        # The file changed: its check starts over for ident B (a checkpoint), then the save ends unproven.
+        await kwargs["progress"].save({"big.bin": changed}, force=True)
+        return work_node_stop.SaveResult(False, "save_failed", checks={"big.bin": changed})
+
+    result, stored = await _db_release(row, provider, patches, saver=AsyncMock(side_effect=first))
+    assert result.stop_failure == "save_failed" and not _deletes("aws", ec2)
+    assert work_node_stop.assembled_checks(stored.provider_metadata["stop"])["big.bin"]["ranges"] == []
+
+    seen = {}
+
+    async def second(**kwargs):
+        seen["previous"] = kwargs["previous"]
+        return work_node_stop.SaveResult(False, "save_failed", checks={})
+
+    await _db_release(row, provider, patches, saver=AsyncMock(side_effect=second))
+    assert seen["previous"]["big.bin"]["ident"] == "B" and seen["previous"]["big.bin"]["ranges"] == []
+
+
+@pytest.mark.asyncio
+async def test_a_full_state_write_keeps_the_range_pages_appended_since_it_was_read(session, comp_bio_user):
+    stop = {"attempt": {"id": "s1", "started_at": datetime.now(timezone.utc).isoformat()}, "checks": {}}
+    row, provider, ec2, patches = await _stored_ec2_node(session, comp_bio_user, stop=stop)
+    check = {
+        "ident": "B",
+        "size": 10,
+        "uri": "s3://w/big.bin",
+        "version": "v1",
+        "ranges": [],
+        "method": "sha256_ranges",
+    }
+
+    async def save(**kwargs):
+        await kwargs["progress"].save({"big.bin": check}, force=True)
+        grown = {**check, "ranges": [[0, 5, "b0"]]}
+        await kwargs["progress"].save({"big.bin": grown}, force=True)
+        # The failure's own checks lack the proofs (an earlier snapshot): the stored pages still stand.
+        return work_node_stop.SaveResult(False, "save_failed", checks={"big.bin": check})
+
+    await _db_release(row, provider, patches, saver=AsyncMock(side_effect=save))
+    stored = (await _fresh_row(row.id)).provider_metadata["stop"]
+    assert [r for p in stored["ranges"]["big.bin"] for r in p["ranges"]] == [[0, 5, "b0"]]
+    assert work_node_stop.assembled_checks(stored)["big.bin"]["ranges"] == [[0, 5, "b0"]]
+
+
+async def _fresh_row(node_id):
+    from sqlalchemy import select
+
+    from app.database import async_session_factory
+    from app.models.notebook_session import ComputeSession
+
+    async with async_session_factory() as db:
+        return (await db.execute(select(ComputeSession).where(ComputeSession.id == node_id))).scalar_one()

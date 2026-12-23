@@ -1044,7 +1044,7 @@ async def test_each_checkpoint_persists_the_ranges_added_since_the_last(monkeypa
         async def store_part(self, key, value, *, merge=False):
             written.append(json_copy(value))
 
-        async def append_ranges(self, file_path, ranges, *, replace=False):
+        async def append_ranges(self, file_path, ranges, *, replace=False, identity=None):
             pages.append(json_copy(ranges))
 
     monkeypatch.setattr(work_node_stop, "CHECKPOINT_PAGE", 2)

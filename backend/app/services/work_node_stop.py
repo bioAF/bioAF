@@ -713,11 +713,14 @@ class StopClaim:
         ):
             raise ClaimLost()
 
-    async def append_ranges(self, file_path: str, ranges: list, *, replace: bool = False) -> None:
-        """One page of new range proofs for ``file_path``, tagged with the attempt that produced them."""
+    async def append_ranges(
+        self, file_path: str, ranges: list, *, replace: bool = False, identity: dict | None = None
+    ) -> None:
+        """One page of new range proofs for ``file_path``, tagged with the attempt that produced them and the
+        identity they prove (the source version and the stored copy): see ``assembled_checks``."""
         from app.services import work_node_records as records
 
-        page = {"attempt": self.attempt_id, "ranges": ranges}
+        page = {"attempt": self.attempt_id, **(identity or {}), "ranges": ranges}
         if not await records.append_stop_ranges(
             self.session_factory,
             node_id=self.node_id,
@@ -963,15 +966,34 @@ async def _release(node, *, adapter, storage, working_bucket: str, claim: StopCl
     return StopResult(None, files=result.files, prefix=prefix)
 
 
+# What a range proof proves: this version of the source file against this stored copy.
+_RANGE_IDENTITY = ("ident", "size", "uri", "version")
+
+
+def range_identity(check: dict) -> dict:
+    return {k: check.get(k) for k in _RANGE_IDENTITY}
+
+
 def assembled_checks(state: dict) -> dict:
-    """The checks a Stop recorded, with each file's range proofs rebuilt from its pages (``stop.ranges``)."""
+    """The checks a Stop recorded, with each file's range proofs rebuilt from its pages (``stop.ranges``).
+
+    A page counts for a check only when it proves the check's own identity (``_RANGE_IDENTITY``): proofs of
+    an earlier version of the file, or of another stored copy, never stand for the current one."""
     import copy
 
     checks = copy.deepcopy(dict(state.get("checks") or {}))
     for path, pages in (state.get("ranges") or {}).items():
+        check = checks.get(path)
         # Pages stand for a check written without its ranges (a checkpoint); a full write carries its own.
-        if path in checks and isinstance(pages, list) and not checks[path].get("ranges"):
-            checks[path]["ranges"] = [r for page in pages for r in (page.get("ranges") or [])]
+        if check is None or not isinstance(pages, list) or check.get("ranges"):
+            continue
+        own = range_identity(check)
+        check["ranges"] = [
+            r
+            for page in pages
+            if isinstance(page, dict) and {k: page.get(k) for k in _RANGE_IDENTITY} == own
+            for r in (page.get("ranges") or [])
+        ]
     return checks
 
 
@@ -993,11 +1015,14 @@ def checkpoint_writer(claim, state: dict):
             before = stored_checks.get(path)
             ranges = list(check.get("ranges") or []) if "ranges" in check else None
             if ranges is not None:
-                known = list((before or {}).get("ranges") or [])
-                extends = known == ranges[: len(known)]
+                same = before is not None and range_identity(before) == range_identity(check)
+                known = list((before or {}).get("ranges") or []) if same else []
+                extends = same and known == ranges[: len(known)]
                 new = ranges[len(known) :] if extends else ranges
                 if new or not extends:
-                    await claim.append_ranges(path, copy.deepcopy(new), replace=not extends)
+                    await claim.append_ranges(
+                        path, copy.deepcopy(new), replace=not extends, identity=range_identity(check)
+                    )
             if before is None or without_ranges(before) != without_ranges(check):
                 meta[path] = {**copy.deepcopy(without_ranges(check)), **({"ranges": []} if ranges is not None else {})}
             stored_checks[path] = copy.deepcopy(check)

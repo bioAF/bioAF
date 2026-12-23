@@ -495,16 +495,22 @@ async def write_stop_state(
     deadline=None,
 ) -> bool:
     """Store the Stop's durable state (``provider_metadata["stop"]``) while ``held`` is still the live claim
-    (fresh and inside its attempt's time, the same guard as renewal), for the same attempt and bound VM."""
+    (fresh and inside its attempt's time, the same guard as renewal), for the same attempt and bound VM.
+
+    The range proof pages (``stop.ranges``) are never written here: only ``append_stop_ranges`` writes them,
+    so a full write from a state read earlier never drops or restores pages appended since."""
+    doc = {k: v for k, v in state.items() if k != "ranges"}
     async with session_factory() as db:
         result = await db.execute(
             text(
                 "UPDATE compute_sessions SET provider_metadata = "
-                "COALESCE(provider_metadata, '{}'::jsonb) || jsonb_build_object('stop', CAST(:doc AS jsonb)) "
+                "COALESCE(provider_metadata, '{}'::jsonb) || jsonb_build_object('stop', CAST(:doc AS jsonb) || "
+                "CASE WHEN provider_metadata #> '{stop,ranges}' IS NULL THEN '{}'::jsonb "
+                "ELSE jsonb_build_object('ranges', provider_metadata #> '{stop,ranges}') END) "
                 f"WHERE {_GUARD} AND {_CLAIM_HELD} AND {_CLAIM_LIVE}"
             ),
             {
-                "doc": json.dumps(state),
+                "doc": json.dumps(doc),
                 "held": held,
                 "id": node_id,
                 "org": org_id,
