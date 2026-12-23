@@ -1476,7 +1476,8 @@ async def _delivered(storage, uri: str, source: SourceFile) -> bool:
     from app.adapters.models import StorageObjectNotFound
 
     try:
-        return (await storage.object_identity(uri)).size_bytes == source.size
+        identity = await asyncio.wait_for(storage.object_identity(uri), timeout=_bounded(STORAGE_TIMEOUT))
+        return identity.size_bytes == source.size
     except StorageObjectNotFound:
         return False
 
@@ -1819,7 +1820,7 @@ async def relay_file(
             # Never a second writer at the same destination: the earlier one is ended first, this operation
             # is retired, and the relay starts over on a fresh operation's own prefix.
             if resume:
-                await storage.abandon_relay(dest, resume)
+                await asyncio.wait_for(storage.abandon_relay(dest, resume), timeout=_bounded(STORAGE_TIMEOUT))
             await operations.mark(op, "retired", cause="relay_invalid", relay_state=None)
             op = await operations.reserve("relay", source.path)
             op["ident"] = source.ident
@@ -1865,7 +1866,8 @@ async def abandon_relays(storage, operations_log: list) -> int:
         resume = _unsealed(op.get("relay_state"))
         if not resume or not resume.get("uri"):
             continue  # an unreadable handle stays an obligation (``unsettled_relays``), never silently dropped
-        await storage.abandon_relay(resume["uri"], resume)
+        # Bounded: an unanswered store raises TimeoutError and leaves the File work owed for its next pass.
+        await asyncio.wait_for(storage.abandon_relay(resume["uri"], resume), timeout=_bounded(STORAGE_TIMEOUT))
         ended += 1
     return ended
 

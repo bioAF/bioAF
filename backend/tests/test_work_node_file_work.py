@@ -952,3 +952,41 @@ async def test_a_registered_output_is_shown_only_as_its_registered_version(
         await store.write_bytes(uri, b"swapped")
         refused = await client.get(f"/api/files/{file_id}/content", headers=headers)
         assert refused.status_code == 409 and b"swapped" not in refused.content
+
+
+@pytest.mark.asyncio
+async def test_an_unanswered_relay_abandonment_leaves_the_file_work_owed_within_its_bound(
+    session, comp_bio_user, tmp_path
+):
+    """Review round 7: ending a relay writer is a bounded storage call; an unanswered store ends the pass with
+    the work still owed instead of holding it."""
+    import asyncio
+    import time
+
+    from app.services import work_node_stop
+
+    await _config(session, working_bucket_name=WORKING, results_bucket_name=RESULTS)
+    with _store(tmp_path) as store:
+        node = await _released(session, comp_bio_user, [])
+        open_state = {"uri": _recovery(store, node.id, "big.bin", "op-9"), "size": 9, "upload_id": "u1"}
+        node.provider_metadata = {
+            "file_work": {"state": "pending", "files": []},
+            "stop": {
+                "operations": [
+                    {"kind": "relay", "state": "relaying", "relay_state": work_node_stop._sealed(open_state)}
+                ]
+            },
+        }
+        await session.commit()
+
+        async def never(*a, **kw):
+            await asyncio.sleep(30)
+
+        with (
+            patch.object(store, "abandon_relay", side_effect=never),
+            patch.object(work_node_stop, "STORAGE_TIMEOUT", 0.3),
+        ):
+            started = time.monotonic()
+            assert not await _settle(comp_bio_user, node.id)
+            assert time.monotonic() - started < 10
+        assert (await _work(node.id))["state"] in ("pending", "cleanup")

@@ -414,3 +414,47 @@ async def test_range_pages_are_appended_with_their_attempt_and_reassembled(sessi
     stop = (await _fresh(node.id)).provider_metadata["stop"]
     assert [p["attempt"] for p in stop["ranges"]["big.bin"]] == ["a1", "a1", "a1"]
     assert assembled_checks(stop)["big.bin"]["ranges"] == [[0, 10, "h0"], [10, 10, "h1"]]
+
+
+@pytest.mark.asyncio
+async def test_a_resumed_stops_launch_settlement_never_outlasts_its_attempt(session, comp_bio_user):
+    """Review round 7: settling an unbound launch during a resumed Stop is bounded by what remains of the
+    attempt (less the time kept to record its outcome), not a fixed share of a fresh attempt."""
+    import asyncio
+    import time
+
+    from app.database import async_session_factory
+    from app.services.work_node_service import STOP_CLAIM_TTL, WorkNodeService
+    from app.services.work_node_stop import ATTEMPT_BUDGET, FINAL_RECORD_RESERVE
+
+    started = datetime.now(timezone.utc) - ATTEMPT_BUDGET + FINAL_RECORD_RESERVE + timedelta(seconds=2)
+    node = await _row(
+        session,
+        comp_bio_user,
+        status="stopping",
+        claimed=datetime.now(timezone.utc) - STOP_CLAIM_TTL - timedelta(seconds=5),
+        metadata={
+            "stop": {"attempt": {"id": "old", "started_at": started.isoformat()}},
+            "launch_journal": {"version": 2, "requests": [{"key": "r1", "state": "requested", "zone": "z"}]},
+        },
+    )
+    await session.execute(
+        text("UPDATE compute_sessions SET gce_instance_name = NULL, provider_instance_id = NULL WHERE id = :id"),
+        {"id": node.id},
+    )
+    await session.commit()
+
+    async def never(*a, **kw):
+        await asyncio.sleep(60)
+
+    with (
+        patch("app.services.work_node_service.get_work_node_adapter") as adapter,
+        patch("app.services.work_node_lifecycle.settle_unbound", side_effect=never),
+    ):
+        adapter.return_value.is_local = False
+        began = time.monotonic()
+        async with async_session_factory() as db:
+            await WorkNodeService.stop_work_node(db, node.id, comp_bio_user.id, org_id=comp_bio_user.organization_id)
+        assert time.monotonic() - began < 20
+    row = await _fresh(node.id)
+    assert row.status == "stop_failed"
