@@ -773,7 +773,6 @@ async def test_polling_releases_each_builds_row_before_the_next_builds_provider_
     the second build's status is read from the provider: no version stays locked across that wait."""
     from sqlalchemy import text
 
-
     env_a, a = await _work_node_env(session, admin_user.organization_id, admin_user.id, "Env A", "a")
     build_a = await _build(session, cloud, admin_user.organization_id, admin_user.id, env_a, a)
     env_b, b = await _work_node_env(session, admin_user.organization_id, admin_user.id, "Env B", "b")

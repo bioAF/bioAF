@@ -891,9 +891,19 @@ class WorkNodeService:
     async def launch_outcome(node: ComputeSession):
         """The settled outcome of a launch attempt whose instance was never recorded (LaunchOutcome): the
         lifecycle's one settlement (``work_node_lifecycle.settled_outcome``), never from elapsed time."""
-        from app.services.work_node_lifecycle import settled_outcome
+        from app.database import async_session_factory
+        from app.platform.work_node_inventory import LaunchOutcome
+        from app.services.work_node_lifecycle import SETTLE_READ_TIMEOUT, coordinated_settlement, settled_outcome
 
-        return await settled_outcome(get_work_node_adapter(), node)
+        # As the launch's one in-flight read: another read in flight leaves it unknown (the key is kept).
+        adapter = get_work_node_adapter()
+        outcome = await coordinated_settlement(
+            async_session_factory,
+            node,
+            lambda budget: settled_outcome(adapter, node, timeout=budget),
+            budget=SETTLE_READ_TIMEOUT,
+        )
+        return outcome if outcome is not None else LaunchOutcome("unknown")
 
     @staticmethod
     async def _bind_unrecorded_launch(session: AsyncSession, node: ComputeSession, *, budget: float) -> str | None:

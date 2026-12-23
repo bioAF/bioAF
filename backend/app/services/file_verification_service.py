@@ -153,18 +153,56 @@ def _carry_resolved_identity(record, destination, *, source, proven_copy: bool) 
     record.discovery_context = {**context, _RESOLVED_IDENTITY: carried}
 
 
-async def recorded_identity(session: AsyncSession, file: File):
-    """The exact object version the File was registered with (its resolved identity), or None."""
+@dataclass(frozen=True)
+class RecordedVersion:
+    """What a File's verification record says about its bytes, the one decision every reader uses.
+
+    ``identity``: the exact object version it was registered with, still its stored object. ``invalidated``:
+    the record named a version that no longer stands (a move published unproven bytes, or the record names
+    another object than the File's): its bytes must never be served or moved as the File's. Neither: a
+    legacy File with no recorded version (nothing to pin; ordinary access)."""
+
+    identity: object | None = None
+    invalidated: bool = False
+
+
+class NotServable(Exception):
+    """The File's recorded evidence no longer proves its stored bytes: they are never served as the File's."""
+
+
+async def servable_version(session: AsyncSession, file: File, adapter):
+    """The one decision of which stored version may be served as ``file``: its recorded version (callers pin
+    to it); for evidence a move invalidated, the live object only when it is positively proven to be the
+    File's recorded bytes (``recorded_bytes_evidence`` True), pinned to that version; None for a legacy File
+    with no recorded version. Raises ``NotServable`` otherwise."""
+    recorded = await recorded_version(session, file)
+    if recorded.identity is not None:
+        return recorded.identity
+    if not recorded.invalidated:
+        return None
+    live = await adapter.object_identity(file.storage_uri or file.gcs_uri)
+    if await recorded_bytes_evidence(session, file, live) is True:
+        return live
+    raise NotServable()
+
+
+async def recorded_version(session: AsyncSession, file: File) -> RecordedVersion:
     from app.adapters.models import ObjectIdentity
 
     record = await current_record(session, file.id)
     resolved = ((record.discovery_context or {}).get(_RESOLVED_IDENTITY) or {}) if record else {}
-    if not resolved.get("uri") or not resolved.get("version") or resolved.get("version") == _UNPROVEN:
-        return None
-    return ObjectIdentity(
-        uri=resolved["uri"],
-        size_bytes=int(resolved.get("size_bytes") or file.size_bytes or 0),
-        version=resolved["version"],
+    if not resolved:
+        return RecordedVersion()
+    version, uri = resolved.get("version"), resolved.get("uri")
+    if not uri or not version or version == _UNPROVEN:
+        return RecordedVersion(invalidated=True)
+    current = file.storage_uri or file.gcs_uri
+    if current and uri != current:
+        return RecordedVersion(invalidated=True)
+    return RecordedVersion(
+        identity=ObjectIdentity(
+            uri=uri, size_bytes=int(resolved.get("size_bytes") or file.size_bytes or 0), version=version
+        )
     )
 
 

@@ -442,7 +442,7 @@ class SessionOutputService:
         from app.exceptions import ConflictError
         from app.services import storage_cleanup
         from app.services.file_organization import FileOrganizationService
-        from app.services.file_verification_service import recorded_bytes_evidence, recorded_identity
+        from app.services.file_verification_service import recorded_bytes_evidence, recorded_version
 
         adapter = get_storage_adapter()
         working_prefix = adapter.build_uri(working_bucket, f"sessions/{session_id}/")
@@ -483,7 +483,10 @@ class SessionOutputService:
                 # Moved only as the exact version it was registered with: that identity is pinned through
                 # publication, so a later object at the name refuses rather than being published as it; an
                 # object its record positively contradicts stays where it is and the move stays owed.
-                pinned = await recorded_identity(db, file)
+                recorded = await recorded_version(db, file)
+                if recorded.invalidated:
+                    raise ConflictError("This output changed since it was registered, so it was not moved.")
+                pinned = recorded.identity
                 if pinned is None or pinned.uri != source_uri:
                     current = await adapter.object_identity(source_uri)
                     if await recorded_bytes_evidence(db, file, current) is False:

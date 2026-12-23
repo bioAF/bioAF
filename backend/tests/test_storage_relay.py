@@ -287,9 +287,17 @@ async def test_each_store_signs_a_read_of_exactly_one_version():
         patch.object(s3, "_get_s3_client", return_value=client),
     ):
         await s3.sign_version_read(ObjectIdentity(uri="s3://b/k", size_bytes=1, version="versionid:v9"))
-    assert client.generate_presigned_url.call_args.kwargs["Params"]["VersionId"] == "v9"
-    with pytest.raises(ValueError):
+        assert client.generate_presigned_url.call_args.kwargs["Params"]["VersionId"] == "v9"
+        # Round 8 item 15: an ETag identity is signed as the current immutable version carrying that ETag.
+        client.head_object.return_value = {"VersionId": "v7", "ETag": '"x"'}
         await s3.sign_version_read(ObjectIdentity(uri="s3://b/k", size_bytes=1, version="etag:x"))
+        assert client.head_object.call_args.kwargs["IfMatch"] == "x"
+        assert client.generate_presigned_url.call_args.kwargs["Params"]["VersionId"] == "v7"
+        # No immutable version (an unversioned bucket), or another ETag: never signed by name.
+        for head in ({"VersionId": "null", "ETag": '"x"'}, {"ETag": '"x"'}, {"VersionId": "v8", "ETag": '"y"'}):
+            client.head_object.return_value = head
+            with pytest.raises(ValueError):
+                await s3.sign_version_read(ObjectIdentity(uri="s3://b/k", size_bytes=1, version="etag:x"))
 
     gcs = GcsStorageProvider(mode=ComputeMode.KUBERNETES)
     bucket = MagicMock()

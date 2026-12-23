@@ -477,8 +477,7 @@ async def test_a_retried_move_whose_source_is_gone_keeps_the_remaining_copy(
     assert _live(fake, destination, adapter) == TRACE_ORIGINAL
     await session.refresh(trace)
     assert trace.storage_uri == destination
-    content = await client.get(f"/api/files/{trace.id}/content", headers=_auth(admin_token))
-    assert (content.status_code, content.content) == (200, TRACE_ORIGINAL)
+    await _served_only_when_proven(client, admin_token, session, trace)
     if readiness == "awaiting":
         assert (await _retry(session, trace)).ready_at is None
 
@@ -524,8 +523,7 @@ async def test_an_inconclusive_comparison_keeps_every_copy(
     assert retried.status_code == 200, retried.text
     await session.refresh(trace)
     assert trace.storage_uri == destination
-    content = await client.get(f"/api/files/{trace.id}/content", headers=_auth(admin_token))
-    assert (content.status_code, content.content) == (200, TRACE_ORIGINAL)
+    await _served_only_when_proven(client, admin_token, session, trace)
 
 
 @pytest.mark.parametrize("when", ["before-the-worker-retries", "after-a-restart"])
@@ -1204,3 +1202,25 @@ async def test_a_failed_file_delete_logs_no_object_path_or_provider_text(
         )
     )
     assert audits == 1
+
+
+async def _served_only_when_proven(client, token, session, trace):
+    """Owner decision (2026-12-23, Work Node reliability round 8): a File whose evidence a move left unproven
+    is kept and pointed at, but shown only when its bytes are positively proven to be the recorded ones;
+    otherwise refused (409) until it is verified again. Served bytes are always the original."""
+    from app.adapters.registry import get_storage_adapter
+    from app.services.file_verification_service import recorded_bytes_evidence, recorded_version
+
+    content = await client.get(f"/api/files/{trace.id}/content", headers=_auth(token))
+    recorded = await recorded_version(session, trace)
+    proven = recorded.identity is not None or (
+        recorded.invalidated
+        and await recorded_bytes_evidence(
+            session, trace, await get_storage_adapter().object_identity(trace.storage_uri)
+        )
+        is True
+    )
+    if proven or not recorded.invalidated:
+        assert (content.status_code, content.content) == (200, TRACE_ORIGINAL)
+    else:
+        assert content.status_code == 409

@@ -939,14 +939,34 @@ class S3StorageProvider(StorageProvider):
         if self.is_local and identity.version.startswith("local:"):
             # The local store's own version stamp, already compared with the object by the caller.
             return await self.generate_signed_url(identity.uri, method="GET", expiry_seconds=expiry_seconds)
-        if not identity.version.startswith("versionid:"):
-            # An ETag names bytes a later write can reuse the key for: never signed as this File's.
-            raise UnpinnableVersion("only an S3 version ID can be pinned")
+        kind, _, value = identity.version.partition(":")
+        if kind not in ("versionid", "etag") or not value:
+            raise UnpinnableVersion("only an S3 version ID or ETag can be pinned")
         creds = await self._get_credentials()
+
+        def pinned_version() -> str:
+            if kind == "versionid":
+                return value
+            # Recorded as an ETag (a write the bucket did not version, or an older record): pinned to the
+            # object's current immutable version only when its ETag is exactly the recorded one. A bucket
+            # without versioning has no immutable version to sign: refused, never signed by name.
+            from botocore.exceptions import ClientError
+
+            bucket, key = self._parse_uri(identity.uri)
+            try:
+                head = self._get_s3_client(creds).head_object(Bucket=bucket, Key=key, IfMatch=value)
+            except ClientError as exc:
+                if str(exc.response.get("Error", {}).get("Code", "")) in ("PreconditionFailed", "412"):
+                    raise UnpinnableVersion("the object at the name is no longer the recorded one") from exc
+                raise
+            current = str(head.get("VersionId") or "")
+            if not current or current == "null" or str(head.get("ETag") or "").strip('"') != value.strip('"'):
+                raise UnpinnableVersion("the recorded ETag has no immutable version to sign")
+            return current
 
         def sign() -> str:
             bucket, key = self._parse_uri(identity.uri)
-            params = {"Bucket": bucket, "Key": key, "VersionId": identity.version.split(":", 1)[1]}
+            params = {"Bucket": bucket, "Key": key, "VersionId": pinned_version()}
             return self._get_s3_client(creds).generate_presigned_url(
                 "get_object", Params=params, ExpiresIn=expiry_seconds
             )

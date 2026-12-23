@@ -701,11 +701,17 @@ async def download_file(
     # A File registered as one exact version is only ever downloaded as that version: when the object at its
     # name has been replaced since, the download is refused rather than serving other bytes as this File's.
     from app.adapters.registry import get_storage_adapter
-    from app.services.file_verification_service import recorded_identity
+    from app.services.file_verification_service import NotServable, servable_version
 
     adapter = get_storage_adapter()
-    pinned = await recorded_identity(session, file)
-    if pinned is not None and pinned.uri == file.storage_uri:
+    try:
+        pinned = await servable_version(session, file, adapter)
+    except NotServable:
+        # Its recorded evidence no longer proves its stored bytes (a move published unproven bytes): refused.
+        raise HTTPException(409, "This file's stored copy changed since it was registered, so it cannot be downloaded.")
+    except Exception:
+        raise HTTPException(502, "Could not generate download URL")
+    if pinned is not None:
         try:
             live = await adapter.object_identity(file.storage_uri)
         except Exception:
@@ -721,7 +727,7 @@ async def download_file(
     from app.adapters.models import UnpinnableVersion
 
     try:
-        if pinned is not None and pinned.uri == file.storage_uri:
+        if pinned is not None:
             url = await adapter.sign_version_read(pinned, expiry_seconds=3600)
         else:
             url = await adapter.generate_signed_url(file.storage_uri, method="GET", expiry_seconds=3600)
@@ -771,14 +777,19 @@ async def file_content(
 
     from app.adapters.models import ObjectChanged
     from app.adapters.registry import get_storage_adapter
-    from app.services.file_verification_service import recorded_identity
+    from app.services.file_verification_service import NotServable, servable_version
 
     # A File registered as one exact version is served as that version only (the storage BAL pins the read);
-    # replacement bytes at its name are refused, never served as this File's.
-    pinned = await recorded_identity(session, file)
+    # replacement bytes at its name, or evidence that no longer proves its bytes, are refused.
     try:
         adapter = get_storage_adapter()
-        if pinned is not None and pinned.uri == file.storage_uri:
+        try:
+            pinned = await servable_version(session, file, adapter)
+        except NotServable:
+            raise HTTPException(
+                409, "This file's stored copy changed since it was registered, so it cannot be shown."
+            ) from None
+        if pinned is not None:
             data = await adapter.read_version(pinned, max_bytes=pinned.size_bytes)
         else:
             data = await adapter.read_bytes(file.storage_uri)
@@ -798,6 +809,8 @@ async def file_content(
             media_type=content_type,
             headers={"Cache-Control": "public, max-age=3600"},
         )
+    except HTTPException:
+        raise
     except ObjectChanged:
         raise HTTPException(409, "This file's stored copy changed since it was registered, so it cannot be shown.")
     except Exception:

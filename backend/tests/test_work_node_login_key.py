@@ -511,3 +511,41 @@ async def test_replacement_never_trusts_an_invalid_recorded_release(
         response = await client.post("/api/auth/me/ssh-key/generate", headers=_bearer(comp_bio_token))
     assert response.status_code == 409
     adapter.observe_instance.assert_awaited()
+
+
+@pytest.mark.asyncio
+async def test_replacement_never_settles_a_launch_while_another_read_is_in_flight(
+    client, session, comp_bio_token, comp_bio_user, keyed_user
+):
+    """Round 8: key replacement settles an unbound launch only as the launch's one in-flight read; another
+    read in flight leaves it unknown, and the key is kept."""
+    from datetime import datetime, timedelta, timezone
+
+    until = (datetime.now(timezone.utc) + timedelta(minutes=2)).isoformat()
+    session.add(
+        _node(
+            comp_bio_user,
+            "failed",
+            launch_attempt_id="attempt-1",
+            provider_metadata={
+                "launch_journal": {
+                    "version": 2,
+                    "runner": {"process": "gone"},
+                    "requests": [{"key": "z", "state": "requested", "zone": "z"}],
+                    "discovery": {"in_flight": f"someone {until}"},
+                }
+            },
+        )
+    )
+    await session.commit()
+    adapter = adapter_double()
+    adapter.inventory_instances = AsyncMock(return_value=[])
+    adapter.settle_launch = AsyncMock(side_effect=AssertionError("a second read"))
+    with (
+        patch("app.services.session_credential_service.get_work_node_adapter", return_value=adapter),
+        patch("app.services.work_node_service.get_work_node_adapter", return_value=adapter),
+        patch("app.services.work_node_lifecycle.runner_may_still_run", return_value=False),
+    ):
+        response = await client.post("/api/auth/me/ssh-key/generate", headers=_bearer(comp_bio_token))
+    assert response.status_code == 409
+    adapter.settle_launch.assert_not_awaited()

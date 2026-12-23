@@ -1024,3 +1024,69 @@ async def test_a_pass_displaced_between_relay_cancellations_cancels_nothing_more
         with patch.object(store, "abandon_relay", side_effect=cancel_then_lose):
             assert not await _settle(comp_bio_user, node.id)
         assert cancelled == [states[0]["uri"]]
+
+
+@pytest.mark.asyncio
+async def test_a_registered_output_replaced_before_an_experiment_unlink_is_never_moved_or_served(
+    client, session, comp_bio_user, comp_bio_token, tmp_path
+):
+    """Round 8 item 3: the shared move of a replaced output records its evidence as invalidated (unproven),
+    and such a File is never served unless its bytes are positively proven to be the recorded ones."""
+    from app.models.file import File
+    from app.services.file_organization import FileOrganizationService
+
+    await _config(session, working_bucket_name=WORKING, results_bucket_name="null")
+    with _store(tmp_path) as store:
+        node = await _released(session, comp_bio_user, [])
+        uri = store.build_uri(WORKING, f"sessions/{node.id}/outputs/a.txt")
+        saved = await _put(store, uri, b"saved")
+        node.provider_metadata = {"file_work": {"state": "pending", "files": [_entry("a.txt", saved)]}}
+        await session.commit()
+        assert await _settle(comp_bio_user, node.id)
+        file_id = (await session.execute(select(File.id).where(File.storage_uri == uri))).scalar_one()
+        nid = node.id
+        await store.write_bytes(uri, b"swapped")
+        # The established move rule: unverified bytes are moved and their evidence recorded as unproven.
+        await FileOrganizationService.unlink_file_from_experiment(
+            session, org_id=comp_bio_user.organization_id, file_id=file_id, user_id=comp_bio_user.id
+        )
+        assert await _registered(nid) != [uri]
+        headers = {"Authorization": f"Bearer {comp_bio_token}"}
+        signed = AsyncMock(return_value="https://signed")
+        with patch.object(store, "generate_signed_url", signed, create=True):
+            assert (await client.get(f"/api/files/{file_id}/download", headers=headers)).status_code == 409
+            assert (await client.get(f"/api/files/{file_id}/content", headers=headers)).status_code == 409
+        signed.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_file_whose_recorded_evidence_was_invalidated_is_never_served(
+    client, session, comp_bio_user, comp_bio_token, tmp_path
+):
+    """Round 8 item 3: an earlier move recorded `unproven-copy`; that File is refused, never treated like a
+    legacy File without evidence."""
+    from app.models.file import File
+    from app.models.file_verification import FileVerification
+
+    await _config(session, working_bucket_name=WORKING, results_bucket_name="null")
+    with _store(tmp_path) as store:
+        node = await _released(session, comp_bio_user, [])
+        uri = store.build_uri(WORKING, f"sessions/{node.id}/outputs/a.txt")
+        saved = await _put(store, uri, b"saved")
+        node.provider_metadata = {"file_work": {"state": "pending", "files": [_entry("a.txt", saved)]}}
+        await session.commit()
+        assert await _settle(comp_bio_user, node.id)
+        file_id = (await session.execute(select(File.id).where(File.storage_uri == uri))).scalar_one()
+        record = (
+            (await session.execute(select(FileVerification).where(FileVerification.file_id == file_id)))
+            .scalars()
+            .first()
+        )
+        context = dict(record.discovery_context or {})
+        context["resolved_identity"] = {"uri": uri, "version": "unproven-copy", "size_bytes": 5}
+        record.discovery_context = context
+        await session.commit()
+        headers = {"Authorization": f"Bearer {comp_bio_token}"}
+        with patch.object(store, "generate_signed_url", AsyncMock(return_value="https://signed"), create=True):
+            assert (await client.get(f"/api/files/{file_id}/download", headers=headers)).status_code == 409
+            assert (await client.get(f"/api/files/{file_id}/content", headers=headers)).status_code == 409
