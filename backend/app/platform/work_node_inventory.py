@@ -150,11 +150,69 @@ def proves_released(observation) -> bool:
     return observation.state == "absent" and bool(observation.absence_proven)
 
 
+# The facts a durable release proof names: exactly the VM, where it was, and which backend proved it.
+_PROOF_FIELDS = ("instance_id", "instance_name", "zone", "location", "provider")
+
+
+def _proof_facts(binding: dict) -> dict:
+    return {
+        "instance_id": binding.get("provider_instance_id"),
+        "instance_name": binding.get("instance_name"),
+        "zone": binding.get("zone"),
+        "location": binding.get("location"),
+        "provider": binding.get("provider"),
+    }
+
+
+def release_proof(binding: dict, observation, *, at: str) -> dict | None:
+    """The durable proof that the bound VM is gone, from an observation the one judgment accepts
+    (``proves_released``), or None. Every Stop path records exactly this; every reader checks it with
+    ``released_record``."""
+    if binding.get("conflict") or binding.get("simulated") or not proves_released(observation):
+        return None
+    if not binding.get("provider_instance_id"):
+        return None
+    return {
+        "vm": binding.get("provider_instance_id"),
+        **_proof_facts(binding),
+        "state": observation.state,
+        "identity_matches": bool(observation.identity_matches),
+        "absence_proven": bool(observation.absence_proven),
+        "at": at,
+    }
+
+
+def simulated_release_proof(binding: dict, *, at: str) -> dict | None:
+    """The release proof of a simulated (local mode) node, which has no VM: only for a simulated binding."""
+    if not binding.get("simulated") or binding.get("conflict"):
+        return None
+    vm = binding.get("provider_instance_id") or binding.get("instance_name")
+    return {"vm": vm, **_proof_facts(binding), "state": "simulated", "simulated": True, "at": at} if vm else None
+
+
 def released_record(node) -> dict | None:
-    """The terminal evidence a Stop recorded for the node's bound VM (``stop.gone``), or None."""
+    """The one check of a recorded release proof (``stop.gone``): valid terminal evidence for exactly the
+    VM, location and backend the row records now, or None. Live Stop, interrupted and expired Stop recovery
+    and key replacement all trust a recorded proof only through this."""
     gone = (((getattr(node, "provider_metadata", None) or {}).get("stop") or {}).get("gone")) or None
-    vm = node.provider_instance_id or node.gce_instance_name
-    return gone if isinstance(gone, dict) and vm and gone.get("vm") == vm else None
+    if not isinstance(gone, dict):
+        return None
+    binding = binding_of(node)
+    if binding.get("conflict"):
+        return None
+    facts = _proof_facts(binding)
+    if any(str(gone.get(k) or "") != str(facts[k] or "") for k in _PROOF_FIELDS):
+        return None
+    state = gone.get("state")
+    if binding.get("simulated"):
+        return gone if state == "simulated" and gone.get("simulated") is True else None
+    if not facts["instance_id"]:
+        return None
+    if state == "terminated" and gone.get("identity_matches") is True:
+        return gone
+    if state == "absent" and gone.get("absence_proven") is True:
+        return gone
+    return None
 
 
 def binding_of(node) -> dict:

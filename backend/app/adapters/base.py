@@ -1210,18 +1210,20 @@ class WorkNodeProvider(ABC):
 
         return InstanceObservation(state="unknown")
 
-    async def delete_instance(self, binding: dict) -> bool | None:
+    async def delete_instance(self, binding: dict, *, on_sent=None) -> bool | None:
         """Request deletion of the bound instance by its recorded identity; True when accepted.
 
-        Acceptance is not confirmation: the Stop owner confirms the instance is gone.
+        ``on_sent`` (async, given the provider's operation name) is awaited as soon as the provider has the
+        request as an operation, before its result is awaited. Acceptance is not confirmation: the Stop
+        owner confirms the instance is gone.
         """
         return False
 
-    async def settle_deletion(self, binding: dict, *, sent_at: str | None) -> str:
-        """What the provider's own record proves about the deletion of the bound instance sent at ``sent_at``:
-        ``"accepted"`` (a deletion of this immutable ID succeeded), ``"refused"`` (this installation's own
-        deletion of it after ``sent_at`` was refused, and none succeeded) or ``"unknown"``. Elapsed time is
-        never evidence; anything unreadable is unknown. Never raises."""
+    async def settle_deletion(self, binding: dict, *, operation: str | None) -> str:
+        """What the provider's own record of exactly this deletion (``operation``, recorded when it was sent)
+        proves: ``"accepted"`` (it succeeded), ``"refused"`` (it finished with an error) or ``"unknown"``. No
+        recorded operation, another VM's operation or anything unreadable is unknown: an unrelated failure is
+        never evidence about this deletion, and neither is elapsed time. Never raises."""
         return "unknown"
 
     @abstractmethod

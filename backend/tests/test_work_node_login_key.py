@@ -380,19 +380,15 @@ async def test_replacement_accepts_the_release_proof_a_stop_recorded_without_ask
     client, session, comp_bio_token, comp_bio_user, keyed_user
 ):
     """Review round 3: Stop and key replacement share one judgment; a recorded proof stands for both."""
-    from app.platform.work_node_inventory import InstanceObservation
+    from app.platform.work_node_inventory import InstanceObservation, binding_of, release_proof
 
-    session.add(
-        _node(
-            comp_bio_user,
-            "stopped",
-            gce_instance_name="i-6",
-            provider_instance_id="i-6",
-            provider_metadata={
-                "stop": {"gone": {"vm": "i-6", "at": "2026-12-22T00:00:00+00:00", "state": "terminated"}}
-            },
-        )
+    node = _node(comp_bio_user, "stopped", gce_instance_name="i-6", provider_instance_id="i-6")
+    # The proof exactly as a Stop records it (``release_proof``).
+    proof = release_proof(
+        binding_of(node), InstanceObservation(state="terminated", identity_matches=True), at="2026-12-22T00:00:00+00:00"
     )
+    node.provider_metadata = {"stop": {"gone": proof}}
+    session.add(node)
     await session.commit()
     adapter = adapter_double()
     adapter.inventory_instances = AsyncMock(return_value=[])
@@ -486,3 +482,32 @@ async def test_a_launch_committed_during_the_provider_check_refuses_the_replacem
     assert response.status_code == 409
     await session.refresh(keyed_user)
     assert keyed_user.ssh_public_key == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", [None, "running", "simulated", "terminated"])
+async def test_replacement_never_trusts_an_invalid_recorded_release(
+    client, session, comp_bio_token, comp_bio_user, keyed_user, state
+):
+    """Round 8 item 2: key replacement reads a recorded proof through the same check a Stop does; an invalid
+    one (no state, a live state, simulated for a real VM, terminated without identity evidence) asks again."""
+    from app.platform.work_node_inventory import InstanceObservation
+
+    record = {"vm": "i-6", "at": "2026-12-22T00:00:00+00:00", **({"state": state} if state else {})}
+    session.add(
+        _node(
+            comp_bio_user,
+            "stopped",
+            gce_instance_name="i-6",
+            provider_instance_id="i-6",
+            provider_metadata={"stop": {"gone": record}},
+        )
+    )
+    await session.commit()
+    adapter = adapter_double()
+    adapter.inventory_instances = AsyncMock(return_value=[])
+    adapter.observe_instance = AsyncMock(return_value=InstanceObservation(state="running", identity_matches=True))
+    with patch("app.services.session_credential_service.get_work_node_adapter", return_value=adapter):
+        response = await client.post("/api/auth/me/ssh-key/generate", headers=_bearer(comp_bio_token))
+    assert response.status_code == 409
+    adapter.observe_instance.assert_awaited()

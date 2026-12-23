@@ -176,8 +176,12 @@ async def test_a_proven_save_is_committed_then_the_original_vm_is_deleted_and_co
     assert call.kwargs["operations"].usual_prefix == "gs://bioaf-working/sessions/7/outputs/"
     # The save before deletion is requested, its acceptance, then the recorded proof this VM is gone.
     # The save, the deletion recorded as sent before the request, its acceptance, then the proof it is gone.
-    stored, sent, accepted, gone = claim.stored
-    assert gone["gone"]["vm"] == instance["id"]
+    # GCE also records the deletion's own operation the moment it exists (the evidence that settles it).
+    states = [c for c in claim.stored if "delete_operation" not in c or c.get("delete") != "sent"]
+    stored, sent, accepted, gone = (claim.stored[0], claim.stored[1], claim.stored[-2], claim.stored[-1])
+    if cloud == "gcp":
+        assert claim.stored[2]["delete_operation"].endswith("-delete")
+    assert states and gone["gone"]["vm"] == instance["id"] and gone["gone"]["instance_id"] == instance["id"]
     assert sent["delete"] == "sent" and sent["delete_sent_at"]
     assert stored["save"]["files"][0]["path"] == "r.csv" and stored["delete"] == "requested"
     assert accepted["delete"] == "accepted"
@@ -878,42 +882,38 @@ async def test_a_local_mode_launch_records_its_binding_as_simulated(cloud):
     assert binding_of(node)["simulated"] is True
 
 
-def _outstanding_deletion(cloud, instance, *, ago=timedelta(hours=2), state="accepted"):
+def _outstanding_deletion(cloud, instance, *, ago=timedelta(hours=2), state="accepted", operation=None):
     sent = datetime.now(timezone.utc) - ago
     stop = {
         "save": {"vm": instance["id"], "files": [], "count": 0},
         "delete": state,
         "delete_sent_at": sent.isoformat(),
         **({"delete_accepted_at": sent.isoformat()} if state == "accepted" else {}),
+        **({"delete_operation": operation} if operation else {}),
     }
     return sent, {"stop": stop}
 
 
-def _refuse_deletion(cloud, fake, instance, sent, *, role=None, before=False):
-    at = sent - timedelta(minutes=1) if before else sent + timedelta(seconds=5)
-    if cloud == "aws":
-        fake.terminate_event(instance["id"], at=at, error="UnauthorizedOperation", role=role)
-    else:
-        fake.operations.append(
-            {
-                "zone": instance["zone"],
-                "name": instance["name"],
-                "type": "delete",
-                "status": "DONE",
-                "error": "PERMISSION_DENIED",
-                "target_id": int(instance["id"]),
-                "user": role or fake.caller,
-                "insert_time": at.isoformat(),
-            }
-        )
+def _gce_delete_operation(fake, instance, *, name, error=None, status="DONE", target_id=None):
+    fake.operations.append(
+        {
+            "zone": instance["zone"],
+            "name": instance["name"],
+            "type": "delete",
+            "status": status,
+            "error": error,
+            "target_id": int(instance["id"]) if target_id is None else target_id,
+            "op_name": name,
+        }
+    )
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cloud", ["aws", "gcp"])
 @pytest.mark.parametrize("state", ["accepted", "sent"])
 async def test_an_outstanding_deletion_is_never_repeated_on_elapsed_time(cloud, state):
-    """Review round 7 (addendum rule 4): hours after a deletion that may have been accepted, the same
-    verified VM still running is never saved or deleted again without the provider's record settling it."""
+    """Hours after a deletion that may have been accepted, the same verified VM still running is never saved
+    or deleted again without that deletion's own record settling it (addendum rule 4)."""
     provider, fake, instance, patches = CLOUDS[cloud]()
     _, metadata = _outstanding_deletion(cloud, instance, state=state)
     result, saver, claim = await _release(provider, patches, _node(cloud, instance, metadata=metadata))
@@ -924,18 +924,15 @@ async def test_an_outstanding_deletion_is_never_repeated_on_elapsed_time(cloud, 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cloud", ["aws", "gcp"])
-@pytest.mark.parametrize("evidence", ["another_caller", "before_the_send", "unreadable"])
-async def test_only_this_installations_own_refused_deletion_after_the_send_settles_it(cloud, evidence):
+@pytest.mark.parametrize("stamp", ["missing", "unreadable"])
+async def test_an_outstanding_deletion_without_a_readable_time_stays_outstanding(cloud, stamp):
+    """Round 8 item 6: a missing or unreadable timestamp never makes an outstanding deletion settled."""
     provider, fake, instance, patches = CLOUDS[cloud]()
-    sent, metadata = _outstanding_deletion(cloud, instance)
-    if evidence == "another_caller":
-        _refuse_deletion(cloud, fake, instance, sent, role="someone-else")
-    elif evidence == "before_the_send":
-        _refuse_deletion(cloud, fake, instance, sent, before=True)
-    elif cloud == "aws":
-        fake.trail_error = client_error("AccessDeniedException", 400)
+    _, metadata = _outstanding_deletion(cloud, instance)
+    if stamp == "missing":
+        metadata["stop"].pop("delete_accepted_at")
     else:
-        patches = [*patches, patch.object(fake, "list", side_effect=Forbidden("denied"))]
+        metadata["stop"]["delete_accepted_at"] = "not a time"
     result, saver, _ = await _release(provider, patches, _node(cloud, instance, metadata=metadata))
     assert result.stop_failure == "delete_unconfirmed"
     saver.assert_not_awaited()
@@ -943,33 +940,59 @@ async def test_only_this_installations_own_refused_deletion_after_the_send_settl
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("cloud", ["aws", "gcp"])
-async def test_a_deletion_the_provider_records_as_refused_is_saved_and_deleted_again(cloud):
-    """The positive control: this installation's own refused deletion, after the send, settles it; the
-    running VM is saved again and deleted."""
-    provider, fake, instance, patches = CLOUDS[cloud]()
-    sent, metadata = _outstanding_deletion(cloud, instance)
-    _refuse_deletion(cloud, fake, instance, sent)
-    result, saver, claim = await _release(provider, patches, _node(cloud, instance, metadata=metadata))
+@pytest.mark.parametrize("evidence", ["no_recorded_operation", "another_operation", "another_vm", "still_running"])
+async def test_only_the_deletions_own_finished_failed_operation_settles_it_on_gce(evidence):
+    """Round 8 item 6: an unrelated failed operation against the same VM, under the same caller, is never
+    evidence about the outstanding deletion: it stays delete_unconfirmed, nothing saved or deleted again."""
+    provider, fake, instance, patches = _gce_cloud()
+    own = "operation-own-delete"
+    _, metadata = _outstanding_deletion("gcp", instance, operation=None if evidence == "no_recorded_operation" else own)
+    if evidence == "another_operation":
+        _gce_delete_operation(fake, instance, name="operation-unrelated", error="PERMISSION_DENIED")
+    elif evidence == "another_vm":
+        _gce_delete_operation(fake, instance, name=own, error="PERMISSION_DENIED", target_id=999)
+    elif evidence == "still_running":
+        _gce_delete_operation(fake, instance, name=own, error=None, status="RUNNING")
+    else:
+        _gce_delete_operation(fake, instance, name="operation-unrelated", error="PERMISSION_DENIED")
+    result, saver, _ = await _release(provider, patches, _node("gcp", instance, metadata=metadata))
+    assert result.stop_failure == "delete_unconfirmed"
+    saver.assert_not_awaited()
+    assert not _deletes("gcp", fake)
+
+
+@pytest.mark.asyncio
+async def test_an_ec2_deletion_is_never_settled_without_its_own_record():
+    """Owner decision (round 8): no CloudTrail; EC2 never settles an outstanding termination by itself."""
+    provider, fake, instance, patches = _ec2_cloud()
+    _, metadata = _outstanding_deletion("aws", instance)
+    result, saver, _ = await _release(provider, patches, _node("aws", instance, metadata=metadata))
+    assert result.stop_failure == "delete_unconfirmed"
+    saver.assert_not_awaited()
+    assert not any(c[0] == "lookup_events" for c in fake.calls) and not _deletes("aws", fake)
+
+
+@pytest.mark.asyncio
+async def test_a_gce_deletion_its_own_operation_records_as_refused_is_saved_and_deleted_again():
+    """The positive control: the deletion's own recorded operation finished with an error."""
+    provider, fake, instance, patches = _gce_cloud()
+    _, metadata = _outstanding_deletion("gcp", instance, operation="operation-own-delete")
+    _gce_delete_operation(fake, instance, name="operation-own-delete", error="PERMISSION_DENIED")
+    result, saver, claim = await _release(provider, patches, _node("gcp", instance, metadata=metadata))
     saver.assert_awaited_once()
-    assert _deletes(cloud, fake)
+    assert _deletes("gcp", fake)
     assert any(s.get("delete") == "refused" for s in claim.stored)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("cloud", ["aws", "gcp"])
-async def test_a_succeeded_deletion_in_the_record_is_never_repeated(cloud):
-    provider, fake, instance, patches = CLOUDS[cloud]()
-    sent, metadata = _outstanding_deletion(cloud, instance)
-    _refuse_deletion(cloud, fake, instance, sent)
-    if cloud == "aws":
-        fake.terminate_event(instance["id"], at=sent + timedelta(seconds=9))
-    else:
-        fake.operations.append({**fake.operations[-1], "error": None})
-    result, saver, _ = await _release(provider, patches, _node(cloud, instance, metadata=metadata))
+async def test_a_gce_deletion_its_own_operation_records_as_succeeded_is_never_repeated():
+    provider, fake, instance, patches = _gce_cloud()
+    _, metadata = _outstanding_deletion("gcp", instance, operation="operation-own-delete")
+    _gce_delete_operation(fake, instance, name="operation-own-delete", error=None)
+    result, saver, _ = await _release(provider, patches, _node("gcp", instance, metadata=metadata))
     assert result.stop_failure == "delete_unconfirmed"
     saver.assert_not_awaited()
-    assert not _deletes(cloud, fake)
+    assert not _deletes("gcp", fake)
 
 
 # -- Round 8, VM identity (D3): every caller judges the same complete evidence ---------------------------
@@ -1041,3 +1064,66 @@ async def test_an_ec2_vm_with_its_exact_deployment_evidence_is_released():
     node.gce_project_id = None
     result, saver, _ = await _release(provider, patches, node)
     assert saver.await_args_list and _deletes("aws", fake)
+
+
+# -- Round 8, release evidence (D6): one validated proof for every reader -------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+@pytest.mark.parametrize(
+    "gone",
+    [
+        {"state": None},
+        {"state": "running"},
+        {"state": "simulated"},
+        {"state": "terminated"},  # no identity evidence recorded with it
+        {"state": "absent"},  # no proof of absence recorded with it
+    ],
+    ids=["no_state", "running", "simulated", "terminated_unverified", "absent_unproven"],
+)
+async def test_an_invalid_recorded_release_is_never_trusted_by_a_stop(cloud, gone):
+    """Round 8 item 2: a recorded `gone` naming the VM is trusted only when it is valid terminal evidence for
+    the recorded deployment; otherwise the provider is asked and the running VM is saved first."""
+    provider, fake, instance, patches = CLOUDS[cloud]()
+    record = {"vm": instance["id"], "at": datetime.now(timezone.utc).isoformat(), **gone}
+    result, saver, claim = await _release(
+        provider, patches, _node(cloud, instance, metadata={"stop": {"gone": record}})
+    )
+    saver.assert_awaited_once()  # observed running, saved again before anything is released
+    assert _deletes(cloud, fake)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+async def test_a_valid_recorded_release_finishes_the_stop_without_asking_the_provider(cloud):
+    """The positive control: the proof exactly as a Stop records it."""
+    from app.platform.work_node_inventory import InstanceObservation, binding_of, release_proof
+
+    provider, fake, instance, patches = CLOUDS[cloud]()
+    node = _node(cloud, instance)
+    proof = release_proof(
+        binding_of(node), InstanceObservation(state="terminated", identity_matches=True), at="2026-12-23T00:00:00+00:00"
+    )
+    node.provider_metadata = {"stop": {"gone": proof, "evidence_gap": "vm_removed_before_save"}}
+    calls = len(fake.calls)
+    result, saver, _ = await _release(provider, patches, node)
+    assert result.stop_failure is None and result.evidence_gap == "vm_removed_before_save"
+    saver.assert_not_awaited()
+    assert len(fake.calls) == calls  # no provider call at all
+
+
+@pytest.mark.asyncio
+async def test_a_baseline_simulated_node_is_released_in_local_mode():
+    """Round 8 item 15: a simulated node recorded before launches marked their target is still recognized
+    (only the local adapter names a node `bioaf-worknode-local-...`); a real VM's row never is."""
+    provider, fake, instance, patches = _gce_cloud()
+    local = build_mode_adapter(GCEWorkNodeProvider, mode=ComputeMode.LOCAL)
+    legacy = _node(
+        "gcp", {"name": "bioaf-worknode-local-ab12cd34", "zone": "us-central1-a", "id": "bioaf-worknode-local-ab12cd34"}
+    )
+    result, _, claim = await _release(local, patches, legacy)
+    assert result.stop_failure is None and claim.stored[-1]["gone"]["state"] == "simulated"
+    real = _node("gcp", instance)  # a real VM's row with no journal: never simulated
+    result, _, claim = await _release(local, patches, real)
+    assert result.stop_failure == work_node_stop.STOP_STATE_UNKNOWN and not claim.stored

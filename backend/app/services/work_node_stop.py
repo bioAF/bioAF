@@ -758,9 +758,13 @@ def _termination_accepted_at(state: dict, vm: str | None) -> datetime | None:
     if state.get("delete") not in ("accepted", "sent") or not vm or (state.get("save") or {}).get("vm") != vm:
         return None
     # Each deletion is judged by its own record: an accepted one by its acceptance, a sent one without a
-    # recorded answer by its own send (never an earlier deletion's acceptance).
+    # recorded answer by its own send (never an earlier deletion's acceptance). A missing or unreadable time
+    # never makes an outstanding deletion settled: it stays outstanding.
     stamp = state.get("delete_accepted_at") if state.get("delete") == "accepted" else state.get("delete_sent_at")
-    return parse_time(stamp)
+    try:
+        return parse_time(stamp) or datetime.min.replace(tzinfo=timezone.utc)
+    except (TypeError, ValueError):
+        return datetime.min.replace(tzinfo=timezone.utc)
 
 
 async def _confirm_gone(adapter, binding: dict):
@@ -781,9 +785,33 @@ async def _confirm_gone(adapter, binding: dict):
     return None
 
 
-def _gone_record(vm: str | None, observation) -> dict:
-    """The terminal evidence a Stop persists: this VM, when, and what the provider reported."""
-    return {"vm": vm, "at": _now().isoformat(), "state": observation.state}
+async def _record_release(claim, binding: dict, observation) -> bool:
+    """Record the one release proof (``release_proof``) for an observation; False when it proves nothing."""
+    from app.platform.work_node_inventory import release_proof
+
+    proof = release_proof(binding, observation, at=_now().isoformat())
+    if proof is None:
+        return False
+    await claim.store_part("gone", proof)
+    return True
+
+
+def recorded_release(node, *, prefix: str) -> "StopResult | None":
+    """The finished release a valid recorded proof stands for (``released_record``): the committed save's
+    files and any recorded evidence gap, or None. Every Stop path, before any counting or provider call."""
+    from app.platform.work_node_inventory import released_record
+
+    if released_record(node) is None:
+        return None
+    state = dict((node.provider_metadata or {}).get("stop") or {})
+    save = state.get("save") or {}
+    committed = save if save.get("vm") and save.get("vm") == node.provider_instance_id else None
+    return StopResult(
+        None,
+        files=_files(committed) if committed else (),
+        prefix=prefix,
+        evidence_gap=state.get("evidence_gap") if not committed else None,
+    )
 
 
 async def release(node, *, adapter, storage, working_bucket: str, claim: StopClaim) -> StopResult:
@@ -812,28 +840,31 @@ async def _release(node, *, adapter, storage, working_bucket: str, claim: StopCl
         # real backend): nothing about it is observed, released or recorded here.
         logger.warning("Work node %s was bound by another Work Node backend than the active one", node.id)
         return StopResult(STOP_STATE_UNKNOWN, prefix=prefix)
+    done = recorded_release(node, prefix=prefix)
+    if done is not None:
+        # A valid proof this exact VM is gone was already recorded: nothing more is asked of the provider.
+        return done
     if adapter.is_local:
         # A simulated node has no VM and nothing to save; it still records the same release proof every
         # release does, so key replacement and every other reader of that proof behave as for a real one.
-        vm = node.provider_instance_id or node.gce_instance_name
-        if vm:
-            await claim.store_part("gone", {"vm": vm, "at": _now().isoformat(), "state": "simulated"})
+        from app.platform.work_node_inventory import simulated_release_proof
+
+        proof = simulated_release_proof(binding, at=_now().isoformat())
+        if proof is None:
+            return StopResult(STOP_STATE_UNKNOWN, prefix=prefix)
+        await claim.store_part("gone", proof)
         return StopResult(None, prefix=prefix)
     from app.services.work_node_contact import contact
 
-    from app.platform.work_node_inventory import proves_released, released_record
+    from app.platform.work_node_inventory import proves_released
 
     vm = node.provider_instance_id or node.gce_instance_name
     committed = state.get("save") if (state.get("save") or {}).get("vm") == node.provider_instance_id else None
-    if released_record(node) is not None:
-        # A proof this exact VM is gone was already recorded: nothing more is asked of the provider.
-        return StopResult(None, files=_files(committed) if committed else (), prefix=prefix)
     accepted_at = _termination_accepted_at(state, vm)
     if accepted_at is not None:
-        # This VM's deletion was accepted and is still outstanding: it is reconciled before any other effect.
+        # This VM's deletion may have been accepted and is still outstanding: reconciled before any effect.
         gone = await _confirm_gone(adapter, binding)
-        if gone is not None:
-            await claim.store_part("gone", _gone_record(vm, gone))
+        if gone is not None and await _record_release(claim, binding, gone):
             return StopResult(None, files=_files(committed) if committed else (), prefix=prefix)
     # Every observation below passes the one release judgment: identity first, then proof of absence.
     seen = await asyncio.wait_for(contact(adapter, binding), timeout=_bounded(120))
@@ -849,7 +880,7 @@ async def _release(node, *, adapter, storage, working_bucket: str, claim: StopCl
         # again until the provider's own record of that deletion settles it as refused: elapsed time is never
         # evidence that it lapsed (addendum rule 4). Accepted or unknown, it stays outstanding.
         settled = await asyncio.wait_for(
-            adapter.settle_deletion(binding, sent_at=state.get("delete_sent_at")), timeout=_bounded(120)
+            adapter.settle_deletion(binding, operation=state.get("delete_operation")), timeout=_bounded(120)
         )
         if settled != "refused" or observation.state != "running":
             return StopResult(STOP_DELETE_UNCONFIRMED, prefix=prefix)
@@ -857,7 +888,8 @@ async def _release(node, *, adapter, storage, working_bucket: str, claim: StopCl
         state = {**state, "delete": "refused", "delete_refused_at": _now().isoformat()}
         await claim.store(state)
     if observation.state in ("absent", "terminated"):
-        await claim.store_part("gone", _gone_record(vm, observation))
+        if not await _record_release(claim, binding, observation):
+            return StopResult(STOP_STATE_UNKNOWN, prefix=prefix)
         if committed:
             return StopResult(None, files=_files(committed), prefix=prefix)
         # Removed outside bioAF before a proven save: nothing is invented and nothing waits for it.
@@ -948,11 +980,19 @@ async def _release(node, *, adapter, storage, working_bucket: str, claim: StopCl
         raise ClaimLost()
     # Recorded before the request is sent: a reply that is lost leaves a deletion that may have happened, and
     # it is reconciled (never repeated, nothing saved again) before any later effect.
-    state = {k: v for k, v in state.items() if k not in ("delete_accepted_at",)}  # an earlier deletion's answer
+    # An earlier deletion's answer and operation never stand for this one.
+    state = {k: v for k, v in state.items() if k not in ("delete_accepted_at", "delete_operation")}
     state = {**state, "delete": "sent", "delete_sent_at": _now().isoformat()}
     await claim.store(state)
+
+    async def sent(operation: str) -> None:
+        # The provider's own operation for this deletion, recorded the moment it exists: the only evidence
+        # that can later settle it (``settle_deletion``).
+        state["delete_operation"] = operation
+        await claim.store_part("delete_operation", operation)
+
     try:
-        accepted = await asyncio.wait_for(adapter.delete_instance(binding), timeout=_bounded(120))
+        accepted = await asyncio.wait_for(adapter.delete_instance(binding, on_sent=sent), timeout=_bounded(120))
     except TimeoutError:
         accepted = None  # unanswered: it may have been accepted
     if accepted is False:
@@ -964,9 +1004,8 @@ async def _release(node, *, adapter, storage, working_bucket: str, claim: StopCl
     state = {**state, "delete": "accepted", "delete_accepted_at": _now().isoformat()}
     await claim.store(state)  # accepted: until proven gone (or lapsed), nothing else is done to this VM
     gone = await _confirm_gone(adapter, binding)
-    if gone is None:
+    if gone is None or not await _record_release(claim, binding, gone):
         return StopResult(STOP_DELETE_UNCONFIRMED, prefix=prefix)
-    await claim.store_part("gone", _gone_record(vm, gone))
     return StopResult(None, files=result.files, prefix=prefix)
 
 

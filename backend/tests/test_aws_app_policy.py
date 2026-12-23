@@ -777,8 +777,8 @@ def test_work_node_identity_tags_are_still_set_at_launch(app):
     assert allowed(app, Request("ec2:CreateTags", f"{EC2}:instance/i-new", at_launch))
 
 
-def test_the_app_reads_cloudtrail_events_to_settle_a_work_node_deletion(app):
-    """Review round 7: an outstanding termination is settled only from its TerminateInstances event."""
-    assert allowed(app, Request("cloudtrail:LookupEvents", "*"))
-    for action in ("cloudtrail:StopLogging", "cloudtrail:DeleteTrail", "cloudtrail:UpdateTrail"):
-        assert not allowed(app, Request(action, f"arn:aws:cloudtrail:{R}:{A}:trail/any"))
+def test_the_app_never_reads_cloudtrail_history(app):
+    """Owner decision (round 8): no account-wide management-event history; an unanswered EC2 termination
+    stays delete_unconfirmed for the operator instead."""
+    for action in ("cloudtrail:LookupEvents", "cloudtrail:StopLogging", "cloudtrail:DeleteTrail"):
+        assert not allowed(app, Request(action, "*"))

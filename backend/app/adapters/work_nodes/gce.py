@@ -633,7 +633,7 @@ class GceVmInstance(VmInstance):
         """The node-side copy of /outputs to ``prefix_uri`` (``-e``: links are not followed)."""
         return shell_join(["gsutil", "-m", "rsync", "-r", "-e", "/outputs", prefix_uri])
 
-    async def delete_instance(self, binding: dict) -> bool | None:
+    async def delete_instance(self, binding: dict, *, on_sent=None) -> bool | None:
         """Request deletion of the bound VM, only while the VM under its name is still the recorded one.
         True accepted, False refused (nothing deleted), None unanswered (it may have been)."""
         from app.platform.work_node_inventory import foreign_binding
@@ -646,8 +646,9 @@ class GceVmInstance(VmInstance):
         zone, name = binding.get("zone") or "", binding["instance_name"]
 
         sent: list[bool] = []
+        answered: list[str] = []
 
-        def delete():
+        def send():
             client = compute_v1.InstancesClient(credentials=self._get_gcp_credentials())
             current = client.get(project=project, zone=zone, instance=name)
             if not binding.get("provider_instance_id") or str(current.id) != str(binding["provider_instance_id"]):
@@ -656,75 +657,58 @@ class GceVmInstance(VmInstance):
 
             sent.append(True)
             try:
-                operation = client.delete(project=project, zone=zone, instance=name)
+                return client.delete(project=project, zone=zone, instance=name)
             except GoogleClientError:
                 answered.append("refused")  # the delete request itself was refused: nothing was deleted
                 raise
-            operation.result(timeout=120)  # a failed status lookup here is no answer about the deletion
 
-        answered: list[str] = []
         try:
-            await asyncio.to_thread(delete)
+            operation = await asyncio.to_thread(send)
+        except Exception as exc:
+            logger.warning("Deletion of work node %s was not sent or not accepted: %s", name, type(exc).__name__)
+            # Refused before anything was sent, or the delete request itself refused: not deleted. Anything
+            # else after the request left (a lost reply) may have deleted it.
+            return False if (not sent or answered) else None
+        name_of = str(getattr(operation, "name", "") or "")
+        if on_sent is not None and name_of:
+            await on_sent(name_of)
+        try:
+            await asyncio.to_thread(operation.result, timeout=120)
             return True
         except Exception as exc:
+            # A failed status lookup or a timeout is no answer about the deletion: settled later, from its
+            # recorded operation.
             logger.warning("Deletion of work node %s not confirmed by its operation: %s", name, type(exc).__name__)
-            # Refused before anything was sent, or the delete request itself refused: not deleted. Anything
-            # after the request was accepted (a timeout, a status lookup that failed) may have deleted it.
-            if not sent or answered:
-                return False
             return None
 
-    async def settle_deletion(self, binding: dict, *, sent_at: str | None) -> str:
-        """From the zone's delete operations naming the recorded immutable ID (see WorkNodeProvider): one
-        that succeeded is "accepted"; "refused" only when this installation's own (its service account's)
-        delete, inserted after the send, finished with an error and none succeeded or is still running."""
+    async def settle_deletion(self, binding: dict, *, operation: str | None) -> str:
+        """From exactly this deletion's own zone operation (recorded when GCE created it): finished cleanly is
+        "accepted", finished with an error is "refused"; still running, another VM's or a non-delete
+        operation, or anything unreadable is "unknown"."""
         from app.platform.work_node_inventory import foreign_binding
-        from app.platform.work_node_journal import parse_time
 
-        if foreign_binding(binding, backend="gce", simulated=self.is_local) or self.is_local:
+        if foreign_binding(binding, backend="gce", simulated=self.is_local) or self.is_local or not operation:
             return "unknown"
-        recorded, sent = str(binding.get("provider_instance_id") or ""), parse_time(sent_at)
-        project = binding.get("location") or ""
-        zone, name = binding.get("zone") or "", binding.get("instance_name") or ""
-        if not (recorded and sent and project and zone and name):
+        recorded = str(binding.get("provider_instance_id") or "")
+        project, zone = binding.get("location") or "", binding.get("zone") or ""
+        if not (recorded and project and zone):
             return "unknown"
 
         def read() -> str:
-            from datetime import datetime
-
             from google.cloud import compute_v1
 
-            credentials = self._get_gcp_credentials()
-            caller = str(getattr(credentials, "service_account_email", "") or "")
-            operations = compute_v1.ZoneOperationsClient(credentials=credentials)
-            target = f"https://www.googleapis.com/compute/v1/projects/{project}/zones/{zone}/instances/{name}"
-            query = f'(operationType = "delete") AND (targetLink = "{target}")'
-            ops = [
-                op
-                for op in operations.list(
-                    request=compute_v1.ListZoneOperationsRequest(project=project, zone=zone, filter=query)
-                )
-                if str(getattr(op, "target_id", "") or "") == recorded  # this VM, never a namesake
-            ]
-            if any(_finished(op) and not op.error for op in ops):
-                return "accepted"
-            if any(not _finished(op) for op in ops):
-                return "unknown"  # a deletion still running: not settled either way
-
-            def own_after_send(op) -> bool:
-                raw = getattr(op, "insert_time", None)
-                try:
-                    inserted = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
-                except ValueError:
-                    return False
-                return bool(caller) and str(getattr(op, "user", "") or "") == caller and inserted >= sent
-
-            return "refused" if any(op.error and own_after_send(op) for op in ops) else "unknown"
+            operations = compute_v1.ZoneOperationsClient(credentials=self._get_gcp_credentials())
+            op = operations.get(project=project, zone=zone, operation=operation)
+            if str(getattr(op, "operation_type", "") or "") not in ("", "delete"):
+                return "unknown"
+            if str(getattr(op, "target_id", "") or "") != recorded or not _finished(op):
+                return "unknown"
+            return "refused" if op.error else "accepted"
 
         try:
             return await asyncio.to_thread(read)
         except Exception as exc:
-            logger.warning("Deletion of work node %s could not be settled: %s", name, type(exc).__name__)
+            logger.warning("Deletion of work node %s could not be settled: %s", recorded, type(exc).__name__)
             return "unknown"
 
     async def readiness_failure(self, binding: dict, last_state: str | None) -> tuple[str, str]:

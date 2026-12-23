@@ -458,3 +458,65 @@ async def test_a_resumed_stops_launch_settlement_never_outlasts_its_attempt(sess
         assert time.monotonic() - began < 20
     row = await _fresh(node.id)
     assert row.status == "stop_failed"
+
+
+def _proved(node):
+    from app.platform.work_node_inventory import InstanceObservation, binding_of, release_proof
+
+    return release_proof(
+        binding_of(node), InstanceObservation(state="terminated", identity_matches=True), at="2026-12-23T00:00:00+00:00"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("saved", [True, False], ids=["committed_save", "removed_before_save"])
+async def test_a_recorded_release_finishes_an_expired_exhausted_stop_after_a_restart(session, comp_bio_user, saved):
+    """Round 8 item 8: with retries exhausted, an expired interrupted attempt and a valid recorded release,
+    background recovery finishes the release (stopped, File work owed with the saved files or the recorded
+    evidence gap, sync key cleared). It never counts another failure or asks the provider."""
+    from app.services.work_node_service import MAX_BACKGROUND_STOP_ATTEMPTS, STOP_CLAIM_TTL, WorkNodeService
+    from app.services.work_node_stop import ATTEMPT_BUDGET
+
+    started = datetime.now(timezone.utc) - ATTEMPT_BUDGET - timedelta(minutes=2)
+    node = await _row(
+        session,
+        comp_bio_user,
+        status="stopping",
+        claimed=datetime.now(timezone.utc) - STOP_CLAIM_TTL - timedelta(seconds=5),
+    )
+    stop = {"attempt": {"id": "old", "started_at": started.isoformat()}, "gone": _proved(node), "delete": "accepted"}
+    if saved:
+        stop["save"] = {
+            "vm": node.provider_instance_id,
+            "files": [
+                {
+                    "path": "r.csv",
+                    "uri": "gs://w/sessions/x/outputs/r.csv",
+                    "size": 3,
+                    "version": "v1",
+                    "md5": "a" * 32,
+                    "method": "native_md5",
+                    "ident": "1:2:3:4",
+                }
+            ],
+        }
+    else:
+        stop["evidence_gap"] = "vm_removed_before_save"
+    node.provider_metadata = {"stop": stop}
+    node.stop_attempts = MAX_BACKGROUND_STOP_ATTEMPTS
+    node.sync_private_key = "sync-private"
+    await session.commit()
+    with (
+        patch("app.services.work_node_service.get_work_node_adapter") as adapter,
+        patch.object(WorkNodeService, "bounded_file_work", AsyncMock()),
+    ):
+        adapter.return_value.is_local = False
+        adapter.return_value.observe_instance = AsyncMock(side_effect=AssertionError("asked the provider"))
+        await WorkNodeService._background_stop(node.id, node.organization_id, "stopping")
+    row = await _fresh(node.id)
+    assert (row.status, row.stop_attempts, row.sync_private_key) == ("stopped", MAX_BACKGROUND_STOP_ATTEMPTS, None)
+    work = row.provider_metadata["file_work"]
+    if saved:
+        assert [f["path"] for f in work["files"]] == ["r.csv"] and work["evidence_gap"] is None
+    else:
+        assert work["files"] == [] and work["evidence_gap"] == "vm_removed_before_save"

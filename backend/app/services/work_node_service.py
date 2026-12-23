@@ -927,9 +927,20 @@ class WorkNodeService:
             held=node.stop_claimed_at,  # type: ignore[arg-type]
         )
         claim.takeover = old_status == "stopping"
-        if claim.takeover:
+        # Durable release evidence first (the one check, ``released_record``): a VM already proven gone is a
+        # finished release whatever the attempts before it, never another failure or an exhausted retry.
+        prefix = (
+            get_storage_adapter().build_uri(working_bucket, f"sessions/{node.id}/outputs/") if working_bucket else ""
+        )
+        released = work_node_stop.recorded_release(node, prefix=prefix)
+        if claim.takeover and released is None:
             await WorkNodeService._settle_expired_attempt(session, node, actor_user_id=actor_user_id, held=claim.held)
-        if background and (node.stop_attempts or 0) >= MAX_BACKGROUND_STOP_ATTEMPTS and not _resumable_attempt(node):
+        if (
+            released is None
+            and background
+            and (node.stop_attempts or 0) >= MAX_BACKGROUND_STOP_ATTEMPTS
+            and not _resumable_attempt(node)
+        ):
             # The bound is rechecked under the claim, after any expired attempt was counted: background work
             # never starts another attempt past it. The node waits for its owner's Retry stop.
             node.status = "stop_failed"
@@ -939,8 +950,8 @@ class WorkNodeService:
             logger.warning("Work node %d: background Stop attempts exhausted; left for Retry stop", node.id)
             return False
         attempt = await work_node_stop.begin_attempt(node, claim, resuming=old_status == "stopping")
-        outcome = work_node_stop.StopResult(None)
-        if not node.gce_instance_name and node.launch_attempt_id:
+        outcome = released or work_node_stop.StopResult(None)
+        if released is None and not node.gce_instance_name and node.launch_attempt_id:
             # The launch was committed before the provider call; a restart can lose the result.
             # Only the provider can say whether a VM exists, so ask it before anything is discarded.
             try:
@@ -960,7 +971,7 @@ class WorkNodeService:
                 unresolved = STOP_STATE_UNKNOWN
             if unresolved:
                 outcome = work_node_stop.StopResult(unresolved)
-        if node.gce_instance_name and not node.provider_instance_id and not outcome.stop_failure:
+        if released is None and node.gce_instance_name and not node.provider_instance_id and not outcome.stop_failure:
             from app.services.work_node_lifecycle import complete_partial_binding
 
             try:
@@ -973,7 +984,7 @@ class WorkNodeService:
             if not completed:
                 outcome = work_node_stop.StopResult(STOP_STATE_UNKNOWN)
             await session.refresh(node)
-        if node.gce_instance_name and not outcome.stop_failure:
+        if released is None and node.gce_instance_name and not outcome.stop_failure:
             try:
                 await session.refresh(node)
                 claim.vm = node.provider_instance_id or None

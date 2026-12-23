@@ -65,7 +65,9 @@ async def test_a_running_node_from_before_the_upgrade_stops_on_its_usual_prefix(
     node = _node(
         comp_bio_user,
         provider_metadata={
-            "launch_journal": {"requests": [{"key": "z", "state": "created", "zone": "z", "project": "p"}]}
+            "launch_journal": {
+                "requests": [{"key": "us-central1-b", "state": "created", "zone": "us-central1-b", "project": "proj"}]
+            }
         },
     )
     session.add(node)
