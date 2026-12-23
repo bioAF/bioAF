@@ -329,7 +329,7 @@ class Progress:
     async def tick(self) -> None:
         if _now() >= self.save_deadline:
             raise TimeoutError("save deadline")
-        if self.renew is not None and _now() - self._last >= timedelta(minutes=1):
+        if self.renew is not None and _now() - self._last >= RENEW_INTERVAL:
             if not await self.renew():  # type: ignore[operator]
                 raise ClaimLost()
             self._last = _now()
@@ -717,6 +717,9 @@ class StopClaim:
         ):
             raise ClaimLost()
 
+
+# A claim is renewed on progress at most this often.
+RENEW_INTERVAL = timedelta(minutes=1)
 
 # The most checks one checkpoint write carries (larger saves are written in several pages).
 CHECKPOINT_PAGE = 200
@@ -1155,6 +1158,17 @@ def _relayed_delivery(operations: Operations, source: SourceFile) -> str | None:
     return None
 
 
+def _finished_copy(operations: Operations, source: SourceFile) -> str | None:
+    """The object an earlier attempt's direct copy of exactly this source delivered and finished ("ok"): a
+    successor proves it rather than copying the file again."""
+    for op in reversed(operations.log):
+        if op.get("kind") == "file" and op.get("path") == source.path:
+            if op.get("state") == "ok" and op.get("ident") == source.ident:
+                return str(op["prefix"]) + source.path
+            return None
+    return None
+
+
 async def _timed_out_delivery(storage, operations: Operations, source: SourceFile) -> str | None:
     """The object a direct copy of exactly this source delivered before running to its timeout (the wrapper
     ended it, so nothing writes there any more), when a whole object of its size is there; else None."""
@@ -1422,7 +1436,11 @@ async def _save_file_by_file(*, adapter, address, keys, storage, operations, ret
         check = first.checks.get(source.path)
         if check is not None and check.get("uri"):
             continue  # a range proof in progress on a stored copy: resumed by the final check
-        delivered = _relayed_delivery(operations, source) or await _timed_out_delivery(storage, operations, source)
+        delivered = (
+            _relayed_delivery(operations, source)
+            or _finished_copy(operations, source)
+            or await _timed_out_delivery(storage, operations, source)
+        )
         if delivered is not None and delivered not in disproved:
             # A finished relay, or a direct copy that ran to its timeout but delivered a whole object: proved by
             # the final check, never copied again. Disproved once, it is set aside and the file is sent again.
@@ -1467,6 +1485,9 @@ async def _save_file_by_file(*, adapter, address, keys, storage, operations, ret
         await operations.mark(op, outcome)
         if outcome == "ok":
             locations[source.path] = uri
+            # Progress: the claim is renewed after every finished copy (each copy is recorded "ok" with its
+            # source identity, so a successor reuses it instead of copying it again).
+            await progress.tick()
             continue
         await operations.mark(op, "retired", cause=outcome)
         locations.pop(source.path, None)

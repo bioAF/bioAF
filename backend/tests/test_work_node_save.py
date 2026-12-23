@@ -1221,3 +1221,32 @@ def test_the_wrapper_never_waits_forever_for_a_missing_watchdog_record(tmp_path)
     for f in record_dir.glob("*.json"):
         f.unlink()
     assert proc.wait(timeout=60) in (work_node_copy.EXIT_UNRESOLVED, work_node_copy.EXIT_TIMEOUT)
+
+
+@pytest.mark.asyncio
+async def test_a_successor_reuses_finished_single_file_copies_and_each_copy_renews_the_claim(recovering):
+    """Review round 6: long file-by-file saves renew on each copy; a successor never repeats finished ones."""
+    from datetime import timedelta
+    from unittest.mock import AsyncMock
+
+    for name in ("a.txt", "b.txt", "c.txt"):
+        _write(recovering.root, name, name.encode())
+    ops, _ = _operations(recovering)
+    renewals = AsyncMock(return_value=True)
+    with patch.object(work_node_stop, "RENEW_INTERVAL", timedelta(0)):  # as if each copy took minutes
+        first = await work_node_stop.save_with_recovery(
+            adapter=_Adapter(recovering, hang_sync=True),
+            address="10.0.0.5",
+            sync_private_key="sync-private",
+            host_public_key="ssh-ed25519 AAAAhost",
+            storage=recovering.store,
+            operations=ops,
+            progress=work_node_stop.Progress(renew=renewals),
+            root=str(recovering.root),
+            python=sys.executable,
+        )
+    assert first.ok and renewals.await_count >= 3
+    copies = len([o for o in ops.log if o["kind"] == "file"])
+    with patch.object(work_node_stop, "_run_wrapped", AsyncMock(side_effect=AssertionError("copied again"))):
+        second = await _recover(recovering, _Adapter(recovering), ops)  # a successor with the same log
+    assert second.ok and len([o for o in ops.log if o["kind"] == "file"]) == copies
