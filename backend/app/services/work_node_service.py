@@ -65,6 +65,9 @@ _BACKGROUND_STOPS: dict = {}
 # Background File work passes running in this process (node id -> task), bounded the same way.
 BACKGROUND_FILE_WORK_CONCURRENCY = 4
 _BACKGROUND_FILE_WORK: dict = {}
+# The one launch advancement pass running in this process (owned background work, never awaited by a
+# heartbeat pass, and never started again while it runs).
+_BACKGROUND_LAUNCHES: dict = {}
 
 # Work Node launches running in this process (session ids), so a Stop or key check never settles one
 # that is still talking to the provider.
@@ -941,10 +944,17 @@ class WorkNodeService:
             # The launch was committed before the provider call; a restart can lose the result.
             # Only the provider can say whether a VM exists, so ask it before anything is discarded.
             try:
-                # Launch settlement inside the attempt's time too (it reads the provider).
+                # Launch settlement inside what remains of the attempt's time (a resumed attempt keeps its own
+                # start), leaving the time to record its outcome; never more than a tenth of an attempt.
+                remaining = (
+                    claim.started_at
+                    + work_node_stop.ATTEMPT_BUDGET
+                    - work_node_stop.FINAL_RECORD_RESERVE
+                    - datetime.now(timezone.utc)
+                ).total_seconds()
                 unresolved = await asyncio.wait_for(
                     WorkNodeService._bind_unrecorded_launch(session, node),
-                    timeout=work_node_stop.ATTEMPT_BUDGET.total_seconds() / 10,
+                    timeout=max(0.0, min(work_node_stop.ATTEMPT_BUDGET.total_seconds() / 10, remaining)),
                 )
             except TimeoutError:
                 unresolved = STOP_STATE_UNKNOWN
@@ -1548,10 +1558,7 @@ class WorkNodeService:
             from app.database import async_session_factory
             from app.services import work_node_lifecycle
 
-            try:
-                await work_node_lifecycle.advance_launches(get_work_node_adapter(), async_session_factory)
-            except Exception:
-                logger.exception("Advancing unfinished work node launches raised")
+            WorkNodeService._schedule_launch_advance(work_node_lifecycle, async_session_factory)
             # Released nodes whose output File work is still owed (bounded retries, never a VM operation).
             owed = (
                 await session.execute(
@@ -1633,6 +1640,29 @@ class WorkNodeService:
         return True
 
     @staticmethod
+    def _schedule_launch_advance(lifecycle, session_factory) -> bool:
+        """Advance unfinished launches as owned background work: a slow provider read (each bounded) never
+        holds up the heartbeat pass, and a pass still running is never started a second time."""
+        from app import runtime
+
+        running = _BACKGROUND_LAUNCHES.get("pass")
+        if running is not None and not running.done():
+            return False
+
+        async def run() -> None:
+            try:
+                await lifecycle.advance_launches(get_work_node_adapter(), session_factory)
+            except Exception:
+                logger.exception("Advancing unfinished work node launches raised")
+
+        task = runtime.spawn(run(), role="work-node-launches")
+        _BACKGROUND_LAUNCHES["pass"] = task
+        task.add_done_callback(
+            lambda done: _BACKGROUND_LAUNCHES.pop("pass", None) if _BACKGROUND_LAUNCHES.get("pass") is done else None
+        )
+        return True
+
+    @staticmethod
     def _schedule_file_work(node_id: int, org_id: int) -> bool:
         """Run one node's owed File work as owned background work, one per node, at most
         ``BACKGROUND_FILE_WORK_CONCURRENCY`` at a time (the rest wait for a later pass)."""
@@ -1693,10 +1723,16 @@ class WorkNodeService:
         """Wait for the background Stops running now (tests and shutdown)."""
         import asyncio
 
-        while _BACKGROUND_STOPS or _BACKGROUND_FILE_WORK:
-            await asyncio.gather(
-                *list(_BACKGROUND_STOPS.values()), *list(_BACKGROUND_FILE_WORK.values()), return_exceptions=True
-            )
+        registries = (_BACKGROUND_STOPS, _BACKGROUND_FILE_WORK, _BACKGROUND_LAUNCHES)
+        while True:
+            # Finished work is pruned here, never left to its done callback's timing.
+            for registry in registries:
+                for key in [k for k, t in registry.items() if t.done()]:
+                    registry.pop(key, None)
+            pending = [t for registry in registries for t in registry.values()]
+            if not pending:
+                return
+            await asyncio.wait(pending)
 
     @staticmethod
     async def _get_max_nodes_per_user(session: AsyncSession) -> int:

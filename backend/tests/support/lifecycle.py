@@ -49,6 +49,7 @@ RESET_STATE: tuple[tuple[str, str], ...] = (
     ("app.services.work_node_service", "_LAUNCHING"),
     ("app.services.work_node_service", "_BACKGROUND_STOPS"),
     ("app.services.work_node_service", "_BACKGROUND_FILE_WORK"),
+    ("app.services.work_node_service", "_BACKGROUND_LAUNCHES"),
     ("app.services.machine_types", "_OFFERINGS"),
     ("app.services.work_node_lifecycle", "_OBSERVING"),
     # One relay slot per process, bound to its event loop: a fresh one per test.

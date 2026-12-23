@@ -277,8 +277,10 @@ async def transition(
     access_url: str | None = None,
     failure_reason: str | None = None,
     failure_message: str | None = None,
+    binding: dict | None = None,
 ) -> bool:
-    """Move the node to ``to`` only from ``from_statuses``, for this attempt, with no Stop claimed.
+    """Move the node to ``to`` only from ``from_statuses``, for this attempt, with no Stop claimed, and (with
+    ``binding``) only while the row still records exactly that VM: its name, zone and immutable ID.
 
     The one writer of launch-driven status changes (readiness, launch failure, discovery). A Stop that
     already claimed the node, or a node that moved on, is never changed: a late result never revives a
@@ -293,6 +295,19 @@ async def transition(
         "from_statuses": list(from_statuses),
     }
     sets = "status = :to, access_url = :url"
+    bound = ""
+    if binding is not None:
+        # The binding the readiness observation was of: a VM bound since (or a replaced one) never gets this
+        # observation's access published.
+        bound = (
+            " AND gce_instance_name IS NOT DISTINCT FROM :b_name AND gce_zone IS NOT DISTINCT FROM :b_zone"
+            " AND provider_instance_id IS NOT DISTINCT FROM :b_id"
+        )
+        params.update(
+            b_name=binding.get("instance_name"),
+            b_zone=binding.get("zone"),
+            b_id=binding.get("provider_instance_id"),
+        )
     if failure_reason is not None or failure_message is not None:
         sets += ", failure_reason = :reason, failure_message = :msg"
         params.update(reason=failure_reason, msg=failure_message)
@@ -300,7 +315,7 @@ async def transition(
         result = await db.execute(
             text(
                 f"UPDATE compute_sessions SET {sets} WHERE {_GUARD} AND launch_attempt_id = :attempt "
-                "AND status = ANY(:from_statuses) AND stop_claimed_at IS NULL"
+                f"AND status = ANY(:from_statuses) AND stop_claimed_at IS NULL{bound}"
             ),
             params,
         )

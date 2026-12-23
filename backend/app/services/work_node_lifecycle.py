@@ -299,11 +299,11 @@ async def _observe(
             last_state = observation.state
         if observation.state not in ("unknown", "absent") and not observation.identity_matches:
             logger.warning("Work node %s: the instance under its binding is not this launch's", node_id)
-            return await _fail(session_factory, node_id, org_id, attempt_id, *_MISMATCH)
+            return await _fail(session_factory, node_id, org_id, attempt_id, *_MISMATCH, binding=binding)
         if _now() >= deadline:
             # The deadline is checked before any success: a VM first seen ready after it is not made available.
             reason, message = await adapter.readiness_failure(binding, last_state)
-            return await _fail(session_factory, node_id, org_id, attempt_id, reason, message)
+            return await _fail(session_factory, node_id, org_id, attempt_id, reason, message, binding=binding)
         if (
             observation.state == "running"
             and observation.external_address
@@ -313,7 +313,7 @@ async def _observe(
                 expected_image and observation.image_id != expected_image
             ):
                 logger.warning("Work node %s: the VM's machine differs from the requested one", node_id)
-                return await _fail(session_factory, node_id, org_id, attempt_id, *_MISMATCH)
+                return await _fail(session_factory, node_id, org_id, attempt_id, *_MISMATCH, binding=binding)
             user = f"{ssh_username}@" if ssh_username else ""
             changed = await records.transition(
                 session_factory,
@@ -323,11 +323,12 @@ async def _observe(
                 from_statuses=("starting",),
                 to="running",
                 access_url=f"ssh://{user}{observation.external_address}:22",
+                binding=binding,
             )
             return "running" if changed else "superseded"
         if observation.state in ("stopped", "terminated"):
             reason, message = await adapter.readiness_failure(binding, last_state)
-            return await _fail(session_factory, node_id, org_id, attempt_id, reason, message)
+            return await _fail(session_factory, node_id, org_id, attempt_id, reason, message, binding=binding)
         await asyncio.sleep(READINESS_INTERVAL)
 
 
@@ -346,7 +347,7 @@ _MISMATCH = (
 )
 
 
-async def _fail(session_factory, node_id, org_id, attempt_id, reason, message) -> str:
+async def _fail(session_factory, node_id, org_id, attempt_id, reason, message, *, binding: dict | None = None) -> str:
     changed = await records.transition(
         session_factory,
         node_id=node_id,
@@ -356,6 +357,7 @@ async def _fail(session_factory, node_id, org_id, attempt_id, reason, message) -
         to="failed",
         failure_reason=reason,
         failure_message=message,
+        binding=binding,  # a readiness result applies only to the binding it observed
     )
     return "failed" if changed else "superseded"
 
@@ -427,6 +429,10 @@ __all__ = [
 DISCOVERY_WINDOW = timedelta(hours=1)
 DISCOVERY_INTERVAL = timedelta(minutes=1)
 DISCOVERY_MAX_ROUNDS = 60
+# One settlement read of the provider (discovery, partial binding, a Stop's settlement) never waits longer.
+SETTLE_READ_TIMEOUT = 120.0
+# How long a claimed discovery round holds off the next one: past its bounded read and the writes after it.
+DISCOVERY_IN_FLIGHT = timedelta(seconds=SETTLE_READ_TIMEOUT + 60)
 
 # Readiness observers running in this process (node ids), so this process never starts a second one.
 _OBSERVING: set[int] = set()
@@ -510,9 +516,13 @@ async def advance_launches(adapter, session_factory) -> None:
             elif not node.provider_instance_id and not sender_may_still_run(node, journal):
                 # A launch that failed bound by name only: its ID is still completed from settlement, in the
                 # same bounded discovery rounds as an unbound launch (never a send, a revival or a change).
-                if await _claim_discovery_round(session_factory, node, journal, _now()):
-                    if await complete_partial_binding(adapter, session_factory, node):
-                        await _end_discovery(session_factory, node, "completed")
+                token = await _claim_discovery_round(session_factory, node, journal, _now())
+                if token is not None:
+                    try:
+                        if await complete_partial_binding(adapter, session_factory, node):
+                            await _end_discovery(session_factory, node, "completed")
+                    finally:
+                        await _release_round(session_factory, node, token)
         except Exception:
             logger.exception("Advancing the launch of work node %s raised; next pass retries", node.id)
 
@@ -652,7 +662,7 @@ async def _settle_without_vm(session_factory, node, journal) -> None:
         logger.warning("Work node %s: interrupted launch settled with nothing outstanding (%s)", node.id, reason)
 
 
-async def settled_outcome(adapter, node):
+async def settled_outcome(adapter, node, *, timeout: float | None = None):
     """What a launch whose provider result was never recorded settled to (LaunchOutcome), changing nothing.
 
     The one settlement decision (Stop, key replacement, discovery's caller): ``none`` when nothing could
@@ -673,12 +683,18 @@ async def settled_outcome(adapter, node):
     if not journal.outstanding:
         return LaunchOutcome("none")
     try:
-        return await adapter.settle_launch(
-            list(journal.requests),
-            session_id=node.id,
-            attempt_id=node.launch_attempt_id,
-            deployment=journal.target,
+        return await asyncio.wait_for(
+            adapter.settle_launch(
+                list(journal.requests),
+                session_id=node.id,
+                attempt_id=node.launch_attempt_id,
+                deployment=journal.target,
+            ),
+            timeout=SETTLE_READ_TIMEOUT if timeout is None else max(0.0, timeout),
         )
+    except TimeoutError:
+        logger.warning("Settling the launch of work node %s did not finish in time; it stays unresolved", node.id)
+        return LaunchOutcome("unknown")
     except Exception:
         logger.exception("Settling the launch of work node %s raised", node.id)
         return LaunchOutcome("unknown")
@@ -772,32 +788,47 @@ async def bind_found(session_factory, node, instance, *, journal=None) -> bool:
     )
 
 
-async def _claim_discovery_round(session_factory, node, journal, now: datetime) -> bool:
+def _in_flight_until(discovery) -> datetime | None:
+    token, _, until = (discovery.in_flight or "").partition(" ")
+    return parse_time(until) if token else None
+
+
+async def _claim_discovery_round(session_factory, node, journal, now: datetime) -> str | None:
     """Claim this minute's bounded discovery round (one provider read per round, at most
-    ``DISCOVERY_MAX_ROUNDS`` within ``DISCOVERY_WINDOW``), against the locked journal. True when claimed."""
+    ``DISCOVERY_MAX_ROUNDS`` within ``DISCOVERY_WINDOW``), against the locked journal: the round's token, or
+    None. Never while an earlier round's read is in flight (``Discovery.in_flight``), whoever runs it."""
+    import uuid
+
     from app.platform.work_node_journal import Discovery
 
     discovery = journal.discovery
     if discovery.ended:
-        return False
+        return None
     reserved = parse_time(journal.reserved_at) or node.created_at or now
     cutoff = parse_time(discovery.cutoff) or reserved + DISCOVERY_WINDOW
     due = parse_time(discovery.next_check)
     if due is not None and now < due:
-        return False
+        return None
+    held = _in_flight_until(discovery)
+    if held is not None and now < held:
+        return None
     if now >= cutoff or discovery.rounds >= DISCOVERY_MAX_ROUNDS:
         await _end_discovery(session_factory, node, "exhausted")
         logger.warning("Work node %s: discovery ended without proof; outstanding work kept for the operator", node.id)
-        return False
+        return None
+    token = uuid.uuid4().hex
 
-    # Persist the round (count and next check) before reading, so a restart never repeats or resets it.
-    # Decided against the locked journal: a round another worker claimed (or ended) since it was read
-    # here is never claimed again, so each round reads the provider at most once.
+    # Persist the round (count, next check and its in-flight marker) before reading, so a restart never
+    # repeats or resets it. Decided against the locked journal: a round another worker claimed (or ended)
+    # since it was read here is never claimed again, so each round reads the provider at most once.
     def claim(j):
         current = j.discovery
         if current.ended or current.rounds != discovery.rounds or current.next_check != discovery.next_check:
             return None
         if current.rounds >= DISCOVERY_MAX_ROUNDS or now >= cutoff:
+            return None
+        flight = _in_flight_until(current)
+        if flight is not None and now < flight:
             return None
         return replace(
             j,
@@ -806,6 +837,7 @@ async def _claim_discovery_round(session_factory, node, journal, now: datetime) 
                 rounds=current.rounds + 1,
                 next_check=(now + DISCOVERY_INTERVAL).isoformat(),
                 ended=None,
+                in_flight=f"{token} {(now + DISCOVERY_IN_FLIGHT).isoformat()}",
             ),
         )
 
@@ -816,13 +848,54 @@ async def _claim_discovery_round(session_factory, node, journal, now: datetime) 
         attempt_id=node.launch_attempt_id,
         change=claim,
     )
-    return claimed is not None
+    return token if claimed is not None else None
+
+
+async def _holds_round(session_factory, node, token: str) -> bool:
+    """Whether ``token``'s round is still the one in flight, inside its time (read fresh)."""
+    from app.platform.work_node_journal import JournalError, read_journal
+
+    async with session_factory() as db:
+        row = await db.get(type(node), node.id)
+        try:
+            journal = read_journal(row.provider_metadata) if row is not None else None
+        except JournalError:
+            return False
+    if journal is None or not (journal.discovery.in_flight or "").startswith(token + " "):
+        return False
+    until = _in_flight_until(journal.discovery)
+    return until is not None and _now() < until
+
+
+async def _release_round(session_factory, node, token: str) -> None:
+    """End ``token``'s in-flight marker (only its own), so the next round may be claimed when it is due."""
+    await records.update_journal(
+        session_factory,
+        node_id=node.id,
+        org_id=node.organization_id,
+        attempt_id=node.launch_attempt_id,
+        change=lambda j: (
+            replace(j, discovery=replace(j.discovery, in_flight=None))
+            if (j.discovery.in_flight or "").startswith(token + " ")
+            else None
+        ),
+    )
 
 
 async def _discovery_round(adapter, session_factory, node, journal, now: datetime) -> None:
-    if not await _claim_discovery_round(session_factory, node, journal, now):
+    token = await _claim_discovery_round(session_factory, node, journal, now)
+    if token is None:
         return
-    outcome = await settled_outcome(adapter, node)  # the one settlement entry point
+    try:
+        await _run_round(adapter, session_factory, node, journal, now, token)
+    finally:
+        await _release_round(session_factory, node, token)
+
+
+async def _run_round(adapter, session_factory, node, journal, now: datetime, token: str) -> None:
+    outcome = await settled_outcome(adapter, node)  # the one settlement entry point, bounded
+    if not await _holds_round(session_factory, node, token):
+        return  # its time passed: another round may have claimed and acted since; nothing is applied
     if outcome.state == "created" and outcome.instance is not None:
         if not await bind_found(session_factory, node, outcome.instance, journal=journal):
             return  # another launch's VM, or the row was bound meanwhile: never bound here
@@ -869,23 +942,13 @@ async def _discovery_round(adapter, session_factory, node, journal, now: datetim
 
 
 async def _end_discovery(session_factory, node, why: str) -> None:
-    from app.platform.work_node_journal import Discovery
-
     stamp = f"{_now().isoformat()} {why}"
     await records.update_journal(
         session_factory,
         node_id=node.id,
         org_id=node.organization_id,
         attempt_id=node.launch_attempt_id,
-        change=lambda j: replace(
-            j,
-            discovery=Discovery(
-                cutoff=j.discovery.cutoff,
-                rounds=j.discovery.rounds,
-                next_check=j.discovery.next_check,
-                ended=j.discovery.ended or stamp,
-            ),
-        ),
+        change=lambda j: replace(j, discovery=replace(j.discovery, ended=j.discovery.ended or stamp)),
     )
 
 

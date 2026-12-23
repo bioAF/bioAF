@@ -921,7 +921,7 @@ async def test_readiness_never_accepts_a_vm_on_facts_the_provider_has_not_report
 async def test_a_vm_first_seen_ready_after_its_deadline_is_not_made_available(session, comp_bio_user):
     from datetime import datetime, timedelta, timezone
 
-    from app.platform.work_node_inventory import InstanceObservation
+    from app.platform.work_node_inventory import InstanceObservation, binding_of
     from app.services import work_node_lifecycle
 
     ec2 = FakeEc2()
@@ -943,7 +943,7 @@ async def test_a_vm_first_seen_ready_after_its_deadline_is_not_made_available(se
         node_id=node.id,
         org_id=node.organization_id,
         attempt_id="attempt-1",
-        binding={"instance_name": node.gce_instance_name},
+        binding=binding_of(node),
         deadline=datetime.now(timezone.utc) - timedelta(seconds=1),
         ssh_username="u",
         allocation={"native_type": "m5.xlarge"},
@@ -1379,3 +1379,174 @@ async def test_a_gce_launch_settles_no_vm_only_from_its_own_failed_insert(sessio
         assert row.status == "failed"
     else:
         assert row.status == "starting", (row.failure_reason, row.provider_metadata)  # unresolved
+
+
+async def _unbound_launch(session, user):
+    from datetime import datetime, timezone
+
+    from app.platform.work_node_journal import read_journal
+
+    node_id = await _starting_row(
+        session,
+        user,
+        {
+            "version": 2,
+            "requests": [
+                {
+                    "key": "r1",
+                    "state": "requested",
+                    "zone": "us-west-1a",
+                    "sent_at": datetime.now(timezone.utc).isoformat(),
+                }
+            ],
+            "runner": {"process": "gone"},
+            "reserved_at": datetime.now(timezone.utc).isoformat(),
+        },
+    )
+    node = await _fresh(node_id)
+    return node_id, node, read_journal(node.provider_metadata)
+
+
+@pytest.mark.asyncio
+async def test_a_later_round_never_starts_while_an_earlier_rounds_read_is_in_flight(session, comp_bio_user):
+    """Review round 7: rounds are a minute apart, but a slow read outlasts that. The next round (another
+    worker, a minute later) is never claimed while the earlier one's read is still in flight."""
+    from datetime import timedelta
+
+    from app.database import async_session_factory
+    from app.platform.work_node_inventory import LaunchOutcome
+    from app.platform.work_node_journal import read_journal
+    from app.services import work_node_lifecycle
+
+    node_id, node, journal = await _unbound_launch(session, comp_bio_user)
+    gate = asyncio.Event()
+
+    async def slow_settle(*a, **kw):
+        await gate.wait()
+        return LaunchOutcome("unknown")
+
+    adapter = MagicMock()
+    adapter.settle_launch = AsyncMock(side_effect=slow_settle)
+    now = work_node_lifecycle._now()
+    with patch.object(work_node_lifecycle, "runner_may_still_run", return_value=False):
+        first = asyncio.create_task(
+            work_node_lifecycle._discovery_round(adapter, async_session_factory, node, journal, now)
+        )
+        await asyncio.sleep(0.3)
+        later = now + work_node_lifecycle.DISCOVERY_INTERVAL + timedelta(seconds=5)
+        current = read_journal((await _fresh(node_id)).provider_metadata)
+        await work_node_lifecycle._discovery_round(
+            adapter, async_session_factory, await _fresh(node_id), current, later
+        )
+        assert adapter.settle_launch.await_count == 1  # never a second read while the first is in flight
+        gate.set()
+        await first
+    stored = read_journal((await _fresh(node_id)).provider_metadata)
+    assert stored.discovery.rounds == 1 and stored.discovery.in_flight is None  # cleared when it finished
+
+
+@pytest.mark.asyncio
+async def test_a_discovery_read_is_bounded_and_its_round_released(session, comp_bio_user):
+    from app.database import async_session_factory
+    from app.platform.work_node_journal import read_journal
+    from app.services import work_node_lifecycle
+
+    node_id, node, journal = await _unbound_launch(session, comp_bio_user)
+
+    async def never(*a, **kw):
+        await asyncio.sleep(30)
+
+    adapter = MagicMock()
+    adapter.settle_launch = AsyncMock(side_effect=never)
+    with (
+        patch.object(work_node_lifecycle, "runner_may_still_run", return_value=False),
+        patch.object(work_node_lifecycle, "SETTLE_READ_TIMEOUT", 0.2),
+    ):
+        await asyncio.wait_for(
+            work_node_lifecycle._discovery_round(
+                adapter, async_session_factory, node, journal, work_node_lifecycle._now()
+            ),
+            timeout=5,
+        )
+    stored = read_journal((await _fresh(node_id)).provider_metadata)
+    assert stored.discovery.in_flight is None and (await _fresh(node_id)).status == "starting"
+
+
+@pytest.mark.asyncio
+async def test_the_heartbeat_reports_without_waiting_for_launch_discovery(session):
+    """Review round 7: launch advancement runs as owned background work; a slow provider read never holds up
+    the heartbeat pass, and a pass still running is never started twice."""
+    from app.services import work_node_lifecycle
+    from app.services.work_node_service import WorkNodeService
+
+    gate = asyncio.Event()
+    calls = []
+
+    async def slow(*a, **kw):
+        calls.append(1)
+        await gate.wait()
+
+    with (
+        patch.object(work_node_lifecycle, "advance_launches", side_effect=slow),
+        patch("app.services.work_node_service.get_work_node_adapter", return_value=MagicMock()),
+    ):
+        await asyncio.wait_for(WorkNodeService.check_heartbeat_timeouts(session), timeout=5)
+        await asyncio.wait_for(WorkNodeService.check_heartbeat_timeouts(session), timeout=5)
+        await asyncio.sleep(0.1)
+        assert calls == [1]  # the second pass found the first still running
+        gate.set()
+        await WorkNodeService.drain_background_stops()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ready", [True, False], ids=["running", "failed"])
+async def test_a_readiness_result_never_applies_to_a_binding_recorded_after_it_started(session, comp_bio_user, ready):
+    """Review round 7: readiness observed one binding; the row was rebound meanwhile (another VM, the same
+    attempt). Its result, ready or failed, is never recorded over the new binding, and no access published."""
+    from datetime import timedelta
+
+    from app.database import async_session_factory
+    from app.platform.work_node_inventory import InstanceObservation
+    from app.services import work_node_lifecycle
+
+    node_id = await _starting_row(session, comp_bio_user, {"version": 2})
+    await session.execute(
+        text(
+            "UPDATE compute_sessions SET gce_instance_name = 'vm-old', gce_zone = 'z', provider_instance_id = 'i-old' "
+            "WHERE id = :id"
+        ),
+        {"id": node_id},
+    )
+    await session.commit()
+    binding = {"instance_name": "vm-old", "zone": "z", "provider_instance_id": "i-old"}
+
+    async def observe(_binding):
+        async with async_session_factory() as db:  # rebound while this read was answered
+            await db.execute(
+                text(
+                    "UPDATE compute_sessions SET gce_instance_name = 'vm-new', provider_instance_id = 'i-new' WHERE id = :id"
+                ),
+                {"id": node_id},
+            )
+            await db.commit()
+        if ready:
+            return InstanceObservation(state="running", identity_matches=True, external_address="34.0.0.1")
+        return InstanceObservation(state="terminated", identity_matches=True)
+
+    adapter = MagicMock()
+    adapter.observe_instance = AsyncMock(side_effect=observe)
+    adapter.readiness_failure = AsyncMock(return_value=("unknown", "stopped"))
+    result = await work_node_lifecycle.observe_readiness(
+        adapter,
+        async_session_factory,
+        node_id=node_id,
+        org_id=comp_bio_user.organization_id,
+        attempt_id="attempt-1",
+        binding=binding,
+        deadline=work_node_lifecycle._now() + timedelta(minutes=5),
+        ssh_username="u",
+        allocation=None,
+    )
+    row = await _fresh(node_id)
+    assert result == "superseded"
+    assert (row.status, row.access_url) == ("starting", None)
