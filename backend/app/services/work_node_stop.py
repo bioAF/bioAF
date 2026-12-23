@@ -1227,30 +1227,35 @@ def _relay_operation(operations: Operations, source: SourceFile) -> dict | None:
 _UNSETTLED_COPY_STATES = ("reserved", "started", "timeout", "unresolved", "failed")
 
 
-def _relayed_delivery(operations: Operations, source: SourceFile) -> str | None:
-    """The object a finished relay of exactly this source delivered (path and identity), or None."""
+def _latest_op(operations: Operations, kind: str, source: SourceFile) -> dict | None:
+    """The latest ``kind`` operation of this file's path (any source version), or None."""
     for op in reversed(operations.log):
-        if op.get("kind") == "relay" and op.get("path") == source.path:
-            if op.get("state") == "relayed" and op.get("ident") == source.ident:
-                return str(op["prefix"]) + source.path
-            return None
+        if op.get("kind") == kind and op.get("path") == source.path:
+            return op
     return None
 
 
-def _finished_copy(operations: Operations, source: SourceFile) -> str | None:
-    """The object an earlier attempt's direct copy of exactly this source delivered and finished ("ok"): a
-    successor proves it rather than copying the file again."""
-    for op in reversed(operations.log):
-        if op.get("kind") == "file" and op.get("path") == source.path:
-            if op.get("state") == "ok" and op.get("ident") == source.ident:
-                return str(op["prefix"]) + source.path
-            return None
+def _relayed_delivery(operations: Operations, source: SourceFile) -> tuple[str, dict] | None:
+    """The object a finished relay of exactly this source delivered, and that relay; None once disproved."""
+    op = _latest_op(operations, "relay", source)
+    if op and op.get("state") == "relayed" and op.get("ident") == source.ident and not op.get("disproved"):
+        return str(op["prefix"]) + source.path, op
     return None
 
 
-async def _timed_out_delivery(storage, operations: Operations, source: SourceFile) -> str | None:
-    """The object a direct copy of exactly this source delivered before running to its timeout (the wrapper
-    ended it, so nothing writes there any more), when a whole object of its size is there; else None."""
+def _finished_copy(operations: Operations, source: SourceFile) -> tuple[str, dict] | None:
+    """The object an earlier direct copy of exactly this source delivered and finished ("ok"), and that copy:
+    a successor proves it rather than copying the file again. None once a final check disproved it."""
+    op = _latest_op(operations, "file", source)
+    if op and op.get("state") == "ok" and op.get("ident") == source.ident and not op.get("disproved"):
+        return str(op["prefix"]) + source.path, op
+    return None
+
+
+async def _timed_out_delivery(storage, operations: Operations, source: SourceFile) -> tuple[str, dict] | None:
+    """A protected copy of the object a direct copy of exactly this source delivered before running to its
+    timeout (the wrapper ended it, but it cannot be proven gone), and that timed-out copy; None when no whole
+    object of its size is there, its version is not immutable, or a final check disproved it."""
     for op in reversed(operations.log):
         if (
             op.get("kind") == "file"
@@ -1259,18 +1264,35 @@ async def _timed_out_delivery(storage, operations: Operations, source: SourceFil
             and op.get("state") == "retired"
             and op.get("cause") == "timeout"
         ):
+            if op.get("disproved"):
+                return None
             uri = str(op["prefix"]) + source.path
             if not await _delivered(storage, uri, source):
                 return None
-            # Its writer was ended by the watchdog but cannot be proven gone: only a protected copy of the exact
-            # immutable version read now is ever trusted, never the object in place.
-            return await _protected_copy(storage, operations, uri)
+            # Only a protected copy of the exact immutable version read now is ever trusted, never the object in
+            # place.
+            isolated = await _protected_copy(storage, operations, uri, relative=source.path, origin=op)
+            return (isolated, op) if isolated is not None else None
     return None
 
 
-async def _protected_copy(storage, operations: Operations, uri: str) -> str | None:
+async def _reusable_delivery(storage, operations: Operations, source: SourceFile) -> tuple[str, dict] | None:
+    """The one decision about what an earlier copy of exactly this source delivered, made the same way by
+    the attempt that ran the copy and by every successor: where to prove it, and the operation it came from
+    (marked disproved if the final check cannot prove it, so it is never reused again)."""
+    return (
+        _relayed_delivery(operations, source)
+        or _finished_copy(operations, source)
+        or await _timed_out_delivery(storage, operations, source)
+    )
+
+
+async def _protected_copy(
+    storage, operations: Operations, uri: str, *, relative: str | None = None, origin: dict | None = None
+) -> str | None:
     """A create-only copy of the object at ``uri``, pinned to the version read now, into a fresh operation's
-    own prefix; None when that version is not immutable (it could still change) or the copy fails."""
+    own prefix (at ``relative`` beneath it); None when that version is not immutable (it could still change)
+    or the copy fails. The isolate operation records the operation it protects (``origin``)."""
     from app.adapters.models import immutable_version
 
     try:
@@ -1278,7 +1300,9 @@ async def _protected_copy(storage, operations: Operations, uri: str) -> str | No
         if not immutable_version(identity.version):
             return None
         isolated = await operations.reserve("isolate")
-        relative = uri.rsplit("/", 1)[-1]
+        if origin is not None:
+            await operations.mark(isolated, "reserved", origin=origin.get("id"))
+        relative = relative or uri.rsplit("/", 1)[-1]
         made = await asyncio.wait_for(
             storage.copy_create_only(uri, isolated["prefix"] + relative, source_identity=identity),
             timeout=_bounded(STORAGE_TIMEOUT),
@@ -1487,6 +1511,7 @@ async def _save_file_by_file(*, adapter, address, keys, storage, operations, ret
     # Copies an earlier attempt checked (complete or in part) stay where they are; a copy that is no longer
     # the same bytes is not reused (its check no longer matches) and the file is copied again.
     locations: dict[str, str] = dict(_carried(previous))
+    listed: set[str] = set()  # paths whose location is an object of the earlier directory transfer
     # Durable versions the interrupted sync already delivered are verified where they are.
     if retired is not None:
         # A finished transfer's objects are used where they are. A retired one's writer may still be running:
@@ -1499,13 +1524,14 @@ async def _save_file_by_file(*, adapter, address, keys, storage, operations, ret
                 storage.list_objects(retired["prefix"]), timeout=_bounded(STORAGE_TIMEOUT)
             ):
                 relative = obj.storage_uri[len(retired["prefix"]) :]
-                if not relative or relative in locations:
-                    continue
+                if not relative or relative in locations or relative in (retired.get("disproved_paths") or ()):
+                    continue  # a disproved object of the transfer is never used (or isolated) again
                 identity = await asyncio.wait_for(
                     storage.object_identity(obj.storage_uri), timeout=_bounded(STORAGE_TIMEOUT)
                 )
                 if not immutable_version(identity.version):
                     continue
+                listed.add(relative)
                 if isolated is None:
                     locations[relative] = obj.storage_uri
                     continue
@@ -1518,11 +1544,9 @@ async def _save_file_by_file(*, adapter, address, keys, storage, operations, ret
             raise  # the attempt's time: never swallowed as an unreadable listing
         except Exception:
             locations = dict(_carried(previous))
-    # Deliveries an earlier attempt's final check could not prove: never reused (a relayed or timed-out copy
-    # whose bytes changed); the file is sent again.
-    disproved = {
-        str(op.get("prefix") or "") + str(op.get("path") or "") for op in operations.log if op.get("disproved")
-    }
+    # The operation each reused or new delivery came from: one the final check cannot prove is marked
+    # disproved, and no later attempt reuses it (the file is sent again).
+    origins: dict[str, dict] = {}
     prefix_uri = retired["prefix"] if retired is not None else operations.usual_prefix
     first = await save_and_verify(
         sync_command=None,
@@ -1540,6 +1564,11 @@ async def _save_file_by_file(*, adapter, address, keys, storage, operations, ret
     )
     if first.ok:
         return first
+    unproved = sorted(p for p in listed if p not in first.checks)
+    if retired is not None and unproved:
+        # Objects of the earlier transfer that are not the file: recorded on it, never used again.
+        known = list(retired.get("disproved_paths") or [])
+        await operations.mark(retired, retired["state"], disproved_paths=sorted({*known, *unproved}))
     checks = {**previous, **first.checks}
     relay = []
     failed = 0
@@ -1549,15 +1578,11 @@ async def _save_file_by_file(*, adapter, address, keys, storage, operations, ret
         check = first.checks.get(source.path)
         if check is not None and check.get("uri"):
             continue  # a range proof in progress on a stored copy: resumed by the final check
-        delivered = (
-            _relayed_delivery(operations, source)
-            or _finished_copy(operations, source)
-            or await _timed_out_delivery(storage, operations, source)
-        )
-        if delivered is not None and delivered not in disproved:
-            # A finished relay, or a direct copy that ran to its timeout but delivered a whole object: proved by
-            # the final check, never copied again. Disproved once, it is set aside and the file is sent again.
-            locations[source.path] = delivered
+        delivery = await _reusable_delivery(storage, operations, source)
+        if delivery is not None:
+            # A finished relay or copy, or a protected copy of what a timed-out copy delivered: proved by the
+            # final check, never copied again. Disproved once, it is set aside and the file is sent again.
+            locations[source.path], origins[source.path] = delivery
             continue
         pending_relay = _relay_operation(operations, source)
         if pending_relay is None and _relay_eligible(operations, source):
@@ -1581,6 +1606,7 @@ async def _save_file_by_file(*, adapter, address, keys, storage, operations, ret
                 relay.append(source.path)
             else:
                 locations[source.path] = uri
+                origins[source.path] = _latest_op(operations, "relay", source) or pending_relay
             continue
         if not _copy_fits():
             failed += 1  # no copy is started that cannot finish in this attempt: the next one makes it
@@ -1597,18 +1623,20 @@ async def _save_file_by_file(*, adapter, address, keys, storage, operations, ret
         outcome = await _run_wrapped(address, keys, op, copy, python=python, operations=operations)
         await operations.mark(op, outcome)
         if outcome == "ok":
-            locations[source.path] = uri
+            locations[source.path], origins[source.path] = uri, op
             # Progress: the claim is renewed after every finished copy (each copy is recorded "ok" with its
             # source identity, so a successor reuses it instead of copying it again).
             await progress.tick()
             continue
         await operations.mark(op, "retired", cause=outcome)
         locations.pop(source.path, None)
-        if outcome == "timeout" and await _delivered(storage, uri, source):
-            # The copy ran to its timeout but its object was published whole (objects appear atomically) and
-            # the wrapper ended the command: the final check proves it, and no relay is started for it.
-            locations[source.path] = uri
-            continue
+        if outcome == "timeout":
+            # The same decision a successor makes: a whole object it published is proved only as a protected
+            # copy of its exact version (its writer cannot be proven gone), and no relay is started for it.
+            delivery = await _timed_out_delivery(storage, operations, source)
+            if delivery is not None:
+                locations[source.path], origins[source.path] = delivery
+                continue
         if outcome == "timeout":
             # This file qualifies for relay: its own copy ran to the full timeout and was ended.
             await operations.mark(op, "retired", cause=outcome, relay={"path": source.path, "ident": source.ident})
@@ -1629,6 +1657,7 @@ async def _save_file_by_file(*, adapter, address, keys, storage, operations, ret
                 relay.append(source.path)
                 continue
             locations[source.path] = uri
+            origins[source.path] = _latest_op(operations, "relay", source) or relay_op
             continue
         failed += 1  # the other files are still copied and proved, so a later attempt keeps them
     final = await save_and_verify(
@@ -1645,12 +1674,11 @@ async def _save_file_by_file(*, adapter, address, keys, storage, operations, ret
         locations=locations,
         partial=True,
     )
-    # A reused delivery the final check did not prove is marked, so no later attempt reuses it.
-    for op in operations.log:
-        where = str(op.get("prefix") or "") + str(op.get("path") or "")
-        if op.get("path") and locations.get(op["path"]) == where and op["path"] not in final.checks:
-            if op.get("state") in ("relayed", "retired") and not op.get("disproved"):
-                await operations.mark(op, op["state"], disproved=True)
+    # A delivery the final check did not prove is marked at the operation it came from (a finished copy or
+    # relay, or the timed-out copy a protected copy was made from), so no later attempt reuses it.
+    for path, origin in origins.items():
+        if path not in final.checks and locations.get(path) and not origin.get("disproved"):
+            await operations.mark(origin, origin["state"], disproved=True)
     if final.ok and not (failed or relay):
         return final
     # Only what the final check proved (complete or in part) is kept: a copy found not to be the file is dropped.

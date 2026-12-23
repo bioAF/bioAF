@@ -1299,3 +1299,108 @@ async def test_a_storage_stream_never_outlives_the_phases_remaining_time(node):
         work_node_stop._PHASE_DEADLINE.reset(token)
     assert not result.ok and "deadline" in (result.detail or "")
     assert elapsed < 2.5  # the 5 s stream was cut off near the 1.5 s deadline
+
+
+@pytest.mark.asyncio
+async def test_a_copy_timing_out_in_this_attempt_is_proved_only_as_a_protected_copy(recovering):
+    """Review round 7: the original attempt makes the same decision a successor does. Its timed-out
+    writer may still run, so the object in place is never proved or registered."""
+    from unittest.mock import AsyncMock
+
+    _write(recovering.root, "a.txt", b"alpha")
+    ops, _ = _operations(recovering, usual_allowed=False)
+    ops.log = [{"id": "op-1", "kind": "dir", "prefix": PREFIX, "state": "retired", "cause": "timeout"}]
+    real_run = work_node_stop._run_wrapped
+
+    async def deliver_then_time_out(address, keys, op, copy, **kw):
+        await real_run(address, keys, op, copy, **kw)
+        return "timeout"
+
+    with (
+        patch.object(work_node_stop, "_run_wrapped", side_effect=deliver_then_time_out),
+        patch.object(work_node_stop, "relay_file", AsyncMock(side_effect=AssertionError("relayed"))),
+    ):
+        result = await _recover(recovering, _Adapter(recovering), ops)
+    timed_out = next(o for o in ops.log if o["kind"] == "file")
+    isolate = next(o for o in ops.log if o["kind"] == "isolate")
+    assert result.ok, result.detail
+    assert result.files[0].uri == isolate["prefix"] + "a.txt"
+    assert not result.files[0].uri.startswith(timed_out["prefix"])
+
+
+@pytest.mark.asyncio
+async def test_a_finished_copy_the_final_check_disproves_is_never_reused(recovering):
+    """Review round 7: an "ok" copy whose object is not the file is set aside like any other delivery."""
+    _write(recovering.root, "a.txt", b"alpha")
+    source = await _source(recovering, "a.txt")
+    prefix = recovering.store.build_uri("bioaf-working", "work-node-saves/7/op-1/")
+    await recovering.store.write_bytes(prefix + "a.txt", b"ALPHA")  # finished, but damaged
+    ops, _ = _operations(recovering, usual_allowed=False)
+    ops.log = [
+        {"id": "op-0", "kind": "dir", "prefix": PREFIX, "state": "retired", "cause": "timeout"},
+        {"id": "op-1", "kind": "file", "path": "a.txt", "ident": source.ident, "prefix": prefix, "state": "ok"},
+    ]
+    first = await _recover(recovering, _Adapter(recovering), ops)
+    assert not first.ok and ops.log[1].get("disproved")
+    second = await _recover(recovering, _Adapter(recovering), ops)
+    assert second.ok, second.detail
+    assert second.files[0].uri != prefix + "a.txt"
+
+
+@pytest.mark.asyncio
+async def test_a_timed_out_copy_whose_protected_copy_is_disproved_is_never_isolated_again(recovering):
+    """Review round 7: disproving an isolated delivery invalidates the timed-out copy it came from, so no
+    later attempt isolates the same damaged object again."""
+    _write(recovering.root, "sub/a.txt", b"alpha")
+    source = await _source(recovering, "sub/a.txt")
+    prefix = recovering.store.build_uri("bioaf-working", "work-node-saves/7/op-1/")
+    await recovering.store.write_bytes(prefix + "sub/a.txt", b"ALPHA")
+    ops, _ = _operations(recovering, usual_allowed=False)
+    ops.log = [
+        {"id": "op-0", "kind": "dir", "prefix": PREFIX, "state": "retired", "cause": "timeout"},
+        {
+            "id": "op-1",
+            "kind": "file",
+            "path": "sub/a.txt",
+            "ident": source.ident,
+            "prefix": prefix,
+            "state": "retired",
+            "cause": "timeout",
+        },
+    ]
+    first = await _recover(recovering, _Adapter(recovering), ops)
+    assert not first.ok and ops.log[1].get("disproved")
+    isolates = len([o for o in ops.log if o["kind"] == "isolate"])
+    second = await _recover(recovering, _Adapter(recovering), ops)
+    assert second.ok, second.detail
+    assert len([o for o in ops.log if o["kind"] == "isolate"]) == isolates  # never isolated again
+
+
+@pytest.mark.asyncio
+async def test_a_finished_transfers_object_that_is_not_the_file_is_never_proved_again(recovering):
+    """Review round 7: an object of an earlier finished directory transfer that the check disproves is
+    recorded on that transfer, and no later attempt reads or proves it again."""
+    _write(recovering.root, "a.txt", b"alpha")
+    _write(recovering.root, "b.txt", b"bravo")
+    b = await _source(recovering, "b.txt")
+    await recovering.store.write_bytes(PREFIX + "a.txt", b"ALPHA")  # finished, but not the file
+    await recovering.store.write_bytes(PREFIX + "b.txt", b"bravo")
+    ident = await recovering.store.object_identity(PREFIX + "b.txt")
+    # The transfer finished and b.txt's check was cut off part way: its verification carries on there.
+    previous = {"b.txt": {"ident": b.ident, "size": 5, "uri": PREFIX + "b.txt", "version": ident.version}}
+    ops, _ = _operations(recovering, usual_allowed=False)
+    ops.log = [{"id": "op-0", "kind": "dir", "prefix": PREFIX, "state": "ok"}]
+    with patch.object(work_node_stop, "_copy_fits", return_value=False):  # no time left to copy a.txt again
+        first = await _recover(recovering, _Adapter(recovering), ops, previous=previous)
+    assert not first.ok and ops.log[0].get("disproved_paths") == ["a.txt"]
+    read = []
+    real = recovering.store.object_identity
+
+    async def reading(uri):
+        read.append(uri)
+        return await real(uri)
+
+    with patch.object(recovering.store, "object_identity", side_effect=reading):
+        second = await _recover(recovering, _Adapter(recovering), ops, previous=first.checks)
+    assert second.ok, second.detail
+    assert PREFIX + "a.txt" not in read and all(f.uri != PREFIX + "a.txt" for f in second.files)
