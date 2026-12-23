@@ -950,8 +950,12 @@ class GceVmInstance(VmInstance):
                             unknown = True
                             continue
                         targets = {str(getattr(op, "target_id", "") or "") for op in ops if not op.error} - {"", "0"}
-                        if targets and targets != {str(vm.instance.provider_instance_id)}:
-                            logger.warning("Work node %s: the VM under its name is not its insert's target", session_id)
+                        # Positive correlation only: one successful insert of this request names exactly this VM.
+                        # A failed insert, or one that names no VM, proves nothing about the VM under the name.
+                        if targets != {str(vm.instance.provider_instance_id)}:
+                            logger.warning(
+                                "Work node %s: no insert of this request names the VM under its name", session_id
+                            )
                             unknown = True
                             continue
                     found.append(vm)
@@ -1126,7 +1130,7 @@ class _ForeignVm(Exception):
 
 # Clock skew allowed between the backend's record of a send and GCE's operation insert time (an operation
 # from before this is an earlier attempt's, never this request's answer).
-_INSERT_SKEW_SECONDS = 10
+_INSERT_SKEW_SECONDS = 0
 
 
 def _dated(op) -> bool:

@@ -425,3 +425,28 @@ async def test_gce_a_recorded_creation_never_settles_to_none_on_another_inserts_
     failed.insert_time = "2026-12-22T10:00:05+00:00"
     outcome, _ = await _settle([created], ops=[failed])
     assert outcome.state == "unknown"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("op", ["failed", "no_target"])
+async def test_gce_a_vm_under_the_name_needs_a_successful_insert_naming_it(op):
+    """Review round 6: a failed insert, or one naming no VM, never correlates a VM to the request."""
+    operation = _op(error=MagicMock(errors=[MagicMock()])) if op == "failed" else _op(error=None, target_id=0)
+    outcome, _ = await _settle([REQ], ops=[operation], instance=_gce_instance(instance_id=4242))
+    assert outcome.state == "unknown"
+
+
+@pytest.mark.asyncio
+async def test_gce_an_insert_from_before_the_send_never_proves_absence():
+    sent = "2026-12-22T10:00:00+00:00"
+    request = {
+        "key": "us-central1-b",
+        "zone": "us-central1-b",
+        "location": "proj",
+        "state": "requested",
+        "sent_at": sent,
+    }
+    failed = _op(error=MagicMock(errors=[MagicMock()]))
+    failed.insert_time = "2026-12-22T09:59:55+00:00"  # five seconds before this request was sent
+    outcome, _ = await _settle([request], ops=[failed])
+    assert outcome.state == "unknown"
