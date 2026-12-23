@@ -846,11 +846,12 @@ async def _confirm_gone(adapter, binding: dict):
     return None
 
 
-async def _record_release(claim, binding: dict, observation) -> bool:
-    """Record the one release proof (``release_proof``) for an observation; False when it proves nothing."""
+async def _record_release(claim, binding: dict, observation, *, evidence_gap: str | None = None) -> bool:
+    """Record the one release proof (``release_proof``) for an observation, with any obligation it leaves
+    in the same write; False when it proves nothing."""
     from app.platform.work_node_inventory import release_proof
 
-    proof = release_proof(binding, observation, at=_now().isoformat())
+    proof = release_proof(binding, observation, at=_now().isoformat(), evidence_gap=evidence_gap)
     if proof is None:
         return False
     await claim.store_part("gone", proof)
@@ -871,7 +872,7 @@ def recorded_release(node, *, prefix: str) -> "StopResult | None":
         None,
         files=_files(committed) if committed else (),
         prefix=prefix,
-        evidence_gap=state.get("evidence_gap") if not committed else None,
+        evidence_gap=None if committed else ((state.get("gone") or {}).get("evidence_gap") or state.get("evidence_gap")),
     )
 
 
@@ -949,16 +950,15 @@ async def _release(node, *, adapter, storage, working_bucket: str, claim: StopCl
         state = {**state, "delete": "refused", "delete_refused_at": _now().isoformat()}
         await claim.store(state)
     if observation.state in ("absent", "terminated"):
-        if not await _record_release(claim, binding, observation):
+        gap = None if committed else "vm_removed_before_save"
+        # The proof and what it leaves owed are one write: a restart can never find one without the other.
+        if not await _record_release(claim, binding, observation, evidence_gap=gap):
             return StopResult(STOP_STATE_UNKNOWN, prefix=prefix)
         if committed:
             return StopResult(None, files=_files(committed), prefix=prefix)
         # Removed outside bioAF before a proven save: nothing is invented and nothing waits for it.
         logger.warning("Work node %s was removed before its outputs were proven saved", node.id)
-        # Written as its own part, beside the release proof just recorded (never over it).
-        await claim.store_part("evidence_gap", "vm_removed_before_save")
-        await claim.store_part("evidence_gap_at", _now().isoformat())
-        return StopResult(None, prefix=prefix, evidence_gap="vm_removed_before_save")
+        return StopResult(None, prefix=prefix, evidence_gap=gap)
     if observation.state == "stopping":
         return StopResult(STOP_DELETE_UNCONFIRMED, prefix=prefix)
     if observation.state != "running":

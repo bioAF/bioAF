@@ -269,7 +269,7 @@ async def test_a_vm_already_gone_is_never_contacted_and_the_missing_save_is_reco
     result, saver, claim = await _release(provider, patches, _node(cloud, instance))
     assert result.stop_failure is None and result.evidence_gap == "vm_removed_before_save"
     saver.assert_not_awaited()
-    assert claim.stored[-1]["evidence_gap"] == "vm_removed_before_save"
+    assert claim.stored[-1]["gone"]["evidence_gap"] == "vm_removed_before_save"
     assert not _deletes(cloud, fake)
 
 
@@ -609,7 +609,7 @@ async def test_a_vm_removed_before_its_save_keeps_both_the_release_proof_and_the
         fake.instances.clear()
     result, _, claim = await _release(provider, patches, _node(cloud, instance))
     final = claim.stored[-1]
-    assert final["gone"]["vm"] == instance["id"] and final["evidence_gap"] == "vm_removed_before_save"
+    assert final["gone"]["vm"] == instance["id"] and final["gone"]["evidence_gap"] == "vm_removed_before_save"
 
 
 @pytest.mark.asyncio
@@ -1154,3 +1154,35 @@ async def test_an_ec2_refusal_after_sdk_retries_is_never_taken_as_nothing_delete
     result, saver, _ = await _release(provider, patches, node)
     saver.assert_not_awaited()
     assert len(_deletes("aws", fake)) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("drift", ["vm", "launch_attempt_id"])
+async def test_a_release_proof_contradicting_the_row_is_never_trusted(drift):
+    """Round 9 item 10: a recorded proof naming another `vm`, or recorded for another launch attempt, is not
+    this VM's release: the provider is asked again and the running VM is saved first."""
+    from app.platform.work_node_inventory import InstanceObservation, binding_of, release_proof
+
+    provider, fake, instance, patches = _ec2_cloud()
+    node = _node("aws", instance)
+    proof = release_proof(binding_of(node), InstanceObservation(state="terminated", identity_matches=True), at="t")
+    proof[drift] = "something-else"
+    node.provider_metadata = {"stop": {"gone": proof}}
+    result, saver, _ = await _release(provider, patches, node)
+    saver.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_the_missing_save_obligation_is_recorded_in_the_same_write_as_the_release_proof():
+    """Round 9 item 10: a VM removed before a proven save: the proof and the evidence gap are one write, so a
+    restart right after it still finishes the release with the missing-save warning."""
+    provider, fake, instance, patches = _ec2_cloud()
+    fake.instances[instance["id"]]["State"] = {"Name": "terminated"}
+    result, saver, claim = await _release(provider, patches, _node("aws", instance))
+    (write,) = [s for s in claim.stored if "gone" in s]
+    assert write["gone"]["evidence_gap"] == "vm_removed_before_save"
+    # A successor reading only that write (a crash right after it):
+    restarted = _node("aws", instance, metadata={"stop": {"gone": write["gone"]}})
+    again, saver, _ = await _release(provider, patches, restarted)
+    assert again.stop_failure is None and again.evidence_gap == "vm_removed_before_save"
+    saver.assert_not_awaited()

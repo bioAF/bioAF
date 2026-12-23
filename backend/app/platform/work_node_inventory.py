@@ -151,20 +151,22 @@ def proves_released(observation) -> bool:
 
 
 # The facts a durable release proof names: exactly the VM, where it was, and which backend proved it.
-_PROOF_FIELDS = ("instance_id", "instance_name", "zone", "location", "provider")
+_PROOF_FIELDS = ("vm", "instance_id", "instance_name", "zone", "location", "provider", "launch_attempt_id")
 
 
 def _proof_facts(binding: dict) -> dict:
     return {
+        "vm": binding.get("provider_instance_id") or binding.get("instance_name"),
         "instance_id": binding.get("provider_instance_id"),
         "instance_name": binding.get("instance_name"),
         "zone": binding.get("zone"),
         "location": binding.get("location"),
         "provider": binding.get("provider"),
+        "launch_attempt_id": binding.get("launch_attempt_id"),
     }
 
 
-def release_proof(binding: dict, observation, *, at: str) -> dict | None:
+def release_proof(binding: dict, observation, *, at: str, evidence_gap: str | None = None) -> dict | None:
     """The durable proof that the bound VM is gone, from an observation the one judgment accepts
     (``proves_released``), or None. Every Stop path records exactly this; every reader checks it with
     ``released_record``."""
@@ -173,12 +175,13 @@ def release_proof(binding: dict, observation, *, at: str) -> dict | None:
     if not binding.get("provider_instance_id"):
         return None
     return {
-        "vm": binding.get("provider_instance_id"),
         **_proof_facts(binding),
         "state": observation.state,
         "identity_matches": bool(observation.identity_matches),
         "absence_proven": bool(observation.absence_proven),
         "at": at,
+        # What is still owed with this release (no proven save), recorded in the same write as the proof.
+        **({"evidence_gap": evidence_gap} if evidence_gap else {}),
     }
 
 
@@ -187,7 +190,7 @@ def simulated_release_proof(binding: dict, *, at: str) -> dict | None:
     if not binding.get("simulated") or binding.get("conflict"):
         return None
     vm = binding.get("provider_instance_id") or binding.get("instance_name")
-    return {"vm": vm, **_proof_facts(binding), "state": "simulated", "simulated": True, "at": at} if vm else None
+    return {**_proof_facts(binding), "state": "simulated", "simulated": True, "at": at} if vm else None
 
 
 def released_record(node) -> dict | None:
