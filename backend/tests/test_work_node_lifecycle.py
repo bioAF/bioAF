@@ -1920,3 +1920,33 @@ async def test_two_concurrent_placements_of_one_launch_send_one_request(
         fake.calls.clear()
         await asyncio.gather(work_node_lifecycle.place(**placement), work_node_lifecycle.place(**placement))
     assert len(_sends(cloud, fake)) == 1
+
+
+@pytest.mark.asyncio
+async def test_one_malformed_journal_never_stops_the_heartbeat_from_advancing_other_launches(session, comp_bio_user):
+    """Round 10 item 3: a malformed row is isolated; the launches after it are still advanced."""
+    from datetime import datetime, timezone
+
+    from app.database import async_session_factory
+    from app.services import work_node_lifecycle
+
+    now = datetime.now(timezone.utc).isoformat()
+    await _starting_row(session, comp_bio_user, {"version": 2, "discovery": {"rounds": "many"}})
+    good = await _starting_row(
+        session,
+        comp_bio_user,
+        {
+            "version": 2,
+            "runner": {"process": "gone"},
+            "reserved_at": now,
+            "requests": [{"key": "z", "state": "requested", "zone": "z", "sent_at": now}],
+        },
+    )
+    adapter = MagicMock()
+    adapter.settle_launch = AsyncMock(
+        return_value=__import__("app.platform.work_node_inventory", fromlist=["x"]).LaunchOutcome("unknown")
+    )
+    with patch.object(work_node_lifecycle, "runner_may_still_run", return_value=False):
+        await work_node_lifecycle.advance_launches(adapter, async_session_factory)
+    assert adapter.settle_launch.await_count == 1  # the good launch's discovery round ran
+    assert (await _fresh(good)).status == "starting"

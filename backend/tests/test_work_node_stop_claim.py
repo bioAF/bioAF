@@ -182,7 +182,7 @@ async def test_a_takeover_of_an_attempt_past_its_time_records_that_attempts_fail
         claimed=datetime.now(timezone.utc) - STOP_CLAIM_TTL - timedelta(seconds=5),
         metadata={
             "stop": {"attempt": {"id": "old", "started_at": started.isoformat()}},
-            "launch_journal": {"target": {"provider": "gce", "simulated": True}},
+            "launch_journal": {"version": 2, "target": {"provider": "gce", "simulated": True}},
         },
     )
     with patch("app.services.work_node_service.get_work_node_adapter") as adapter:
@@ -662,3 +662,25 @@ async def test_a_baseline_simulated_node_without_an_immutable_id_stops_in_local_
     row = await _fresh(node.id)
     assert (row.status, row.stop_failure) == ("stopped", None)
     assert row.provider_metadata["stop"]["gone"]["state"] == "simulated"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("journal", ["not a document", {"version": 2, "discovery": {"rounds": "many"}}])
+async def test_a_stop_of_a_bound_vm_with_an_unreadable_journal_keeps_it_and_its_credentials(
+    session, comp_bio_user, journal
+):
+    """Round 10 item 3: never stranded in `stopping`: stop_failed/state_unknown, the sync key kept."""
+    from app.database import async_session_factory
+    from app.services.work_node_service import WorkNodeService
+
+    node = await _row(session, comp_bio_user, status="running", metadata={"launch_journal": journal})
+    node.sync_private_key = "sync-private"
+    await session.commit()
+    with patch("app.services.work_node_service.get_work_node_adapter") as adapter:
+        adapter.return_value.is_local = False
+        adapter.return_value.observe_instance = AsyncMock(side_effect=AssertionError("read the provider"))
+        async with async_session_factory() as db:
+            await WorkNodeService.stop_work_node(db, node.id, comp_bio_user.id, org_id=comp_bio_user.organization_id)
+    row = await _fresh(node.id)
+    assert (row.status, row.stop_failure) == ("stop_failed", "state_unknown")
+    assert row.sync_private_key == "sync-private"

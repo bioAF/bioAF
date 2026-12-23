@@ -267,10 +267,13 @@ def _legacy_capture_trusted(node) -> bool:
     """Whether a node's untagged late objects may still register as its shutdown capture: only a node launched
     before captures were tagged, and only when no interrupted copy ever wrote to the usual prefix (whose
     leftovers would be indistinguishable). A node that tags its captures never needs this."""
-    from app.platform.work_node_journal import JOURNAL_KEY
+    from app.platform.work_node_inventory import binding_of
 
+    binding = binding_of(node)  # the versioned reader: an unreadable journal is never trusted
+    if binding.get("conflict") == "journal":
+        return False
     metadata = node.provider_metadata or {}
-    target = (metadata.get(JOURNAL_KEY) or {}).get("target") or {}
+    target = binding.get("target_doc") or {}
     if target.get("capture") == "tagged":
         return False
     # Trusted only after one clean release by this code: no failed or interrupted Stop attempt (a Stop from
@@ -286,9 +289,9 @@ def _legacy_capture_trusted(node) -> bool:
 
 def _recorded_storage(node) -> dict:
     """The storage the launch bound (its generation and working bucket), from the launch journal's target."""
-    from app.platform.work_node_journal import JOURNAL_KEY
+    from app.platform.work_node_inventory import binding_of
 
-    target = ((node.provider_metadata or {}).get(JOURNAL_KEY) or {}).get("target") or {}
+    target = binding_of(node).get("target_doc") or {}  # the versioned reader; unreadable: nothing recorded
     storage = target.get("storage")
     return storage if isinstance(storage, dict) else {}
 

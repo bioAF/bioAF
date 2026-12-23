@@ -221,7 +221,21 @@ def released_record(node) -> dict | None:
 def binding_of(node) -> dict:
     """The recorded binding a provider reads or acts on for ``node`` (a ComputeSession): the VM it bound and
     what its launch recorded about it (owner, image, deployment), which every observation is judged against."""
-    target = ((getattr(node, "provider_metadata", None) or {}).get("launch_journal") or {}).get("target") or {}
+    from app.platform.work_node_journal import JournalError, read_journal
+
+    metadata = getattr(node, "provider_metadata", None)
+    # The versioned reader is the only interpretation of launch evidence: an unreadable journal is a binding
+    # that is never read or acted on (``conflict``), whatever the row says.
+    try:
+        journal = read_journal(metadata)
+        unreadable = None
+    except JournalError:
+        journal, unreadable = None, "journal"
+    target = (journal.target if journal is not None else None) or {}
+    if not isinstance(target, dict):
+        target, unreadable = {}, "journal"
+    requests = tuple(journal.requests) if journal is not None else ()
+    raw_journal = (metadata or {}).get("launch_journal") if isinstance(metadata, dict) else None
     image = target.get("image") if isinstance(target.get("image"), dict) else {}
     placements = [p for p in target.get("placements") or [] if isinstance(p, dict)]
     return {
@@ -246,13 +260,13 @@ def binding_of(node) -> dict:
         "deployment": dict(target.get("deployment") or {}) if isinstance(target.get("deployment"), dict) else {},
         # The exact places requests were sent (zone and, on EC2, the subnet with it): the created request's
         # when one was answered "created", else every request that may have made a VM.
-        "pairs": _request_pairs(node, placements),
+        "pairs": _request_pairs(requests, placements),
         # The recorded target and requests themselves, which a write that depends on this binding guards on.
         "target_doc": target or None,
-        "requests_doc": ((getattr(node, "provider_metadata", None) or {}).get("launch_journal") or {}).get("requests"),
-        # The row and its launch's journal must describe the same deployment: a binding they disagree on is
-        # never interpreted (no observation of it, absent or present, is evidence of anything).
-        "conflict": _binding_conflict(node, target, placements),
+        "requests_doc": raw_journal.get("requests") if isinstance(raw_journal, dict) else None,
+        # The row and its launch's journal must describe the same deployment: a binding they disagree on (or
+        # whose journal cannot be read) is never interpreted (no observation of it is evidence of anything).
+        "conflict": unreadable or _binding_conflict(node, target, placements, requests),
     }
 
 
@@ -267,32 +281,30 @@ def _simulated(node, target: dict) -> bool:
     return str(getattr(node, "gce_instance_name", "") or "").startswith(LOCAL_NODE_PREFIX)
 
 
-def _request_pairs(node, placements: list[dict]) -> list[list]:
-    journal = (getattr(node, "provider_metadata", None) or {}).get("launch_journal") or {}
-    requests = [r for r in journal.get("requests") or [] if isinstance(r, dict) and r.get("state") != "refused"]
-    created = [r for r in requests if r.get("state") == "created"]
-    chosen = created or requests
-    pairs = [[r.get("zone"), r.get("subnet")] for r in chosen if r.get("zone") or r.get("subnet")]
+def _request_pairs(requests, placements: list[dict]) -> list[list]:
+    live = [r for r in requests if r.state != "refused"]
+    created = [r for r in live if r.state == "created"]
+    chosen = created or live
+    pairs = [[r.zone, r.subnet] for r in chosen if r.zone or r.subnet]
     if not pairs:
         pairs = [[p.get("zone"), p.get("subnet_id")] for p in placements if p.get("zone") or p.get("subnet_id")]
     return pairs
 
 
-def _binding_conflict(node, target: dict, placements: list[dict]) -> str | None:
+def _binding_conflict(node, target: dict, placements: list[dict], requests) -> str | None:
     row_location, row_zone = node.gce_project_id, node.gce_zone
     if target.get("location") and row_location and str(row_location) != str(target["location"]):
         return "location"
     # The zone must be one a request was actually sent to (the one answered "created", when one was), never
     # merely a candidate of the deployment.
-    journal = (getattr(node, "provider_metadata", None) or {}).get("launch_journal") or {}
-    requests = [r for r in journal.get("requests") or [] if isinstance(r, dict) and r.get("state") != "refused"]
-    created = {str(r["zone"]) for r in requests if r.get("state") == "created" and r.get("zone")}
-    sent = {str(r["zone"]) for r in requests if r.get("zone")}
+    live = [r for r in requests if r.state != "refused"]
+    created = {str(r.zone) for r in live if r.state == "created" and r.zone}
+    sent = {str(r.zone) for r in live if r.zone}
     allowed = created or sent or {str(p["zone"]) for p in placements if p.get("zone")}
     if allowed and row_zone and str(row_zone) not in allowed:
         return "zone"
     # The immutable ID must be one a request of this launch recorded, whenever any request recorded one.
-    recorded = {str(r["instance_id"]) for r in requests if r.get("instance_id")}
+    recorded = {str(r.instance_id) for r in live if r.instance_id}
     if recorded and node.provider_instance_id and str(node.provider_instance_id) not in recorded:
         return "instance"
     return None

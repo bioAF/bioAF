@@ -173,16 +173,25 @@ def read_journal(metadata: dict | None) -> LaunchJournal | None:
     Raises JournalError for a document this code cannot read: callers treat that as unresolved
     evidence (never as "no request was sent").
     """
+    if metadata is not None and not isinstance(metadata, dict):
+        raise JournalError("session metadata is not a document")
     doc = (metadata or {}).get(JOURNAL_KEY)
     if doc is None:
         return None
     if not isinstance(doc, dict):
         raise JournalError("launch journal is not a document")
     version = doc.get("version", 1)
-    if version == 1:
-        return _read_v1(doc)
-    if version == JOURNAL_VERSION:
-        return _read_v2(doc)
+    try:
+        if version == 1:
+            return _read_v1(doc)
+        if version == JOURNAL_VERSION:
+            return _read_v2(doc)
+    except JournalError:
+        raise
+    except (TypeError, ValueError, AttributeError, KeyError) as exc:
+        # Any malformed field (a count that is not a number, a request that is not a document): unreadable
+        # evidence, the one explicit unresolved result every consumer handles.
+        raise JournalError(f"malformed launch journal ({type(exc).__name__})") from None
     raise JournalError(f"unknown launch journal version {version!r}")
 
 

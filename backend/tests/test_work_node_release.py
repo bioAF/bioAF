@@ -835,6 +835,7 @@ async def test_a_row_naming_another_instance_than_its_launch_created_is_never_re
     provider, fake, instance, patches = CLOUDS[cloud]()
     zone = instance["zone"]
     journal = {
+        "version": 2,
         "requests": [{"key": "r0", "state": "created", "zone": zone, "instance_id": "some-other-instance"}],
         "target": {"provider": "ec2" if cloud == "aws" else "gce", "placements": [{"zone": zone}]},
     }
@@ -853,7 +854,7 @@ async def test_a_vm_bound_by_another_backend_is_never_released_by_the_active_one
     answer from the wrong cloud proves nothing) and never deletes or records it gone."""
     provider, fake, instance, patches = CLOUDS[cloud]()
     other = "gce" if cloud == "aws" else "ec2"
-    journal = {"target": {"provider": other, "placements": [{"zone": instance["zone"]}]}}
+    journal = {"version": 2, "target": {"provider": other, "placements": [{"zone": instance["zone"]}]}}
     node = _node(cloud, instance, metadata={"launch_journal": journal})
     result, saver, claim = await _release(provider, patches, node)
     assert result.stop_failure == work_node_stop.STOP_STATE_UNKNOWN
@@ -872,7 +873,10 @@ async def test_local_mode_never_releases_a_real_vm(cloud):
     provider, fake, instance, patches = CLOUDS[cloud]()
     cls = type(provider)
     local = build_mode_adapter(cls, mode=ComputeMode.LOCAL)
-    journal = {"target": {"provider": "ec2" if cloud == "aws" else "gce", "placements": [{"zone": instance["zone"]}]}}
+    journal = {
+        "version": 2,
+        "target": {"provider": "ec2" if cloud == "aws" else "gce", "placements": [{"zone": instance["zone"]}]},
+    }
     node = _node(cloud, instance, metadata={"launch_journal": journal})
     result, saver, claim = await _release(local, patches, node)
     assert result.stop_failure == work_node_stop.STOP_STATE_UNKNOWN and not claim.stored and not saver.await_args_list
@@ -880,7 +884,7 @@ async def test_local_mode_never_releases_a_real_vm(cloud):
     assert await local.delete_instance(binding_of(node)) is False
     # A simulated node is still released in local mode, and never by a real backend.
     simulated = _node(
-        cloud, instance, metadata={"launch_journal": {"target": {**journal["target"], "simulated": True}}}
+        cloud, instance, metadata={"launch_journal": {"version": 2, "target": {**journal["target"], "simulated": True}}}
     )
     result, _, claim = await _release(local, patches, simulated)
     assert result.stop_failure is None and claim.stored[-1]["gone"]["state"] == "simulated"
@@ -897,7 +901,7 @@ async def test_a_local_mode_launch_records_its_binding_as_simulated(cloud):
     local = build_mode_adapter(type(provider), mode=ComputeMode.LOCAL)
     target = (await local.launch_target({"machine_type": "n2-standard-4"})).to_dict()
     assert target["simulated"] is True
-    node = _node(cloud, instance, metadata={"launch_journal": {"target": target}})
+    node = _node(cloud, instance, metadata={"launch_journal": {"version": 2, "target": target}})
     assert binding_of(node)["simulated"] is True
 
 
@@ -1237,3 +1241,27 @@ async def test_launch_evidence_changed_during_a_save_stops_the_release_before_de
     assert not _deletes("aws", ec2)
     stored = (await _fresh_row(row.id)).provider_metadata["stop"]
     assert "gone" not in stored and stored.get("delete") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+@pytest.mark.parametrize(
+    "journal",
+    [
+        {"version": 99},
+        "not a document",
+        {"version": 2, "discovery": {"rounds": "many"}},
+        {"version": 2, "requests": ["x"]},
+    ],
+    ids=["unsupported_version", "string", "malformed_count", "malformed_request"],
+)
+async def test_a_bound_vm_whose_journal_cannot_be_read_is_never_saved_or_deleted(cloud, journal):
+    """Round 10 item 3: unreadable launch evidence is unresolved for every consumer: nothing is observed as
+    evidence, saved or deleted."""
+    provider, fake, instance, patches = CLOUDS[cloud]()
+    result, saver, claim = await _release(
+        provider, patches, _node(cloud, instance, metadata={"launch_journal": journal})
+    )
+    assert result.stop_failure == work_node_stop.STOP_STATE_UNKNOWN
+    saver.assert_not_awaited()
+    assert not _deletes(cloud, fake) and not any("gone" in s for s in claim.stored)
