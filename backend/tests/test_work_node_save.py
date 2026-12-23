@@ -1190,6 +1190,9 @@ async def test_an_unreadable_relay_handle_never_opens_a_second_writer_at_its_des
         )
     assert opened and earlier not in opened
     assert op["state"] == "retired" and op["cause"] == "relay_state_unreadable"
+    # Review round 6: the earlier writer stays an obligation (its handle kept), never silently dropped.
+    assert op["relay_state"] and op["handle_unreadable"]
+    assert work_node_stop.unsettled_relays(ops.log) == [op["prefix"]]
 
 
 @pytest.mark.asyncio
@@ -1267,3 +1270,27 @@ async def test_an_unversioned_object_from_a_timed_out_copy_is_never_trusted():
         store=AsyncMock(), storage=storage, working_bucket="w", session_id=7, usual_prefix="s3://w/u/"
     )
     assert await work_node_stop._protected_copy(storage, ops, "s3://w/k") is None
+
+
+@pytest.mark.asyncio
+async def test_a_storage_stream_never_outlives_the_phases_remaining_time(node):
+    """Review round 6: a slow stored-side digest is cut off at the phase's remaining time."""
+    import asyncio
+    import time
+    from datetime import datetime, timedelta, timezone
+
+    _write(node.root, "a.txt", b"alpha")
+
+    async def slow_stream(identity, on_progress=None):
+        await asyncio.sleep(5)
+
+    token = work_node_stop._PHASE_DEADLINE.set(datetime.now(timezone.utc) + timedelta(seconds=1.5))
+    try:
+        with patch.object(node.store, "stream_md5", side_effect=slow_stream):
+            started = time.monotonic()
+            result = await _save(node)
+            elapsed = time.monotonic() - started
+    finally:
+        work_node_stop._PHASE_DEADLINE.reset(token)
+    assert not result.ok and "deadline" in (result.detail or "")
+    assert elapsed < 2.5  # the 5 s stream was cut off near the 1.5 s deadline

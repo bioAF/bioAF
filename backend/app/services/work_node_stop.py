@@ -490,7 +490,11 @@ async def save_and_verify(
                 if identity.native_md5:
                     got, method = identity.native_md5, "native_md5"
                 else:
-                    digest = await storage.stream_md5(identity, on_progress=lambda _n: progress.tick())
+                    # The whole stream within the phase's remaining time (a cut-off is the deadline's TimeoutError).
+                    digest = await asyncio.wait_for(
+                        storage.stream_md5(identity, on_progress=lambda _n: progress.tick()),
+                        timeout=_bounded(SAVE_BUDGET.total_seconds()),
+                    )
                     got, method = digest.hex, "stream_md5"
                 if got.lower() != expected:
                     if partial:
@@ -1419,20 +1423,27 @@ async def _save_file_by_file(*, adapter, address, keys, storage, operations, ret
         protect = retired.get("state") == "retired"
         isolated = await operations.reserve("isolate") if protect else None
         try:
-            for obj in await storage.list_objects(retired["prefix"]):
+            for obj in await asyncio.wait_for(
+                storage.list_objects(retired["prefix"]), timeout=_bounded(STORAGE_TIMEOUT)
+            ):
                 relative = obj.storage_uri[len(retired["prefix"]) :]
                 if not relative or relative in locations:
                     continue
-                identity = await storage.object_identity(obj.storage_uri)
+                identity = await asyncio.wait_for(
+                    storage.object_identity(obj.storage_uri), timeout=_bounded(STORAGE_TIMEOUT)
+                )
                 if not immutable_version(identity.version):
                     continue
                 if isolated is None:
                     locations[relative] = obj.storage_uri
                     continue
-                copy = await storage.copy_create_only(
-                    obj.storage_uri, isolated["prefix"] + relative, source_identity=identity
+                copy = await asyncio.wait_for(
+                    storage.copy_create_only(obj.storage_uri, isolated["prefix"] + relative, source_identity=identity),
+                    timeout=_bounded(STORAGE_TIMEOUT),
                 )
                 locations[relative] = copy.uri
+        except TimeoutError:
+            raise  # the attempt's time: never swallowed as an unreadable listing
         except Exception:
             locations = dict(_carried(previous))
     # Deliveries an earlier attempt's final check could not prove: never reused (a relayed or timed-out copy
@@ -1696,7 +1707,8 @@ async def relay_file(
         if op.get("relay_state") and resume is None:
             # The recorded handle cannot be read (another key, or damaged): its writer cannot be ended or
             # resumed, so it is never written to again; this relay starts over on a fresh operation's prefix.
-            await operations.mark(op, "retired", cause="relay_state_unreadable", relay_state=None)
+            # Its handle is kept (sealed) and the operation stays an open cleanup obligation for File work.
+            await operations.mark(op, "retired", cause="relay_state_unreadable", handle_unreadable=True)
             op = await operations.reserve("relay", source.path)
             op["ident"] = source.ident
             dest = op["prefix"] + source.path
@@ -1753,10 +1765,22 @@ async def abandon_relays(storage, operations_log: list) -> int:
             continue
         resume = _unsealed(op.get("relay_state"))
         if not resume or not resume.get("uri"):
-            continue
+            continue  # an unreadable handle stays an obligation (``unsettled_relays``), never silently dropped
         await storage.abandon_relay(resume["uri"], resume)
         ended += 1
     return ended
+
+
+def unsettled_relays(operations_log: list) -> list[str]:
+    """The prefixes of relays whose writer could not be ended (an unreadable handle): left for the operator."""
+    return sorted(
+        str(op.get("prefix") or "")
+        for op in operations_log or []
+        if op.get("kind") == "relay"
+        and op.get("state") != "relayed"
+        and op.get("relay_state")
+        and _unsealed(op.get("relay_state")) is None
+    )
 
 
 async def revalidate_save(*, address: str, keys: dict, storage, files, present: bool) -> str | None:

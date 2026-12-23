@@ -4,6 +4,7 @@ Manages the lifecycle of SSH-accessible work nodes running as GCE VMs
 with Packer-built images and conda environments.
 """
 
+import asyncio
 import logging
 import secrets
 import uuid
@@ -190,14 +191,14 @@ async def _clean_recovery_prefixes(session, storage, node, work: dict, working_b
 
     # Relay writers the Stop left open (an interrupted multipart upload or resumable session) are ended
     # first, so nothing more can arrive under the recovery prefix and no upload keeps accruing storage.
-    await abandon_relays(storage, ((node.provider_metadata or {}).get("stop") or {}).get("operations") or [])
+    ops = ((node.provider_metadata or {}).get("stop") or {}).get("operations") or []
+    await abandon_relays(storage, ops)
     if working_bucket:
         # An interrupted CLI copy leaves an unfinished multipart upload under its own destination: only those
         # prefixes this Stop recorded (each copy's own operation, the VM now gone so none still writes) are
         # cleared, one at a time, under storage write admission. Nothing outside them is touched.
         from app.services.storage_write_admission import background_write
 
-        ops = ((node.provider_metadata or {}).get("stop") or {}).get("operations") or []
         # Only each copy's own fresh recovery prefix: never the shared usual prefix (other writers, the shutdown
         # capture, use it too, so a prefix alone proves nothing about who left an upload there).
         own = storage.build_uri(working_bucket, f"work-node-saves/{int(node.id)}/")
@@ -205,7 +206,7 @@ async def _clean_recovery_prefixes(session, storage, node, work: dict, working_b
             {
                 str(op["prefix"])
                 for op in ops
-                if op.get("kind") in ("dir", "file") and str(op.get("prefix") or "").startswith(own)
+                if op.get("kind") in ("dir", "file", "relay") and str(op.get("prefix") or "").startswith(own)
             }
         )
         async with background_write("work-node-cleanup"):
@@ -230,6 +231,10 @@ async def _clean_recovery_prefixes(session, storage, node, work: dict, working_b
     if working_bucket:
         prefix = storage.build_uri(working_bucket, f"work-node-saves/{int(node.id)}/")
         retained = sorted(o.storage_uri for o in await storage.list_objects(prefix) if o.storage_uri not in removed)
+    from app.services.work_node_stop import unsettled_relays
+
+    # A relay writer that could not be ended (its handle unreadable) is listed too: an obligation, not lost.
+    retained = sorted(set(retained) | set(unsettled_relays(ops)))
     if retained:
         logger.warning("Work node %d: %d recovery object(s) retained for the operator", node.id, len(retained))
     return retained
@@ -928,13 +933,27 @@ class WorkNodeService:
         if not node.gce_instance_name and node.launch_attempt_id:
             # The launch was committed before the provider call; a restart can lose the result.
             # Only the provider can say whether a VM exists, so ask it before anything is discarded.
-            unresolved = await WorkNodeService._bind_unrecorded_launch(session, node)
+            try:
+                # Launch settlement inside the attempt's time too (it reads the provider).
+                unresolved = await asyncio.wait_for(
+                    WorkNodeService._bind_unrecorded_launch(session, node),
+                    timeout=work_node_stop.ATTEMPT_BUDGET.total_seconds() / 10,
+                )
+            except TimeoutError:
+                unresolved = STOP_STATE_UNKNOWN
             if unresolved:
                 outcome = work_node_stop.StopResult(unresolved)
         if node.gce_instance_name and not node.provider_instance_id and not outcome.stop_failure:
             from app.services.work_node_lifecycle import complete_partial_binding
 
-            if not await complete_partial_binding(get_work_node_adapter(), async_session_factory, node):
+            try:
+                completed = await asyncio.wait_for(
+                    complete_partial_binding(get_work_node_adapter(), async_session_factory, node),
+                    timeout=work_node_stop.ATTEMPT_BUDGET.total_seconds() / 10,
+                )
+            except TimeoutError:
+                completed = False
+            if not completed:
                 outcome = work_node_stop.StopResult(STOP_STATE_UNKNOWN)
             await session.refresh(node)
         if node.gce_instance_name and not outcome.stop_failure:
