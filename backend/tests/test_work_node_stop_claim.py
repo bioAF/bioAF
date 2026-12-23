@@ -180,7 +180,10 @@ async def test_a_takeover_of_an_attempt_past_its_time_records_that_attempts_fail
         comp_bio_user,
         status="stopping",
         claimed=datetime.now(timezone.utc) - STOP_CLAIM_TTL - timedelta(seconds=5),
-        metadata={"stop": {"attempt": {"id": "old", "started_at": started.isoformat()}}},
+        metadata={
+            "stop": {"attempt": {"id": "old", "started_at": started.isoformat()}},
+            "launch_journal": {"target": {"provider": "gce", "simulated": True}},
+        },
     )
     with patch("app.services.work_node_service.get_work_node_adapter") as adapter:
         adapter.return_value.is_local = True  # nothing to save or delete: only the bookkeeping is under test

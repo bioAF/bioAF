@@ -261,7 +261,9 @@ class GceVmInstance(VmInstance):
         from app.platform.work_node_inventory import LaunchTarget, Placement
 
         if self.is_local:
-            return LaunchTarget("gce", "local-project", "us-central1", (Placement(zone="us-central1-a"),))
+            return LaunchTarget(
+                "gce", "local-project", "us-central1", (Placement(zone="us-central1-a"),), simulated=True
+            )
         cfg = await self.load_gcp_config(force=True)
         project = vm_spec.get("gcp_project_id") or cfg.get("gcp_project_id", "")
         configured_zone = vm_spec.get("gcp_zone") or cfg.get("gcp_zone", "")
@@ -536,10 +538,11 @@ class GceVmInstance(VmInstance):
 
     async def observe_instance(self, binding: dict):
         """One read of the bound VM (InstanceObservation); never raises."""
-        from app.platform.work_node_inventory import InstanceObservation
+        from app.platform.work_node_inventory import InstanceObservation, foreign_binding
 
-        if binding.get("conflict"):
-            return InstanceObservation(state="unknown")  # the row and its journal disagree: nothing is read
+        if foreign_binding(binding, backend="gce", simulated=self.is_local):
+            # The row and its journal disagree, or another backend bound it: nothing is read.
+            return InstanceObservation(state="unknown")
         if self.is_local:
             return InstanceObservation(state="running", identity_matches=True, external_address="127.0.0.1")
         try:
@@ -611,8 +614,10 @@ class GceVmInstance(VmInstance):
     async def delete_instance(self, binding: dict) -> bool | None:
         """Request deletion of the bound VM, only while the VM under its name is still the recorded one.
         True accepted, False refused (nothing deleted), None unanswered (it may have been)."""
-        if binding.get("conflict"):
-            return False  # never acted on a binding its row and journal disagree on
+        from app.platform.work_node_inventory import foreign_binding
+
+        if foreign_binding(binding, backend="gce", simulated=self.is_local):
+            return False  # never acted on a binding its row and journal disagree on, or another backend's
         from google.cloud import compute_v1
 
         project = binding.get("location") or (self._gcp_config or {}).get("gcp_project_id", "")

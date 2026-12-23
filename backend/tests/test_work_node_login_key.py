@@ -410,6 +410,7 @@ async def test_key_replacement_works_after_a_simulated_stop(client, session, com
     from app.services.work_node_stop import StopClaim, release
 
     node = _node(comp_bio_user, "stopping", gce_instance_name="local-vm", provider_instance_id="local-vm")
+    node.provider_metadata = {"launch_journal": {"target": {"provider": "gce", "simulated": True}}}
     node.stop_claimed_at = datetime.now(timezone.utc)
     session.add(node)
     await session.commit()

@@ -815,3 +815,77 @@ async def _fresh_row(node_id):
 
     async with async_session_factory() as db:
         return (await db.execute(select(ComputeSession).where(ComputeSession.id == node_id))).scalar_one()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+async def test_a_row_naming_another_instance_than_its_launch_created_is_never_released(cloud):
+    """The created request recorded one immutable ID; the row names another (a replacement under the same
+    name, or a damaged row): nothing is observed as evidence, saved, deleted or recorded as gone."""
+    provider, fake, instance, patches = CLOUDS[cloud]()
+    zone = instance["zone"]
+    journal = {
+        "requests": [{"key": "r0", "state": "created", "zone": zone, "instance_id": "some-other-instance"}],
+        "target": {"provider": "ec2" if cloud == "aws" else "gce", "placements": [{"zone": zone}]},
+    }
+    result, saver, claim = await _release(
+        provider, patches, _node(cloud, instance, metadata={"launch_journal": journal})
+    )
+    assert result.stop_failure == work_node_stop.STOP_STATE_UNKNOWN
+    assert not saver.await_args_list and not _deletes(cloud, fake)
+    assert not any("gone" in s for s in claim.stored)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+async def test_a_vm_bound_by_another_backend_is_never_released_by_the_active_one(cloud):
+    """The active backend changed since launch: the other cloud's adapter never reads the binding (an absent
+    answer from the wrong cloud proves nothing) and never deletes or records it gone."""
+    provider, fake, instance, patches = CLOUDS[cloud]()
+    other = "gce" if cloud == "aws" else "ec2"
+    journal = {"target": {"provider": other, "placements": [{"zone": instance["zone"]}]}}
+    node = _node(cloud, instance, metadata={"launch_journal": journal})
+    result, saver, claim = await _release(provider, patches, node)
+    assert result.stop_failure == work_node_stop.STOP_STATE_UNKNOWN
+    assert not saver.await_args_list and not _deletes(cloud, fake) and not claim.stored
+    from app.platform.work_node_inventory import binding_of
+
+    assert await provider.delete_instance(binding_of(node)) is False and not _deletes(cloud, fake)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+async def test_local_mode_never_releases_a_real_vm(cloud):
+    """Switching the installation to local mode never turns a real VM's binding into a simulated release."""
+    from app.platform.work_node_inventory import binding_of
+
+    provider, fake, instance, patches = CLOUDS[cloud]()
+    cls = type(provider)
+    local = build_mode_adapter(cls, mode=ComputeMode.LOCAL)
+    journal = {"target": {"provider": "ec2" if cloud == "aws" else "gce", "placements": [{"zone": instance["zone"]}]}}
+    node = _node(cloud, instance, metadata={"launch_journal": journal})
+    result, saver, claim = await _release(local, patches, node)
+    assert result.stop_failure == work_node_stop.STOP_STATE_UNKNOWN and not claim.stored and not saver.await_args_list
+    assert (await local.observe_instance(binding_of(node))).state == "unknown"
+    assert await local.delete_instance(binding_of(node)) is False
+    # A simulated node is still released in local mode, and never by a real backend.
+    simulated = _node(
+        cloud, instance, metadata={"launch_journal": {"target": {**journal["target"], "simulated": True}}}
+    )
+    result, _, claim = await _release(local, patches, simulated)
+    assert result.stop_failure is None and claim.stored[-1]["gone"]["state"] == "simulated"
+    result, _, claim = await _release(provider, patches, simulated)
+    assert result.stop_failure == work_node_stop.STOP_STATE_UNKNOWN and not claim.stored and not _deletes(cloud, fake)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+async def test_a_local_mode_launch_records_its_binding_as_simulated(cloud):
+    from app.platform.work_node_inventory import binding_of
+
+    provider, _, instance, _ = CLOUDS[cloud]()
+    local = build_mode_adapter(type(provider), mode=ComputeMode.LOCAL)
+    target = (await local.launch_target({"machine_type": "n2-standard-4"})).to_dict()
+    assert target["simulated"] is True
+    node = _node(cloud, instance, metadata={"launch_journal": {"target": target}})
+    assert binding_of(node)["simulated"] is True

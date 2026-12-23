@@ -74,6 +74,9 @@ class LaunchTarget:
     # The rest of the one deployment snapshot a request is sent with (EC2: security group, instance profile),
     # recorded with the target so nothing is re-read from configuration between candidates or attempts.
     deployment: tuple[tuple[str, str], ...] = ()
+    # Local (simulated) mode: no VM exists. Recorded so no real backend ever reads or acts on this binding,
+    # and the simulated backend never acts on a real one.
+    simulated: bool = False
 
     def to_dict(self) -> dict:
         doc = {
@@ -82,6 +85,8 @@ class LaunchTarget:
             "region": self.region,
             "placements": [p.to_dict() for p in self.placements],
         }
+        if self.simulated:
+            doc["simulated"] = True
         if self.network:
             doc["network"] = self.network
         if self.deployment:
@@ -175,6 +180,7 @@ def binding_of(node) -> dict:
         "zones": sorted({str(p["zone"]) for p in placements if p.get("zone")}),
         "subnets": sorted({str(p["subnet_id"]) for p in placements if p.get("subnet_id")}),
         "network": target.get("network") or None,
+        "simulated": bool(target.get("simulated")),
         # The row and its launch's journal must describe the same deployment: a binding they disagree on is
         # never interpreted (no observation of it, absent or present, is evidence of anything).
         "conflict": _binding_conflict(node, target, placements),
@@ -194,6 +200,22 @@ def _binding_conflict(node, target: dict, placements: list[dict]) -> str | None:
     allowed = created or sent or {str(p["zone"]) for p in placements if p.get("zone")}
     if allowed and row_zone and str(row_zone) not in allowed:
         return "zone"
+    # The immutable ID must be one a request of this launch recorded, whenever any request recorded one.
+    recorded = {str(r["instance_id"]) for r in requests if r.get("instance_id")}
+    if recorded and node.provider_instance_id and str(node.provider_instance_id) not in recorded:
+        return "instance"
+    return None
+
+
+def foreign_binding(binding: dict, *, backend: str, simulated: bool) -> str | None:
+    """Why the backend ``backend`` (``simulated`` in local mode) must neither read nor act on ``binding``:
+    the row and its journal disagree, or the binding was recorded by another backend. None when it may."""
+    if binding.get("conflict"):
+        return str(binding["conflict"])
+    if bool(binding.get("simulated")) != simulated:
+        return "simulated" if binding.get("simulated") else "not_simulated"
+    if binding.get("provider") and binding["provider"] != backend:
+        return "backend"
     return None
 
 

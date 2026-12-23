@@ -811,6 +811,11 @@ async def _release(node, *, adapter, storage, working_bucket: str, claim: StopCl
     state = dict((node.provider_metadata or {}).get("stop") or {})
     prefix = storage.build_uri(working_bucket, f"sessions/{node.id}/outputs/") if working_bucket else ""
     binding = binding_of(node)
+    if adapter.is_local != bool(binding.get("simulated")):
+        # Bound by another backend than the active one (a real VM under local mode, or a simulated node under a
+        # real backend): nothing about it is observed, released or recorded here.
+        logger.warning("Work node %s was bound by another Work Node backend than the active one", node.id)
+        return StopResult(STOP_STATE_UNKNOWN, prefix=prefix)
     if adapter.is_local:
         # A simulated node has no VM and nothing to save; it still records the same release proof every
         # release does, so key replacement and every other reader of that proof behave as for a real one.

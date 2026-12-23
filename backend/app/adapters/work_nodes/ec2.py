@@ -263,7 +263,9 @@ class Ec2VmInstance(VmInstance):
         from app.platform.work_node_inventory import LaunchTarget, Placement
 
         if self.is_local:
-            return LaunchTarget("ec2", "local", "local", (Placement(zone="us-west-1a", subnet_id="local"),))
+            return LaunchTarget(
+                "ec2", "local", "local", (Placement(zone="us-west-1a", subnet_id="local"),), simulated=True
+            )
         cfg = await self.load_config(force=True)
         subnet_id = self._clean(cfg.get("aws_work_node_subnet_id"))
         torn_down = self._clean(cfg.get("compute_deployed")) == "false"
@@ -575,10 +577,11 @@ class Ec2VmInstance(VmInstance):
 
     async def observe_instance(self, binding: dict):
         """One read of the bound instance (InstanceObservation); never raises."""
-        from app.platform.work_node_inventory import InstanceObservation
+        from app.platform.work_node_inventory import InstanceObservation, foreign_binding
 
-        if binding.get("conflict"):
-            return InstanceObservation(state="unknown")  # the row and its journal disagree: nothing is read
+        if foreign_binding(binding, backend="ec2", simulated=self.is_local):
+            # The row and its journal disagree, or another backend bound it: nothing is read.
+            return InstanceObservation(state="unknown")
         if self.is_local:
             return InstanceObservation(state="running", identity_matches=True, external_address="127.0.0.1")
         try:
@@ -634,8 +637,10 @@ class Ec2VmInstance(VmInstance):
     async def delete_instance(self, binding: dict) -> bool | None:
         """Request termination of the bound instance by its immutable ID: True accepted, False refused (an
         answer that terminated nothing), None unanswered (it may have been)."""
-        if binding.get("conflict"):
-            return False  # never acted on a binding its row and journal disagree on
+        from app.platform.work_node_inventory import foreign_binding
+
+        if foreign_binding(binding, backend="ec2", simulated=self.is_local):
+            return False  # never acted on a binding its row and journal disagree on, or another backend's
         instance_id = binding.get("provider_instance_id") or binding["instance_name"]
         try:
             await self.load_config()
