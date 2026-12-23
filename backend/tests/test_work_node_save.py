@@ -1404,3 +1404,187 @@ async def test_a_finished_transfers_object_that_is_not_the_file_is_never_proved_
         second = await _recover(recovering, _Adapter(recovering), ops, previous=first.checks)
     assert second.ok, second.detail
     assert PREFIX + "a.txt" not in read and all(f.uri != PREFIX + "a.txt" for f in second.files)
+
+
+# -- Round 8, save verification (D7): one rule for persisted proof -------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "ranges",
+    [
+        "too_long",  # one 5-byte range for a 4-byte file
+        "no_digest",
+        "not_hex",
+        "gap",
+        "zero_length",
+    ],
+)
+async def test_malformed_persisted_ranges_never_certify_a_stored_copy(node, ranges):
+    """Round 8 item 4: a 4-byte file whose stored copy differs is never proven by persisted proof that is
+    out of bounds, missing its digest, not a SHA-256, gapped or empty; the stored side is read."""
+    import hashlib
+
+    _write(node.root, "a.bin", b"good")
+    first = await _save(node)
+    assert first.ok
+    check = dict(work_node_stop.verified_checks(first)["a.bin"])
+    await node.store.write_bytes(check["uri"], b"evil")  # same size, other bytes
+    stored = await node.store.object_identity(check["uri"])
+    digest = hashlib.sha256(b"good").hexdigest()
+    bad = {
+        "too_long": [[0, 5, digest]],
+        "no_digest": [[0, 4]],
+        "not_hex": [[0, 4, "zz"]],
+        "gap": [[1, 3, digest]],
+        "zero_length": [[0, 0, digest], [0, 4, digest]],
+    }[ranges]
+    previous = {
+        "a.bin": {
+            "ident": check["ident"],
+            "size": 4,
+            "uri": check["uri"],
+            "version": stored.version,
+            "ranges": bad,
+            "method": "sha256_ranges",
+        }
+    }
+    with patch.object(node.store, "range_sha256", wraps=node.store.range_sha256) as reads:
+        result = await work_node_stop.save_and_verify(
+            sync_command=None,
+            address="10.0.0.5",
+            sync_private_key="sync-private",
+            host_public_key="ssh-ed25519 AAAAhost",
+            storage=node.store,
+            prefix_uri=PREFIX,
+            previous=previous,
+            root=str(node.root),
+            python=sys.executable,
+            locations={"a.bin": check["uri"]},
+        )
+    assert not result.ok
+    assert reads.await_count >= 1 or not result.files
+
+
+@pytest.mark.asyncio
+async def test_a_malformed_persisted_digest_is_never_reused(node):
+    _write(node.root, "a.bin", b"good")
+    first = await _save(node)
+    check = dict(work_node_stop.verified_checks(first)["a.bin"])
+    await node.store.write_bytes(check["uri"], b"evil")
+    stored = await node.store.object_identity(check["uri"])
+    previous = {"a.bin": {**check, "version": stored.version, "md5": "not-an-md5"}}
+    result = await work_node_stop.save_and_verify(
+        sync_command=None,
+        address="10.0.0.5",
+        sync_private_key="sync-private",
+        host_public_key="ssh-ed25519 AAAAhost",
+        storage=node.store,
+        prefix_uri=PREFIX,
+        previous=previous,
+        root=str(node.root),
+        python=sys.executable,
+        locations={"a.bin": check["uri"]},
+    )
+    assert not result.ok
+
+
+def test_range_proof_is_reconstructed_by_one_rule_across_inline_ranges_and_pages():
+    """Round 8 item 10: a failed attempt's inline range plus a successor's page (then a crash) reassemble to
+    both; conflicting digests for one range keep only the proof before it."""
+    a, b, c = "a" * 64, "b" * 64, "c" * 64
+    check = {"ident": "i", "size": 20, "uri": "u", "version": "v", "ranges": [[0, 10, a]], "method": "sha256_ranges"}
+    page = {"attempt": "s2", "ident": "i", "size": 20, "uri": "u", "version": "v", "ranges": [[10, 10, b]]}
+    state = {"checks": {"f": check}, "ranges": {"f": [page]}}
+    assert work_node_stop.assembled_checks(state)["f"]["ranges"] == [[0, 10, a], [10, 10, b]]
+    clash = {**page, "ranges": [[0, 10, c], [10, 10, b]]}
+    state = {"checks": {"f": check}, "ranges": {"f": [clash]}}
+    assert work_node_stop.assembled_checks(state)["f"]["ranges"] == []
+
+
+@pytest.mark.asyncio
+async def test_revalidation_renews_the_claim_as_its_reads_complete(node):
+    """Round 8 item 9: sixteen identity reads of a minute each never outlast the claim: each completed read
+    is progress, and the claim is renewed; a lost claim stops revalidation (nothing is deleted)."""
+    from datetime import datetime, timedelta, timezone
+    from unittest.mock import MagicMock
+
+    for i in range(16):
+        _write(node.root, f"f{i}.txt", b"x")
+    result = await _save(node)
+    assert result.ok
+    clock = [datetime.now(timezone.utc)]
+    real = node.store.object_identity
+
+    async def slow_identity(uri):
+        clock[0] += timedelta(seconds=61)
+        return await real(uri)
+
+    storage = MagicMock(object_identity=AsyncMock(side_effect=slow_identity))
+    renewals = AsyncMock(return_value=True)
+    with (
+        patch.object(work_node_stop, "_now", side_effect=lambda: clock[0]),
+        patch.object(work_node_stop, "OUTPUTS", str(node.root)),
+        patch.object(work_node_stop, "NODE_PYTHON", sys.executable),
+    ):
+        progress = work_node_stop.Progress(renew=renewals, save_deadline=datetime.max.replace(tzinfo=timezone.utc))
+        changed = await work_node_stop.revalidate_save(
+            address="10.0.0.5",
+            keys={"sync_private_key": "sync-private", "host_public_key": "ssh-ed25519 AAAAhost"},
+            storage=storage,
+            files=result.files,
+            present=result.present,
+            progress=progress,
+        )
+        assert changed is None and renewals.await_count >= 15
+        lost = work_node_stop.Progress(
+            renew=AsyncMock(return_value=False), save_deadline=datetime.max.replace(tzinfo=timezone.utc)
+        )
+        with pytest.raises(work_node_stop.ClaimLost):
+            await work_node_stop.revalidate_save(
+                address="10.0.0.5",
+                keys={"sync_private_key": "sync-private", "host_public_key": "ssh-ed25519 AAAAhost"},
+                storage=storage,
+                files=result.files,
+                present=result.present,
+                progress=lost,
+            )
+
+
+@pytest.mark.asyncio
+async def test_a_relay_waiting_for_its_slot_never_outlasts_the_claim(node):
+    """Round 8 item 9: the wait for the one relay slot is bounded by the claim's last renewal, not by the
+    save deadline (which can be far longer than the claim)."""
+    import asyncio
+    import time
+    from datetime import datetime, timedelta, timezone
+
+    _write(node.root, "big.bin", b"x" * 10)
+    slot = work_node_stop._relay_slot()
+    await slot.acquire()  # another relay holds it
+    try:
+        ops, _ = _operations(node)
+        op = await ops.reserve("relay", "big.bin")
+        source = work_node_stop.SourceFile("big.bin", 10, "1:1:1:1")
+        progress = work_node_stop.Progress(
+            renew=AsyncMock(return_value=True), save_deadline=datetime.now(timezone.utc) + timedelta(hours=1)
+        )
+        with patch.object(work_node_stop, "RELAY_SLOT_WAIT", timedelta(seconds=0.5)):
+            started = time.monotonic()
+            uri = await asyncio.wait_for(
+                work_node_stop.relay_file(
+                    storage=node.store,
+                    address="10.0.0.5",
+                    keys={},
+                    source=source,
+                    op=op,
+                    operations=ops,
+                    progress=progress,
+                    root=str(node.root),
+                    python=sys.executable,
+                ),
+                timeout=10,
+            )
+        assert uri is None and time.monotonic() - started < 5
+    finally:
+        slot.release()

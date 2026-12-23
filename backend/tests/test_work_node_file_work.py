@@ -990,3 +990,37 @@ async def test_an_unanswered_relay_abandonment_leaves_the_file_work_owed_within_
             assert not await _settle(comp_bio_user, node.id)
             assert time.monotonic() - started < 10
         assert (await _work(node.id))["state"] in ("pending", "cleanup")
+
+
+@pytest.mark.asyncio
+async def test_a_pass_displaced_between_relay_cancellations_cancels_nothing_more(session, comp_bio_user, tmp_path):
+    """Round 8 item 13: ownership is proved before each relay cancellation."""
+    from datetime import datetime, timezone
+
+    from app.services import work_node_stop
+
+    await _config(session, working_bucket_name=WORKING, results_bucket_name=RESULTS)
+    with _store(tmp_path) as store:
+        node = await _released(session, comp_bio_user, [])
+        states = [
+            {"uri": _recovery(store, node.id, f"big{i}.bin", f"op-{i}"), "size": 9, "upload_id": f"u{i}"}
+            for i in (1, 2)
+        ]
+        node.provider_metadata = {
+            "file_work": {"state": "pending", "files": []},
+            "stop": {
+                "operations": [
+                    {"kind": "relay", "state": "relaying", "relay_state": work_node_stop._sealed(st)} for st in states
+                ]
+            },
+        }
+        await session.commit()
+        cancelled: list[str] = []
+
+        async def cancel_then_lose(uri, state):
+            cancelled.append(uri)
+            await _set_work(node.id, **{"pass": {"id": "successor", "at": datetime.now(timezone.utc).isoformat()}})
+
+        with patch.object(store, "abandon_relay", side_effect=cancel_then_lose):
+            assert not await _settle(comp_bio_user, node.id)
+        assert cancelled == [states[0]["uri"]]

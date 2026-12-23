@@ -199,8 +199,7 @@ async def _clean_recovery_prefixes(session, storage, node, work: dict, working_b
             await guard()  # before every deletion: a pass that lost the work stops here, effects unmade
 
     ops = ((node.provider_metadata or {}).get("stop") or {}).get("operations") or []
-    await owned()
-    await abandon_relays(storage, ops)
+    await abandon_relays(storage, ops, guard=owned)
     if working_bucket:
         # An interrupted CLI copy leaves an unfinished multipart upload under its own destination: only those
         # prefixes this Stop recorded (each copy's own operation, the VM now gone so none still writes) are

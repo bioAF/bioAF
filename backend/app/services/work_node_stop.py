@@ -22,6 +22,7 @@ and the stored object's version are unchanged.
 from __future__ import annotations
 
 import asyncio
+import re
 import logging
 from dataclasses import asdict, dataclass, field
 import contextvars
@@ -326,6 +327,11 @@ class Progress:
             await result
         self._saved = _now()
 
+    @property
+    def last_renewed(self) -> datetime:
+        """When the claim was last renewed through this progress (or the progress began)."""
+        return self._last
+
     async def tick(self) -> None:
         if _now() >= self.save_deadline:
             raise TimeoutError("save deadline")
@@ -413,7 +419,9 @@ async def save_and_verify(
                 and check.get("uri") == identities[path].uri
                 and check.get("version") == identities[path].version
             ):
-                checks[path] = check  # still the same bytes on both sides: reusable
+                reusable = reusable_proof(check, source.size)
+                if reusable is not None:
+                    checks[path] = reusable  # still the same bytes on both sides, and well-formed proof
         saved: list[SavedFile] = []
         whole = [
             s.path
@@ -553,6 +561,56 @@ def verified_checks(result: SaveResult) -> dict:
     return dict(result.checks)
 
 
+_HEX64 = re.compile(r"[0-9a-f]{64}")
+_HEX32 = re.compile(r"[0-9a-f]{32}")
+_DIGEST_METHODS = ("native_md5", "stream_md5")
+
+
+def proven_ranges(check: dict | None, size: int) -> list[list]:
+    """The one rule for persisted range proof: the longest prefix of ``check``'s ranges that are each
+    ``[offset, length, sha256-hex]``, ordered from 0, contiguous, of positive length and inside ``size``.
+    Anything after the first malformed range is discarded (re-proved), never trusted."""
+    out: list[list] = []
+    expected = 0
+    for r in (check or {}).get("ranges") or []:
+        if not (isinstance(r, (list, tuple)) and len(r) == 3):
+            break
+        offset, length, digest = r
+        if not all(isinstance(v, int) and not isinstance(v, bool) for v in (offset, length)):
+            break
+        if offset != expected or length <= 0 or offset + length > size:
+            break
+        if not (isinstance(digest, str) and _HEX64.fullmatch(digest)):
+            break
+        out.append([offset, length, digest])
+        expected += length
+    return out
+
+
+def range_proof_complete(check: dict | None, size: int) -> bool:
+    """Whether ``check`` proves every byte of a ``size``-byte file in valid SHA-256 ranges."""
+    if not check or check.get("method") != "sha256_ranges":
+        return False
+    ranges = proven_ranges(check, size)
+    return len(ranges) == len(check.get("ranges") or []) and sum(r[1] for r in ranges) == size
+
+
+def digest_proof(check: dict | None) -> bool:
+    """Whether ``check`` is a well-formed whole-file digest proof."""
+    md5 = (check or {}).get("md5")
+    return isinstance(md5, str) and bool(_HEX32.fullmatch(md5)) and (check or {}).get("method") in _DIGEST_METHODS
+
+
+def reusable_proof(check: dict, size: int) -> dict | None:
+    """The part of a persisted check a later attempt may build on: a well-formed digest proof, or its valid
+    range prefix (possibly empty). A malformed digest is never reused."""
+    if check.get("md5") or check.get("method") in _DIGEST_METHODS:
+        return dict(check) if digest_proof(check) else None
+    if "ranges" in check:
+        return {**check, "ranges": proven_ranges(check, size)}
+    return None
+
+
 def _range_mode(source: SourceFile, identity, check: dict | None) -> bool:
     if check is not None and "ranges" in check:
         return True
@@ -571,14 +629,14 @@ async def _prove_ranges(
 ) -> dict | None:
     """Prove ``source`` against its stored copy range by range (SHA-256 on both sides), from the first range
     not yet proved for this same pair. None when a range differs; TimeoutError at the deadline."""
-    ranges = [list(r) for r in (check.get("ranges") or [])]
-    expected_next = 0
-    for r in ranges:  # earlier ranges must be ordered, gap free and non-overlapping
-        if r[0] != expected_next:
-            ranges, expected_next = [], 0
-            break
-        expected_next = r[0] + r[1]
-    step = int(check.get("range_bytes") or RANGE_BYTES)
+    ranges = proven_ranges(check, source.size)  # only well-formed, contiguous proof of this size carries on
+    expected_next = sum(r[1] for r in ranges)
+    try:
+        step = int(check.get("range_bytes") or RANGE_BYTES)
+        if step <= 0:
+            step = RANGE_BYTES
+    except (TypeError, ValueError):
+        step = RANGE_BYTES
     check = {
         "ident": source.ident,
         "size": source.size,
@@ -972,6 +1030,7 @@ async def _release(node, *, adapter, storage, working_bucket: str, claim: StopCl
         storage=storage,
         files=result.files,
         present=result.present,
+        progress=Progress(renew=claim.renew, save_deadline=datetime.max.replace(tzinfo=timezone.utc)),
     )
     if changed:
         logger.warning("Work node %s: %s since the save was proven; keeping the VM", node.id, changed)
@@ -1018,25 +1077,36 @@ def range_identity(check: dict) -> dict:
 
 
 def assembled_checks(state: dict) -> dict:
-    """The checks a Stop recorded, with each file's range proofs rebuilt from its pages (``stop.ranges``).
-
-    A page counts for a check only when it proves the check's own identity (``_RANGE_IDENTITY``): proofs of
-    an earlier version of the file, or of another stored copy, never stand for the current one."""
+    """The checks a Stop recorded, each file's range proofs rebuilt by one rule across attempts and restarts:
+    the inline ranges of its check and every page proving the check's own identity (``_RANGE_IDENTITY``),
+    merged by offset. Ranges that agree are one proof; two different digests for one range discard the
+    merge from there (it is proved again); ``proven_ranges`` keeps the valid contiguous prefix."""
     import copy
 
     checks = copy.deepcopy(dict(state.get("checks") or {}))
     for path, pages in (state.get("ranges") or {}).items():
         check = checks.get(path)
-        # Pages stand for a check written without its ranges (a checkpoint); a full write carries its own.
-        if check is None or not isinstance(pages, list) or check.get("ranges"):
+        if check is None or not isinstance(pages, list) or check.get("md5"):
             continue
         own = range_identity(check)
-        check["ranges"] = [
-            r
-            for page in pages
-            if isinstance(page, dict) and {k: page.get(k) for k in _RANGE_IDENTITY} == own
-            for r in (page.get("ranges") or [])
-        ]
+        candidates = [list(r) for r in check.get("ranges") or [] if isinstance(r, (list, tuple))]
+        for page in pages:
+            if isinstance(page, dict) and {k: page.get(k) for k in _RANGE_IDENTITY} == own:
+                candidates.extend(list(r) for r in page.get("ranges") or [] if isinstance(r, (list, tuple)))
+        by_offset: dict = {}
+        conflict_at = None
+        for r in candidates:
+            if len(r) != 3:
+                continue
+            known = by_offset.get(r[0])
+            if known is not None and known != r:
+                conflict_at = r[0] if conflict_at is None else min(conflict_at, r[0])
+            by_offset.setdefault(r[0], r)
+        merged = [by_offset[k] for k in sorted(by_offset, key=lambda v: (not isinstance(v, int), v))]
+        if conflict_at is not None:
+            merged = [r for r in merged if isinstance(r[0], int) and r[0] < conflict_at]
+        size = check.get("size") if isinstance(check.get("size"), int) else 0
+        check["ranges"] = proven_ranges({"ranges": merged}, size)
     return checks
 
 
@@ -1531,11 +1601,7 @@ def _carried(previous: dict) -> dict[str, str]:
 
 
 def _complete(check: dict | None, size: int) -> bool:
-    if not check:
-        return False
-    if check.get("md5"):
-        return True
-    return sum(int(r[1]) for r in check.get("ranges") or []) == size and check.get("method") == "sha256_ranges"
+    return digest_proof(check) or range_proof_complete(check, size)
 
 
 async def _save_file_by_file(*, adapter, address, keys, storage, operations, retired, previous, progress, root, python):
@@ -1781,6 +1847,8 @@ _INVENTORY, _DIGEST, _RANGE_DIGEST, _READ_RANGE, _SEND_FILE = (
 _RELAY_SLOT: asyncio.Semaphore | None = None
 # Time kept back before the save deadline to record the result under the claim.
 RELAY_RESERVE = timedelta(minutes=1)
+# The longest wait for the relay slot after the claim's last renewal: well inside STOP_CLAIM_TTL (15 minutes).
+RELAY_SLOT_WAIT = timedelta(minutes=10)
 
 
 def _relay_slot() -> asyncio.Semaphore:
@@ -1830,13 +1898,17 @@ async def relay_file(
     from app.platform.shell_args import shell_join
 
     remaining = (progress.save_deadline - _now() - RELAY_RESERVE).total_seconds()
+    # Waiting for the relay slot is not progress and never renews the claim: it is bounded by what remains
+    # of the claim since its last renewal (less a margin), so the claim is still held when the slot is won.
+    claim_left = (progress.last_renewed + RELAY_SLOT_WAIT - _now()).total_seconds()
+    remaining = min(remaining, claim_left)
     if remaining <= 0:
         return None
     slot = _relay_slot()
     try:
         await asyncio.wait_for(slot.acquire(), timeout=remaining)
     except TimeoutError:
-        return None  # waiting for the relay slot never renews the claim
+        return None  # the relay is owed to the next attempt, its progress kept
     try:
         # The wait for the slot may have outlasted the claim: ownership is proved again before any writer opens.
         if progress.renew is not None and not await progress.renew():  # type: ignore[operator]
@@ -1894,10 +1966,11 @@ async def relay_file(
         slot.release()
 
 
-async def abandon_relays(storage, operations_log: list) -> int:
+async def abandon_relays(storage, operations_log: list, *, guard=None) -> int:
     """End every relay writer a finished Stop left open (a relay not ``relayed``: a multipart upload or a
     resumable session still accepting bytes). Called once the Stop is over and the VM gone, so no relay
-    runs. Returns how many were ended; a store failure raises and leaves the work owed."""
+    runs. ``guard`` (the caller's ownership) is proved before each cancellation. Returns how many were ended;
+    a store failure raises and leaves the work owed."""
     ended = 0
     for op in operations_log or []:
         if op.get("kind") != "relay" or op.get("state") == "relayed":
@@ -1905,6 +1978,8 @@ async def abandon_relays(storage, operations_log: list) -> int:
         resume = _unsealed(op.get("relay_state"))
         if not resume or not resume.get("uri"):
             continue  # an unreadable handle stays an obligation (``unsettled_relays``), never silently dropped
+        if guard is not None:
+            await guard()
         # Bounded: an unanswered store raises TimeoutError and leaves the File work owed for its next pass.
         await asyncio.wait_for(storage.abandon_relay(resume["uri"], resume), timeout=_bounded(STORAGE_TIMEOUT))
         ended += 1
@@ -1923,9 +1998,13 @@ def unsettled_relays(operations_log: list) -> list[str]:
     )
 
 
-async def revalidate_save(*, address: str, keys: dict, storage, files, present: bool) -> str | None:
+async def revalidate_save(
+    *, address: str, keys: dict, storage, files, present: bool, progress: "Progress | None" = None
+) -> str | None:
     """What changed since a proven save (None when nothing did): source membership and identity on the node,
-    and each stored copy's version. Uses the node's inventory, so a new, removed or edited file is seen."""
+    and each stored copy's version. Uses the node's inventory, so a new, removed or edited file is seen.
+    Each stored copy read is progress: the claim is renewed through ``progress`` as reads complete."""
+    progress = progress or Progress(save_deadline=datetime.max.replace(tzinfo=timezone.utc))
     try:
         status, out = await run_node_command(
             address, command=inventory_command(OUTPUTS, NODE_PYTHON), timeout=_bounded(COMMAND_TIMEOUT), **keys
@@ -1951,6 +2030,7 @@ async def revalidate_save(*, address: str, keys: dict, storage, files, present: 
             return "a stored copy cannot be read"
         if identity.version != f.version:
             return "a stored copy was replaced"
+        await progress.tick()  # ClaimLost propagates: a displaced Stop deletes nothing
     try:
         _bounded(1)  # a revalidation that ends past the attempt's time never authorizes deletion
     except TimeoutError:

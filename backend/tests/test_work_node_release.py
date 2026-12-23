@@ -746,7 +746,13 @@ async def test_range_proofs_of_an_earlier_version_of_a_file_never_prove_its_curr
         "checks": {"big.bin": old},
         "ranges": {
             "big.bin": [
-                {"attempt": "s0", "ident": "A", "uri": "s3://w/big.bin", "version": "v1", "ranges": [[0, 5, "a0"]]}
+                {
+                    "attempt": "s0",
+                    "ident": "A",
+                    "uri": "s3://w/big.bin",
+                    "version": "v1",
+                    "ranges": [[0, 5, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]],
+                }
             ]
         },
     }
@@ -787,15 +793,19 @@ async def test_a_full_state_write_keeps_the_range_pages_appended_since_it_was_re
 
     async def save(**kwargs):
         await kwargs["progress"].save({"big.bin": check}, force=True)
-        grown = {**check, "ranges": [[0, 5, "b0"]]}
+        grown = {**check, "ranges": [[0, 5, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]]}
         await kwargs["progress"].save({"big.bin": grown}, force=True)
         # The failure's own checks lack the proofs (an earlier snapshot): the stored pages still stand.
         return work_node_stop.SaveResult(False, "save_failed", checks={"big.bin": check})
 
     await _db_release(row, provider, patches, saver=AsyncMock(side_effect=save))
     stored = (await _fresh_row(row.id)).provider_metadata["stop"]
-    assert [r for p in stored["ranges"]["big.bin"] for r in p["ranges"]] == [[0, 5, "b0"]]
-    assert work_node_stop.assembled_checks(stored)["big.bin"]["ranges"] == [[0, 5, "b0"]]
+    assert [r for p in stored["ranges"]["big.bin"] for r in p["ranges"]] == [
+        [0, 5, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]
+    ]
+    assert work_node_stop.assembled_checks(stored)["big.bin"]["ranges"] == [
+        [0, 5, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]
+    ]
 
 
 async def _fresh_row(node_id):

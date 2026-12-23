@@ -408,12 +408,27 @@ async def test_range_pages_are_appended_with_their_attempt_and_reassembled(sessi
 
     check = {"ident": "i", "size": 20, "uri": "s3://w/big.bin", "version": "v1", "ranges": []}
     await claim.store_part("checks", {"big.bin": check}, merge=True)
-    await claim.append_ranges("big.bin", [[0, 10, "h0"]], identity=range_identity(check))
-    await claim.append_ranges("big.bin", [[10, 10, "h1"]], identity=range_identity(check))
-    await claim.append_ranges("big.bin", [[20, 10, "other"]], identity={**range_identity(check), "ident": "j"})
+    await claim.append_ranges(
+        "big.bin",
+        [[0, 10, "0000000000000000000000000000000000000000000000000000000000000000"]],
+        identity=range_identity(check),
+    )
+    await claim.append_ranges(
+        "big.bin",
+        [[10, 10, "1111111111111111111111111111111111111111111111111111111111111111"]],
+        identity=range_identity(check),
+    )
+    await claim.append_ranges(
+        "big.bin",
+        [[20, 10, "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"]],
+        identity={**range_identity(check), "ident": "j"},
+    )
     stop = (await _fresh(node.id)).provider_metadata["stop"]
     assert [p["attempt"] for p in stop["ranges"]["big.bin"]] == ["a1", "a1", "a1"]
-    assert assembled_checks(stop)["big.bin"]["ranges"] == [[0, 10, "h0"], [10, 10, "h1"]]
+    assert assembled_checks(stop)["big.bin"]["ranges"] == [
+        [0, 10, "0000000000000000000000000000000000000000000000000000000000000000"],
+        [10, 10, "1111111111111111111111111111111111111111111111111111111111111111"],
+    ]
 
 
 @pytest.mark.asyncio
