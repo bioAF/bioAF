@@ -760,3 +760,30 @@ async def test_cleanup_never_ends_uploads_under_the_shared_usual_prefix(session,
         with patch.object(store, "abort_incomplete_uploads", AsyncMock(return_value=0)) as abort:
             assert await _settle(comp_bio_user, node.id)
         assert [c.args[0] for c in abort.await_args_list] == [own]
+
+
+@pytest.mark.asyncio
+async def test_an_output_copy_is_published_with_no_file_row_lock_held(session, comp_bio_user, tmp_path):
+    """Review round 5: the remote copy runs unlocked; the File is locked only to record the move."""
+    from app.database import async_session_factory
+    from app.services.file_organization import FileOrganizationService
+
+    await _config(session, working_bucket_name=WORKING, results_bucket_name=RESULTS)
+    with _store(tmp_path) as store:
+        node = await _released(session, comp_bio_user, [])
+        saved = await _put(store, store.build_uri(WORKING, f"sessions/{node.id}/outputs/a.txt"), b"saved")
+        node.provider_metadata = {"file_work": {"state": "pending", "files": [_entry("a.txt", saved)]}}
+        await session.commit()
+        real = FileOrganizationService.publish_copy
+        unlocked = []
+
+        async def check_unlocked(db, file, **kw):
+            async with async_session_factory() as other:
+                await other.execute(text("SELECT id FROM files WHERE id = :id FOR UPDATE NOWAIT"), {"id": file.id})
+                unlocked.append(True)
+                await other.rollback()
+            return await real(db, file, **kw)
+
+        with patch.object(FileOrganizationService, "publish_copy", side_effect=check_unlocked):
+            assert await _settle(comp_bio_user, node.id)
+        assert unlocked

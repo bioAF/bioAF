@@ -461,34 +461,43 @@ class SessionOutputService:
         moved = kept = 0
         for file_id in file_ids:
             try:
+                # Phase 1, no lock held: read the File and publish its create-only copy (the remote wait).
+                file = (
+                    await db.execute(select(File).where(File.id == file_id, File.organization_id == organization_id))
+                ).scalar_one_or_none()
+                if file is None or not (file.storage_uri or "").startswith(working_prefix):
+                    continue
+                source_uri = file.storage_uri
+                relative = session_relative_path(source_uri, session_id)
+                if relative is None:
+                    continue
+                destination_uri = adapter.build_uri(results_bucket, f"sessions/{session_id}/{relative}")
+                # Moved only as the exact version it was registered with: that identity is pinned through
+                # publication, so a later object at the name refuses rather than being published as it; an
+                # object its record positively contradicts stays where it is and the move stays owed.
+                pinned = await recorded_identity(db, file)
+                if pinned is None or pinned.uri != source_uri:
+                    current = await adapter.object_identity(source_uri)
+                    if await recorded_bytes_evidence(db, file, current) is False:
+                        raise ConflictError("This output changed since it was registered, so it was not moved.")
+                    pinned = current
+                previous, destination, proven = await FileOrganizationService.publish_copy(
+                    db,
+                    file,
+                    org_id=organization_id,
+                    source_uri=source_uri,
+                    destination_uri=destination_uri,
+                    source_identity=pinned,
+                )
+                # Phase 2, locked only to record: the File must still be what was copied. A File changed
+                # meanwhile keeps its own reference; the copy carries this File's ownership tags, so a retry
+                # adopts or replaces it through the same owner.
                 async with db.begin_nested():
-                    file = await storage_cleanup.lock_file_for_storage_change(db, file_id, organization_id)
-                    if file is None or not (file.storage_uri or "").startswith(working_prefix):
-                        continue
-                    relative = session_relative_path(file.storage_uri, session_id)
-                    if relative is None:
-                        continue
-                    destination_uri = adapter.build_uri(results_bucket, f"sessions/{session_id}/{relative}")
-                    # A session output is moved only as the bytes it was registered with: an object its record
-                    # positively contradicts stays where it is and the move stays owed.
-                    # Moved only as the exact version it was registered with: that identity is pinned through
-                    # publication, so a later object at the name refuses rather than being published as it.
-                    pinned = await recorded_identity(db, file)
-                    if pinned is None or pinned.uri != file.storage_uri:
-                        current = await adapter.object_identity(file.storage_uri)
-                        if await recorded_bytes_evidence(db, file, current) is False:
-                            raise ConflictError("This output changed since it was registered, so it was not moved.")
-                        pinned = current
-                    previous, destination, proven = await FileOrganizationService.publish_copy(
-                        db,
-                        file,
-                        org_id=organization_id,
-                        source_uri=file.storage_uri,
-                        destination_uri=destination_uri,
-                        source_identity=pinned,
-                    )
+                    locked = await storage_cleanup.lock_file_for_storage_change(db, file_id, organization_id)
+                    if locked is None or locked.storage_uri != source_uri:
+                        raise ConflictError("This output changed while it was being moved. Try again.")
                     await storage_cleanup.record_relocation(
-                        db, file, destination=destination, previous=previous, proven_copy=proven
+                        db, locked, destination=destination, previous=previous, proven_copy=proven
                     )
                     moved += 1
             except Exception as exc:
