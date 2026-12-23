@@ -540,8 +540,11 @@ class GceVmInstance(VmInstance):
     def _instance_by_id(client, project: str, zone: str, instance_id: str):
         """The VM in ``zone`` carrying ``instance_id`` under any name, None when none does, _UNKNOWN when
         the listing could not be read completely."""
+        from google.cloud import compute_v1
+
         try:
-            for found in client.list(project=project, zone=zone, filter=f"id = {int(instance_id)}"):
+            request = compute_v1.ListInstancesRequest(project=project, zone=zone, filter=f"id = {int(instance_id)}")
+            for found in client.list(request=request):
                 if str(getattr(found, "id", "")) == instance_id:
                     return found
             return None

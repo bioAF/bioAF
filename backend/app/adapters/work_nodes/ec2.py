@@ -284,7 +284,11 @@ class Ec2VmInstance(VmInstance):
         raw = self._clean(cfg.get("aws_work_node_subnets"))
         if not raw:
             return LaunchTarget(
-                "ec2", account, region, (Placement(zone=None, subnet_id=subnet_id),), deployment=self._snapshot(cfg)
+                "ec2",
+                account,
+                region,
+                (Placement(zone=None, subnet_id=subnet_id),),
+                deployment=self._snapshot(cfg, vm_spec),
             )
         try:
             doc = json.loads(raw)
@@ -321,13 +325,17 @@ class Ec2VmInstance(VmInstance):
             zones.add(s["availability_zone"])
             placements.append(Placement(zone=s["availability_zone"], subnet_id=s["id"]))
         return LaunchTarget(
-            "ec2", account, region, tuple(placements), network=doc["vpc_id"], deployment=self._snapshot(cfg)
+            "ec2", account, region, tuple(placements), network=doc["vpc_id"], deployment=self._snapshot(cfg, vm_spec)
         )
 
-    def _snapshot(self, cfg: dict) -> tuple[tuple[str, str], ...]:
-        """The deployment values a request is sent with, read once with the target."""
+    def _snapshot(self, cfg: dict, vm_spec: dict | None = None) -> tuple[tuple[str, str], ...]:
+        """The deployment values a request is sent with, read once with the target: among them the complete
+        set of security groups (the Work Node group, and the backend sync group on the private route), which
+        the request attaches and every identity check expects."""
+        base = self._clean(cfg.get("aws_work_node_security_group_id"))
         values = {
-            "security_group_id": self._clean(cfg.get("aws_work_node_security_group_id")),
+            "security_group_id": base,
+            "security_group_ids": ",".join(sorted(_request_groups(base, vm_spec or {}))) if base else None,
             "instance_profile": self._clean(cfg.get("aws_work_node_instance_profile")),
             "account_id": self._clean(cfg.get("aws_account_id")),
             "region": self._clean(cfg.get("aws_region")),
@@ -432,7 +440,7 @@ class Ec2VmInstance(VmInstance):
         # Only the deployment snapshot the target was read with (``vm_spec["deployment"]``), never a later read:
         # subnet, security group, profile and ownership all come from the same deployment.
         # A direct caller without one (the legacy ``launch_vm``) gets a single snapshot taken now.
-        snapshot = vm_spec.get("deployment") or dict(self._snapshot(self._aws_config or {}))
+        snapshot = vm_spec.get("deployment") or dict(self._snapshot(self._aws_config or {}, vm_spec))
         cfg = {
             "aws_work_node_security_group_id": snapshot.get("security_group_id"),
             "aws_work_node_instance_profile": snapshot.get("instance_profile"),
@@ -477,12 +485,9 @@ class Ec2VmInstance(VmInstance):
                 {
                     "DeviceIndex": 0,
                     "SubnetId": placement.subnet_id,
-                    "Groups": [security_group_id]
-                    + (
-                        [vm_spec["backend_sync_security_group"]]
-                        if vm_spec.get("sync_route") == "private-v1" and vm_spec.get("backend_sync_security_group")
-                        else []
-                    ),
+                    "Groups": (snapshot.get("security_group_ids") or "").split(",")
+                    if snapshot.get("security_group_ids")
+                    else sorted(_request_groups(security_group_id, vm_spec)),
                     "AssociatePublicIpAddress": True,
                     "DeleteOnTermination": True,
                 }
@@ -621,7 +626,7 @@ class Ec2VmInstance(VmInstance):
             if binding.get("account") and binding.get("region")
             else None,
             deployment_facts={
-                "security_group_id": [g.get("GroupId") for g in inst.get("SecurityGroups") or []],
+                "security_group_ids": [g.get("GroupId") for g in inst.get("SecurityGroups") or []],
                 "instance_profile": (inst.get("IamInstanceProfile") or {}).get("Arn"),
             },
             check_deployment=state in ("pending", "running", "stopping", "stopped"),
@@ -921,6 +926,15 @@ def _zone_in_region(zone: str, region: str) -> bool:
     """Whether ``zone`` is an Availability Zone name of ``region`` (the Region name and a zone letter)."""
     suffix = zone[len(region) :] if zone.startswith(region) else ""
     return len(suffix) == 1 and suffix.isalpha() and suffix.islower()
+
+
+def _request_groups(base: str | None, vm_spec: dict) -> set[str]:
+    """The security groups one Work Node request attaches: the Work Node group, and the backend sync group
+    when the node is reached over the private route."""
+    groups = {base} if base else set()
+    if vm_spec.get("sync_route") == "private-v1" and vm_spec.get("backend_sync_security_group"):
+        groups.add(str(vm_spec["backend_sync_security_group"]))
+    return groups
 
 
 class Ec2WorkNodeProvider(Ec2VmInstance, WorkNodeProvider):

@@ -417,12 +417,17 @@ class FakeGce:
             by_zone.setdefault(f"zones/{zone}", []).append(inst)
         return iter([(z, _Scoped(v)) for z, v in by_zone.items()])
 
-    def list(self, request=None, *, project=None, zone=None, filter=None):
-        """ZoneOperationsClient.list: operations matching the filter's targetLink. Called with keywords:
-        InstancesClient.list, the zone's VMs matching an ``id = N`` filter."""
-        if request is None:
-            self.calls.append(("list_instances", {"zone": zone, "filter": filter}))
-            wanted = (filter or "").split("=", 1)[1].strip() if "=" in (filter or "") else None
+    def list(self, request=None, *, project=None, zone=None):
+        """The real SDK signature (``test_the_gce_double_accepts_only_what_the_sdk_accepts``): a filter
+        travels only inside the request. ``ListInstancesRequest``: the zone's VMs matching an ``id = N``
+        filter. ``ListZoneOperationsRequest``: operations matching the filter's targetLink."""
+        from google.cloud import compute_v1
+
+        if isinstance(request, compute_v1.ListInstancesRequest) or request is None:
+            zone = request.zone if request is not None else zone
+            flt = request.filter if request is not None else ""
+            self.calls.append(("list_instances", {"zone": zone, "filter": flt}))
+            wanted = flt.split("=", 1)[1].strip() if "=" in (flt or "") else None
             return iter(
                 [i for (z, _n), i in self.instances.items() if z == zone and (wanted is None or str(i.id) == wanted)]
             )

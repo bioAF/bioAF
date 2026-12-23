@@ -1038,7 +1038,7 @@ def _ec2_deployed_cloud(*, groups=("sg-1",), profile="bioaf-work-node", subnet="
                 {"zone": "us-west-1a", "subnet_id": "subnet-a"},
                 {"zone": "us-west-1c", "subnet_id": "subnet-b"},
             ],
-            "deployment": {"security_group_id": "sg-1", "instance_profile": "bioaf-work-node"},
+            "deployment": {"security_group_ids": "sg-1", "instance_profile": "bioaf-work-node"},
         },
         "requests": [{"key": "subnet-a", "state": "created", "zone": "us-west-1a", "subnet": "subnet-a"}],
     }

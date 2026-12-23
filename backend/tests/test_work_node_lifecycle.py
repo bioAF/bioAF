@@ -1726,3 +1726,59 @@ async def test_two_workers_resuming_a_partial_binding_read_the_provider_once(ses
         gate.set()
         await asyncio.gather(*passes)
     assert adapter.settle_launch.await_count == 1
+
+
+# -- Round 9: production configurations end to end (launch, readiness, Stop with a real save) -------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("config", ["gcp", "aws", "aws-private-sync", "aws-legacy-subnet"])
+async def test_a_work_node_launches_becomes_ready_and_stops_in_each_production_configuration(
+    session,
+    comp_bio_user,
+    seed_environment,
+    seed_project,
+    seed_session_credentials,
+    seed_platform_config,
+    tmp_path,
+    config,
+):
+    """Round 9 items 1-3: the real service, lifecycle and adapter, against doubles that accept only what the
+    real SDKs accept: a launch becomes `running` with its SSH address, and Stop saves, deletes and records
+    the release, in every deployment shape bioAF installs."""
+    cloud = "gcp" if config == "gcp" else "aws"
+    fake = FakeGce() if cloud == "gcp" else FakeEc2()
+    route = {"route": "public"}
+    if config == "aws-private-sync":
+        route = {"route": "private-v1", "security_group": "sg-sync"}
+    async with _cloud(session, cloud, fake) as adapter:
+        if config == "aws-legacy-subnet":
+            await _seed(session, aws_work_node_subnets="null")  # one subnet, from before candidate lists
+        with patch("app.services.backend_sync_route.ensure_backend_sync_route", AsyncMock(return_value=route)):
+            node_id = await _launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+        if cloud == "aws":
+            (iid,) = fake.instances
+            fake.boot(iid, "34.0.0.7")
+        else:
+            ((zone, name),) = fake.instances
+            fake.boot(zone, name, "34.0.0.7")
+        from app.database import async_session_factory
+        from app.services import work_node_lifecycle
+
+        with patch.object(work_node_lifecycle, "runner_may_still_run", return_value=False):
+            await work_node_lifecycle.advance_launches(adapter, async_session_factory)
+            for task in await _readiness_tasks():
+                await asyncio.wait_for(task, 10)
+        row = await _fresh(node_id)
+        assert row.status == "running", (row.status, row.failure_reason, row.failure_message)
+        assert row.access_url and row.access_url.endswith("@34.0.0.7:22")
+        with _local_node(tmp_path, tmp_path / "objects") as local:
+            (local.root / "results.csv").write_bytes(b"a,b\n")
+            await _seed(session, working_bucket_name="bioaf-working")
+            with patch.object(adapter, "output_sync_command", side_effect=local.sync):
+                status = await _stop(comp_bio_user, node_id)
+    row = await _fresh(node_id)
+    assert (status, row.stop_failure) == ("stopped", None)
+    assert row.provider_metadata["stop"]["gone"]["instance_id"] == row.provider_instance_id
+    deletes = [c for c in fake.calls if c[0] in ("terminate_instances", "delete")]
+    assert len(deletes) == 1

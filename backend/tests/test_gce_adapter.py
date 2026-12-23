@@ -501,3 +501,28 @@ async def test_gce_a_late_vm_must_be_the_one_the_answer_recorded():
     reads = [NotFound("not yet"), _gce_instance(instance_id=555)]
     outcome, _ = await _settle([REQ], ops=[_op(target_id=555)], instance_reads=reads)
     assert outcome.state == "created" and outcome.instance.provider_instance_id == "555"
+
+
+def test_the_gce_double_accepts_only_what_the_sdk_accepts():
+    """Round 9 item 1: every method of the GCE double takes only parameters some simulated SDK client's
+    same method takes, so an adapter call the SDK would reject also fails against the double."""
+    import inspect
+
+    from google.cloud import compute_v1
+
+    from tests.support.work_node_clouds import FakeGce
+
+    clients = [
+        compute_v1.InstancesClient,
+        compute_v1.ZoneOperationsClient,
+        compute_v1.DisksClient,
+        compute_v1.MachineTypesClient,
+        compute_v1.AcceleratorTypesClient,
+    ]
+    for name in ("get", "list", "insert", "delete", "aggregated_list"):
+        allowed = set()
+        for client in clients:
+            if hasattr(client, name):
+                allowed |= set(inspect.signature(getattr(client, name)).parameters) - {"self"}
+        double = set(inspect.signature(getattr(FakeGce, name)).parameters) - {"self"}
+        assert double <= allowed, (name, double - allowed)

@@ -318,7 +318,8 @@ def _tail(value) -> str:
 
 
 # Deployment snapshot values an observation must report and match while the VM carries them.
-_OBSERVED_DEPLOYMENT = ("security_group_id", "instance_profile")
+# (``security_group_ids``: the complete set the request attached, comma separated.)
+_OBSERVED_DEPLOYMENT = ("security_group_ids", "instance_profile")
 
 
 def target_mismatch(
@@ -371,9 +372,13 @@ def target_mismatch(
         return "deployment"
     # The exact place one request was sent: its zone together with its subnet (a subnet of another candidate
     # zone, or a zone with another candidate's subnet, is not where any request asked for this VM).
+    # A subnet lies in exactly one zone, so a request recorded by subnet alone (a deployment from before
+    # candidate lists) is matched by its subnet and the zone the provider reports for the VM in it.
     pairs = [(_tail(z) if z else None, s or None) for z, s in binding.get("pairs") or []]
     if pairs and any(s for _, s in pairs):
-        if (_tail(zone or binding.get("zone") or "") or None, str(subnet or "") or None) not in pairs:
+        observed_zone = _tail(zone or binding.get("zone") or "") or None
+        observed_subnet = str(subnet or "") or None
+        if not any(s == observed_subnet and (z is None or z == observed_zone) for z, s in pairs):
             return "deployment"
     # The deployment snapshot the request was sent with, while the VM still carries it (a terminated EC2
     # instance no longer reports its groups or profile): missing evidence is a mismatch, never a match.
@@ -383,7 +388,7 @@ def target_mismatch(
                 continue
             observed = (deployment_facts or {}).get(key)
             if isinstance(observed, (list, tuple, set, frozenset)):
-                if {str(o) for o in observed} != {str(recorded)}:
+                if {str(o) for o in observed} != {g for g in str(recorded).split(",") if g}:
                     return "deployment"
             elif not observed or _tail(observed) != _tail(recorded):
                 return "deployment"
