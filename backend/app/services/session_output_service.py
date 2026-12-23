@@ -424,6 +424,7 @@ class SessionOutputService:
         *,
         organization_id: int,
         guard=None,
+        commit_each: bool = False,
     ) -> str:
         """Move each of the session's registered outputs to the same session path in the results store.
 
@@ -506,8 +507,10 @@ class SessionOutputService:
                         db, locked, destination=destination, previous=previous, proven_copy=proven
                     )
                     moved += 1
-                # Each relocation is committed by itself: no File stays locked while the next one is copied.
-                await db.commit()
+                if commit_each:
+                    # Each relocation committed by itself (Work Node File work): no File stays locked while the
+                    # next one is copied. Other callers keep the whole move in their own transaction.
+                    await db.commit()
             except Exception as exc:
                 kept += 1
                 logger.warning(

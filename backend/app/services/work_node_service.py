@@ -1326,6 +1326,7 @@ class WorkNodeService:
                         results_bucket=results_bucket,
                         organization_id=node.organization_id,
                         guard=require_pass,
+                        commit_each=True,
                     )
                 except RuntimeError:
                     # Some moved, some not: the moved ones are kept (committed), the rest stay owed.
