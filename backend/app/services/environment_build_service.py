@@ -467,6 +467,26 @@ def _environment_image(registry, config: dict, organization_id: int, environment
         readable = readable[: max(len(readable) - overflow, len(owner))].rstrip("-._") or owner
 
 
+async def _defer_completion(session: AsyncSession, version: EnvironmentVersion) -> None:
+    """The build's completion event, deferred in the same transaction as its ready state: the per-build
+    commit publishes both together, so an interrupted poll never leaves a ready build without its event."""
+    env = (
+        await session.execute(select(Environment).where(Environment.id == version.environment_id))
+    ).scalar_one_or_none()
+    if env is None:
+        return
+    defer_event(
+        session,
+        ENVIRONMENT_BUILD_COMPLETED,
+        {
+            "environment_id": env.id,
+            "environment_version_id": version.id,
+            "environment_type": env.environment_type,
+            "organization_id": env.organization_id,
+        },
+    )
+
+
 async def _is_work_node_environment(session: AsyncSession, environment_id: int) -> bool:
     env_type = await session.scalar(select(Environment.environment_type).where(Environment.id == environment_id))
     return env_type == "work_node"
@@ -1332,7 +1352,6 @@ class EnvironmentBuildService:
             return 0
 
         changed = 0
-        completed_versions: list[EnvironmentVersion] = []
         for index, version in enumerate(building_versions):
             if index:
                 # Each build's recorded change is committed before the next build's provider read: no version
@@ -1345,7 +1364,7 @@ class EnvironmentBuildService:
                     if await _reconcile_submission(session, version):
                         changed += 1
                         if version.status == "ready":
-                            completed_versions.append(version)
+                            await _defer_completion(session, version)
                     continue
                 # Building with no build to poll (recorded before submissions required an ID): it can
                 # never finish, and while it is building it cannot be retried. Release it as failed.
@@ -1376,7 +1395,7 @@ class EnvironmentBuildService:
                 if await _settle_vm_image(session, version, build_id):
                     changed += 1
                     if version.status == "ready":
-                        completed_versions.append(version)
+                        await _defer_completion(session, version)
                 continue
             if status == "SUCCESS":
                 if await _is_notebook_environment(session, version.environment_id):
@@ -1407,7 +1426,7 @@ class EnvironmentBuildService:
                     continue
                 version.status = "ready"
                 changed += 1
-                completed_versions.append(version)
+                await _defer_completion(session, version)
                 logger.info(
                     "Build %s succeeded for environment version %d",
                     version.build_id,
@@ -1450,22 +1469,6 @@ class EnvironmentBuildService:
 
         if changed:
             await session.flush()
-
-        for version in completed_versions:
-            env_result = await session.execute(select(Environment).where(Environment.id == version.environment_id))
-            env = env_result.scalar_one_or_none()
-            if env is None:
-                continue
-            defer_event(
-                session,
-                ENVIRONMENT_BUILD_COMPLETED,
-                {
-                    "environment_id": env.id,
-                    "environment_version_id": version.id,
-                    "environment_type": env.environment_type,
-                    "organization_id": env.organization_id,
-                },
-            )
 
         return changed
 
