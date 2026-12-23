@@ -933,6 +933,28 @@ class S3StorageProvider(StorageProvider):
         creds = await self._get_credentials()
         return await asyncio.to_thread(self._s3_generate_signed_url, uri, method, expiry_seconds, content_type, creds)
 
+    async def is_current_version(self, identity: ObjectIdentity) -> bool:
+        kind, _, value = identity.version.partition(":")
+        if self.is_local or kind not in ("versionid", "etag") or not value:
+            return await super().is_current_version(identity)
+        creds = await self._get_credentials()
+
+        def head() -> bool:
+            from botocore.exceptions import ClientError
+
+            bucket, key = self._parse_uri(identity.uri)
+            try:
+                found = self._get_s3_client(creds).head_object(Bucket=bucket, Key=key)
+            except ClientError as exc:
+                if str(exc.response.get("Error", {}).get("Code", "")) in ("404", "NoSuchKey", "NotFound"):
+                    return False
+                raise
+            if kind == "versionid":
+                return str(found.get("VersionId") or "") == value
+            return str(found.get("ETag") or "").strip('"') == value.strip('"')
+
+        return await asyncio.to_thread(head)
+
     async def sign_version_read(self, identity: ObjectIdentity, *, expiry_seconds: int = 3600) -> str:
         from app.adapters.models import UnpinnableVersion
 

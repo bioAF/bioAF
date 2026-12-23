@@ -713,10 +713,10 @@ async def download_file(
         raise HTTPException(502, "Could not generate download URL")
     if pinned is not None:
         try:
-            live = await adapter.object_identity(file.storage_uri)
+            current = await adapter.is_current_version(pinned)  # the store compares its own version forms
         except Exception:
             raise HTTPException(502, "Could not generate download URL")
-        if live.version != pinned.version:
+        if not current:
             raise HTTPException(
                 409, "This file's stored copy changed since it was registered, so it cannot be downloaded."
             )

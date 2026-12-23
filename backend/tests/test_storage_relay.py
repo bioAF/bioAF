@@ -309,3 +309,26 @@ async def test_each_store_signs_a_read_of_exactly_one_version():
         await gcs.sign_version_read(ObjectIdentity(uri="gs://b/k", size_bytes=1, version="generation:42"))
     assert bucket.blob.call_args.kwargs["generation"] == 42
     assert bucket.blob.return_value.generate_signed_url.call_args.kwargs["generation"] == 42
+
+
+@pytest.mark.asyncio
+async def test_s3_compares_a_recorded_etag_or_version_id_with_the_current_object():
+    """Round 9 item 13: an unchanged S3 object recorded by ETag is current even though it now reports a
+    version ID (the store compares its own version forms); a replaced one is not."""
+    from unittest.mock import AsyncMock, MagicMock
+
+    from app.adapters.models import ObjectIdentity
+    from app.adapters.storage.s3 import S3StorageProvider
+    from app.settings_contract import ComputeMode
+
+    s3 = S3StorageProvider(mode=ComputeMode.KUBERNETES)
+    client = MagicMock()
+    client.head_object.return_value = {"VersionId": "v7", "ETag": '"x"'}
+    with (
+        patch.object(s3, "_get_credentials", AsyncMock(return_value=None)),
+        patch.object(s3, "_get_s3_client", return_value=client),
+    ):
+        assert await s3.is_current_version(ObjectIdentity(uri="s3://b/k", size_bytes=1, version="etag:x"))
+        assert await s3.is_current_version(ObjectIdentity(uri="s3://b/k", size_bytes=1, version="versionid:v7"))
+        assert not await s3.is_current_version(ObjectIdentity(uri="s3://b/k", size_bytes=1, version="etag:y"))
+        assert not await s3.is_current_version(ObjectIdentity(uri="s3://b/k", size_bytes=1, version="versionid:v6"))

@@ -842,6 +842,12 @@ class StorageProvider(ABC):
         """
         return ContainerObservation(presence=ContainerPresence.UNSUPPORTED, limits=("presence",))
 
+    async def is_current_version(self, identity: ObjectIdentity) -> bool:
+        """Whether the object now at ``identity.uri`` is exactly the recorded version, whatever form the
+        recorded version takes (the store's own comparison: an S3 ETag and its version ID name one object).
+        Raises when the store cannot be read."""
+        return (await self.object_identity(identity.uri)).version == identity.version
+
     async def sign_version_read(self, identity: ObjectIdentity, *, expiry_seconds: int = 3600) -> str:
         """A time-limited signed read of exactly the object version ``identity`` names (a GCS generation, an S3
         version ID, the local store's own stamp in local mode), never whatever is at its name later. The one
