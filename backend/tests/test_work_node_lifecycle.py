@@ -2038,3 +2038,66 @@ async def test_a_gce_launch_is_settled_in_its_recorded_project_after_the_configu
     row = await _fresh(node_id)
     ((_zone, name),) = gce.instances
     assert row.gce_instance_name == name and row.gce_project_id == "test-project"
+
+
+@pytest.mark.asyncio
+async def test_a_capacity_refusal_before_failover_never_shortens_the_alternates_readiness_window(
+    session, comp_bio_user
+):
+    """Round 10 item 5: the first candidate was refused for capacity 310 seconds ago; the alternate was sent
+    270 seconds ago and is found now. Its window runs from its own send: readiness starts, nothing fails."""
+    from datetime import datetime, timedelta, timezone
+
+    from app.database import async_session_factory
+    from app.platform.work_node_inventory import InstanceObservation, LaunchOutcome, ManagedInstance
+    from app.services import work_node_lifecycle
+
+    now = datetime.now(timezone.utc)
+    node_id = await _starting_row(
+        session,
+        comp_bio_user,
+        {
+            "version": 2,
+            "runner": {"process": "gone"},
+            "reserved_at": (now - timedelta(seconds=320)).isoformat(),
+            "requests": [
+                {
+                    "key": "a",
+                    "state": "refused",
+                    "reason": "capacity",
+                    "zone": "us-central1-a",
+                    "sent_at": (now - timedelta(seconds=310)).isoformat(),
+                },
+                {
+                    "key": "us-central1-b",
+                    "state": "requested",
+                    "zone": "us-central1-b",
+                    "sent_at": (now - timedelta(seconds=270)).isoformat(),
+                },
+            ],
+        },
+    )
+    adapter = MagicMock()
+    adapter.settle_launch = AsyncMock(
+        return_value=LaunchOutcome(
+            "created",
+            ManagedInstance(
+                name="bioaf-worknode-x",
+                session_id=str(node_id),
+                zone="us-central1-b",
+                provider_instance_id="77",
+                launch_attempt_id="attempt-1",
+            ),
+        )
+    )
+    adapter.observe_instance = AsyncMock(return_value=InstanceObservation(state="running", identity_matches=True))
+    started = []
+    with (
+        patch.object(work_node_lifecycle, "runner_may_still_run", return_value=False),
+        patch.object(work_node_lifecycle, "start_readiness", side_effect=lambda *a, **kw: started.append(kw)),
+    ):
+        await work_node_lifecycle.advance_launches(adapter, async_session_factory)
+    row = await _fresh(node_id)
+    assert row.status == "starting" and row.provider_instance_id == "77"
+    assert len(started) == 1
+    assert started[0]["deadline"] > now  # about 30 seconds remain

@@ -454,10 +454,21 @@ def runner_may_still_run(runner: dict | None, *, active_here: bool) -> bool:
 
 
 def _request_start(journal, created_at) -> datetime | None:
-    times: list[datetime] = [t for t in (parse_time(r.sent_at) for r in journal.requests if r.sent_at) if t is not None]
+    """When the request that may have made this launch's VM was sent: the created or outstanding one (a
+    candidate refused for capacity made nothing and never shortens the alternate's window)."""
+    live = [r for r in journal.requests if r.state != "refused"]
+    times: list[datetime] = [t for t in (parse_time(r.sent_at) for r in live if r.sent_at) if t is not None]
     if times:
         return min(times)
     return parse_time(journal.reserved_at) or created_at
+
+
+def launch_readiness_deadline(journal, created_at) -> datetime:
+    """The one readiness window of a launch, for unbound recovery, partial binding, discovery and resumed
+    readiness alike: a deadline already committed stands; otherwise it runs from the live request's send."""
+    return readiness_deadline_of(journal) or readiness_deadline_from(
+        _request_start(journal, created_at) or created_at or _now()
+    )
 
 
 async def advance_launches(adapter, session_factory) -> None:
@@ -558,9 +569,7 @@ async def _resume_readiness(adapter, session_factory, node, journal) -> None:
         if not completed:
             # Through the same readiness window as every launch: past it, the launch fails as unresolved (its
             # keys and evidence kept, possible charges said) instead of waiting forever.
-            deadline = readiness_deadline_of(journal) or readiness_deadline_from(
-                _request_start(journal, node.created_at) or node.created_at or _now()
-            )
+            deadline = launch_readiness_deadline(journal, node.created_at)
             if _now() >= deadline:
                 await _fail(
                     session_factory,
@@ -579,9 +588,7 @@ async def _resume_readiness(adapter, session_factory, node, journal) -> None:
     # observer at all: the launch is resumed, never left waiting on nobody.
     if journal.readiness_runner is not None and runner_may_still_run(journal.readiness_runner, active_here=False):
         return
-    deadline = readiness_deadline_of(journal) or readiness_deadline_from(
-        _request_start(journal, node.created_at) or node.created_at or _now()
-    )
+    deadline = launch_readiness_deadline(journal, node.created_at)
     from app.services.work_node_service import launch_runner
 
     seen = journal.readiness_runner
@@ -793,8 +800,7 @@ async def _advance_unbound(adapter, session_factory, node, journal) -> None:
         await _settle_without_vm(session_factory, node, journal)
         return
     now = _now()
-    start = _request_start(journal, node.created_at)
-    if node.status == "starting" and start is not None and now >= readiness_deadline_from(start):
+    if node.status == "starting" and now >= launch_readiness_deadline(journal, node.created_at):
         await _fail(
             session_factory,
             node.id,
@@ -965,8 +971,7 @@ async def _run_round(adapter, session_factory, node, journal, now: datetime, tok
         if not await bind_found(session_factory, node, outcome.instance, journal=journal):
             return  # another launch's VM, or the row was bound meanwhile: never bound here
         await _end_discovery(session_factory, node, "created")
-        start = _request_start(journal, node.created_at) or now
-        deadline = readiness_deadline_from(start)
+        deadline = launch_readiness_deadline(journal, node.created_at)
         if node.status == "starting" and now < deadline:
             from app.services.work_node_service import launch_runner
 
