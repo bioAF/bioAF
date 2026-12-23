@@ -1098,8 +1098,10 @@ async def _run_wrapped(
         return probed
     if status == 0:
         return "ok"
-    if status == work_node_copy.EXIT_TIMEOUT and out.startswith(b"started\n"):
-        return "timeout"
+    if status == work_node_copy.EXIT_TIMEOUT and out.startswith(b"started\n") and b"\ntimeout\n" in out:
+        return "timeout"  # the watchdog's own timeout, reported explicitly
+    if status == work_node_copy.EXIT_UNRESOLVED:
+        return "unresolved"
     return "failed"
 
 

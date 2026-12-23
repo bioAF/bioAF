@@ -31,6 +31,8 @@ TERMINATE_GRACE = 5
 EXIT_TIMEOUT = 124
 EXIT_DUPLICATE = 70
 EXIT_UNSAFE_RECORDS = 71
+# The client could not learn the outcome within its bound (the watchdog disappeared): unresolved.
+EXIT_UNRESOLVED = 75
 
 _WRAPPER = r"""
 import json, os, signal, stat, subprocess, sys, time
@@ -78,16 +80,25 @@ if os.fork() == 0:
         record["timeout"] = True
         try:
             os.killpg(child.pid, signal.SIGTERM)
-        except ProcessLookupError:
+        except (ProcessLookupError, PermissionError):
             pass
-        try:
-            child.wait(timeout=grace)
-        except subprocess.TimeoutExpired:
-            pass
+        # The leader is never reaped before the group is killed: until it is, its group ID cannot be reused,
+        # so the SIGKILL below reaches only what this copy started. Its exit is only looked at (WNOWAIT).
+        end = time.time() + grace
+        while time.time() < end:
+            if not hasattr(os, "waitid"):  # no non-reaping wait here: the grace is simply waited out
+                time.sleep(max(0.0, end - time.time()))
+                break
+            try:
+                if os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None:
+                    break
+            except ChildProcessError:
+                break
+            time.sleep(0.05)
         try:
             os.killpg(child.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+        except (ProcessLookupError, PermissionError):
+            pass  # nothing left but the unreaped leader (some kernels answer EPERM for that)
         child.wait()
     write(record)
     os._exit(0)
@@ -96,17 +107,24 @@ os.read(r, 1)
 os.close(r)
 sys.stdout.write("started\n")
 sys.stdout.flush()
-while True:
+# Bounded: the watchdog records an outcome within its timeout and grace; past that (it disappeared) the
+# outcome is unknown, never waited on forever.
+deadline = time.time() + timeout + grace + 30
+while time.time() < deadline:
     try:
         with open(path) as f:
             current = json.load(f)
     except (OSError, ValueError):
         current = {}
     if current.get("timeout"):
+        # Explicit evidence of the watchdog's timeout: an ordinary exit status of 124 is never read as one.
+        sys.stdout.write("timeout\n")
+        sys.stdout.flush()
         sys.exit(124)
     if "exit" in current:
         sys.exit(min(int(current["exit"]), 255))
     time.sleep(0.2)
+sys.exit(75)
 """
 
 _PROBE = r"""

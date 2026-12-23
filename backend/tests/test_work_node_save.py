@@ -1157,7 +1157,12 @@ async def test_an_unreadable_relay_handle_never_opens_a_second_writer_at_its_des
     storage = MagicMock()
     storage.build_uri.side_effect = lambda bucket, key: f"gs://{bucket}/{key}"
     opened: list = []
-    storage.open_relay = AsyncMock(side_effect=lambda uri, size, resume: opened.append(uri) or Upload(uri, size))
+
+    async def open_relay(uri, size, resume):
+        opened.append(uri)
+        return Upload(uri, size)
+
+    storage.open_relay = AsyncMock(side_effect=open_relay)
 
     async def store(log):
         return None
@@ -1183,3 +1188,36 @@ async def test_an_unreadable_relay_handle_never_opens_a_second_writer_at_its_des
         )
     assert opened and earlier not in opened
     assert op["state"] == "retired" and op["cause"] == "relay_state_unreadable"
+
+
+@pytest.mark.asyncio
+async def test_an_ordinary_exit_124_is_a_failed_copy_never_a_timeout(recovering, tmp_path):
+    """Review round 6: only the watchdog's explicit report is a timeout."""
+    ops, _ = _operations(recovering)
+    op = await ops.reserve("file", "a.txt")
+    outcome = await work_node_stop._run_wrapped(
+        "10.0.0.5",
+        {"sync_private_key": "sync-private", "host_public_key": "ssh-ed25519 AAAAhost"},
+        op,
+        "exit 124",
+        python=sys.executable,
+    )
+    assert outcome == "failed"
+
+
+def test_the_wrapper_never_waits_forever_for_a_missing_watchdog_record(tmp_path):
+    """The client's wait is bounded by the timeout and grace: a vanished watchdog is unresolved."""
+    import subprocess
+
+    from app.services import work_node_copy
+
+    record_dir = tmp_path / "ops"
+    command = work_node_copy.wrapped_command(
+        "sleep 30", operation_id="op-1", timeout=0.2, grace=0.1, record_dir=str(record_dir), python=sys.executable
+    )
+    # The watchdog's record is removed as soon as the copy starts, as if it had disappeared.
+    proc = subprocess.Popen(["/bin/sh", "-c", command], stdout=subprocess.PIPE)
+    proc.stdout.readline()
+    for f in record_dir.glob("*.json"):
+        f.unlink()
+    assert proc.wait(timeout=60) in (work_node_copy.EXIT_UNRESOLVED, work_node_copy.EXIT_TIMEOUT)
