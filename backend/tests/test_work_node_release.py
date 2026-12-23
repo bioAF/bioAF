@@ -1137,3 +1137,20 @@ async def test_a_baseline_simulated_node_is_released_in_local_mode():
     real = _node("gcp", instance)  # a real VM's row with no journal: never simulated
     result, _, claim = await _release(local, patches, real)
     assert result.stop_failure == work_node_stop.STOP_STATE_UNKNOWN and not claim.stored
+
+
+@pytest.mark.asyncio
+async def test_an_ec2_refusal_after_sdk_retries_is_never_taken_as_nothing_deleted():
+    """Round 9 item 11: a 400 answer after the SDK retried may follow an attempt that terminated the VM; it
+    stays outstanding, so the next Stop never saves or deletes again (the RunInstances rule)."""
+    provider, fake, instance, patches = _ec2_cloud()
+    exc = client_error("IncorrectInstanceState", 400)
+    exc.response["ResponseMetadata"]["RetryAttempts"] = 1
+    fake.terminate_error = exc
+    result, saver, claim = await _release(provider, patches, _node("aws", instance))
+    assert result.stop_failure == "delete_unconfirmed"
+    assert claim.stored[-1]["delete"] == "sent"  # never "refused"
+    node = _node("aws", instance, metadata={"stop": claim.stored[-1]})
+    result, saver, _ = await _release(provider, patches, node)
+    saver.assert_not_awaited()
+    assert len(_deletes("aws", fake)) == 1

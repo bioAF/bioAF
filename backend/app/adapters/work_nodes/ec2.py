@@ -124,6 +124,13 @@ _PERMISSION_ERRORS = {"UnauthorizedOperation", "AccessDenied", "AuthFailure", "B
 _THROTTLING_ERRORS = {"RequestLimitExceeded", "Throttling", "ThrottlingException"}
 
 
+def sent_more_than_once(exc) -> bool:
+    """Whether the SDK retried the request an error answers: an earlier send may have been accepted, so the
+    final answer proves nothing about it. The one rule for every EC2 request that creates or ends a VM."""
+    response = getattr(exc, "response", None) or {}
+    return int((response.get("ResponseMetadata") or {}).get("RetryAttempts") or 0) > 0
+
+
 def classify_run_instances_error(exc) -> tuple[str, str | None]:
     """(kind, reason) for a RunInstances error: ("refused", reason) when AWS proves nothing was launched,
     ("uncertain", None) otherwise (a server error may have been processed; transport loss is no answer)."""
@@ -134,7 +141,7 @@ def classify_run_instances_error(exc) -> tuple[str, str | None]:
     response = getattr(exc, "response", {}) or {}
     code = (response.get("Error") or {}).get("Code", "")
     status = (response.get("ResponseMetadata") or {}).get("HTTPStatusCode")
-    if int((response.get("ResponseMetadata") or {}).get("RetryAttempts") or 0) > 0:
+    if sent_more_than_once(exc):
         # The SDK sent this request more than once: an earlier send may have been accepted (its answer was
         # lost), so the final refusal proves nothing about it and no other zone may be tried.
         return "uncertain", None
@@ -669,9 +676,14 @@ class Ec2VmInstance(VmInstance):
 
             logger.warning("Termination of work node %s not accepted: %s", instance_id, type(exc).__name__)
             status = (getattr(exc, "response", None) or {}).get("ResponseMetadata", {}).get("HTTPStatusCode")
-            if isinstance(exc, ClientError) and isinstance(status, int) and 400 <= status < 500:
+            if (
+                isinstance(exc, ClientError)
+                and isinstance(status, int)
+                and 400 <= status < 500
+                and not sent_more_than_once(exc)
+            ):
                 return False
-            return None
+            return None  # unanswered, a server error, or a refusal after retries: it may have terminated
 
     async def settle_deletion(self, binding: dict, *, operation: str | None) -> str:
         """EC2 keeps no record of a TerminateInstances call the app can read without account-wide CloudTrail
