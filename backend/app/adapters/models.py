@@ -305,6 +305,11 @@ class UploadedPart(BaseModel):
     etag: str = Field(min_length=1, max_length=256)
 
 
+class UnpinnableVersion(ValueError):
+    """The store cannot sign a read of exactly this recorded version (an S3 ETag, or a version of another
+    store): a caller refuses rather than sign whatever is at the name now."""
+
+
 class StorageObjectNotFound(Exception):
     """Raised when a read/download/metadata op targets an object that is absent.
 

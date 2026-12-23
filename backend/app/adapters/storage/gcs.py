@@ -912,8 +912,13 @@ class GcsStorageProvider(StorageProvider):
         return await asyncio.to_thread(self._gcs_generate_signed_url, uri, method, expiry_seconds, content_type, creds)
 
     async def sign_version_read(self, identity: ObjectIdentity, *, expiry_seconds: int = 3600) -> str:
+        from app.adapters.models import UnpinnableVersion
+
+        if self.is_local and identity.version.startswith("local:"):
+            # The local store's own version stamp, already compared with the object by the caller.
+            return await self.generate_signed_url(identity.uri, method="GET", expiry_seconds=expiry_seconds)
         if not identity.version.startswith("generation:"):
-            raise ValueError("only a GCS generation can be pinned")
+            raise UnpinnableVersion("only a GCS generation can be pinned")
         generation = int(identity.version.split(":", 1)[1])
         if self.is_local:
             return await self.generate_signed_url(identity.uri, method="GET", expiry_seconds=expiry_seconds)

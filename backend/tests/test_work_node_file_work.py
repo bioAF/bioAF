@@ -884,3 +884,71 @@ async def test_a_pass_displaced_during_cleanup_deletes_nothing_more(session, com
         with patch.object(store, "abort_incomplete_uploads", side_effect=abort_then_lose_ownership):
             assert not await _settle(comp_bio_user, node.id)
         assert aborted == [prefixes[0]]  # nothing after the takeover
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version", ["etag:abc", "local"])
+async def test_a_registered_version_the_store_cannot_pin_is_never_downloaded_unpinned(
+    client, session, comp_bio_user, comp_bio_token, tmp_path, version
+):
+    """Review round 7: the storage BAL decides whether a recorded version can be pinned. A version it cannot
+    pin (an S3 ETag: a later write can reuse the key) is refused, never signed as whatever is at the name."""
+    from app.adapters.models import ObjectIdentity
+    from app.models.file import File
+
+    await _config(session, working_bucket_name=WORKING, results_bucket_name="null")
+    with _store(tmp_path) as store:
+        node = await _released(session, comp_bio_user, [])
+        uri = store.build_uri(WORKING, f"sessions/{node.id}/outputs/a.txt")
+        saved = await _put(store, uri, b"saved")
+        real = store.object_identity
+        if version != "local":
+
+            async def unversioned(u):
+                found = await real(u)
+                return ObjectIdentity(uri=found.uri, size_bytes=found.size_bytes, version=version)
+
+            stack = patch.object(store, "object_identity", side_effect=unversioned)
+            saved = ObjectIdentity(uri=saved.uri, size_bytes=saved.size_bytes, version=version)
+        else:
+            stack = contextlib.nullcontext()
+        with stack:
+            node.provider_metadata = {"file_work": {"state": "pending", "files": [_entry("a.txt", saved)]}}
+            await session.commit()
+            assert await _settle(comp_bio_user, node.id)
+            file_id = (await session.execute(select(File.id).where(File.storage_uri == uri))).scalar_one()
+            signed = AsyncMock(return_value="https://signed")
+            with patch.object(store, "generate_signed_url", signed, create=True):
+                response = await client.get(
+                    f"/api/files/{file_id}/download", headers={"Authorization": f"Bearer {comp_bio_token}"}
+                )
+        if version == "local":
+            assert response.status_code == 200  # the positive control: the local store's own version
+        else:
+            assert response.status_code == 409
+            signed.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_registered_output_is_shown_only_as_its_registered_version(
+    client, session, comp_bio_user, comp_bio_token, tmp_path
+):
+    """Review round 7: the content proxy reads the registered version through the storage BAL, never
+    whatever is at the name now."""
+    from app.models.file import File
+
+    await _config(session, working_bucket_name=WORKING, results_bucket_name="null")
+    with _store(tmp_path) as store:
+        node = await _released(session, comp_bio_user, [])
+        uri = store.build_uri(WORKING, f"sessions/{node.id}/outputs/plot.png")
+        saved = await _put(store, uri, b"saved")
+        node.provider_metadata = {"file_work": {"state": "pending", "files": [_entry("plot.png", saved)]}}
+        await session.commit()
+        assert await _settle(comp_bio_user, node.id)
+        file_id = (await session.execute(select(File.id).where(File.storage_uri == uri))).scalar_one()
+        headers = {"Authorization": f"Bearer {comp_bio_token}"}
+        shown = await client.get(f"/api/files/{file_id}/content", headers=headers)
+        assert shown.status_code == 200 and shown.content == b"saved"
+        await store.write_bytes(uri, b"swapped")
+        refused = await client.get(f"/api/files/{file_id}/content", headers=headers)
+        assert refused.status_code == 409 and b"swapped" not in refused.content

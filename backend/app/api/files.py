@@ -715,18 +715,20 @@ async def download_file(
                 409, "This file's stored copy changed since it was registered, so it cannot be downloaded."
             )
 
-    # Generate signed download URL: pinned to the registered version where the store can pin one (a GCS
-    # generation, an S3 version ID), so a replacement during signing or after is never what the link serves.
-    pin = (
-        pinned is not None
-        and pinned.uri == file.storage_uri
-        and pinned.version.startswith(("generation:", "versionid:"))
-    )
+    # Generate signed download URL. A File registered as one exact version is signed as that version only, and
+    # the storage BAL alone decides what it can pin: a version it cannot pin is refused, never signed as
+    # whatever is at the name. A File with no recorded version keeps the ordinary signed read.
+    from app.adapters.models import UnpinnableVersion
+
     try:
-        if pin:
+        if pinned is not None and pinned.uri == file.storage_uri:
             url = await adapter.sign_version_read(pinned, expiry_seconds=3600)
         else:
             url = await adapter.generate_signed_url(file.storage_uri, method="GET", expiry_seconds=3600)
+    except UnpinnableVersion:
+        raise HTTPException(
+            409, "This file's storage can't guarantee its registered version, so it cannot be downloaded."
+        )
     except Exception:
         raise HTTPException(502, "Could not generate download URL")
 
@@ -767,10 +769,19 @@ async def file_content(
     if file.storage_deleted:
         raise HTTPException(410, "File storage has been deleted")
 
-    try:
-        from app.adapters.registry import get_storage_adapter
+    from app.adapters.models import ObjectChanged
+    from app.adapters.registry import get_storage_adapter
+    from app.services.file_verification_service import recorded_identity
 
-        data = await get_storage_adapter().read_bytes(file.storage_uri)
+    # A File registered as one exact version is served as that version only (the storage BAL pins the read);
+    # replacement bytes at its name are refused, never served as this File's.
+    pinned = await recorded_identity(session, file)
+    try:
+        adapter = get_storage_adapter()
+        if pinned is not None and pinned.uri == file.storage_uri:
+            data = await adapter.read_version(pinned, max_bytes=pinned.size_bytes)
+        else:
+            data = await adapter.read_bytes(file.storage_uri)
 
         content_type = "application/octet-stream"
         if file.filename.endswith(".png"):
@@ -787,6 +798,8 @@ async def file_content(
             media_type=content_type,
             headers={"Cache-Control": "public, max-age=3600"},
         )
+    except ObjectChanged:
+        raise HTTPException(409, "This file's stored copy changed since it was registered, so it cannot be shown.")
     except Exception:
         raise HTTPException(502, "Could not fetch file content")
 

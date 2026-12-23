@@ -844,7 +844,8 @@ class StorageProvider(ABC):
 
     async def sign_version_read(self, identity: ObjectIdentity, *, expiry_seconds: int = 3600) -> str:
         """A time-limited signed read of exactly the object version ``identity`` names (a GCS generation, an S3
-        version ID), never whatever is at its name later. Raises ValueError for a version that cannot be pinned."""
+        version ID, the local store's own stamp in local mode), never whatever is at its name later. The one
+        decision of what this store can pin: raises ``UnpinnableVersion`` for any other version (an S3 ETag)."""
         raise NotImplementedError
 
     async def generate_signed_url(
