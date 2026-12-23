@@ -677,3 +677,50 @@ async def test_the_build_archive_is_uploaded_with_no_row_lock_held(session, admi
     with patch.object(esb, "_upload_vm_build_context", side_effect=check_lock):
         await _build(session, cloud, admin_user.organization_id, admin_user.id, env, version)
     assert seen.get("unlocked")
+
+
+@pytest.mark.asyncio
+async def test_a_build_superseded_during_its_upload_is_never_submitted(session, admin_user, cloud):
+    """Review round 6: the attempt is re-proved immediately before dispatch."""
+    from sqlalchemy import text
+
+    from app.exceptions import ConflictError
+    from app.services import environment_build_service as esb
+
+    env, version = await _work_node_env(session, admin_user.organization_id, admin_user.id, "Bench Env", "a")
+    await session.commit()
+    real = esb._upload_vm_build_context
+
+    async def replaced_while_uploading(*a, **kw):
+        from app.database import async_session_factory
+
+        result = await real(*a, **kw)
+        async with async_session_factory() as other:
+            await other.execute(
+                text(
+                    "UPDATE environment_versions SET vm_image = jsonb_set(vm_image, '{attempt_id}', "
+                    "to_jsonb(CAST('newer' AS text))) WHERE id = :id"
+                ),
+                {"id": version.id},
+            )
+            await other.commit()
+        return result
+
+    with patch.object(esb, "_upload_vm_build_context", side_effect=replaced_while_uploading):
+        with pytest.raises(ConflictError):
+            await _build(session, cloud, admin_user.organization_id, admin_user.id, env, version)
+    assert cloud.submissions == []
+
+
+@pytest.mark.asyncio
+async def test_unresolvable_build_credentials_fail_the_attempt_at_once(session, admin_user, cloud):
+    from app.services import environment_build_service as esb
+
+    env, version = await _work_node_env(session, admin_user.organization_id, admin_user.id, "Bench Env", "a")
+    await session.commit()
+    with patch.object(esb, "resolve_image_credentials", AsyncMock(side_effect=RuntimeError("no credentials"))):
+        with pytest.raises(RuntimeError):
+            await _build(session, cloud, admin_user.organization_id, admin_user.id, env, version)
+    row = await _version(version.id)
+    assert row.status == "failed" and "credentials_unavailable" in str(row.vm_image)
+    assert cloud.submissions == []

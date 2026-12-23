@@ -1216,13 +1216,31 @@ class EnvironmentBuildService:
                 version.vm_image = images.rejected_record(reserved, "context_upload_failed")
             await session.commit()
             raise
+        version_id = version.id  # never read from the row after a rollback expired it
         context_uri = get_storage_adapter().build_uri(working_bucket, object_path)
-        credentials = await resolve_image_credentials(session, platform)
+        try:
+            credentials = await resolve_image_credentials(session, platform)
+        except Exception:
+            # Nothing was sent: settled as failed at once (only while this attempt is still the version's).
+            if await _still_current(session, version, None, attempt_id=attempt.attempt_id):
+                version.status = "failed"
+                version.vm_image = images.rejected_record(reserved, "credentials_unavailable")
+            await session.commit()
+            raise
         build_sa = (
             None
             if platform.cloud_provider == "aws"
             else platform.build_sa or getattr(credentials, "service_account_email", None)
         )
+        # Re-proved immediately before dispatch: a newer attempt that replaced this one while it uploaded is
+        # never joined by a second build.
+        if not await _still_current(session, version, None, attempt_id=attempt.attempt_id):
+            await session.rollback()
+            logger.warning("Work Node image build for version %d was superseded before it was sent", version_id)
+            from app.exceptions import ConflictError
+
+            raise ConflictError("A newer build of this environment version started meanwhile; nothing was sent.")
+        await session.commit()  # the check's lock is not held across the provider call
         logger.info(
             "Submitting Work Node image build for environment version %d attempt %s from %s as %s",
             version.id,
@@ -1260,7 +1278,7 @@ class EnvironmentBuildService:
         # replaced it while this one was in flight); otherwise it changes nothing.
         if not await _still_current(session, version, None, attempt_id=attempt.attempt_id):
             await session.rollback()
-            logger.warning("Work Node image build %s for version %d was superseded; not recorded", build_id, version.id)
+            logger.warning("Work Node image build %s for version %d was superseded; not recorded", build_id, version_id)
             return build_id
         version.build_id = build_id
         version.vm_image = {**reserved, "state": images.SUBMITTED, "build_id": build_id}
