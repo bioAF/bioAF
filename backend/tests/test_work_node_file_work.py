@@ -342,7 +342,7 @@ async def test_a_changed_storage_generation_publishes_and_registers_nothing(sess
         saved = await _put(store, _recovery(store, node.id, "a.bin"), b"verified")
         node.provider_metadata = {
             "file_work": {"state": "pending", "files": [_entry("a.bin", saved)]},
-            "launch_journal": {"target": {"storage": {"generation": "gen-1", "working_bucket": WORKING}}},
+            "launch_journal": {"version": 2, "target": {"storage": {"generation": "gen-1", "working_bucket": WORKING}}},
         }
         await session.commit()
 
