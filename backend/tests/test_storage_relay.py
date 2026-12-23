@@ -332,3 +332,32 @@ async def test_s3_compares_a_recorded_etag_or_version_id_with_the_current_object
         assert await s3.is_current_version(ObjectIdentity(uri="s3://b/k", size_bytes=1, version="versionid:v7"))
         assert not await s3.is_current_version(ObjectIdentity(uri="s3://b/k", size_bytes=1, version="etag:y"))
         assert not await s3.is_current_version(ObjectIdentity(uri="s3://b/k", size_bytes=1, version="versionid:v6"))
+
+
+@pytest.mark.asyncio
+async def test_s3_pins_an_object_written_before_versioning_while_its_bucket_versions():
+    """Round 10 item 8: an object from before versioning was enabled is S3's `null` version, immutable while
+    the bucket versions: an unchanged one recorded by ETag downloads pinned to it. A bucket that does not
+    version (never enabled, or suspended) still has nothing immutable to sign: refused, never by name."""
+    from unittest.mock import AsyncMock, MagicMock
+
+    from app.adapters.models import ObjectIdentity
+    from app.adapters.storage.s3 import S3StorageProvider
+    from app.settings_contract import ComputeMode
+
+    s3 = S3StorageProvider(mode=ComputeMode.KUBERNETES)
+    client = MagicMock()
+    client.head_object.return_value = {"VersionId": "null", "ETag": '"x"'}
+    client.generate_presigned_url.return_value = "https://signed"
+    identity = ObjectIdentity(uri="s3://b/k", size_bytes=1, version="etag:x")
+    with (
+        patch.object(s3, "_get_credentials", AsyncMock(return_value=None)),
+        patch.object(s3, "_get_s3_client", return_value=client),
+    ):
+        client.get_bucket_versioning.return_value = {"Status": "Enabled"}
+        await s3.sign_version_read(identity)
+        assert client.generate_presigned_url.call_args.kwargs["Params"]["VersionId"] == "null"
+        for status in ({"Status": "Suspended"}, {}):
+            client.get_bucket_versioning.return_value = status
+            with pytest.raises(ValueError):
+                await s3.sign_version_read(identity)

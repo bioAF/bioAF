@@ -982,8 +982,14 @@ class S3StorageProvider(StorageProvider):
                     raise UnpinnableVersion("the object at the name is no longer the recorded one") from exc
                 raise
             current = str(head.get("VersionId") or "")
-            if not current or current == "null" or str(head.get("ETag") or "").strip('"') != value.strip('"'):
+            if not current or str(head.get("ETag") or "").strip('"') != value.strip('"'):
                 raise UnpinnableVersion("the recorded ETag has no immutable version to sign")
+            if current == "null":
+                # Written before versioning was enabled: S3's null version, immutable only while the bucket
+                # versions (a new write then makes a new version). Suspended or never enabled: nothing to pin.
+                status = self._get_s3_client(creds).get_bucket_versioning(Bucket=bucket).get("Status")
+                if status != "Enabled":
+                    raise UnpinnableVersion("the bucket does not version this object")
             return current
 
         def sign() -> str:
