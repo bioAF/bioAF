@@ -546,8 +546,16 @@ async def _resume_readiness(adapter, session_factory, node, journal) -> None:
     if node.id in _OBSERVING:
         return
     if not node.provider_instance_id:
-        # Bound by name only (the ID could not be read after the insert): completed from settlement first.
-        if not await complete_partial_binding(adapter, session_factory, node):
+        # Bound by name only (the ID could not be read after the insert): completed from settlement first, in
+        # the launch's bounded discovery rounds (one in-flight read at a time, whoever runs it).
+        token = await _claim_discovery_round(session_factory, node, journal, _now())
+        completed = False
+        if token is not None:
+            try:
+                completed = await complete_partial_binding(adapter, session_factory, node)
+            finally:
+                await _release_round(session_factory, node, token)
+        if not completed:
             # Through the same readiness window as every launch: past it, the launch fails as unresolved (its
             # keys and evidence kept, possible charges said) instead of waiting forever.
             deadline = readiness_deadline_of(journal) or readiness_deadline_from(
@@ -729,12 +737,13 @@ async def _verified_settlement(adapter, node, instance) -> bool:
     return bool(observation.identity_matches) and observation.state not in ("unknown", "absent")
 
 
-async def complete_partial_binding(adapter, session_factory, node) -> bool:
+async def complete_partial_binding(adapter, session_factory, node, *, timeout: float | None = None) -> bool:
     """Complete a binding recorded without its immutable ID from this launch's correlated settlement (the
-    same name, this attempt's labels). True when the row now has an ID; nothing is acted on before that."""
+    same name, this attempt's labels). True when the row now has an ID; nothing is acted on before that.
+    Callers hold the launch's in-flight read (a discovery round, or ``coordinated_settlement``)."""
     if node.provider_instance_id or not node.gce_instance_name:
         return bool(node.provider_instance_id)
-    outcome = await settled_outcome(adapter, node)
+    outcome = await settled_outcome(adapter, node, timeout=timeout)
     instance = outcome.instance if outcome.state == "created" else None
     if instance is None or instance.name != node.gce_instance_name or not instance.provider_instance_id:
         return False
@@ -755,12 +764,12 @@ async def complete_partial_binding(adapter, session_factory, node) -> bool:
     )
 
 
-async def settle_unbound(adapter, session_factory, node) -> str:
+async def settle_unbound(adapter, session_factory, node, *, timeout: float | None = None) -> str:
     """Settle an unbound launch for a Stop: ``"none"``, ``"bound"`` (the settled VM is now the row's
     binding, through ``bind_found``) or ``"unknown"`` (including a settled VM that conflicts with the row)."""
     from app.platform.work_node_journal import read_journal
 
-    outcome = await settled_outcome(adapter, node)
+    outcome = await settled_outcome(adapter, node, timeout=timeout)
     if outcome.state == "none":
         return "none"
     if outcome.state == "created" and outcome.instance is not None:
@@ -820,6 +829,52 @@ async def bind_found(session_factory, node, instance, *, journal=None) -> bool:
 def _in_flight_until(discovery) -> datetime | None:
     token, _, until = (discovery.in_flight or "").partition(" ")
     return parse_time(until) if token else None
+
+
+async def claim_settlement_read(session_factory, node, now: datetime) -> str | None:
+    """Claim the launch's one in-flight settlement read for a Stop (outside the per-minute schedule and the
+    discovery bound, which pace automatic discovery only): never while another read is in flight. The token,
+    or None. Released with ``_release_round``."""
+    import uuid
+
+    from app.platform.work_node_journal import read_journal
+
+    token = uuid.uuid4().hex
+
+    def claim(j):
+        flight = _in_flight_until(j.discovery)
+        if flight is not None and now < flight:
+            return None
+        return replace(
+            j, discovery=replace(j.discovery, in_flight=f"{token} {(now + DISCOVERY_IN_FLIGHT).isoformat()}")
+        )
+
+    if read_journal(node.provider_metadata) is None:
+        return None
+    claimed = await records.update_journal(
+        session_factory,
+        node_id=node.id,
+        org_id=node.organization_id,
+        attempt_id=node.launch_attempt_id,
+        change=claim,
+    )
+    return token if claimed is not None else None
+
+
+async def coordinated_settlement(session_factory, node, settle, *, budget: float) -> object:
+    """Run one Stop-time settlement (``settle(timeout)``) as the launch's one in-flight read, within
+    ``budget`` seconds: None when another read is in flight or no budget remains (unresolved)."""
+    if budget <= 0:
+        return None
+    token = await claim_settlement_read(session_factory, node, _now())
+    if token is None:
+        return None
+    try:
+        return await asyncio.wait_for(settle(budget), timeout=budget)
+    except TimeoutError:
+        return None
+    finally:
+        await _release_round(session_factory, node, token)
 
 
 async def _claim_discovery_round(session_factory, node, journal, now: datetime) -> str | None:

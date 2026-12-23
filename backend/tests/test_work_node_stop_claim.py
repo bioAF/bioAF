@@ -535,3 +535,46 @@ async def test_a_recorded_release_finishes_an_expired_exhausted_stop_after_a_res
         assert [f["path"] for f in work["files"]] == ["r.csv"] and work["evidence_gap"] is None
     else:
         assert work["files"] == [] and work["evidence_gap"] == "vm_removed_before_save"
+
+
+@pytest.mark.asyncio
+async def test_a_resumed_stops_partial_binding_settlement_never_outlasts_its_attempt(session, comp_bio_user):
+    """Round 8 item 11: completing a name-only binding during a resumed Stop uses the same remaining-budget
+    rule as every Stop-time settlement."""
+    import asyncio
+    import time
+
+    from app.database import async_session_factory
+    from app.services.work_node_service import STOP_CLAIM_TTL, WorkNodeService
+    from app.services.work_node_stop import ATTEMPT_BUDGET, FINAL_RECORD_RESERVE
+
+    started = datetime.now(timezone.utc) - ATTEMPT_BUDGET + FINAL_RECORD_RESERVE + timedelta(seconds=2)
+    node = await _row(
+        session,
+        comp_bio_user,
+        status="stopping",
+        claimed=datetime.now(timezone.utc) - STOP_CLAIM_TTL - timedelta(seconds=5),
+        metadata={
+            "stop": {"attempt": {"id": "old", "started_at": started.isoformat()}},
+            "launch_journal": {"version": 2, "requests": [{"key": "z", "state": "created", "zone": "z"}]},
+        },
+    )
+    await session.execute(
+        text("UPDATE compute_sessions SET provider_instance_id = NULL WHERE id = :id"), {"id": node.id}
+    )
+    await session.commit()
+
+    async def slow(*a, **kw):
+        await asyncio.sleep(4)
+        return False
+
+    with (
+        patch("app.services.work_node_service.get_work_node_adapter") as adapter,
+        patch("app.services.work_node_lifecycle.complete_partial_binding", side_effect=slow),
+    ):
+        adapter.return_value.is_local = False
+        began = time.monotonic()
+        async with async_session_factory() as db:
+            await WorkNodeService.stop_work_node(db, node.id, comp_bio_user.id, org_id=comp_bio_user.organization_id)
+        assert time.monotonic() - began < 3.5
+    assert (await _fresh(node.id)).status == "stop_failed"

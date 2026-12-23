@@ -76,6 +76,20 @@ _LAUNCHING: set[int] = set()
 _PROCESS_TOKEN = uuid.uuid4().hex
 
 
+def _settlement_budget(claim) -> float:
+    """Seconds a Stop's launch settlement may take: what remains of the attempt (a resumed attempt keeps its
+    own start) less the time kept to record its outcome, and never more than a tenth of an attempt."""
+    from app.services import work_node_stop
+
+    remaining = (
+        claim.started_at
+        + work_node_stop.ATTEMPT_BUDGET
+        - work_node_stop.FINAL_RECORD_RESERVE
+        - datetime.now(timezone.utc)
+    ).total_seconds()
+    return max(0.0, min(work_node_stop.ATTEMPT_BUDGET.total_seconds() / 10, remaining))
+
+
 def launch_runner() -> dict:
     """The process running a launch, as recorded in its journal."""
     from app.services.runner_identity import current_runner
@@ -882,18 +896,24 @@ class WorkNodeService:
         return await settled_outcome(get_work_node_adapter(), node)
 
     @staticmethod
-    async def _bind_unrecorded_launch(session: AsyncSession, node: ComputeSession) -> str | None:
+    async def _bind_unrecorded_launch(session: AsyncSession, node: ComputeSession, *, budget: float) -> str | None:
         """Settle a launch whose provider result was never recorded, through the lifecycle's one settlement.
 
         Returns None when the node is now bound, or when the settled outcome is that no VM was made;
         otherwise a stop failure reason, and the node keeps its credentials.
         """
         from app.database import async_session_factory
-        from app.services.work_node_lifecycle import settle_unbound
+        from app.services.work_node_lifecycle import coordinated_settlement, settle_unbound
 
-        settled = await settle_unbound(get_work_node_adapter(), async_session_factory, node)
+        adapter = get_work_node_adapter()
+        settled = await coordinated_settlement(
+            async_session_factory,
+            node,
+            lambda remaining: settle_unbound(adapter, async_session_factory, node, timeout=remaining),
+            budget=budget,
+        )
         await session.refresh(node)  # whatever binding was recorded (here or meanwhile) is the one that stands
-        if settled == "unknown":
+        if settled in ("unknown", None):
             logger.info("Work node %d: its launch has no settled outcome yet; keeping it", node.id)
             return STOP_STATE_UNKNOWN
         return None
@@ -953,33 +973,19 @@ class WorkNodeService:
         if released is None and not node.gce_instance_name and node.launch_attempt_id:
             # The launch was committed before the provider call; a restart can lose the result.
             # Only the provider can say whether a VM exists, so ask it before anything is discarded.
-            try:
-                # Launch settlement inside what remains of the attempt's time (a resumed attempt keeps its own
-                # start), leaving the time to record its outcome; never more than a tenth of an attempt.
-                remaining = (
-                    claim.started_at
-                    + work_node_stop.ATTEMPT_BUDGET
-                    - work_node_stop.FINAL_RECORD_RESERVE
-                    - datetime.now(timezone.utc)
-                ).total_seconds()
-                unresolved = await asyncio.wait_for(
-                    WorkNodeService._bind_unrecorded_launch(session, node),
-                    timeout=max(0.0, min(work_node_stop.ATTEMPT_BUDGET.total_seconds() / 10, remaining)),
-                )
-            except TimeoutError:
-                unresolved = STOP_STATE_UNKNOWN
+            unresolved = await WorkNodeService._bind_unrecorded_launch(session, node, budget=_settlement_budget(claim))
             if unresolved:
                 outcome = work_node_stop.StopResult(unresolved)
         if released is None and node.gce_instance_name and not node.provider_instance_id and not outcome.stop_failure:
-            from app.services.work_node_lifecycle import complete_partial_binding
+            from app.services.work_node_lifecycle import complete_partial_binding, coordinated_settlement
 
-            try:
-                completed = await asyncio.wait_for(
-                    complete_partial_binding(get_work_node_adapter(), async_session_factory, node),
-                    timeout=work_node_stop.ATTEMPT_BUDGET.total_seconds() / 10,
-                )
-            except TimeoutError:
-                completed = False
+            adapter = get_work_node_adapter()
+            completed = await coordinated_settlement(
+                async_session_factory,
+                node,
+                lambda budget: complete_partial_binding(adapter, async_session_factory, node, timeout=budget),
+                budget=_settlement_budget(claim),
+            )
             if not completed:
                 outcome = work_node_stop.StopResult(STOP_STATE_UNKNOWN)
             await session.refresh(node)
@@ -1167,7 +1173,6 @@ class WorkNodeService:
     ) -> bool:
         """``settle_file_work`` within ``FILE_WORK_BUDGET``: a slow store never holds a Stop's reply or a
         heartbeat pass. Cut off, the work stays owed (counted as one failed attempt) for the next pass."""
-        import asyncio
 
         import uuid
 
@@ -1731,7 +1736,6 @@ class WorkNodeService:
     @staticmethod
     async def drain_background_stops() -> None:
         """Wait for the background Stops running now (tests and shutdown)."""
-        import asyncio
 
         registries = (_BACKGROUND_STOPS, _BACKGROUND_FILE_WORK, _BACKGROUND_LAUNCHES)
         while True:

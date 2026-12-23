@@ -1680,3 +1680,49 @@ async def test_a_readiness_result_never_applies_after_the_recorded_project_chang
     )
     row = await _fresh(node_id)
     assert result == "superseded" and (row.status, row.access_url) == ("starting", None)
+
+
+@pytest.mark.asyncio
+async def test_two_workers_resuming_a_partial_binding_read_the_provider_once(session, comp_bio_user):
+    """Round 8 item 11: a `starting` row bound by name only is completed in the launch's discovery rounds;
+    two workers never settle it with two simultaneous reads."""
+    from datetime import datetime, timezone
+
+    from app.database import async_session_factory
+    from app.platform.work_node_inventory import LaunchOutcome
+    from app.services import work_node_lifecycle
+
+    now = datetime.now(timezone.utc).isoformat()
+    node_id = await _starting_row(
+        session,
+        comp_bio_user,
+        {
+            "version": 2,
+            "runner": {"process": "gone"},
+            "reserved_at": now,
+            "requests": [{"key": "us-central1-b", "state": "created", "zone": "us-central1-b", "sent_at": now}],
+        },
+    )
+    await session.execute(
+        text(
+            "UPDATE compute_sessions SET gce_instance_name = 'bioaf-worknode-x', gce_zone = 'us-central1-b' WHERE id = :id"
+        ),
+        {"id": node_id},
+    )
+    await session.commit()
+    gate = asyncio.Event()
+
+    async def slow(*a, **kw):
+        await gate.wait()
+        return LaunchOutcome("unknown")
+
+    adapter = MagicMock()
+    adapter.settle_launch = AsyncMock(side_effect=slow)
+    with patch.object(work_node_lifecycle, "runner_may_still_run", return_value=False):
+        passes = [
+            asyncio.create_task(work_node_lifecycle.advance_launches(adapter, async_session_factory)) for _ in range(2)
+        ]
+        await asyncio.sleep(0.5)
+        gate.set()
+        await asyncio.gather(*passes)
+    assert adapter.settle_launch.await_count == 1
