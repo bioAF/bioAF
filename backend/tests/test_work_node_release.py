@@ -1175,6 +1175,7 @@ async def test_a_release_proof_contradicting_the_row_is_never_trusted(drift):
     provider, fake, instance, patches = _ec2_cloud()
     node = _node("aws", instance)
     proof = release_proof(binding_of(node), InstanceObservation(state="terminated", identity_matches=True), at="t")
+    assert proof is not None
     proof[drift] = "something-else"
     node.provider_metadata = {"stop": {"gone": proof}}
     result, saver, _ = await _release(provider, patches, node)

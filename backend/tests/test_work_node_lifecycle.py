@@ -1455,7 +1455,7 @@ async def test_a_later_round_never_starts_while_an_earlier_rounds_read_is_in_fli
         await first
     stored = read_journal((await _fresh(node_id)).provider_metadata)
     assert stored.discovery.rounds == 1
-    assert "settlement_read" not in (await _fresh(node_id)).provider_metadata  # cleared when it finished
+    assert "settlement_read" not in ((await _fresh(node_id)).provider_metadata or {})  # cleared when it finished
 
 
 @pytest.mark.asyncio
@@ -1481,7 +1481,7 @@ async def test_a_discovery_read_is_bounded_and_its_round_released(session, comp_
             timeout=5,
         )
     row = await _fresh(node_id)
-    assert "settlement_read" not in row.provider_metadata and row.status == "starting"
+    assert "settlement_read" not in (row.provider_metadata or {}) and row.status == "starting"
 
 
 @pytest.mark.asyncio
@@ -1747,7 +1747,8 @@ async def test_a_work_node_launches_becomes_ready_and_stops_in_each_production_c
     real SDKs accept: a launch becomes `running` with its SSH address, and Stop saves, deletes and records
     the release, in every deployment shape bioAF installs."""
     cloud = "gcp" if config == "gcp" else "aws"
-    fake = FakeGce() if cloud == "gcp" else FakeEc2()
+    gce, ec2 = FakeGce(), FakeEc2()
+    fake: Any = gce if cloud == "gcp" else ec2
     route = {"route": "public"}
     if config == "aws-private-sync":
         route = {"route": "private-v1", "security_group": "sg-sync"}
@@ -1757,11 +1758,11 @@ async def test_a_work_node_launches_becomes_ready_and_stops_in_each_production_c
         with patch("app.services.backend_sync_route.ensure_backend_sync_route", AsyncMock(return_value=route)):
             node_id = await _launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
         if cloud == "aws":
-            (iid,) = fake.instances
-            fake.boot(iid, "34.0.0.7")
+            (iid,) = ec2.instances
+            ec2.boot(iid, "34.0.0.7")
         else:
-            ((zone, name),) = fake.instances
-            fake.boot(zone, name, "34.0.0.7")
+            ((zone, name),) = gce.instances
+            gce.boot(zone, name, "34.0.0.7")
         from app.database import async_session_factory
         from app.services import work_node_lifecycle
 
@@ -1779,7 +1780,7 @@ async def test_a_work_node_launches_becomes_ready_and_stops_in_each_production_c
                 status = await _stop(comp_bio_user, node_id)
     row = await _fresh(node_id)
     assert (status, row.stop_failure) == ("stopped", None)
-    assert row.provider_metadata["stop"]["gone"]["instance_id"] == row.provider_instance_id
+    assert (row.provider_metadata or {})["stop"]["gone"]["instance_id"] == row.provider_instance_id
     deletes = [c for c in fake.calls if c[0] in ("terminate_instances", "delete")]
     assert len(deletes) == 1
 

@@ -583,5 +583,6 @@ async def test_a_refused_replacement_never_rewrites_a_legacy_launch_journal(
 
     async with async_session_factory() as db:
         stored = (await db.execute(select(ComputeSession).where(ComputeSession.id == node.id))).scalar_one()
-    assert stored.provider_metadata["launch_journal"] == legacy
-    assert "settlement_read" not in stored.provider_metadata
+    metadata = stored.provider_metadata or {}
+    assert metadata["launch_journal"] == legacy
+    assert "settlement_read" not in metadata
