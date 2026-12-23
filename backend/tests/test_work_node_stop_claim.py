@@ -390,3 +390,20 @@ async def test_an_attempt_that_outlasts_its_time_ends_cleanly_and_its_successor_
         await WorkNodeService._background_stop(node.id, node.organization_id, "stopping")
     # The successor counts the expired attempt exactly once (its own, overrunning too, is left for the next one).
     assert (await _fresh(node.id)).stop_attempts == 1
+
+
+@pytest.mark.asyncio
+async def test_range_pages_are_appended_with_their_attempt_and_reassembled(session, comp_bio_user):
+    from app.services.work_node_stop import assembled_checks
+
+    held = datetime.now(timezone.utc)
+    node = await _row(
+        session, comp_bio_user, status="stopping", claimed=held, metadata={"stop": {"attempt": {"id": "a1"}}}
+    )
+    claim = _stop_claim(node, held, started_at=held, attempt_id="a1")
+    await claim.store_part("checks", {"big.bin": {"ident": "i", "ranges": []}}, merge=True)
+    await claim.append_ranges("big.bin", [[0, 10, "h0"]])
+    await claim.append_ranges("big.bin", [[10, 10, "h1"]])
+    stop = (await _fresh(node.id)).provider_metadata["stop"]
+    assert [p["attempt"] for p in stop["ranges"]["big.bin"]] == ["a1", "a1"]
+    assert assembled_checks(stop)["big.bin"]["ranges"] == [[0, 10, "h0"], [10, 10, "h1"]]

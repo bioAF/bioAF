@@ -1038,10 +1038,14 @@ def test_each_store_uploads_a_stream_as_one_object():
 async def test_each_checkpoint_persists_the_ranges_added_since_the_last(monkeypatch):
     """Review round 5: a growing check is a new snapshot each time, written in bounded pages."""
     written: list[dict] = []
+    pages: list[list] = []
 
     class Claim:
         async def store_part(self, key, value, *, merge=False):
             written.append(json_copy(value))
+
+        async def append_ranges(self, file_path, ranges, *, replace=False):
+            pages.append(json_copy(ranges))
 
     monkeypatch.setattr(work_node_stop, "CHECKPOINT_PAGE", 2)
     checkpoint = work_node_stop.checkpoint_writer(Claim(), {})
@@ -1050,7 +1054,8 @@ async def test_each_checkpoint_persists_the_ranges_added_since_the_last(monkeypa
     for i in range(4):
         check["ranges"].append([i, 1, "x"])
         await checkpoint(checks)
-    assert [len(w["big.bin"]["ranges"]) for w in written] == [1, 2, 3, 4]
+    # Review round 6: each checkpoint sends only the ranges added since the last, never the whole history.
+    assert [len(p) for p in pages] == [1, 1, 1, 1]
     written.clear()
     await checkpoint({f"f{i}": {"md5": str(i)} for i in range(5)})
     assert [len(w) for w in written] == [2, 2, 1]

@@ -713,6 +713,22 @@ class StopClaim:
         ):
             raise ClaimLost()
 
+    async def append_ranges(self, file_path: str, ranges: list, *, replace: bool = False) -> None:
+        """One page of new range proofs for ``file_path``, tagged with the attempt that produced them."""
+        from app.services import work_node_records as records
+
+        page = {"attempt": self.attempt_id, "ranges": ranges}
+        if not await records.append_stop_ranges(
+            self.session_factory,
+            node_id=self.node_id,
+            org_id=self.org_id,
+            file_path=file_path,
+            page=page,
+            replace=replace,
+            **self.guard(),
+        ):
+            raise ClaimLost()
+
     async def store(self, state: dict) -> None:
         from app.services import work_node_records as records
 
@@ -882,7 +898,7 @@ async def _release(node, *, adapter, storage, working_bucket: str, claim: StopCl
             host_public_key=node.host_public_key,
             storage=storage,
             operations=operations,
-            previous=state.get("checks") or {},
+            previous=assembled_checks(state),
             progress=progress,
         )
     finally:
@@ -947,21 +963,47 @@ async def _release(node, *, adapter, storage, working_bucket: str, claim: StopCl
     return StopResult(None, files=result.files, prefix=prefix)
 
 
-def checkpoint_writer(claim, state: dict):
-    """The checkpoint a save calls with its checks: independent snapshots compared with what was stored (a
-    growing check is never compared with itself), written in pages of ``CHECKPOINT_PAGE`` merged entries, and
-    kept in ``state`` so a later full write never drops them."""
+def assembled_checks(state: dict) -> dict:
+    """The checks a Stop recorded, with each file's range proofs rebuilt from its pages (``stop.ranges``)."""
     import copy
 
-    stored_checks = copy.deepcopy(dict(state.get("checks") or {}))
+    checks = copy.deepcopy(dict(state.get("checks") or {}))
+    for path, pages in (state.get("ranges") or {}).items():
+        # Pages stand for a check written without its ranges (a checkpoint); a full write carries its own.
+        if path in checks and isinstance(pages, list) and not checks[path].get("ranges"):
+            checks[path]["ranges"] = [r for page in pages for r in (page.get("ranges") or [])]
+    return checks
+
+
+def checkpoint_writer(claim, state: dict):
+    """The checkpoint a save calls with its checks. Independent snapshots are compared with what was stored
+    (a growing check is never compared with itself). A file's range proofs are appended as pages of only the
+    new ranges (each tagged with its producing attempt); the rest of a check is written only when it changes,
+    in pages of ``CHECKPOINT_PAGE`` files. ``state`` follows, so a later full write never drops them."""
+    import copy
+
+    stored_checks = assembled_checks(state)
+
+    def without_ranges(check: dict) -> dict:
+        return {k: v for k, v in check.items() if k != "ranges"}
 
     async def checkpoint(checks: dict) -> None:
-        delta = {path: copy.deepcopy(check) for path, check in checks.items() if stored_checks.get(path) != check}
-        items = list(delta.items())
+        meta: dict = {}
+        for path, check in checks.items():
+            before = stored_checks.get(path)
+            ranges = list(check.get("ranges") or []) if "ranges" in check else None
+            if ranges is not None:
+                known = list((before or {}).get("ranges") or [])
+                extends = known == ranges[: len(known)]
+                new = ranges[len(known) :] if extends else ranges
+                if new or not extends:
+                    await claim.append_ranges(path, copy.deepcopy(new), replace=not extends)
+            if before is None or without_ranges(before) != without_ranges(check):
+                meta[path] = {**copy.deepcopy(without_ranges(check)), **({"ranges": []} if ranges is not None else {})}
+            stored_checks[path] = copy.deepcopy(check)
+        items = list(meta.items())
         for start in range(0, len(items), CHECKPOINT_PAGE):
-            page = dict(items[start : start + CHECKPOINT_PAGE])
-            await claim.store_part("checks", page, merge=True)
-            stored_checks.update(page)
+            await claim.store_part("checks", dict(items[start : start + CHECKPOINT_PAGE]), merge=True)
         state["checks"] = copy.deepcopy(stored_checks)
 
     return checkpoint

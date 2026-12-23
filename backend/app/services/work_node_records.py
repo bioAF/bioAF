@@ -432,6 +432,55 @@ async def write_stop_part(
         return bool(result.rowcount)
 
 
+async def append_stop_ranges(
+    session_factory,
+    *,
+    node_id: int,
+    org_id: int,
+    held,
+    file_path: str,
+    page: dict,
+    replace: bool = False,
+    attempt_id: str | None = None,
+    vm: str | None = None,
+    now=None,
+    fresh_after=None,
+    deadline=None,
+) -> bool:
+    """Append one page of a file's range proofs (``stop.ranges.<path>``) under the claim guard: only the new
+    ranges are sent; ``replace`` starts the file's pages over (its earlier ranges no longer apply)."""
+    base = (
+        "'[]'::jsonb"
+        if replace
+        else "COALESCE(provider_metadata #> ARRAY['stop', 'ranges', CAST(:path AS text)], '[]'::jsonb)"
+    )
+    async with session_factory() as db:
+        result = await db.execute(
+            text(
+                "UPDATE compute_sessions SET provider_metadata = jsonb_set("
+                "jsonb_set(jsonb_set(COALESCE(provider_metadata, '{}'::jsonb), '{stop}', "
+                "COALESCE(provider_metadata -> 'stop', '{}'::jsonb), true), '{stop,ranges}', "
+                "COALESCE(provider_metadata #> '{stop,ranges}', '{}'::jsonb), true), "
+                f"ARRAY['stop', 'ranges', CAST(:path AS text)], {base} || jsonb_build_array(CAST(:page AS jsonb)), true) "
+                f"WHERE {_GUARD} AND {_CLAIM_HELD} AND {_CLAIM_LIVE}"
+            ),
+            {
+                "path": file_path,
+                "page": json.dumps(page),
+                "held": held,
+                "id": node_id,
+                "org": org_id,
+                "attempt": attempt_id,
+                "vm": vm,
+                "now": now,
+                "fresh_after": fresh_after,
+                "deadline": deadline,
+            },
+        )
+        await db.commit()
+        return bool(result.rowcount)
+
+
 async def write_stop_state(
     session_factory,
     *,

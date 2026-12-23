@@ -37,6 +37,12 @@ class Claim:
             raise work_node_stop.ClaimLost()
         self.stored.append(json.loads(json.dumps(state)))
 
+    async def append_ranges(self, file_path, ranges, *, replace=False):
+        current = json.loads(json.dumps(self.stored[-1])) if self.stored else {}
+        pages = [] if replace else list((current.get("ranges") or {}).get(file_path) or [])
+        current.setdefault("ranges", {})[file_path] = [*pages, {"ranges": ranges}]
+        self.stored.append(current)
+
     async def store_part(self, key, value, *, merge=False):
         """One part of the state, beside the rest (the record as the database would then hold it)."""
         if self.lost:

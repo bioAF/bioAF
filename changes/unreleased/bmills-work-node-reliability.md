@@ -160,3 +160,12 @@
   holding the File lock, and upload image build archives after the version lock is released.
 - Never end uploads under the shared usual prefix, isolate a retired copy's objects before trusting them, and
   write Stop progress as independent bounded pages.
+- Snapshot key replacement state before the provider check; accept a GCE binding's zone only from a request
+  actually sent there; correlate a GCE VM only through a successful insert naming it; keep a missing VM ID
+  missing until correlated evidence supplies it.
+- Renew the Stop claim after every finished copy and reuse finished copies after a takeover; trust a timed-out
+  copy only as a protected copy of an immutable version; sign File downloads for the registered version.
+- Prove File work ownership before every file's effect; re-prove an image build immediately before dispatch;
+  judge each deletion by its own record.
+- Tag image builders by role so Work Node inventory excludes only them; bound the copy wrapper's wait and
+  report timeouts explicitly; store range proofs as appended pages with the attempt that produced them.
