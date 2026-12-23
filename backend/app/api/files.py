@@ -715,9 +715,18 @@ async def download_file(
                 409, "This file's stored copy changed since it was registered, so it cannot be downloaded."
             )
 
-    # Generate signed download URL
+    # Generate signed download URL: pinned to the registered version where the store can pin one (a GCS
+    # generation, an S3 version ID), so a replacement during signing or after is never what the link serves.
+    pin = (
+        pinned is not None
+        and pinned.uri == file.storage_uri
+        and pinned.version.startswith(("generation:", "versionid:"))
+    )
     try:
-        url = await adapter.generate_signed_url(file.storage_uri, method="GET", expiry_seconds=3600)
+        if pin:
+            url = await adapter.sign_version_read(pinned, expiry_seconds=3600)
+        else:
+            url = await adapter.generate_signed_url(file.storage_uri, method="GET", expiry_seconds=3600)
     except Exception:
         raise HTTPException(502, "Could not generate download URL")
 

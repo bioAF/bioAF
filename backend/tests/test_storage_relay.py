@@ -269,3 +269,35 @@ async def test_s3_ends_every_unfinished_upload_under_a_prefix_only():
         "Bucket": "w",
         "Prefix": "work-node-saves/7/",
     }
+
+
+@pytest.mark.asyncio
+async def test_each_store_signs_a_read_of_exactly_one_version():
+    """Review round 6: a File download is pinned to its registered version, never the name."""
+    from app.adapters.models import ObjectIdentity
+    from app.adapters.storage.gcs import GcsStorageProvider
+    from app.adapters.storage.s3 import S3StorageProvider
+    from app.settings_contract import ComputeMode
+
+    s3 = S3StorageProvider(mode=ComputeMode.KUBERNETES)
+    client = MagicMock()
+    client.generate_presigned_url.return_value = "https://signed"
+    with (
+        patch.object(s3, "_get_credentials", AsyncMock(return_value=None)),
+        patch.object(s3, "_get_s3_client", return_value=client),
+    ):
+        await s3.sign_version_read(ObjectIdentity(uri="s3://b/k", size_bytes=1, version="versionid:v9"))
+    assert client.generate_presigned_url.call_args.kwargs["Params"]["VersionId"] == "v9"
+    with pytest.raises(ValueError):
+        await s3.sign_version_read(ObjectIdentity(uri="s3://b/k", size_bytes=1, version="etag:x"))
+
+    gcs = GcsStorageProvider(mode=ComputeMode.KUBERNETES)
+    bucket = MagicMock()
+    gclient = MagicMock(bucket=MagicMock(return_value=bucket))
+    with (
+        patch.object(gcs, "_get_credentials", AsyncMock(return_value=None)),
+        patch.object(gcs, "_get_gcs_client", return_value=gclient),
+    ):
+        await gcs.sign_version_read(ObjectIdentity(uri="gs://b/k", size_bytes=1, version="generation:42"))
+    assert bucket.blob.call_args.kwargs["generation"] == 42
+    assert bucket.blob.return_value.generate_signed_url.call_args.kwargs["generation"] == 42

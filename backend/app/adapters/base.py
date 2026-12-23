@@ -842,6 +842,11 @@ class StorageProvider(ABC):
         """
         return ContainerObservation(presence=ContainerPresence.UNSUPPORTED, limits=("presence",))
 
+    async def sign_version_read(self, identity: ObjectIdentity, *, expiry_seconds: int = 3600) -> str:
+        """A time-limited signed read of exactly the object version ``identity`` names (a GCS generation, an S3
+        version ID), never whatever is at its name later. Raises ValueError for a version that cannot be pinned."""
+        raise NotImplementedError
+
     async def generate_signed_url(
         self,
         uri: str,

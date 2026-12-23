@@ -933,6 +933,20 @@ class S3StorageProvider(StorageProvider):
         creds = await self._get_credentials()
         return await asyncio.to_thread(self._s3_generate_signed_url, uri, method, expiry_seconds, content_type, creds)
 
+    async def sign_version_read(self, identity: ObjectIdentity, *, expiry_seconds: int = 3600) -> str:
+        if not identity.version.startswith("versionid:"):
+            raise ValueError("only an S3 version ID can be pinned")
+        creds = await self._get_credentials()
+
+        def sign() -> str:
+            bucket, key = self._parse_uri(identity.uri)
+            params = {"Bucket": bucket, "Key": key, "VersionId": identity.version.split(":", 1)[1]}
+            return self._get_s3_client(creds).generate_presigned_url(
+                "get_object", Params=params, ExpiresIn=expiry_seconds
+            )
+
+        return await asyncio.to_thread(sign)
+
     async def sign_download(self, uri: str, *, max_ttl_seconds: int, min_ttl_seconds: int) -> SignedDownload:
         await self._get_credentials()  # resolves the region the client factory signs for
         return await asyncio.to_thread(self._s3_sign_download, uri, max_ttl_seconds, min_ttl_seconds)
