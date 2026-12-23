@@ -1363,6 +1363,9 @@ class EnvironmentBuildService:
                 legacy = await _legacy_vm_image_record(session, version, build_id)
                 if not await _record_legacy_submission(session, version, build_id, legacy):
                     continue
+                # Committed before the provider is inspected: no row lock is held across that wait, and the
+                # settlement below revalidates the build against the row as it then stands.
+                await session.commit()
                 await session.refresh(version)
             if status == "SUCCESS" and version.vm_image:
                 # A Work Node build: ready only with its verified, owned image (step 11).

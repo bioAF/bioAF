@@ -724,3 +724,44 @@ async def test_unresolvable_build_credentials_fail_the_attempt_at_once(session, 
     row = await _version(version.id)
     assert row.status == "failed" and "credentials_unavailable" in str(row.vm_image)
     assert cloud.submissions == []
+
+
+@pytest.mark.asyncio
+async def test_a_legacy_builds_image_is_inspected_with_no_row_lock_held(session, admin_user, cloud):
+    """Review round 7: the guarded legacy record is committed before the provider is inspected, so no
+    environment version stays locked across that wait."""
+    from sqlalchemy import text
+
+    from app.services import environment_build_service as esb
+
+    env, version = await _work_node_env(session, admin_user.organization_id, admin_user.id, "Bench Env", "a")
+    build_id = await _build(session, cloud, admin_user.organization_id, admin_user.id, env, version)
+    version.vm_image = None
+    await session.commit()
+    cloud.status[build_id] = "SUCCEEDED" if cloud.name == "aws" else "SUCCESS"
+    provider = esb.get_image_build_provider()
+    real = provider.inspect_vm_image
+    seen = {}
+
+    def check_lock(*a, **kw):
+        import asyncio as aio
+
+        from app.database import async_session_factory
+
+        async def probe():
+            async with async_session_factory() as other:
+                await other.execute(
+                    text("SELECT id FROM environment_versions WHERE id = :id FOR UPDATE NOWAIT"), {"id": version.id}
+                )
+                seen["unlocked"] = True
+                await other.rollback()
+
+        aio.run(probe())
+        return real(*a, **kw)
+
+    with (
+        patch.object(esb, "get_image_build_provider", return_value=provider),
+        patch.object(provider, "inspect_vm_image", side_effect=check_lock),
+    ):
+        await _poll(session, cloud)
+    assert seen.get("unlocked")
