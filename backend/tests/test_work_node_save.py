@@ -1116,7 +1116,9 @@ async def test_a_restart_after_a_delivered_timed_out_copy_proves_it_and_never_re
     ]
     with patch.object(work_node_stop, "relay_file", AsyncMock(side_effect=AssertionError("relayed"))):
         result = await _recover(recovering, _Adapter(recovering), ops)
-    assert result.ok and result.files[0].uri == prefix + "a.txt"
+    # Review round 6: proved as a protected copy of the delivered version, never in place.
+    isolate = next(o for o in ops.log if o["kind"] == "isolate")
+    assert result.ok and result.files[0].uri == isolate["prefix"] + "a.txt"
 
 
 @pytest.mark.asyncio
@@ -1250,3 +1252,18 @@ async def test_a_successor_reuses_finished_single_file_copies_and_each_copy_rene
     with patch.object(work_node_stop, "_run_wrapped", AsyncMock(side_effect=AssertionError("copied again"))):
         second = await _recover(recovering, _Adapter(recovering), ops)  # a successor with the same log
     assert second.ok and len([o for o in ops.log if o["kind"] == "file"]) == copies
+
+
+@pytest.mark.asyncio
+async def test_an_unversioned_object_from_a_timed_out_copy_is_never_trusted():
+    from unittest.mock import AsyncMock, MagicMock
+
+    from app.adapters.models import ObjectIdentity
+
+    storage = MagicMock()
+    storage.object_identity = AsyncMock(return_value=ObjectIdentity(uri="s3://w/k", size_bytes=3, version="etag:abc"))
+    storage.copy_create_only = AsyncMock(side_effect=AssertionError("copied a mutable object"))
+    ops = work_node_stop.Operations(
+        store=AsyncMock(), storage=storage, working_bucket="w", session_id=7, usual_prefix="s3://w/u/"
+    )
+    assert await work_node_stop._protected_copy(storage, ops, "s3://w/k") is None

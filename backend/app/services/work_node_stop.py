@@ -1181,8 +1181,35 @@ async def _timed_out_delivery(storage, operations: Operations, source: SourceFil
             and op.get("cause") == "timeout"
         ):
             uri = str(op["prefix"]) + source.path
-            return uri if await _delivered(storage, uri, source) else None
+            if not await _delivered(storage, uri, source):
+                return None
+            # Its writer was ended by the watchdog but cannot be proven gone: only a protected copy of the exact
+            # immutable version read now is ever trusted, never the object in place.
+            return await _protected_copy(storage, operations, uri)
     return None
+
+
+async def _protected_copy(storage, operations: Operations, uri: str) -> str | None:
+    """A create-only copy of the object at ``uri``, pinned to the version read now, into a fresh operation's
+    own prefix; None when that version is not immutable (it could still change) or the copy fails."""
+    from app.adapters.models import immutable_version
+
+    try:
+        identity = await asyncio.wait_for(storage.object_identity(uri), timeout=_bounded(STORAGE_TIMEOUT))
+        if not immutable_version(identity.version):
+            return None
+        isolated = await operations.reserve("isolate")
+        relative = uri.rsplit("/", 1)[-1]
+        made = await asyncio.wait_for(
+            storage.copy_create_only(uri, isolated["prefix"] + relative, source_identity=identity),
+            timeout=_bounded(STORAGE_TIMEOUT),
+        )
+        return made.uri
+    except TimeoutError:
+        raise
+    except Exception as exc:
+        logger.warning("A retired copy's object could not be isolated: %s", type(exc).__name__)
+        return None
 
 
 def _relay_eligible(operations: Operations, source: SourceFile) -> bool:
