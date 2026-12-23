@@ -11,7 +11,7 @@ from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, text
 
 from app.models.notebook_session import ComputeSession
 
@@ -355,3 +355,38 @@ async def test_an_expired_claim_cannot_write_a_part_either(session, comp_bio_use
     claim = _stop_claim(node, held, started_at=held)
     with pytest.raises(ClaimLost):
         await claim.store_part("checks", {"a": {}}, merge=True)
+
+
+@pytest.mark.asyncio
+async def test_an_attempt_that_outlasts_its_time_ends_cleanly_and_its_successor_counts_it(session, comp_bio_user):
+    """Review round 5 (minute 50): no crash after the rollback; the expired attempt is counted exactly once later."""
+    import asyncio
+
+    from app.services import work_node_stop
+    from app.services.work_node_service import STOP_CLAIM_TTL, WorkNodeService
+
+    node = await _row(session, comp_bio_user, status="stop_failed")
+
+    async def overrun(*a, **kw):
+        await asyncio.sleep(1.2)  # past the (shortened) attempt time
+        return work_node_stop.StopResult(work_node_stop.STOP_SAVE_FAILED)
+
+    with (
+        patch("app.services.work_node_service.get_work_node_adapter"),
+        patch.object(work_node_stop, "ATTEMPT_BUDGET", timedelta(seconds=1)),
+        patch.object(work_node_stop, "release", AsyncMock(side_effect=overrun)),
+    ):
+        await WorkNodeService._background_stop(node.id, node.organization_id, "stop_failed")  # never raises
+        row = await _fresh(node.id)
+        assert (row.status, row.stop_attempts) == ("stopping", 0)  # not recorded: the claim had expired
+        from app.database import async_session_factory
+
+        async with async_session_factory() as db:
+            await db.execute(
+                text("UPDATE compute_sessions SET stop_claimed_at = :t WHERE id = :id"),
+                {"t": datetime.now(timezone.utc) - STOP_CLAIM_TTL - timedelta(seconds=5), "id": node.id},
+            )
+            await db.commit()
+        await WorkNodeService._background_stop(node.id, node.organization_id, "stopping")
+    # The successor counts the expired attempt exactly once (its own, overrunning too, is left for the next one).
+    assert (await _fresh(node.id)).stop_attempts == 1
