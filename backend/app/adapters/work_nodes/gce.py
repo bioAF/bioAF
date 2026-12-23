@@ -536,6 +536,18 @@ class GceVmInstance(VmInstance):
             return classify_gce_vm_failure(f"VM entered {last_terminal_status} status")
         return (FAILURE_REASON_UNKNOWN, "VM did not start within 5 minutes.")
 
+    @staticmethod
+    def _instance_by_id(client, project: str, zone: str, instance_id: str):
+        """The VM in ``zone`` carrying ``instance_id`` under any name, None when none does, _UNKNOWN when
+        the listing could not be read completely."""
+        try:
+            for found in client.list(project=project, zone=zone, filter=f"id = {int(instance_id)}"):
+                if str(getattr(found, "id", "")) == instance_id:
+                    return found
+            return None
+        except Exception:
+            return _UNKNOWN
+
     async def observe_instance(self, binding: dict):
         """One read of the bound VM (InstanceObservation); never raises."""
         from app.platform.work_node_inventory import InstanceObservation, foreign_binding
@@ -559,8 +571,18 @@ class GceVmInstance(VmInstance):
         if instance is _UNKNOWN:
             return InstanceObservation(state="unknown")
         if instance is None:
-            # GCE's NotFound is authoritative only for the recorded project: read anywhere else, it proves nothing.
-            return InstanceObservation(state="absent", absence_proven=bool(binding.get("location")))
+            # GCE's NotFound answers for the recorded name only. Absence is proven only in the recorded project
+            # and zone, and only when no VM there carries the recorded immutable ID under any name (a renamed
+            # row, or a VM recreated under another name, is never proof the bound VM is gone).
+            recorded = str(binding.get("provider_instance_id") or "")
+            if not (binding.get("location") and binding.get("zone") and recorded):
+                return InstanceObservation(state="absent", absence_proven=False)
+            holder = await asyncio.to_thread(self._instance_by_id, client, project, binding.get("zone") or "", recorded)
+            if holder is _UNKNOWN or holder is not None:
+                if holder is not None:
+                    logger.warning("Work node VM %s exists under another name than the recorded one", recorded)
+                return InstanceObservation(state="unknown")
+            return InstanceObservation(state="absent", absence_proven=True)
         from app.platform.work_node_inventory import target_mismatch
 
         labels = dict(instance.labels or {})

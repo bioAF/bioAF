@@ -445,7 +445,7 @@ async def test_stop_of_an_unbound_launch_binds_the_found_instance_and_saves_it(
             instance=ManagedInstance(
                 name="bioaf-worknode-1",
                 session_id=str(durable_node.id),
-                zone="us-central1-c",
+                zone="us-central1-b",  # where the request was sent
                 provider_instance_id="777",
                 launch_attempt_id="attempt-1",
             ),
@@ -454,13 +454,13 @@ async def test_stop_of_an_unbound_launch_binds_the_found_instance_and_saves_it(
     response = await client.post(f"/api/v1/work-nodes/sessions/{durable_node.id}/stop", headers=_bearer(comp_bio_token))
     assert response.json()["status"] == "stopped"
     binding = adapter.delete_instance.await_args.args[0]
-    assert (binding["instance_name"], binding["zone"]) == ("bioaf-worknode-1", "us-central1-c")
+    assert (binding["instance_name"], binding["zone"]) == ("bioaf-worknode-1", "us-central1-b")
     assert binding["provider_instance_id"] == "777"
     assert adapter.saves[-1]["sync_private_key"] == "sync-private"
     row = await _row(session, durable_node.id)
     assert (row.gce_instance_name, row.gce_zone, row.provider_instance_id) == (
         "bioaf-worknode-1",
-        "us-central1-c",
+        "us-central1-b",
         "777",
     )
 
@@ -681,7 +681,7 @@ async def test_stop_of_an_unbound_launch_never_overwrites_a_binding_recorded_mea
             instance=ManagedInstance(
                 name="bioaf-worknode-1",
                 session_id=str(durable_node.id),
-                zone="us-central1-c",
+                zone="us-central1-b",  # where the request was sent
                 provider_instance_id="777",
                 launch_attempt_id="attempt-1",
             ),

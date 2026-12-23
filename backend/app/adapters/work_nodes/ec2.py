@@ -620,6 +620,11 @@ class Ec2VmInstance(VmInstance):
             installation=installation_id(binding.get("account"), binding.get("region"))
             if binding.get("account") and binding.get("region")
             else None,
+            deployment_facts={
+                "security_group_id": [g.get("GroupId") for g in inst.get("SecurityGroups") or []],
+                "instance_profile": (inst.get("IamInstanceProfile") or {}).get("Arn"),
+            },
+            check_deployment=state in ("pending", "running", "stopping", "stopped"),
         )
         if why:
             logger.warning("Work node instance %s is not the recorded target (%s)", inst.get("InstanceId"), why)

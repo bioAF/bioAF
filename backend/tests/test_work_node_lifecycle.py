@@ -1182,6 +1182,12 @@ async def test_a_binding_recorded_without_its_immutable_id_is_completed_from_set
     )
     await session.commit()
     adapter = MagicMock()
+    # The settled VM, observed through the one identity judgment (this launch's, verified).
+    adapter.observe_instance = AsyncMock(
+        return_value=__import__("app.platform.work_node_inventory", fromlist=["x"]).InstanceObservation(
+            state="running", identity_matches=True
+        )
+    )
     adapter.settle_launch = AsyncMock(
         return_value=LaunchOutcome(
             "created",
@@ -1270,6 +1276,12 @@ async def test_a_failed_partial_launch_still_has_its_binding_completed_within_bo
     )
     await session.commit()
     adapter = MagicMock()
+    # The settled VM, observed through the one identity judgment (this launch's, verified).
+    adapter.observe_instance = AsyncMock(
+        return_value=__import__("app.platform.work_node_inventory", fromlist=["x"]).InstanceObservation(
+            state="running", identity_matches=True
+        )
+    )
     adapter.settle_launch = AsyncMock(
         return_value=LaunchOutcome(
             "created",
@@ -1550,3 +1562,121 @@ async def test_a_readiness_result_never_applies_to_a_binding_recorded_after_it_s
     row = await _fresh(node_id)
     assert result == "superseded"
     assert (row.status, row.access_url) == ("starting", None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owner", ["111122223333", "999999999999"], ids=["this_account", "another_account"])
+async def test_a_settled_ec2_instance_is_bound_only_when_the_identity_owner_accepts_it(session, comp_bio_user, owner):
+    """Round 8 item 5: settlement found the instance by this launch's client token; it is bound only when the
+    same identity judgment every caller uses accepts it (here: the reservation's account)."""
+    from datetime import datetime, timezone
+
+    from app.database import async_session_factory
+    from app.services import work_node_lifecycle
+
+    ec2 = FakeEc2(owner_id=owner, account=owner)  # the reservation owner DescribeInstances reports
+    now = datetime.now(timezone.utc).isoformat()
+    node_id = await _starting_row(
+        session,
+        comp_bio_user,
+        {
+            "version": 2,
+            "runner": {"process": "gone"},
+            "reserved_at": now,
+            "target": {
+                "provider": "ec2",
+                "location": "111122223333",
+                "region": "us-west-1",
+                "placements": [{"zone": "us-west-1a", "subnet_id": "subnet-a"}],
+            },
+            "requests": [
+                {
+                    "key": "subnet-a",
+                    "state": "requested",
+                    "zone": "us-west-1a",
+                    "subnet": "subnet-a",
+                    "idempotency": "attempt-1-0",
+                    "region": "us-west-1",
+                    "sent_at": now,
+                }
+            ],
+        },
+    )
+    inst = ec2._make(
+        {
+            "TagSpecifications": [
+                {
+                    "ResourceType": "instance",
+                    "Tags": [
+                        {"Key": "bioaf-session", "Value": str(node_id)},
+                        {"Key": "bioaf-launch", "Value": "attempt-1"},
+                        {"Key": "bioaf-user", "Value": str(comp_bio_user.id)},
+                        {"Key": "bioaf-managed", "Value": "true"},
+                        {"Key": "bioaf:installation", "Value": "111122223333-us-west-1"},
+                    ],
+                }
+            ],
+            "InstanceType": "m5.xlarge",
+        },
+        "attempt-1-0",
+        "subnet-a",
+    )
+    ec2.boot(inst["InstanceId"])
+    provider = build_mode_adapter(Ec2WorkNodeProvider, mode=ComputeMode.KUBERNETES)
+    provider._aws_config = {"aws_region": "us-west-1", "aws_account_id": "111122223333"}
+    with (
+        patch.object(provider, "_client", return_value=ec2),
+        patch.object(work_node_lifecycle, "runner_may_still_run", return_value=False),
+        patch.object(work_node_lifecycle, "start_readiness"),
+    ):
+        await work_node_lifecycle.advance_launches(provider, async_session_factory)
+    row = await _fresh(node_id)
+    if owner == "111122223333":
+        assert row.provider_instance_id == inst["InstanceId"]  # the positive control
+    else:
+        assert row.provider_instance_id is None and row.gce_instance_name is None
+
+
+@pytest.mark.asyncio
+async def test_a_readiness_result_never_applies_after_the_recorded_project_changed(session, comp_bio_user):
+    """Round 8 item 12: the write guards the whole expected target, not only name, zone and ID."""
+    from datetime import timedelta
+
+    from app.database import async_session_factory
+    from app.platform.work_node_inventory import InstanceObservation, binding_of
+    from app.services import work_node_lifecycle
+
+    node_id = await _starting_row(
+        session, comp_bio_user, {"version": 2, "target": {"provider": "gce", "location": "p1"}}
+    )
+    await session.execute(
+        text(
+            "UPDATE compute_sessions SET gce_instance_name = 'vm', gce_zone = 'z', provider_instance_id = 'i-1', "
+            "gce_project_id = 'p1' WHERE id = :id"
+        ),
+        {"id": node_id},
+    )
+    await session.commit()
+    binding = binding_of(await _fresh(node_id))
+
+    async def observe(_b):
+        async with async_session_factory() as db:
+            await db.execute(text("UPDATE compute_sessions SET gce_project_id = 'p2' WHERE id = :id"), {"id": node_id})
+            await db.commit()
+        return InstanceObservation(state="running", identity_matches=True, external_address="34.0.0.1")
+
+    adapter = MagicMock()
+    adapter.observe_instance = AsyncMock(side_effect=observe)
+    result = await work_node_lifecycle.observe_readiness(
+        adapter,
+        async_session_factory,
+        node_id=node_id,
+        org_id=comp_bio_user.organization_id,
+        attempt_id="attempt-1",
+        binding=binding,
+        deadline=work_node_lifecycle._now() + timedelta(minutes=5),
+        ssh_username="u",
+        allocation=None,
+    )
+    row = await _fresh(node_id)
+    assert result == "superseded" and (row.status, row.access_url) == ("starting", None)

@@ -124,6 +124,19 @@ class FakeEc2:
             "Placement": {"AvailabilityZone": self.subnets.get(subnet, "")},
             "SubnetId": subnet,
             "VpcId": "vpc-1",
+            # As EC2 reports them: the request's groups and its instance profile's ARN.
+            "SecurityGroups": [
+                {"GroupId": g} for ni in kwargs.get("NetworkInterfaces") or [] for g in ni.get("Groups") or []
+            ],
+            **(
+                {
+                    "IamInstanceProfile": {
+                        "Arn": f"arn:aws:iam::{self.account}:instance-profile/{kwargs['IamInstanceProfile']['Name']}"
+                    }
+                }
+                if kwargs.get("IamInstanceProfile")
+                else {}
+            ),
             "Tags": tags,
             "ClientToken": token or "",
             "PublicIpAddress": None,
@@ -440,8 +453,15 @@ class FakeGce:
             by_zone.setdefault(f"zones/{zone}", []).append(inst)
         return iter([(z, _Scoped(v)) for z, v in by_zone.items()])
 
-    def list(self, request):
-        """ZoneOperationsClient.list: operations matching the filter's targetLink."""
+    def list(self, request=None, *, project=None, zone=None, filter=None):
+        """ZoneOperationsClient.list: operations matching the filter's targetLink. Called with keywords:
+        InstancesClient.list, the zone's VMs matching an ``id = N`` filter."""
+        if request is None:
+            self.calls.append(("list_instances", {"zone": zone, "filter": filter}))
+            wanted = (filter or "").split("=", 1)[1].strip() if "=" in (filter or "") else None
+            return iter(
+                [i for (z, _n), i in self.instances.items() if z == zone and (wanted is None or str(i.id) == wanted)]
+            )
         self.calls.append(("list_operations", {"request": request}))
         rows = []
         for op in self.operations:

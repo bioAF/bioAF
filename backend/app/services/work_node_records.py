@@ -299,14 +299,19 @@ async def transition(
     if binding is not None:
         # The binding the readiness observation was of: a VM bound since (or a replaced one) never gets this
         # observation's access published.
+        # The whole recorded target: the VM (name, zone, immutable ID), its project or account, and the
+        # launch's recorded target document (deployment, placements, image).
         bound = (
             " AND gce_instance_name IS NOT DISTINCT FROM :b_name AND gce_zone IS NOT DISTINCT FROM :b_zone"
-            " AND provider_instance_id IS NOT DISTINCT FROM :b_id"
+            " AND provider_instance_id IS NOT DISTINCT FROM :b_id AND gce_project_id IS NOT DISTINCT FROM :b_loc"
+            " AND (provider_metadata #> '{launch_journal,target}') IS NOT DISTINCT FROM CAST(:b_target AS jsonb)"
         )
         params.update(
             b_name=binding.get("instance_name"),
             b_zone=binding.get("zone"),
             b_id=binding.get("provider_instance_id"),
+            b_loc=binding.get("location"),
+            b_target=json.dumps(binding["target_doc"]) if binding.get("target_doc") else None,
         )
     if failure_reason is not None or failure_message is not None:
         sets += ", failure_reason = :reason, failure_message = :msg"

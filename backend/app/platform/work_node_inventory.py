@@ -180,11 +180,40 @@ def binding_of(node) -> dict:
         "zones": sorted({str(p["zone"]) for p in placements if p.get("zone")}),
         "subnets": sorted({str(p["subnet_id"]) for p in placements if p.get("subnet_id")}),
         "network": target.get("network") or None,
-        "simulated": bool(target.get("simulated")),
+        "simulated": _simulated(node, target),
+        # The deployment snapshot every request was sent with (EC2: security group, instance profile).
+        "deployment": dict(target.get("deployment") or {}) if isinstance(target.get("deployment"), dict) else {},
+        # The exact places requests were sent (zone and, on EC2, the subnet with it): the created request's
+        # when one was answered "created", else every request that may have made a VM.
+        "pairs": _request_pairs(node, placements),
+        # The recorded target document itself, which a write that depends on this binding guards on.
+        "target_doc": target or None,
         # The row and its launch's journal must describe the same deployment: a binding they disagree on is
         # never interpreted (no observation of it, absent or present, is evidence of anything).
         "conflict": _binding_conflict(node, target, placements),
     }
+
+
+# Simulated (local mode) nodes recorded before launches marked their target simulated: only the local
+# adapter names a node this way (a GCE VM is ``bioaf-worknode-<id>``, an EC2 one its instance ID).
+LOCAL_NODE_PREFIX = "bioaf-worknode-local-"
+
+
+def _simulated(node, target: dict) -> bool:
+    if target:
+        return bool(target.get("simulated"))
+    return str(getattr(node, "gce_instance_name", "") or "").startswith(LOCAL_NODE_PREFIX)
+
+
+def _request_pairs(node, placements: list[dict]) -> list[list]:
+    journal = (getattr(node, "provider_metadata", None) or {}).get("launch_journal") or {}
+    requests = [r for r in journal.get("requests") or [] if isinstance(r, dict) and r.get("state") != "refused"]
+    created = [r for r in requests if r.get("state") == "created"]
+    chosen = created or requests
+    pairs = [[r.get("zone"), r.get("subnet")] for r in chosen if r.get("zone") or r.get("subnet")]
+    if not pairs:
+        pairs = [[p.get("zone"), p.get("subnet_id")] for p in placements if p.get("zone") or p.get("subnet_id")]
+    return pairs
 
 
 def _binding_conflict(node, target: dict, placements: list[dict]) -> str | None:
@@ -230,6 +259,10 @@ def _tail(value) -> str:
     return str(value or "").rstrip("/").rsplit("/", 1)[-1]
 
 
+# Deployment snapshot values an observation must report and match while the VM carries them.
+_OBSERVED_DEPLOYMENT = ("security_group_id", "instance_profile")
+
+
 def target_mismatch(
     binding: dict,
     *,
@@ -243,6 +276,8 @@ def target_mismatch(
     provider: str | None = None,
     account: str | None = None,
     installation: str | None = None,
+    deployment_facts: dict | None = None,
+    check_deployment: bool = False,
 ) -> str | None:
     """The one judgment of whether an observed VM is the recorded target; None when it is, else why not.
 
@@ -276,6 +311,24 @@ def target_mismatch(
         return "deployment"
     if binding.get("network") and _tail(network) != _tail(binding["network"]):
         return "deployment"
+    # The exact place one request was sent: its zone together with its subnet (a subnet of another candidate
+    # zone, or a zone with another candidate's subnet, is not where any request asked for this VM).
+    pairs = [(_tail(z) if z else None, s or None) for z, s in binding.get("pairs") or []]
+    if pairs and any(s for _, s in pairs):
+        if (_tail(zone or binding.get("zone") or "") or None, str(subnet or "") or None) not in pairs:
+            return "deployment"
+    # The deployment snapshot the request was sent with, while the VM still carries it (a terminated EC2
+    # instance no longer reports its groups or profile): missing evidence is a mismatch, never a match.
+    if check_deployment:
+        for key, recorded in (binding.get("deployment") or {}).items():
+            if key not in _OBSERVED_DEPLOYMENT:
+                continue
+            observed = (deployment_facts or {}).get(key)
+            if isinstance(observed, (list, tuple, set, frozenset)):
+                if {str(o) for o in observed} != {str(recorded)}:
+                    return "deployment"
+            elif not observed or _tail(observed) != _tail(recorded):
+                return "deployment"
     if check_image and binding.get("image_id") and str(image_id or "") != str(binding["image_id"]):
         return "image"
     return None

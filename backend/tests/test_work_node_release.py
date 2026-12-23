@@ -970,3 +970,74 @@ async def test_a_succeeded_deletion_in_the_record_is_never_repeated(cloud):
     assert result.stop_failure == "delete_unconfirmed"
     saver.assert_not_awaited()
     assert not _deletes(cloud, fake)
+
+
+# -- Round 8, VM identity (D3): every caller judges the same complete evidence ---------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_renamed_gce_row_is_never_proven_released_while_its_vm_runs():
+    """Round 8 item 1: the row's name no longer finds the VM, but a VM with the recorded immutable ID still
+    runs in the recorded project and zone. Not found by name is never proof: nothing is recorded gone."""
+    provider, fake, instance, patches = _gce_cloud()
+    node = _node("gcp", instance)
+    node.gce_instance_name = "bioaf-worknode-renamed"
+    result, saver, claim = await _release(provider, patches, node)
+    assert result.stop_failure == work_node_stop.STOP_STATE_UNKNOWN
+    assert not any("gone" in s for s in claim.stored) and not saver.await_args_list and not _deletes("gcp", fake)
+
+
+def _ec2_deployed_cloud(*, groups=("sg-1",), profile="bioaf-work-node", subnet="subnet-a"):
+    provider, ec2, instance, patches = _ec2_cloud()
+    inst = ec2.instances[instance["id"]]
+    inst["SecurityGroups"] = [{"GroupId": g} for g in groups]
+    inst["IamInstanceProfile"] = {"Arn": f"arn:aws:iam::111122223333:instance-profile/{profile}"}
+    inst["SubnetId"] = subnet
+    inst["Tags"].append({"Key": "bioaf:installation", "Value": "111122223333-us-west-1"})
+    journal = {
+        "version": 2,
+        "target": {
+            "provider": "ec2",
+            "location": "111122223333",
+            "region": "us-west-1",
+            "network": "vpc-1",
+            "placements": [
+                {"zone": "us-west-1a", "subnet_id": "subnet-a"},
+                {"zone": "us-west-1c", "subnet_id": "subnet-b"},
+            ],
+            "deployment": {"security_group_id": "sg-1", "instance_profile": "bioaf-work-node"},
+        },
+        "requests": [{"key": "subnet-a", "state": "created", "zone": "us-west-1a", "subnet": "subnet-a"}],
+    }
+    return provider, ec2, instance, patches, {"launch_journal": journal}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "drift",
+    [
+        {"groups": ("sg-other",)},
+        {"groups": ()},
+        {"profile": "someone-elses-profile"},
+        {"subnet": "subnet-b"},  # another candidate zone's subnet: not where the request was sent
+    ],
+    ids=["security_group", "no_security_group", "instance_profile", "subnet"],
+)
+async def test_an_ec2_vm_with_other_deployment_evidence_is_never_saved_or_deleted(drift):
+    """Round 8 item 5: the exact requested placement and the deployment snapshot are part of identity."""
+    provider, fake, instance, patches, metadata = _ec2_deployed_cloud(**drift)
+    node = _node("aws", instance, metadata=metadata)
+    node.gce_project_id = None
+    result, saver, claim = await _release(provider, patches, node)
+    assert result.stop_failure == work_node_stop.STOP_STATE_UNKNOWN
+    assert not saver.await_args_list and not _deletes("aws", fake) and not any("gone" in s for s in claim.stored)
+
+
+@pytest.mark.asyncio
+async def test_an_ec2_vm_with_its_exact_deployment_evidence_is_released():
+    """The positive control for the cases above: the same flow saves and deletes the verified VM."""
+    provider, fake, instance, patches, metadata = _ec2_deployed_cloud()
+    node = _node("aws", instance, metadata=metadata)
+    node.gce_project_id = None
+    result, saver, _ = await _release(provider, patches, node)
+    assert saver.await_args_list and _deletes("aws", fake)

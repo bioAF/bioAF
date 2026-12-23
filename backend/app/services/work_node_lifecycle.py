@@ -672,22 +672,61 @@ async def settled_outcome(adapter, node, *, timeout: float | None = None):
         return LaunchOutcome("unknown")
     if not journal.outstanding:
         return LaunchOutcome("none")
+    budget = SETTLE_READ_TIMEOUT if timeout is None else max(0.0, timeout)
     try:
-        return await asyncio.wait_for(
-            adapter.settle_launch(
+        async with asyncio.timeout(budget):
+            outcome = await adapter.settle_launch(
                 list(journal.requests),
                 session_id=node.id,
                 attempt_id=node.launch_attempt_id,
                 deployment=journal.target,
-            ),
-            timeout=SETTLE_READ_TIMEOUT if timeout is None else max(0.0, timeout),
-        )
+            )
+            if outcome.state != "created" or outcome.instance is None:
+                return outcome
+            # The provider's answer names a candidate; the VM is this launch's only when the one identity
+            # judgment (``target_mismatch``, through an observation of exactly that VM) accepts it against the
+            # binding this launch recorded: owner, account, the exact requested placement and deployment.
+            if not await _verified_settlement(adapter, node, outcome.instance):
+                logger.warning("Work node %s: the settled VM is not proven this launch's; unresolved", node.id)
+                return LaunchOutcome("unknown")
+            return outcome
     except TimeoutError:
         logger.warning("Settling the launch of work node %s did not finish in time; it stays unresolved", node.id)
         return LaunchOutcome("unknown")
     except Exception:
         logger.exception("Settling the launch of work node %s raised", node.id)
         return LaunchOutcome("unknown")
+
+
+def settlement_binding(node, instance) -> dict:
+    """The binding a settled VM would have: the row's recorded launch with the VM's own name, zone and ID."""
+    from types import SimpleNamespace
+
+    from app.platform.work_node_inventory import binding_of
+
+    row = SimpleNamespace(
+        id=node.id,
+        user_id=getattr(node, "user_id", None),
+        organization_id=getattr(node, "organization_id", None),
+        gce_instance_name=instance.name,
+        gce_zone=instance.zone or node.gce_zone,
+        gce_project_id=node.gce_project_id,
+        provider_instance_id=str(instance.provider_instance_id or "") or None,
+        launch_attempt_id=node.launch_attempt_id,
+        sync_route=getattr(node, "sync_route", None),
+        provider_metadata=node.provider_metadata,
+    )
+    return binding_of(row)
+
+
+async def _verified_settlement(adapter, node, instance) -> bool:
+    if not instance.provider_instance_id:
+        return False
+    binding = settlement_binding(node, instance)
+    if binding.get("conflict"):
+        return False
+    observation = await adapter.observe_instance(binding)
+    return bool(observation.identity_matches) and observation.state not in ("unknown", "absent")
 
 
 async def complete_partial_binding(adapter, session_factory, node) -> bool:
