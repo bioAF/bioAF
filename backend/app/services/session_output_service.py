@@ -467,6 +467,7 @@ class SessionOutputService:
         for file_id in file_ids:
             if guard is not None:
                 await guard()  # the caller's ownership, proved before each file's copy (a loss stops the batch)
+            owner_lost: list[BaseException] = []
             try:
                 # Phase 1, no lock held: read the File and publish its create-only copy (the remote wait).
                 file = (
@@ -500,6 +501,14 @@ class SessionOutputService:
                 # meanwhile keeps its own reference; the copy carries this File's ownership tags, so a retry
                 # adopts or replaces it through the same owner.
                 async with db.begin_nested():
+                    if guard is not None:
+                        # Proved again after the remote copy, and held until this relocation commits: a pass that
+                        # lost the work meanwhile records nothing (its copy stays an unreferenced, tagged object).
+                        try:
+                            await guard(lock=True)
+                        except BaseException as exc:
+                            owner_lost.append(exc)
+                            raise
                     locked = await storage_cleanup.lock_file_for_storage_change(db, file_id, organization_id)
                     if locked is None or locked.storage_uri != source_uri:
                         raise ConflictError("This output changed while it was being moved. Try again.")
@@ -512,6 +521,8 @@ class SessionOutputService:
                     # next one is copied. Other callers keep the whole move in their own transaction.
                     await db.commit()
             except Exception as exc:
+                if owner_lost:
+                    raise  # the caller's ownership ended: never counted as one File kept, the batch stops
                 kept += 1
                 logger.warning(
                     "Session %d output file %s stays in the working store for now (error_type=%s)",

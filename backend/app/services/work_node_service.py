@@ -174,7 +174,7 @@ def _staged(uri: str, node_id: int) -> bool:
     return f"/work-node-saves/{int(node_id)}/" in uri
 
 
-async def _clean_recovery_prefixes(session, storage, node, work: dict, working_bucket: str) -> list[str]:
+async def _clean_recovery_prefixes(session, storage, node, work: dict, working_bucket: str, *, guard=None) -> list[str]:
     """Remove this save's recorded recovery copies once their published copies are registered.
 
     Only the exact recorded version of each recovery copy whose publication this pass verified
@@ -191,7 +191,12 @@ async def _clean_recovery_prefixes(session, storage, node, work: dict, working_b
 
     # Relay writers the Stop left open (an interrupted multipart upload or resumable session) are ended
     # first, so nothing more can arrive under the recovery prefix and no upload keeps accruing storage.
+    async def owned() -> None:
+        if guard is not None:
+            await guard()  # before every deletion: a pass that lost the work stops here, effects unmade
+
     ops = ((node.provider_metadata or {}).get("stop") or {}).get("operations") or []
+    await owned()
     await abandon_relays(storage, ops)
     if working_bucket:
         # An interrupted CLI copy leaves an unfinished multipart upload under its own destination: only those
@@ -211,6 +216,7 @@ async def _clean_recovery_prefixes(session, storage, node, work: dict, working_b
         )
         async with background_write("work-node-cleanup"):
             for scope in recorded:
+                await owned()
                 await storage.abort_incomplete_uploads(scope)
     published = work.get("published") or {}
     retained: list[str] = []
@@ -223,6 +229,7 @@ async def _clean_recovery_prefixes(session, storage, node, work: dict, working_b
             logger.warning("Work node %d: an output's publication changed; recovery copy kept", node.id)
             continue
         pinned = ObjectIdentity(uri=f["uri"], size_bytes=int(f["size"]), version=f["version"])
+        await owned()
         outcome = await remove_unclaimed(session, pinned)
         if outcome == "paused":
             raise RuntimeError("storage writes are paused")
@@ -1226,11 +1233,14 @@ class WorkNodeService:
         await session.commit()
         work = claimed_work  # exactly what the claim saw (retries, phases), never the earlier read
 
-        async def require_pass() -> None:
-            """Before every effect (publication, registration, relocation): this pass still owns the work."""
+        async def require_pass(lock: bool = False) -> None:
+            """Before every effect (publication, registration, relocation, cleanup): this pass still owns the
+            work. ``lock``: held until the caller's next commit, so the effect commits under that proof."""
             from app.services.work_node_records import holds_file_work
 
-            if not await holds_file_work(session, node_id=node.id, org_id=node.organization_id, pass_id=pass_id):
+            if not await holds_file_work(
+                session, node_id=node.id, org_id=node.organization_id, pass_id=pass_id, lock=lock
+            ):
                 raise _FileWorkPassLost()
 
         async def store(value: dict) -> None:
@@ -1367,7 +1377,9 @@ class WorkNodeService:
                 await session.commit()
                 work = {
                     **work,
-                    "retained": await _clean_recovery_prefixes(session, storage, node, work, working_bucket),
+                    "retained": await _clean_recovery_prefixes(
+                        session, storage, node, work, working_bucket, guard=require_pass
+                    ),
                 }
             elif working_bucket:
                 # Late passes list the recovery prefixes again: anything that arrived since (a retired writer's

@@ -831,3 +831,56 @@ async def test_a_pass_displaced_mid_batch_publishes_nothing_more_and_no_file_sta
             assert not await _settle(comp_bio_user, node.id)
         assert len(published) == 1  # the displaced pass published nothing after losing ownership
         assert not any(locked_during_second)
+
+
+@pytest.mark.asyncio
+async def test_a_pass_displaced_during_the_copy_records_no_relocation(session, comp_bio_user, tmp_path):
+    """Review round 7: ownership is proved again after the remote copy and held until the relocation
+    commits. A successor that took over during the copy finds the File still at its registered place."""
+    from datetime import datetime, timezone
+
+    from app.services.file_organization import FileOrganizationService
+
+    await _config(session, working_bucket_name=WORKING, results_bucket_name=RESULTS)
+    with _store(tmp_path) as store:
+        node = await _released(session, comp_bio_user, [])
+        a = await _put(store, store.build_uri(WORKING, f"sessions/{node.id}/outputs/a.txt"), b"alpha")
+        node.provider_metadata = {"file_work": {"state": "pending", "files": [_entry("a.txt", a)]}}
+        await session.commit()
+        real = FileOrganizationService.publish_copy
+
+        async def copy_then_lose_ownership(db, file, **kw):
+            result = await real(db, file, **kw)
+            await _set_work(node.id, **{"pass": {"id": "successor", "at": datetime.now(timezone.utc).isoformat()}})
+            return result
+
+        with patch.object(FileOrganizationService, "publish_copy", side_effect=copy_then_lose_ownership):
+            assert not await _settle(comp_bio_user, node.id)
+        assert await _registered(node.id) == [a.uri]  # never moved by the displaced pass
+        assert (await _work(node.id))["pass"]["id"] == "successor"
+
+
+@pytest.mark.asyncio
+async def test_a_pass_displaced_during_cleanup_deletes_nothing_more(session, comp_bio_user, tmp_path):
+    """Review round 7: ownership is proved before every abort and removal of the recovery cleanup."""
+    from datetime import datetime, timezone
+
+    await _config(session, working_bucket_name=WORKING, results_bucket_name="null")
+    with _store(tmp_path) as store:
+        node = await _released(session, comp_bio_user, [])
+        prefixes = [_recovery(store, node.id, "", f"op-{i}") for i in (1, 2, 3)]
+        node.provider_metadata = {
+            "file_work": {"state": "pending", "files": []},
+            "stop": {"operations": [{"kind": "file", "prefix": p, "state": "retired"} for p in prefixes]},
+        }
+        await session.commit()
+        aborted: list[str] = []
+
+        async def abort_then_lose_ownership(scope):
+            aborted.append(scope)
+            await _set_work(node.id, **{"pass": {"id": "successor", "at": datetime.now(timezone.utc).isoformat()}})
+            return 0
+
+        with patch.object(store, "abort_incomplete_uploads", side_effect=abort_then_lose_ownership):
+            assert not await _settle(comp_bio_user, node.id)
+        assert aborted == [prefixes[0]]  # nothing after the takeover

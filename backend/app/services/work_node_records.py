@@ -57,11 +57,13 @@ async def claim_file_work(db: AsyncSession, *, node_id: int, org_id: int, pass_i
     return dict(row[0]) if row is not None and row[0] else None
 
 
-async def holds_file_work(db: AsyncSession, *, node_id: int, org_id: int, pass_id: str) -> bool:
-    """Whether ``pass_id`` still holds the row's File work (read in the caller's transaction)."""
+async def holds_file_work(db: AsyncSession, *, node_id: int, org_id: int, pass_id: str, lock: bool = False) -> bool:
+    """Whether ``pass_id`` still holds the row's File work (read in the caller's transaction). ``lock`` keeps
+    the row locked until the caller commits, so no takeover can land between this proof and that commit."""
     result = await db.execute(
         text(
             f"SELECT 1 FROM compute_sessions WHERE {_GUARD} AND provider_metadata #>> '{{file_work,pass,id}}' = :pass"
+            + (" FOR UPDATE" if lock else "")
         ),
         {"pass": pass_id, "id": node_id, "org": org_id},
     )
