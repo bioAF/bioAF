@@ -477,10 +477,10 @@ async def test_a_retried_move_whose_source_is_gone_keeps_the_remaining_copy(
     assert _live(fake, destination, adapter) == TRACE_ORIGINAL
     await session.refresh(trace)
     assert trace.storage_uri == destination
-    # Owner decision (2026-12-23): the source is gone and nothing proves the copy's bytes, so the File is kept
-    # and points at it, but is not shown until it is verified again.
+    # The move could not prove the copy (its source is gone), but the provider's digest recorded when the trace
+    # was registered proves the copy's bytes: the File is shown, as exactly those bytes (round 10 item 7).
     content = await client.get(f"/api/files/{trace.id}/content", headers=_auth(admin_token))
-    assert content.status_code == 409 and TRACE_ORIGINAL not in content.content
+    assert (content.status_code, content.content) == (200, TRACE_ORIGINAL)
     if readiness == "awaiting":
         assert (await _retry(session, trace)).ready_at is None
 
@@ -1214,13 +1214,11 @@ async def test_a_failed_file_delete_logs_no_object_path_or_provider_text(
 
 
 @pytest.mark.parametrize("readiness", ["ready", "awaiting"])
-async def test_a_file_whose_copy_is_verified_again_is_shown_again(
+async def test_a_kept_copy_whose_bytes_are_not_the_files_is_never_shown(
     client, admin_token, session, run, store, monkeypatch, admin_user, readiness
 ):
-    """Round 9 item 7: an unproven copy is refused only until positive verification of its current version
-    (the verifier's observation of that object): then the File is shown again, as its bytes."""
-    from app.services.file_verification_service import VERIFIED, current_record
-
+    """Round 10 item 7: the same flow, but the copy left at the destination holds other bytes (same size, this
+    File's tags). Its digest contradicts the one recorded at registration: kept and pointed at, never shown."""
     adapter, fake = store
     if readiness == "ready":
         trace = await _ready_trace(session, run, store)
@@ -1228,14 +1226,12 @@ async def test_a_file_whose_copy_is_verified_again_is_shown_again(
         trace = await _unready_trace(session, run, store, monkeypatch, _timed_out)
     other = await _experiment(session, admin_user, "Retry Target")
     destination = await _interrupted_copy(session, store, trace, other.id)
+    tags = (await adapter.inspect_object(destination)).metadata or {}
+    bucket, key = adapter.parse_uri(destination)
+    fake.put(bucket, key, b"x" * len(TRACE_ORIGINAL), metadata=tags)
     await adapter.delete(trace.storage_uri)
     assert (await _link(client, admin_token, trace.id, other.id)).status_code == 200
     await session.refresh(trace)
-    assert (await client.get(f"/api/files/{trace.id}/content", headers=_auth(admin_token))).status_code == 409
-    # The verifier observes the copy now at the File's name (the fields FileVerificationService.begin records).
-    live = await adapter.object_identity(destination)
-    record = await current_record(session, trace.id)
-    record.status, record.observed_uri, record.observed_object_version = VERIFIED, destination, live.version
-    await session.commit()
+    assert trace.storage_uri == destination
     content = await client.get(f"/api/files/{trace.id}/content", headers=_auth(admin_token))
-    assert (content.status_code, content.content) == (200, TRACE_ORIGINAL)
+    assert content.status_code == 409 and b"x" * len(TRACE_ORIGINAL) != content.content

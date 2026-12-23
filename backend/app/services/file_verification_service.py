@@ -128,6 +128,12 @@ _RESOLVED_IDENTITY = "resolved_identity"
 _UNPROVEN = "unproven-copy"
 
 
+def _is_md5(value) -> bool:
+    import re
+
+    return isinstance(value, str) and bool(re.fullmatch(r"[0-9a-fA-F]{32}", value))
+
+
 def _carry_resolved_identity(record, destination, *, source, proven_copy: bool) -> None:
     """Follow a File move with its resolved identity, only for a proven copy of the resolved object.
 
@@ -145,10 +151,11 @@ def _carry_resolved_identity(record, destination, *, source, proven_copy: bool) 
         and source.uri == resolved.get("uri")
         and source.version == resolved.get("version")
     )
+    digest = {"md5": resolved["md5"]} if _is_md5(resolved.get("md5")) else {}
     carried = (
-        {"uri": destination.uri, "version": destination.version, "size_bytes": destination.size_bytes}
+        {"uri": destination.uri, "version": destination.version, "size_bytes": destination.size_bytes, **digest}
         if proven
-        else {"uri": destination.uri, "version": _UNPROVEN, "size_bytes": resolved.get("size_bytes")}
+        else {"uri": destination.uri, "version": _UNPROVEN, "size_bytes": resolved.get("size_bytes"), **digest}
     )
     record.discovery_context = {**context, _RESOLVED_IDENTITY: carried}
 
@@ -219,6 +226,9 @@ async def recorded_bytes_evidence(session: AsyncSession, file: File, identity: "
     # observation or checksum below can still prove (or disprove) the bytes.
     if resolved.get("uri") == identity.uri and resolved.get("version") and resolved["version"] != _UNPROVEN:
         return resolved["version"] == identity.version
+    # The provider's own digest recorded at registration, against the provider's digest of this object.
+    if resolved.get("uri") == identity.uri and _is_md5(resolved.get("md5")) and identity.native_md5:
+        return resolved["md5"].lower() == identity.native_md5.lower()
     if record.status == VERIFIED and record.observed_uri == identity.uri and record.observed_object_version:
         return record.observed_object_version == identity.version
     if record.expected_checksum and identity.native_md5:
@@ -313,8 +323,13 @@ class FileVerificationService:
         *,
         expected_size: int | None = None,
         expected_version: str | None = None,
+        expected_md5: str | None = None,
     ) -> str:
         """Start a registered file on its way to readiness, in the registering transaction.
+
+        ``expected_md5``: the provider's own digest of the resolved version, when the caller read one. It is
+        kept with the resolved identity as independent evidence: a later copy whose own provider digest
+        equals it is proven to be the File's bytes even after a move left the version unproven.
 
         Returns ``ready``, ``already_ready``, ``pending`` (the worker or discovery continues),
         ``checksum_mismatch``, or ``failed``. Only a metadata read happens here: an explicit MD5 is
@@ -342,6 +357,7 @@ class FileVerificationService:
                         "uri": file.storage_uri or file.gcs_uri,
                         "version": expected_version,
                         "size_bytes": expected_size,
+                        **({"md5": expected_md5.lower()} if _is_md5(expected_md5) else {}),
                     },
                 }
                 await session.flush()

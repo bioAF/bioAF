@@ -405,7 +405,14 @@ class PipelineOutputService:
                 if current.version != choice.exact.version:
                     logger.warning("Run %d %s is another launch's version; not registered", run.id, meta["filename"])
                     continue
-                meta = {**meta, "exact_size": choice.exact.size_bytes, "exact_version": choice.exact.version}
+                meta = {
+                    **meta,
+                    "exact_size": choice.exact.size_bytes,
+                    "exact_version": choice.exact.version,
+                    # The live read is of exactly this version (checked above): its provider digest is the
+                    # resolved version's, kept as independent evidence of the File's bytes.
+                    "exact_md5": choice.exact.native_md5 or current.native_md5,
+                }
             metadata_files.append(meta)
         if not metadata_files:
             return []
@@ -455,6 +462,7 @@ class PipelineOutputService:
                 Expectation.none("pipeline_output"),
                 expected_size=meta.get("exact_size"),
                 expected_version=meta.get("exact_version"),
+                expected_md5=meta.get("exact_md5"),
             )
             created.append(file_record)
 

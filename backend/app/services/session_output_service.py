@@ -407,6 +407,8 @@ class SessionOutputService:
                 expected_size=f.get("size_bytes") or None,
                 # A caller that verified an exact version: readiness and every later move hold to it.
                 expected_version=f.get("version") or None,
+                # The whole-file digest the save proved (a native or streamed MD5): independent evidence.
+                expected_md5=f.get("md5") or None,
             )
             registered += 1
 
