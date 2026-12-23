@@ -40,6 +40,9 @@ class StartupTooling:
     sync_out: Callable[[str, str, dict[str, str]], str]
     # (prefix, metadata) -> the per-file copy `find -exec sh -c` runs
     capture_each: Callable[[str, dict[str, str]], str]
+    # (uri, dest path, recorded version) -> a copy of exactly that version, failing when it is gone (the
+    # storage BAL's ``cli_copy_in_version``)
+    copy_in_version: Callable[[str, str, str], str] | None = None
 
 
 def render_startup_script(vm_spec: dict, tooling: StartupTooling) -> str:
@@ -157,7 +160,11 @@ def render_startup_script(vm_spec: dict, tooling: StartupTooling) -> str:
             # CLI cannot represent.
             rel_path = safe_relative_path(input_file["relative_path"])
             dest_path = f"/data/{rel_path}"
-            fetch = tooling.copy_in(input_file["gcs_uri"], dest_path)
+            version = input_file.get("version")
+            if version and tooling.copy_in_version is not None:
+                fetch = tooling.copy_in_version(input_file["gcs_uri"], dest_path, version)
+            else:
+                fetch = tooling.copy_in(input_file["gcs_uri"], dest_path)
             lines.append(
                 f"mkdir -p {shell_word(posixpath.dirname(dest_path))} && "
                 + fetch

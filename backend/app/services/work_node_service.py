@@ -530,18 +530,31 @@ class WorkNodeService:
 
             name_cache = await _resolve_input_file_context(session, found_files)
 
+            from app.adapters.registry import get_storage_adapter
+            from app.services.file_verification_service import NotServable, servable_version
+
+            storage = get_storage_adapter()
             for fid in input_file_ids:
                 f = found_files.get(fid)
                 if not f or f.organization_id != org_id:
                     raise ValidationError(f"File {fid} not found or not accessible")
                 rel_path = _build_relative_path(f, name_cache)
-                input_files_spec.append(
-                    {
-                        "file_id": f.id,
-                        "gcs_uri": f.storage_uri,
-                        "relative_path": rel_path,
-                    }
-                )
+                # The same decision download makes (``servable_version``): a File is staged only as its
+                # recorded version, copied exactly that version on the node; a File whose stored copy is not
+                # what it recorded is never staged. A legacy File with no recorded version is copied as before.
+                try:
+                    pinned = await servable_version(session, f, storage)
+                    current = pinned is None or await storage.is_current_version(pinned)
+                except NotServable:
+                    current = False
+                if not current:
+                    raise ValidationError(
+                        f"The file {f.filename} changed since it was registered, so it cannot be used as an input."
+                    )
+                entry = {"file_id": f.id, "gcs_uri": f.storage_uri, "relative_path": rel_path}
+                if pinned is not None and not storage.is_local:
+                    entry["version"] = pinned.version
+                input_files_spec.append(entry)
 
         # Create session record
         compute_session = ComputeSession(

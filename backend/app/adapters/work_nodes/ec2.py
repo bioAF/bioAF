@@ -68,6 +68,14 @@ def _s3_tags(metadata: dict[str, str]) -> list[str]:
     return ["--metadata", ",".join(f"{k}={v}" for k, v in metadata.items())]
 
 
+def _s3_commands():
+    """The storage BAL's S3 command builder (pure command text; no client or configuration is used)."""
+    from app.adapters.storage.s3 import S3StorageProvider
+    from app.settings_contract import ComputeMode
+
+    return S3StorageProvider(mode=ComputeMode.KUBERNETES)
+
+
 def _capture_each(scripts_prefix: str, metadata: dict[str, str]) -> str:
     """The per-file copy `find -exec sh -c` runs: each found name is an argument, never re-parsed."""
     copy = shell_join(["aws", "s3", "cp", *_s3_tags(metadata), _EACH_FILE, scripts_prefix])
@@ -79,6 +87,7 @@ EC2_STARTUP_TOOLING = StartupTooling(
     tool="aws s3",
     scheme="s3",
     copy_in=lambda uri, dest: shell_join(["aws", "s3", "cp", uri, dest]),
+    copy_in_version=lambda uri, dest, version: _s3_commands().cli_copy_in_version(uri, dest, version),
     sync_out=lambda local, prefix, metadata: shell_join(
         ["aws", "s3", "sync", "--no-follow-symlinks", *_s3_tags(metadata), local, prefix]
     ),

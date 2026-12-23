@@ -2101,3 +2101,95 @@ async def test_a_capacity_refusal_before_failover_never_shortens_the_alternates_
     assert row.status == "starting" and row.provider_instance_id == "77"
     assert len(started) == 1
     assert started[0]["deadline"] > now  # about 30 seconds remain
+
+
+# -- Round 10 item 6: Work Node inputs are staged only as their recorded version ---------------------------
+
+
+async def _registered_input(session, user, store_uri: str, version: str, size: int = 5):
+    """A ready File with a recorded version, as registration leaves it."""
+    from app.models.file import File
+    from app.models.file_verification import FileVerification
+
+    f = File(
+        organization_id=user.organization_id,
+        filename="reads.fastq",
+        storage_uri=store_uri,
+        size_bytes=size,
+        file_type="fastq",
+        uploader_user_id=user.id,
+        source_type="upload",
+    )
+    session.add(f)
+    await session.flush()
+    session.add(
+        FileVerification(
+            organization_id=user.organization_id,
+            file_id=f.id,
+            status="not_required",
+            discovery_context={"resolved_identity": {"uri": store_uri, "version": version, "size_bytes": size}},
+        )
+    )
+    await session.commit()
+    return f
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+async def test_an_input_replaced_since_it_was_registered_refuses_the_launch(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config, cloud
+):
+    """Round 10 item 6: a File whose stored copy is not its recorded version is never staged into /data (the
+    same decision download makes): the launch is refused and nothing is sent."""
+    from app.adapters.models import ObjectIdentity
+    from app.database import async_session_factory
+    from app.exceptions import ValidationError
+    from app.services.work_node_service import WorkNodeService
+
+    fake: Any = FakeEc2() if cloud == "aws" else FakeGce()
+    uri = "s3://bioaf-raw/reads.fastq" if cloud == "aws" else "gs://bioaf-raw/reads.fastq"
+    recorded = "versionid:v1" if cloud == "aws" else "generation:1"
+    f = await _registered_input(session, comp_bio_user, uri, recorded)
+    storage = MagicMock(object_identity=AsyncMock(return_value=ObjectIdentity(uri=uri, size_bytes=5, version="x:2")))
+    storage.is_current_version = AsyncMock(return_value=False)
+    async with _cloud(session, cloud, fake):
+        with patch("app.adapters.registry.get_storage_adapter", return_value=storage):
+            async with async_session_factory() as db:
+                with pytest.raises(ValidationError):
+                    await WorkNodeService.launch_work_node(
+                        db,
+                        user_id=comp_bio_user.id,
+                        org_id=comp_bio_user.organization_id,
+                        project_id=seed_project.id,
+                        environment_version_id=seed_environment["ready_version"].id,
+                        machine_type="n2-standard-4",
+                        input_file_ids=[f.id],
+                    )
+    assert not [c for c in fake.calls if c[0] in ("run_instances", "insert")]
+
+
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+def test_a_recorded_input_is_staged_by_an_exact_version_copy(cloud):
+    """Round 10 item 6: the staging command copies exactly the recorded version through the storage BAL (it
+    fails, never falls back, when that version is gone); a legacy input keeps the ordinary copy."""
+    from app.adapters.storage.gcs import GcsStorageProvider
+    from app.adapters.storage.s3 import S3StorageProvider
+    from app.adapters.work_nodes.ec2 import EC2_STARTUP_TOOLING
+    from app.adapters.work_nodes.gce import GCE_STARTUP_TOOLING
+    from app.adapters.work_nodes.startup import render_startup_script
+
+    tooling = EC2_STARTUP_TOOLING if cloud == "aws" else GCE_STARTUP_TOOLING
+    store = (S3StorageProvider if cloud == "aws" else GcsStorageProvider)(mode=ComputeMode.KUBERNETES)
+    uri = "s3://bioaf-raw/reads.fastq" if cloud == "aws" else "gs://bioaf-raw/reads.fastq"
+    version = "versionid:v1" if cloud == "aws" else "generation:7"
+    spec = {
+        "session_id": 1,
+        "session_credentials": {"username": "u", "password_hash": "x"},
+        "input_files": [
+            {"file_id": 1, "gcs_uri": uri, "relative_path": "reads.fastq", "version": version},
+            {"file_id": 2, "gcs_uri": uri + ".legacy", "relative_path": "old.fastq"},
+        ],
+    }
+    script = render_startup_script(spec, tooling)
+    assert store.cli_copy_in_version(uri, "/data/reads.fastq", version) in script
+    assert tooling.copy_in(uri + ".legacy", "/data/old.fastq") in script

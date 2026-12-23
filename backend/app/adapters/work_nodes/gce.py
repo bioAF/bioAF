@@ -120,6 +120,14 @@ def _capture_each(scripts_prefix: str, metadata: dict[str, str]) -> str:
     return f"for f do {copy} || exit 1; done"
 
 
+def _gcs_commands():
+    """The storage BAL's GCS command builder (pure command text; no client or configuration is used)."""
+    from app.adapters.storage.gcs import GcsStorageProvider
+    from app.settings_contract import ComputeMode
+
+    return GcsStorageProvider(mode=ComputeMode.KUBERNETES)
+
+
 def _gcs_copy_in(uri: str, dest: str) -> str:
     # A name gsutil cannot represent (`[*?#` in the key, `[*?` in the destination) goes through the
     # adapter's verified JSON API fetch instead, which leaves the destination untouched on any failure.
@@ -131,6 +139,7 @@ GCE_STARTUP_TOOLING = StartupTooling(
     tool="gsutil",
     scheme="gs",
     copy_in=_gcs_copy_in,
+    copy_in_version=lambda uri, dest, version: _gcs_commands().cli_copy_in_version(uri, dest, version),
     sync_out=lambda local, prefix, metadata: shell_join(
         ["gsutil", *_gcs_tags(metadata), "-m", "rsync", "-r", "-e", local, prefix]
     ),
