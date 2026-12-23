@@ -311,13 +311,46 @@ async def offered_zones(adapter, resolved: MachineResolution, target, *, fresh: 
     return value
 
 
+@dataclass(frozen=True)
+class Eligibility:
+    """The placements of a target where a machine can launch now, and why none can (``reason``)."""
+
+    placements: tuple
+    reason: str | None = None
+
+    @property
+    def eligible(self) -> bool:
+        return bool(self.placements)
+
+
+async def eligible_placements(
+    adapter, resolved: MachineResolution | None, target, *, spec: dict | None = None, fresh: bool = False
+) -> Eligibility:
+    """The one decision of where a machine can launch on ``target``: the catalog's verdict, then the
+    provider's offerings, read through ``offered_zones`` (``fresh``: read again for a launch, not served
+    from the listing's cache). ``resolved`` None: a direct spec, read for exactly what it asks. An
+    unreadable offering keeps every placement; the provider's own refusal of a request is then
+    authoritative. The machine listing and a launch's candidate zones both decide here."""
+    if resolved is not None and not resolved.available:
+        return Eligibility((), resolved.unavailable_reason)
+    if resolved is not None:
+        zones = await offered_zones(adapter, resolved, target, fresh=fresh)
+    else:
+        found = await adapter.offered_zones(spec or {}, target)
+        zones = frozenset(found) if found is not None else None
+    placements = tuple(p for p in target.placements if zones is None or p.zone is None or p.zone in zones)
+    return Eligibility(placements, None if placements else "not_offered")
+
+
+async def launch_eligibility(adapter, vm_spec: dict, target) -> Eligibility:
+    """Where this launch's machine can be placed, revalidated for the launch (``eligible_placements``)."""
+    resolved = resolve_machine(vm_spec.get("machine_type") or "", work_node_provider())
+    if resolved is None or resolved.native_type != vm_spec.get("native_machine_type"):
+        return await eligible_placements(adapter, None, target, spec=vm_spec, fresh=True)
+    return await eligible_placements(adapter, resolved, target, fresh=True)
+
+
 async def availability_on(adapter, resolved: MachineResolution, target) -> tuple[bool, str | None]:
-    """Whether ``resolved`` can launch on ``target`` now: the catalog's verdict, then the provider's
-    offerings (no candidate zone offers it: ``not_offered``). An unreadable offering does not change the
-    catalog's verdict; the provider's own refusal of a request is then authoritative."""
-    if not resolved.available:
-        return False, resolved.unavailable_reason
-    zones = await offered_zones(adapter, resolved, target)
-    if zones is not None and not any(p.zone is None or p.zone in zones for p in target.placements):
-        return False, "not_offered"
-    return True, None
+    """Whether ``resolved`` can launch on ``target`` now, for the machine listing (``eligible_placements``)."""
+    eligibility = await eligible_placements(adapter, resolved, target)
+    return eligibility.eligible, eligibility.reason

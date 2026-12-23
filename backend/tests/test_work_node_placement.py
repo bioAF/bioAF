@@ -880,9 +880,46 @@ async def test_a_launch_revalidates_offerings_instead_of_reusing_the_listing_cac
     adapter.offered_zones = AsyncMock(return_value={"us-central1-b"})
     target = LaunchTarget("gce", "proj", "us-central1", (Placement(zone="us-central1-b"),))
     await availability_on(adapter, resolve_machine("n2-standard-4", "gcp"), target)  # the listing caches it
+    adapter.offered_zones.return_value = set()  # withdrawn since the listing read it
+    adapter.incompatible_image = AsyncMock(return_value=None)
+    adapter.send_request = AsyncMock()
     spec = {"machine_type": "n2-standard-4", "native_machine_type": "n2-standard-4"}
-    await work_node_lifecycle._offered(adapter, spec, target)
-    assert adapter.offered_zones.await_count == 2
+    with patch("app.services.machine_types.work_node_provider", return_value="gcp"):
+        placed = await work_node_lifecycle.place(
+            adapter, None, node_id=1, org_id=1, attempt_id="a", vm_spec=spec, target=target
+        )
+    assert adapter.offered_zones.await_count == 2  # read again for the launch
+    assert (placed.kind, placed.reason) == ("refused", "invalid_configuration")
+    adapter.send_request.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("offered", [set(), {"us-central1-f"}, {"us-central1-b"}, None])
+async def test_the_listing_and_a_launch_decide_availability_the_same_way(offered):
+    """Review round 7: one owner (machine_types.eligible_placements) decides for the listing and for
+    place(); for every provider answer they agree on whether the machine can launch here."""
+    from unittest.mock import MagicMock
+
+    from app.platform.work_node_inventory import LaunchTarget, Placement
+    from app.services import machine_types, work_node_lifecycle
+
+    target = LaunchTarget("gce", "proj", "us-central1", (Placement(zone="us-central1-b"),))
+    adapter = MagicMock()
+    adapter.offered_zones = AsyncMock(return_value=offered)
+    adapter.incompatible_image = AsyncMock(return_value=None)
+    adapter.send_request = AsyncMock(return_value=MagicMock(kind="refused", reason="rejected", detail=""))
+    machine_types._OFFERINGS.clear()
+    listed, _ = await machine_types.availability_on(
+        adapter, machine_types.resolve_machine("n2-standard-4", "gcp"), target
+    )
+    spec = {"machine_type": "n2-standard-4", "native_machine_type": "n2-standard-4"}
+    with (
+        patch("app.services.machine_types.work_node_provider", return_value="gcp"),
+        patch.object(work_node_lifecycle.records, "open_request", AsyncMock(return_value=True)),
+        patch.object(work_node_lifecycle, "_record_answer", AsyncMock()),
+    ):
+        await work_node_lifecycle.place(adapter, None, node_id=1, org_id=1, attempt_id="a", vm_spec=spec, target=target)
+    assert listed == bool(adapter.send_request.await_count)
 
 
 @pytest.mark.asyncio

@@ -78,16 +78,6 @@ class Placed:
     message: str | None = None
 
 
-async def _offered(adapter, vm_spec: dict, target):
-    """The candidate zones offering the launch's machine, through the same decision the listing uses."""
-    from app.services.machine_types import offered_zones, resolve_machine, work_node_provider
-
-    resolved = resolve_machine(vm_spec.get("machine_type") or "", work_node_provider())
-    if resolved is None or resolved.native_type != vm_spec.get("native_machine_type"):
-        return await adapter.offered_zones(vm_spec, target)  # a direct spec: read for exactly what it asks
-    return await offered_zones(adapter, resolved, target, fresh=True)  # revalidated for this launch
-
-
 def candidate_key(attempt_id: str, index: int) -> str:
     """The idempotency identity of one candidate request (EC2 ClientToken: at most 64 characters)."""
     return f"{attempt_id}-{index}"
@@ -112,10 +102,10 @@ async def place(
         # VM's answer with another's. Nothing is opened or sent.
         logger.warning("Work node %s: launch candidates share a request key; nothing sent", node_id)
         return Placed("refused", reason="invalid_configuration")
-    candidates = list(target.placements)
-    offered = await _offered(adapter, vm_spec, target)
-    if offered is not None:
-        candidates = [p for p in candidates if p.zone is None or p.zone in offered]
+    from app.services.machine_types import launch_eligibility
+
+    # Where the machine can launch: the same decision the machine listing makes, read fresh for this launch.
+    candidates = list((await launch_eligibility(adapter, vm_spec, target)).placements)
     if not candidates:
         return Placed("refused", reason="invalid_configuration")
     # Compatibility is judged where the machine is offered (the same zones the listing counts), never in a
