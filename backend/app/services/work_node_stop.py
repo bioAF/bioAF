@@ -718,6 +718,9 @@ class StopClaim:
             raise ClaimLost()
 
 
+# The most checks one checkpoint write carries (larger saves are written in several pages).
+CHECKPOINT_PAGE = 200
+
 # Time kept at the end of every attempt for recording its outcome under the claim.
 FINAL_RECORD_RESERVE = timedelta(minutes=2)
 
@@ -801,7 +804,7 @@ async def _release(node, *, adapter, storage, working_bucket: str, claim: StopCl
         # This VM's deletion was accepted and is still outstanding: it is reconciled before any other effect.
         gone = await _confirm_gone(adapter, binding)
         if gone is not None:
-            await claim.store({**state, "gone": _gone_record(vm, gone)})
+            await claim.store_part("gone", _gone_record(vm, gone))
             return StopResult(None, files=_files(committed) if committed else (), prefix=prefix)
     # Every observation below passes the one release judgment: identity first, then proof of absence.
     seen = await asyncio.wait_for(contact(adapter, binding), timeout=_bounded(120))
@@ -822,12 +825,14 @@ async def _release(node, *, adapter, storage, working_bucket: str, claim: StopCl
         state = {**state, "delete": "lapsed"}
         await claim.store(state)
     if observation.state in ("absent", "terminated"):
-        await claim.store({**state, "gone": _gone_record(vm, observation)})
+        await claim.store_part("gone", _gone_record(vm, observation))
         if committed:
             return StopResult(None, files=_files(committed), prefix=prefix)
         # Removed outside bioAF before a proven save: nothing is invented and nothing waits for it.
         logger.warning("Work node %s was removed before its outputs were proven saved", node.id)
-        await claim.store({**state, "evidence_gap": "vm_removed_before_save", "evidence_gap_at": _now().isoformat()})
+        # Written as its own part, beside the release proof just recorded (never over it).
+        await claim.store_part("evidence_gap", "vm_removed_before_save")
+        await claim.store_part("evidence_gap_at", _now().isoformat())
         return StopResult(None, prefix=prefix, evidence_gap="vm_removed_before_save")
     if observation.state == "stopping":
         return StopResult(STOP_DELETE_UNCONFIRMED, prefix=prefix)
@@ -838,16 +843,7 @@ async def _release(node, *, adapter, storage, working_bucket: str, claim: StopCl
     if not (working_bucket and address and node.sync_private_key and node.host_public_key):
         return StopResult(STOP_SAVE_FAILED, prefix=prefix)
 
-    stored_checks = dict(state.get("checks") or {})
-
-    async def checkpoint(checks: dict) -> None:
-        # Paged: only the entries that changed since the last checkpoint are written, merged into the stored
-        # checks; the local state follows, so a later full write never drops them.
-        delta = {path: check for path, check in checks.items() if stored_checks.get(path) != check}
-        if delta:
-            await claim.store_part("checks", delta, merge=True)
-            stored_checks.update(delta)
-        state["checks"] = dict(stored_checks)
+    checkpoint = checkpoint_writer(claim, state)
 
     progress = Progress(renew=claim.renew, save_deadline=claim.started_at + SAVE_BUDGET, checkpoint=checkpoint)
 
@@ -937,8 +933,28 @@ async def _release(node, *, adapter, storage, working_bucket: str, claim: StopCl
     gone = await _confirm_gone(adapter, binding)
     if gone is None:
         return StopResult(STOP_DELETE_UNCONFIRMED, prefix=prefix)
-    await claim.store({**state, "gone": _gone_record(vm, gone)})
+    await claim.store_part("gone", _gone_record(vm, gone))
     return StopResult(None, files=result.files, prefix=prefix)
+
+
+def checkpoint_writer(claim, state: dict):
+    """The checkpoint a save calls with its checks: independent snapshots compared with what was stored (a
+    growing check is never compared with itself), written in pages of ``CHECKPOINT_PAGE`` merged entries, and
+    kept in ``state`` so a later full write never drops them."""
+    import copy
+
+    stored_checks = copy.deepcopy(dict(state.get("checks") or {}))
+
+    async def checkpoint(checks: dict) -> None:
+        delta = {path: copy.deepcopy(check) for path, check in checks.items() if stored_checks.get(path) != check}
+        items = list(delta.items())
+        for start in range(0, len(items), CHECKPOINT_PAGE):
+            page = dict(items[start : start + CHECKPOINT_PAGE])
+            await claim.store_part("checks", page, merge=True)
+            stored_checks.update(page)
+        state["checks"] = copy.deepcopy(stored_checks)
+
+    return checkpoint
 
 
 def _files(save: dict) -> tuple[SavedFile, ...]:
@@ -1134,6 +1150,22 @@ def _relayed_delivery(operations: Operations, source: SourceFile) -> str | None:
             if op.get("state") == "relayed" and op.get("ident") == source.ident:
                 return str(op["prefix"]) + source.path
             return None
+    return None
+
+
+async def _timed_out_delivery(storage, operations: Operations, source: SourceFile) -> str | None:
+    """The object a direct copy of exactly this source delivered before running to its timeout (the wrapper
+    ended it, so nothing writes there any more), when a whole object of its size is there; else None."""
+    for op in reversed(operations.log):
+        if (
+            op.get("kind") == "file"
+            and op.get("path") == source.path
+            and op.get("ident") == source.ident
+            and op.get("state") == "retired"
+            and op.get("cause") == "timeout"
+        ):
+            uri = str(op["prefix"]) + source.path
+            return uri if await _delivered(storage, uri, source) else None
     return None
 
 
@@ -1335,17 +1367,33 @@ async def _save_file_by_file(*, adapter, address, keys, storage, operations, ret
     locations: dict[str, str] = dict(_carried(previous))
     # Durable versions the interrupted sync already delivered are verified where they are.
     if retired is not None:
+        # A finished transfer's objects are used where they are. A retired one's writer may still be running:
+        # each object is first copied (create-only, from the exact version read) into this attempt's own fresh
+        # prefix, and only that protected copy is ever proved or registered.
+        protect = retired.get("state") == "retired"
+        isolated = await operations.reserve("isolate") if protect else None
         try:
             for obj in await storage.list_objects(retired["prefix"]):
                 relative = obj.storage_uri[len(retired["prefix"]) :]
-                if (
-                    relative
-                    and relative not in locations
-                    and immutable_version((await storage.object_identity(obj.storage_uri)).version)
-                ):
+                if not relative or relative in locations:
+                    continue
+                identity = await storage.object_identity(obj.storage_uri)
+                if not immutable_version(identity.version):
+                    continue
+                if isolated is None:
                     locations[relative] = obj.storage_uri
+                    continue
+                copy = await storage.copy_create_only(
+                    obj.storage_uri, isolated["prefix"] + relative, source_identity=identity
+                )
+                locations[relative] = copy.uri
         except Exception:
             locations = dict(_carried(previous))
+    # Deliveries an earlier attempt's final check could not prove: never reused (a relayed or timed-out copy
+    # whose bytes changed); the file is sent again.
+    disproved = {
+        str(op.get("prefix") or "") + str(op.get("path") or "") for op in operations.log if op.get("disproved")
+    }
     prefix_uri = retired["prefix"] if retired is not None else operations.usual_prefix
     first = await save_and_verify(
         sync_command=None,
@@ -1372,9 +1420,10 @@ async def _save_file_by_file(*, adapter, address, keys, storage, operations, ret
         check = first.checks.get(source.path)
         if check is not None and check.get("uri"):
             continue  # a range proof in progress on a stored copy: resumed by the final check
-        delivered = _relayed_delivery(operations, source)
-        if delivered is not None:
-            # A relay of exactly this file finished before a restart: its object is proved, never copied again.
+        delivered = _relayed_delivery(operations, source) or await _timed_out_delivery(storage, operations, source)
+        if delivered is not None and delivered not in disproved:
+            # A finished relay, or a direct copy that ran to its timeout but delivered a whole object: proved by
+            # the final check, never copied again. Disproved once, it is set aside and the file is sent again.
             locations[source.path] = delivered
             continue
         pending_relay = _relay_operation(operations, source)
@@ -1460,6 +1509,12 @@ async def _save_file_by_file(*, adapter, address, keys, storage, operations, ret
         locations=locations,
         partial=True,
     )
+    # A reused delivery the final check did not prove is marked, so no later attempt reuses it.
+    for op in operations.log:
+        where = str(op.get("prefix") or "") + str(op.get("path") or "")
+        if op.get("path") and locations.get(op["path"]) == where and op["path"] not in final.checks:
+            if op.get("state") in ("relayed", "retired") and not op.get("disproved"):
+                await operations.mark(op, op["state"], disproved=True)
     if final.ok and not (failed or relay):
         return final
     # Only what the final check proved (complete or in part) is kept: a copy found not to be the file is dropped.
@@ -1585,6 +1640,13 @@ async def relay_file(
             raise ClaimLost()
         dest = op["prefix"] + source.path
         resume = _unsealed(op.get("relay_state"))
+        if op.get("relay_state") and resume is None:
+            # The recorded handle cannot be read (another key, or damaged): its writer cannot be ended or
+            # resumed, so it is never written to again; this relay starts over on a fresh operation's prefix.
+            await operations.mark(op, "retired", cause="relay_state_unreadable", relay_state=None)
+            op = await operations.reserve("relay", source.path)
+            op["ident"] = source.ident
+            dest = op["prefix"] + source.path
         try:
             relay = await asyncio.wait_for(
                 storage.open_relay(dest, source.size, resume), timeout=_bounded(STORAGE_TIMEOUT)

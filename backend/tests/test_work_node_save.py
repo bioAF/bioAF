@@ -372,9 +372,11 @@ async def test_a_directory_sync_that_reaches_its_timeout_continues_one_file_per_
     assert result.ok, result.detail
     states = [(o["kind"], o["state"]) for o in log[-1]]
     assert states[0] == ("dir", "retired") and log[-1][0]["cause"] == "timeout"
-    assert sorted(o.get("path") for o in log[-1][1:]) == ["a.txt", "d/b.txt"]
-    prefixes = {o["prefix"] for o in log[-1]}
-    assert len(prefixes) == 3 and all("/work-node-saves/7/" in p for p in prefixes - {PREFIX})
+    copies = [o for o in log[-1] if o["kind"] == "file"]
+    assert sorted(o["path"] for o in copies) == ["a.txt", "d/b.txt"]
+    # Each copy on its own fresh prefix (the retired sync's objects are isolated into another one first).
+    prefixes = {o["prefix"] for o in copies}
+    assert len(prefixes) == 2 and all("/work-node-saves/7/" in p for p in prefixes)
     for saved in result.files:
         assert "/work-node-saves/7/" in saved.uri and saved.uri.endswith(saved.path)
 
@@ -915,7 +917,14 @@ async def test_a_restart_after_a_dedicated_timeout_relays_and_after_a_relay_copi
     ops.log = [
         {"id": "op-0", "kind": "dir", "prefix": PREFIX, "state": "retired", "cause": "timeout"},
         # Interrupted right after its timeout was recorded: settled to a retired timeout on restart.
-        {"id": "op-1", "kind": "file", "path": "a.txt", "ident": source.ident, "prefix": "x/", "state": "timeout"},
+        {
+            "id": "op-1",
+            "kind": "file",
+            "path": "a.txt",
+            "ident": source.ident,
+            "prefix": recovering.store.build_uri("bioaf-working", "work-node-saves/7/op-1/"),
+            "state": "timeout",
+        },
     ]
     relayed = AsyncMock(return_value=None)
     with (
@@ -1023,3 +1032,154 @@ def test_each_store_uploads_a_stream_as_one_object():
 
     assert GcsStorageProvider().cli_upload_stdin("gs://b/k", 5).startswith("gcloud storage cp - ")
     assert S3StorageProvider().cli_upload_stdin("s3://b/k", 5).endswith("--expected-size 5")
+
+
+@pytest.mark.asyncio
+async def test_each_checkpoint_persists_the_ranges_added_since_the_last(monkeypatch):
+    """Review round 5: a growing check is a new snapshot each time, written in bounded pages."""
+    written: list[dict] = []
+
+    class Claim:
+        async def store_part(self, key, value, *, merge=False):
+            written.append(json_copy(value))
+
+    monkeypatch.setattr(work_node_stop, "CHECKPOINT_PAGE", 2)
+    checkpoint = work_node_stop.checkpoint_writer(Claim(), {})
+    check = {"ranges": []}
+    checks = {"big.bin": check}
+    for i in range(4):
+        check["ranges"].append([i, 1, "x"])
+        await checkpoint(checks)
+    assert [len(w["big.bin"]["ranges"]) for w in written] == [1, 2, 3, 4]
+    written.clear()
+    await checkpoint({f"f{i}": {"md5": str(i)} for i in range(5)})
+    assert [len(w) for w in written] == [2, 2, 1]
+
+
+async def _source(recovering, rel):
+    status, out = await work_node_stop.run_node_command(
+        "10.0.0.5",
+        command=work_node_stop.inventory_command(str(recovering.root), sys.executable),
+        timeout=30,
+        sync_private_key="sync-private",
+        host_public_key="ssh-ed25519 AAAAhost",
+    )
+    return next(s for s in work_node_stop.parse_inventory(out)[1] if s.path == rel)
+
+
+@pytest.mark.asyncio
+async def test_a_completed_relay_whose_bytes_changed_is_set_aside_and_the_file_sent_again(recovering):
+    """Review round 5: a reused delivery the final check cannot prove is never reused again."""
+    _write(recovering.root, "a.txt", b"alpha")
+    source = await _source(recovering, "a.txt")
+    relay_prefix = recovering.store.build_uri("bioaf-working", "work-node-saves/7/op-2/")
+    await recovering.store.write_bytes(relay_prefix + "a.txt", b"ALPHA")  # same size, other bytes
+    ops, _ = _operations(recovering, usual_allowed=False)
+    ops.log = [
+        {"id": "op-0", "kind": "dir", "prefix": PREFIX, "state": "retired", "cause": "timeout"},
+        {
+            "id": "op-2",
+            "kind": "relay",
+            "path": "a.txt",
+            "ident": source.ident,
+            "prefix": relay_prefix,
+            "state": "relayed",
+        },
+    ]
+    first = await _recover(recovering, _Adapter(recovering), ops)
+    assert not first.ok and ops.log[1].get("disproved")
+    second = await _recover(recovering, _Adapter(recovering), ops)
+    assert second.ok, second.detail
+    assert second.files[0].uri != relay_prefix + "a.txt"
+
+
+@pytest.mark.asyncio
+async def test_a_restart_after_a_delivered_timed_out_copy_proves_it_and_never_relays(recovering):
+    from unittest.mock import AsyncMock
+
+    _write(recovering.root, "a.txt", b"alpha")
+    source = await _source(recovering, "a.txt")
+    prefix = recovering.store.build_uri("bioaf-working", "work-node-saves/7/op-1/")
+    await recovering.store.write_bytes(prefix + "a.txt", b"alpha")
+    ops, _ = _operations(recovering, usual_allowed=False)
+    ops.log = [
+        {"id": "op-0", "kind": "dir", "prefix": PREFIX, "state": "retired", "cause": "timeout"},
+        {
+            "id": "op-1",
+            "kind": "file",
+            "path": "a.txt",
+            "ident": source.ident,
+            "prefix": prefix,
+            "state": "retired",
+            "cause": "timeout",
+        },
+    ]
+    with patch.object(work_node_stop, "relay_file", AsyncMock(side_effect=AssertionError("relayed"))):
+        result = await _recover(recovering, _Adapter(recovering), ops)
+    assert result.ok and result.files[0].uri == prefix + "a.txt"
+
+
+@pytest.mark.asyncio
+async def test_objects_of_a_retired_writer_are_proved_only_as_protected_copies(recovering):
+    """Review round 5: a retired transfer's writer may still run; its objects are copied before any use."""
+    _write(recovering.root, "a.txt", b"alpha")
+    ops, _ = _operations(recovering)
+    result = await _recover(recovering, _Adapter(recovering, hang_sync=True), ops)
+    assert result.ok, result.detail
+    assert not any(f.uri.startswith(PREFIX) for f in result.files)  # never the retired destination itself
+
+
+def test_a_gcs_session_answering_403_is_never_taken_as_ended():
+    import urllib.error
+    from unittest.mock import patch as p
+
+    from app.adapters.storage.relay import GcsRelayUpload
+
+    relay = GcsRelayUpload("gs://b/k", 3, session_url="https://s")
+    with p("urllib.request.urlopen", side_effect=urllib.error.HTTPError("https://s", 403, "forbidden", {}, None)):
+        with pytest.raises(urllib.error.HTTPError):
+            relay._delete()
+
+
+@pytest.mark.asyncio
+async def test_an_unreadable_relay_handle_never_opens_a_second_writer_at_its_destination():
+    from unittest.mock import AsyncMock, MagicMock
+
+    from app.adapters.storage.relay import RelayUpload
+
+    class Upload(RelayUpload):
+        async def write(self, data):
+            self.offset += len(data)
+
+        async def finish(self):
+            return None
+
+    storage = MagicMock()
+    storage.build_uri.side_effect = lambda bucket, key: f"gs://{bucket}/{key}"
+    opened: list = []
+    storage.open_relay = AsyncMock(side_effect=lambda uri, size, resume: opened.append(uri) or Upload(uri, size))
+
+    async def store(log):
+        return None
+
+    ops = work_node_stop.Operations(
+        store=store, storage=storage, working_bucket="w", session_id=7, usual_prefix="gs://w/u/"
+    )
+    op = await ops.reserve("relay", "big.bin")
+    op["relay_state"] = "not-a-sealed-handle"
+    earlier = op["prefix"] + "big.bin"
+    source = work_node_stop.SourceFile("big.bin", 3, "1:2")
+    with patch.object(work_node_stop, "run_node_command", AsyncMock(return_value=(0, b"abc"))):
+        await work_node_stop.relay_file(
+            storage=storage,
+            address="10.0.0.5",
+            keys={},
+            source=source,
+            op=op,
+            operations=ops,
+            progress=work_node_stop.Progress(),
+            root="/outputs",
+            python="python3",
+        )
+    assert opened and earlier not in opened
+    assert op["state"] == "retired" and op["cause"] == "relay_state_unreadable"

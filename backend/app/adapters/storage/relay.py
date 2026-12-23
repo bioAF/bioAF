@@ -367,7 +367,9 @@ class GcsRelayUpload(RelayUpload):
             with urllib.request.urlopen(request, timeout=60) as response:
                 return response.status
         except urllib.error.HTTPError as exc:
-            if 400 <= exc.code < 500:
+            # Only GCS's own answers for an ended session prove nothing more can arrive (499 cancelled, 404 or
+            # 410 gone); a 403 or any other error proves nothing and is raised.
+            if exc.code in (404, 410, 499):
                 return exc.code
             raise
 

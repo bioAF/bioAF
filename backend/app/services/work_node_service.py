@@ -198,12 +198,14 @@ async def _clean_recovery_prefixes(session, storage, node, work: dict, working_b
         from app.services.storage_write_admission import background_write
 
         ops = ((node.provider_metadata or {}).get("stop") or {}).get("operations") or []
+        # Only each copy's own fresh recovery prefix: never the shared usual prefix (other writers, the shutdown
+        # capture, use it too, so a prefix alone proves nothing about who left an upload there).
+        own = storage.build_uri(working_bucket, f"work-node-saves/{int(node.id)}/")
         recorded = sorted(
             {
                 str(op["prefix"])
                 for op in ops
-                if op.get("kind") in ("dir", "file")
-                and str(op.get("prefix") or "").startswith(storage.build_uri(working_bucket, ""))
+                if op.get("kind") in ("dir", "file") and str(op.get("prefix") or "").startswith(own)
             }
         )
         async with background_write("work-node-cleanup"):
@@ -243,11 +245,15 @@ def _legacy_capture_trusted(node) -> bool:
     target = (metadata.get(JOURNAL_KEY) or {}).get("target") or {}
     if target.get("capture") == "tagged":
         return False
+    # Trusted only after one clean release by this code: no failed or interrupted Stop attempt (a Stop from
+    # before the upgrade, or a retried one, may have left copies indistinguishable from a capture), and the
+    # usual prefix written by exactly one directory sync that finished.
+    if node.stop_attempts or (metadata.get("stop") or {}).get("attempt", {}).get("resumed"):
+        return False
     usual = f"/sessions/{int(node.id)}/outputs/"
-    for op in (metadata.get("stop") or {}).get("operations") or []:
-        if op.get("kind") == "dir" and usual in str(op.get("prefix") or "") and op.get("state") != "ok":
-            return False
-    return True
+    ops = (metadata.get("stop") or {}).get("operations") or []
+    on_usual = [op for op in ops if op.get("kind") == "dir" and usual in str(op.get("prefix") or "")]
+    return len(on_usual) == 1 and on_usual[0].get("state") == "ok"
 
 
 def _recorded_storage(node) -> dict:
@@ -1341,6 +1347,12 @@ class WorkNodeService:
                     **work,
                     "retained": await _clean_recovery_prefixes(session, storage, node, work, working_bucket),
                 }
+            elif working_bucket:
+                # Late passes list the recovery prefixes again: anything that arrived since (a retired writer's
+                # last object) is retained for the operator too, never silently left out.
+                prefix = storage.build_uri(working_bucket, f"work-node-saves/{int(node.id)}/")
+                late_objects = {o.storage_uri for o in await storage.list_objects(prefix)}
+                work = {**work, "retained": sorted(set(work.get("retained") or []) | late_objects)}
             # A shutdown capture can arrive after the VM is confirmed gone: late objects are reconciled again
             # on each pass until LATE_CAPTURE_WINDOW after the release, then the work is done.
             released = parse_time(work.get("released_at"))

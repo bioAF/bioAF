@@ -457,11 +457,8 @@ async def test_a_node_from_before_tagged_captures_keeps_its_untagged_capture_unl
         node = await _released(session, comp_bio_user, [])
         script = store.build_uri(WORKING, f"sessions/{node.id}/scripts/analysis.py")
         await _put(store, script, b"print(1)")
-        operations = (
-            [{"kind": "dir", "prefix": store.build_uri(WORKING, f"sessions/{node.id}/outputs/"), "state": "retired"}]
-            if interrupted
-            else []
-        )
+        usual = store.build_uri(WORKING, f"sessions/{node.id}/outputs/")
+        operations = [{"kind": "dir", "prefix": usual, "state": "retired" if interrupted else "ok"}]
         node.provider_metadata = {"file_work": {"state": "pending", "files": []}, "stop": {"operations": operations}}
         await session.commit()
 
@@ -718,3 +715,48 @@ async def test_a_registered_output_whose_bytes_were_replaced_is_never_downloaded
                 f"/api/files/{file_id}/download", headers={"Authorization": f"Bearer {comp_bio_token}"}
             )
         assert response.status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_an_untagged_capture_after_a_retried_or_interrupted_stop_is_never_trusted(
+    session, comp_bio_user, tmp_path
+):
+    """Review round 5: a Stop that failed or was interrupted before (possibly before the upgrade) may have left
+    copies indistinguishable from a capture."""
+    await _config(session, working_bucket_name=WORKING, results_bucket_name="null")
+    with _store(tmp_path) as store:
+        node = await _released(session, comp_bio_user, [])
+        script = store.build_uri(WORKING, f"sessions/{node.id}/scripts/analysis.py")
+        await _put(store, script, b"print(1)")
+        usual = store.build_uri(WORKING, f"sessions/{node.id}/outputs/")
+        node.stop_attempts = 1
+        node.provider_metadata = {
+            "file_work": {"state": "pending", "files": []},
+            "stop": {"operations": [{"kind": "dir", "prefix": usual, "state": "ok"}]},
+        }
+        await session.commit()
+        assert await _settle(comp_bio_user, node.id)
+        assert script not in await _registered(node.id)
+
+
+@pytest.mark.asyncio
+async def test_cleanup_never_ends_uploads_under_the_shared_usual_prefix(session, comp_bio_user, tmp_path):
+    """Review round 5: the first sync's usual prefix is shared; a prefix alone proves no ownership."""
+    await _config(session, working_bucket_name=WORKING, results_bucket_name="null")
+    with _store(tmp_path) as store:
+        node = await _released(session, comp_bio_user, [])
+        usual = store.build_uri(WORKING, f"sessions/{node.id}/outputs/")
+        own = _recovery(store, node.id, "", "op-2")
+        node.provider_metadata = {
+            "file_work": {"state": "pending", "files": []},
+            "stop": {
+                "operations": [
+                    {"kind": "dir", "prefix": usual, "state": "ok"},
+                    {"kind": "file", "prefix": own, "state": "retired"},
+                ]
+            },
+        }
+        await session.commit()
+        with patch.object(store, "abort_incomplete_uploads", AsyncMock(return_value=0)) as abort:
+            assert await _settle(comp_bio_user, node.id)
+        assert [c.args[0] for c in abort.await_args_list] == [own]

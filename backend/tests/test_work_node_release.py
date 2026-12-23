@@ -37,6 +37,14 @@ class Claim:
             raise work_node_stop.ClaimLost()
         self.stored.append(json.loads(json.dumps(state)))
 
+    async def store_part(self, key, value, *, merge=False):
+        """One part of the state, beside the rest (the record as the database would then hold it)."""
+        if self.lost:
+            raise work_node_stop.ClaimLost()
+        current = json.loads(json.dumps(self.stored[-1])) if self.stored else {}
+        current[key] = {**(current.get(key) or {}), **value} if merge else json.loads(json.dumps(value))
+        self.stored.append(current)
+
 
 class Storage:
     def build_uri(self, bucket, key):
@@ -591,3 +599,17 @@ async def test_a_lost_deletion_reply_is_reconciled_never_saved_and_deleted_again
     again, saver2, _ = await _release(provider, patches, node)
     saver2.assert_not_awaited()
     assert len(_deletes(cloud, fake)) == deletes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+async def test_a_vm_removed_before_its_save_keeps_both_the_release_proof_and_the_evidence_gap(cloud):
+    """Review round 5: recording the gap never overwrites the proof that the VM is gone."""
+    provider, fake, instance, patches = CLOUDS[cloud]()
+    if cloud == "aws":
+        fake.instances[instance["id"]]["State"] = {"Name": "terminated"}
+    else:
+        fake.instances.clear()
+    result, _, claim = await _release(provider, patches, _node(cloud, instance))
+    final = claim.stored[-1]
+    assert final["gone"]["vm"] == instance["id"] and final["evidence_gap"] == "vm_removed_before_save"
