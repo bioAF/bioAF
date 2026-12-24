@@ -136,3 +136,52 @@ async def test_a_legacy_file_downloads_only_from_storage_that_keeps_versions(
     monkeypatch.setattr("app.adapters.registry.get_storage_adapter", lambda: adapter)
     resp = await client.get(f"/api/files/{sample_file.id}/download", headers={"Authorization": f"Bearer {admin_token}"})
     assert resp.status_code == (200 if versioning else 409)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["content", "download"])
+@pytest.mark.parametrize("recorded", ["versionid", "etag"])
+@pytest.mark.parametrize("bucket", ["enabled", "suspended"])
+async def test_a_recorded_s3_version_is_served_only_while_its_bucket_keeps_versions(
+    client, admin_token, admin_user, sample_file, session, monkeypatch, mode_adapter_factory, route, recorded, bucket
+):
+    """Round 15 item 6: one storage eligibility decision for every reader. A File recorded as an S3 version ID
+    or ETag, in a bucket whose versioning was then suspended, is refused by both content and download (as Work
+    Node staging refuses it), through the real S3 adapter; served by both while versioning is Enabled."""
+    from app.adapters.storage.s3 import S3StorageProvider
+    from app.models.file_verification import FileVerification
+    from app.settings_contract import ComputeMode
+    from tests.support.fake_s3 import FakeS3
+
+    uri = "s3://bioaf-raw-t/recorded.png"
+    await _diverge_file_storage_uri(session, sample_file.id, uri)
+    adapter = mode_adapter_factory(S3StorageProvider, org_slug="t", mode=ComputeMode.KUBERNETES)
+    adapter._region = "us-east-1"
+    fake = FakeS3()
+    obj = fake.put("bioaf-raw-t", "recorded.png", b"bytes")
+    fake.suspended = bucket == "suspended"
+    version = f"versionid:{obj.version_id}" if recorded == "versionid" else f"etag:{obj.etag}"
+    session.add(
+        FileVerification(
+            organization_id=admin_user.organization_id,
+            file_id=sample_file.id,
+            status="not_required",
+            discovery_context={"resolved_identity": {"uri": uri, "version": version, "size_bytes": 5}},
+        )
+    )
+    await session.commit()
+
+    async def creds():
+        return None
+
+    monkeypatch.setattr(adapter, "_get_credentials", creds)
+    monkeypatch.setattr(adapter, "_get_s3_client", lambda credentials=None, **_: fake)
+    monkeypatch.setattr(adapter, "_s3_presign", lambda *a, **k: "https://signed", raising=False)
+    monkeypatch.setattr("app.adapters.registry.get_storage_adapter", lambda: adapter)
+    resp = await client.get(f"/api/files/{sample_file.id}/{route}", headers={"Authorization": f"Bearer {admin_token}"})
+    if bucket == "suspended":
+        assert resp.status_code == 409, resp.text
+    else:
+        assert resp.status_code == 200, resp.text
+        if route == "content":
+            assert resp.content == b"bytes"

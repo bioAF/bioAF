@@ -41,6 +41,8 @@ class S3Object:
 @dataclass
 class FakeS3:
     versioning: bool = True
+    # Versioning suspended after objects were written: their versions are kept, the bucket reports Suspended.
+    suspended: bool = False
     objects: dict[tuple[str, str], S3Object] = field(default_factory=dict)
     noncurrent: list[tuple[str, str, S3Object]] = field(default_factory=list)
     uploads: dict[str, dict] = field(default_factory=dict)
@@ -120,6 +122,8 @@ class FakeS3:
 
     def get_bucket_versioning(self, Bucket, ExpectedBucketOwner=None):
         # As the SDK answers: "Enabled" while versioning is on; a bucket never versioned has no Status.
+        if self.suspended:
+            return {"Status": "Suspended"}
         return {"Status": "Enabled"} if self.versioning else {}
 
     def head_object(self, Bucket, Key, VersionId=None, IfMatch=None, ExpectedBucketOwner=None):
