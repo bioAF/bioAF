@@ -1311,3 +1311,47 @@ async def test_a_gce_operation_that_is_not_this_vms_delete_never_settles_its_del
     assert result.stop_failure == "delete_unconfirmed"
     saver.assert_not_awaited()
     assert not _deletes("gcp", fake)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change",
+    [
+        "jsonb_set(provider_metadata, '{launch_journal,version}', '99')",
+        "jsonb_set(provider_metadata, '{launch_journal,discovery}', '{\"rounds\": \"many\"}')",
+    ],
+    ids=["unsupported_version", "malformed_discovery"],
+)
+async def test_launch_evidence_made_unreadable_during_a_save_stops_the_release_before_deletion(
+    session, comp_bio_user, change
+):
+    """Round 11 item 2: authoritative evidence is revalidated before every destructive effect: launch
+    evidence that becomes unreadable while the save runs means no deletion and no release recorded."""
+    from sqlalchemy import text
+
+    from app.database import async_session_factory
+
+    stop = {"attempt": {"id": "s1", "started_at": datetime.now(timezone.utc).isoformat()}}
+    row, provider, ec2, patches = await _stored_ec2_node(session, comp_bio_user, stop=stop)
+    async with async_session_factory() as db:
+        await db.execute(
+            text(
+                "UPDATE compute_sessions SET provider_metadata = provider_metadata || "
+                '\'{"launch_journal": {"version": 2, "requests": []}}\'::jsonb WHERE id = :id'
+            ),
+            {"id": row.id},
+        )
+        await db.commit()
+
+    async def save_while_corrupted(**kwargs):
+        async with async_session_factory() as db:
+            await db.execute(
+                text(f"UPDATE compute_sessions SET provider_metadata = {change} WHERE id = :id"), {"id": row.id}
+            )
+            await db.commit()
+        return work_node_stop.SaveResult(True)
+
+    with pytest.raises(work_node_stop.ClaimLost):
+        await _db_release(row, provider, patches, saver=AsyncMock(side_effect=save_while_corrupted))
+    assert not _deletes("aws", ec2)
+    assert "gone" not in (await _fresh_row(row.id)).provider_metadata["stop"]

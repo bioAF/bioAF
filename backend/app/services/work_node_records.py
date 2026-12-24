@@ -335,7 +335,9 @@ _BINDING_DOC = (
     "jsonb_build_object('name', gce_instance_name, 'zone', gce_zone, 'location', gce_project_id, "
     "'id', provider_instance_id, 'attempt', launch_attempt_id, 'user', user_id, 'route', sync_route, "
     "'target', provider_metadata #> '{launch_journal,target}', "
-    "'requests', provider_metadata #> '{launch_journal,requests}')"
+    "'requests', provider_metadata #> '{launch_journal,requests}', "
+    "'version', provider_metadata #> '{launch_journal,version}', "
+    "'discovery', provider_metadata #> '{launch_journal,discovery}')"
 )
 _BINDING_HELD = f"(CAST(:binding AS jsonb) IS NULL OR {_BINDING_DOC} = CAST(:binding AS jsonb))"
 # The recorded launch target's core (``TARGET_CORE``) is still the one a write was decided on.
@@ -359,8 +361,10 @@ def binding_doc(binding: dict) -> dict:
         "attempt": binding.get("launch_attempt_id"),
         "user": binding.get("user_id"),
         "route": binding.get("sync_route"),
-        "target": binding.get("target_doc"),
+        "target": binding.get("raw_target"),
         "requests": binding.get("requests_doc"),
+        "version": binding.get("raw_version"),
+        "discovery": binding.get("raw_discovery"),
     }
 
 

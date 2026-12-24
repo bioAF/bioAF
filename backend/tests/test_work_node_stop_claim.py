@@ -210,9 +210,20 @@ async def test_a_stop_displaced_mid_attempt_answers_409_with_the_committed_row(s
     from app.services.work_node_service import WorkNodeService
 
     node = await _row(session, comp_bio_user, status="running")
+
+    async def displaced(*a, **kw):
+        # Another worker takes the Stop over (a new claim generation) while this one runs.
+        async with async_session_factory() as other:
+            await other.execute(
+                text("UPDATE compute_sessions SET stop_claimed_at = now() + interval '1 second' WHERE id = :id"),
+                {"id": node.id},
+            )
+            await other.commit()
+        raise work_node_stop.ClaimLost()
+
     with (
         patch("app.services.work_node_service.get_work_node_adapter"),
-        patch.object(work_node_stop, "release", AsyncMock(side_effect=work_node_stop.ClaimLost())),
+        patch.object(work_node_stop, "release", AsyncMock(side_effect=displaced)),
     ):
         async with async_session_factory() as db:
             with pytest.raises(ConflictError):
@@ -231,10 +242,13 @@ async def test_background_stops_run_bounded_and_never_hold_up_the_report_round(s
 
     nodes = [await _row(session, comp_bio_user, status="stop_failed") for _ in range(3)]
     gate = asyncio.Event()
+    two_started = asyncio.Event()
     started: list[int] = []
 
     async def slow_finish(db, node, **kw):
         started.append(node.id)
+        if len(started) >= 2:
+            two_started.set()
         await gate.wait()
         return False
 
@@ -247,7 +261,9 @@ async def test_background_stops_run_bounded_and_never_hold_up_the_report_round(s
     ):
         await asyncio.wait_for(jobs._work_node_heartbeat()(), 10)  # returns while the Stops still run
         reported.assert_awaited_once()
-        await asyncio.sleep(0.2)
+        await asyncio.wait_for(two_started.wait(), 10)  # a barrier, not a guess at scheduling time
+        for _ in range(20):
+            await asyncio.sleep(0)  # give a third (unbounded) start every chance to happen
         assert len(started) == 2  # bounded: the third waits for a later pass
         gate.set()
         await WorkNodeService.drain_background_stops()
@@ -728,3 +744,78 @@ async def test_a_vm_replaced_while_a_recorded_release_is_recovered_is_never_mark
         await WorkNodeService._background_stop(node.id, node.organization_id, "stopping")
     row = await _fresh(node.id)
     assert row.status != "stopped" and row.sync_private_key == "sync-private"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "journal",
+    [
+        {"version": 99, "target": {"provider": "gce", "location": "p"}},
+        {"version": 2, "target": {}},
+        {"version": 2, "target": {"provider": "gce", "placements": 5}},
+        {"version": 2, "target": {"provider": "gce", "deployment": "x"}},
+    ],
+    ids=["unsupported_version_with_target", "empty_target", "numeric_placements", "string_deployment"],
+)
+async def test_a_stop_with_any_malformed_launch_evidence_ends_recoverable_and_keeps_its_key(
+    session, comp_bio_user, journal
+):
+    """Round 11 item 2: every unreadable shape reaches stop_failed/state_unknown with the sync key kept, never
+    an exception that leaves the node `stopping`."""
+    from app.database import async_session_factory
+    from app.services.work_node_service import WorkNodeService
+
+    node = await _row(session, comp_bio_user, status="running", metadata={"launch_journal": journal})
+    node.sync_private_key = "sync-private"
+    await session.commit()
+    with patch("app.services.work_node_service.get_work_node_adapter") as adapter:
+        adapter.return_value.is_local = False
+        adapter.return_value.observe_instance = AsyncMock(side_effect=AssertionError("read the provider"))
+        async with async_session_factory() as db:
+            await WorkNodeService.stop_work_node(db, node.id, comp_bio_user.id, org_id=comp_bio_user.organization_id)
+    row = await _fresh(node.id)
+    assert (row.status, row.stop_failure) == ("stop_failed", "state_unknown")
+    assert row.sync_private_key == "sync-private"
+
+
+@pytest.mark.asyncio
+async def test_launch_evidence_made_unreadable_during_a_stops_save_ends_recoverable_with_its_key(
+    session, comp_bio_user
+):
+    """Round 11 item 2: through stop_work_node: the journal becomes unreadable while the save runs. Nothing is
+    deleted; the Stop ends stop_failed/state_unknown (never left `stopping`) and keeps the sync key."""
+    from app.database import async_session_factory
+    from app.services import work_node_stop
+    from app.services.work_node_service import WorkNodeService
+    from tests.support.work_node_clouds import adapter_double
+
+    node = await _row(
+        session, comp_bio_user, status="running", metadata={"launch_journal": {"version": 2, "requests": []}}
+    )
+    node.sync_private_key = "sync-private"
+    node.host_public_key = "ssh-ed25519 AAAAhost"
+    await session.commit()
+    adapter = adapter_double()
+    adapter.is_local = False
+
+    async def corrupt_then_save(**kwargs):
+        async with async_session_factory() as db:
+            await db.execute(
+                text(
+                    "UPDATE compute_sessions SET provider_metadata = jsonb_set(provider_metadata, '{launch_journal,version}', '99') WHERE id = :id"
+                ),
+                {"id": node.id},
+            )
+            await db.commit()
+        return work_node_stop.SaveResult(True)
+
+    with (
+        patch("app.services.work_node_service.get_work_node_adapter", return_value=adapter),
+        patch.object(work_node_stop, "save_with_recovery", side_effect=corrupt_then_save),
+    ):
+        async with async_session_factory() as db:
+            await WorkNodeService.stop_work_node(db, node.id, comp_bio_user.id, org_id=comp_bio_user.organization_id)
+    row = await _fresh(node.id)
+    assert (row.status, row.stop_failure) == ("stop_failed", "state_unknown")
+    assert row.sync_private_key == "sync-private"
+    assert not adapter.delete_instance.called

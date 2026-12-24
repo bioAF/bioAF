@@ -264,6 +264,11 @@ def binding_of(node) -> dict:
         # The recorded target and requests themselves, which a write that depends on this binding guards on.
         "target_doc": target or None,
         "requests_doc": raw_journal.get("requests") if isinstance(raw_journal, dict) else None,
+        # The raw recorded documents the database fingerprint reads (``work_node_records._BINDING_DOC``),
+        # exactly as stored, so both sides compare the same thing however malformed it is.
+        "raw_target": raw_journal.get("target") if isinstance(raw_journal, dict) else None,
+        "raw_version": raw_journal.get("version") if isinstance(raw_journal, dict) else None,
+        "raw_discovery": raw_journal.get("discovery") if isinstance(raw_journal, dict) else None,
         # The row and its launch's journal must describe the same deployment: a binding they disagree on (or
         # whose journal cannot be read) is never interpreted (no observation of it is evidence of anything).
         "conflict": unreadable or _binding_conflict(node, target, placements, requests),

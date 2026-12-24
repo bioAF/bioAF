@@ -525,6 +525,7 @@ async def advance_launches(adapter, session_factory) -> None:
                 token = await _claim_discovery_round(session_factory, node, journal, _now())
                 if token is not None:
                     try:
+                        node = await _claimed_row(session_factory, node)
                         if await complete_partial_binding(adapter, session_factory, node):
                             await _end_discovery(session_factory, node, "completed")
                     finally:
@@ -568,6 +569,7 @@ async def _resume_readiness(adapter, session_factory, node, journal) -> None:
         completed = False
         if token is not None:
             try:
+                node = await _claimed_row(session_factory, node)
                 completed = await complete_partial_binding(adapter, session_factory, node)
             finally:
                 await _release_round(session_factory, node, token)
@@ -968,7 +970,16 @@ async def _discovery_round(adapter, session_factory, node, journal, now: datetim
         await _release_round(session_factory, node, token)
 
 
+async def _claimed_row(session_factory, node):
+    """The row as it stands once a round is claimed (the claim itself changed its journal): a settlement is
+    decided on, and its writes guarded by, exactly this evidence."""
+    async with session_factory() as db:
+        fresh = await db.get(type(node), node.id)
+    return fresh if fresh is not None else node
+
+
 async def _run_round(adapter, session_factory, node, journal, now: datetime, token: str) -> None:
+    node = await _claimed_row(session_factory, node)
     outcome = await settled_outcome(adapter, node)  # the one settlement entry point, bounded
     if not await _holds_round(session_factory, node, token):
         return  # its time passed: another round may have claimed and acted since; nothing is applied

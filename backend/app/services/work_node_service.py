@@ -1079,10 +1079,17 @@ class WorkNodeService:
                     claim=claim,
                 )
             except work_node_stop.ClaimLost:
-                # Displaced: another worker owns this Stop now. Nothing is recorded or counted here.
-                logger.warning("Stop of work node %d was taken over; leaving it to its new owner", node.id)
                 await session.rollback()
-                return False
+                # Still this worker's claim, but the binding it began on changed (or became unreadable): nothing
+                # more is done to the VM, and the Stop ends in the recoverable failure with its key kept.
+                claim.binding = None
+                if await WorkNodeService._still_claimed(session, node, claim):
+                    logger.warning("Work node %d: its binding changed during the Stop; keeping it", claim.node_id)
+                    outcome = work_node_stop.StopResult(STOP_STATE_UNKNOWN)
+                else:
+                    # Displaced: another worker owns this Stop now. Nothing is recorded or counted here.
+                    logger.warning("Stop of work node %d was taken over; leaving it to its new owner", claim.node_id)
+                    return False
             except Exception:
                 logger.exception("Stopping work node %d raised; keeping it", node.id)
                 outcome = work_node_stop.StopResult(STOP_STATE_UNKNOWN)
@@ -1239,7 +1246,8 @@ class WorkNodeService:
         this claim, fresh, inside its attempt's time, for its attempt and bound VM)."""
         from app.services.work_node_records import hold_stop_claim
 
-        if not await hold_stop_claim(session, node_id=node.id, org_id=node.organization_id, **claim.guard()):
+        # The claim's own identifiers: the row may have been expired by a rollback just before this check.
+        if not await hold_stop_claim(session, node_id=claim.node_id, org_id=claim.org_id, **claim.guard()):
             await session.rollback()
             return False
         await session.refresh(node)

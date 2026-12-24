@@ -156,6 +156,22 @@ class LaunchJournal:
         return doc
 
 
+def _target(raw) -> dict | None:
+    """A recorded launch target, validated: a document whose nested evidence has the recorded shapes
+    (placements a list of documents; deployment, image and storage documents). Anything else is unreadable."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict) or not raw:
+        raise JournalError("malformed launch target")
+    placements = raw.get("placements")
+    if placements is not None and not (isinstance(placements, list) and all(isinstance(p, dict) for p in placements)):
+        raise JournalError("malformed launch target placements")
+    for key in ("deployment", "image", "storage"):
+        if raw.get(key) is not None and not isinstance(raw[key], dict):
+            raise JournalError(f"malformed launch target {key}")
+    return raw
+
+
 def _merge_request(existing: LaunchRequest, entry: LaunchRequest) -> LaunchRequest:
     if existing.state != "requested" and entry.state == "requested":
         return existing  # a late or repeated "requested" never undoes a known answer
@@ -263,7 +279,7 @@ def _read_v2(doc: dict) -> LaunchJournal:
         version=JOURNAL_VERSION,
         requests=tuple(requests),
         runner=runner,
-        target=doc.get("target") if isinstance(doc.get("target"), dict) else None,
+        target=_target(doc.get("target")),
         reserved_at=doc.get("reserved_at"),
         readiness_deadline=doc.get("readiness_deadline"),
         readiness_runner=doc.get("readiness_runner") if isinstance(doc.get("readiness_runner"), dict) else None,
