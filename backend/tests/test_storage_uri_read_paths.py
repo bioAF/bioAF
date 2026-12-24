@@ -185,3 +185,55 @@ async def test_a_recorded_s3_version_is_served_only_while_its_bucket_keeps_versi
         assert resp.status_code == 200, resp.text
         if route == "content":
             assert resp.content == b"bytes"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reader", ["download", "staging"])
+@pytest.mark.parametrize("recorded", ["versionid", "etag"])
+async def test_one_versioning_decision_per_recorded_s3_file(
+    client, admin_token, admin_user, sample_file, session, monkeypatch, mode_adapter_factory, reader, recorded
+):
+    """Round 16 item 7: the storage eligibility policy is decided once per File by its one owner
+    (``servable_version``, through the S3 adapter's single versioning check): download and Work Node staging read
+    the bucket's versioning exactly once, and still serve the pinned version."""
+    from app.adapters.storage.s3 import S3StorageProvider
+    from app.models.file_verification import FileVerification
+    from app.services.work_node_service import WorkNodeService
+    from app.settings_contract import ComputeMode
+    from tests.support.fake_s3 import FakeS3
+
+    uri = "s3://bioaf-raw-t/recorded.png"
+    await _diverge_file_storage_uri(session, sample_file.id, uri)
+    await session.execute(text("UPDATE files SET size_bytes = 5 WHERE id = :id"), {"id": sample_file.id})
+    adapter = mode_adapter_factory(S3StorageProvider, org_slug="t", mode=ComputeMode.KUBERNETES)
+    adapter._region = "us-east-1"
+    fake = FakeS3()
+    obj = fake.put("bioaf-raw-t", "recorded.png", b"bytes")
+    version = f"versionid:{obj.version_id}" if recorded == "versionid" else f"etag:{obj.etag}"
+    session.add(
+        FileVerification(
+            organization_id=admin_user.organization_id,
+            file_id=sample_file.id,
+            status="not_required",
+            discovery_context={"resolved_identity": {"uri": uri, "version": version, "size_bytes": 5}},
+        )
+    )
+    await session.commit()
+    await session.refresh(sample_file)  # its URI and size were changed in SQL above
+
+    async def creds():
+        return None
+
+    monkeypatch.setattr(adapter, "_get_credentials", creds)
+    monkeypatch.setattr(adapter, "_get_s3_client", lambda credentials=None, **_: fake)
+    monkeypatch.setattr("app.adapters.registry.get_storage_adapter", lambda: adapter)
+    if reader == "download":
+        resp = await client.get(
+            f"/api/files/{sample_file.id}/download", headers={"Authorization": f"Bearer {admin_token}"}
+        )
+        assert resp.status_code == 200, resp.text
+        assert f"VersionId={obj.version_id}" in resp.json()["download_url"]
+    else:
+        (spec,), _ = await WorkNodeService._resolve_inputs(session, admin_user.organization_id, [sample_file.id])
+        assert spec["version"] == f"versionid:{obj.version_id}", spec
+    assert len([c for c in fake.calls if c[0] == "get_bucket_versioning"]) == 1, fake.calls

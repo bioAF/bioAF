@@ -3858,7 +3858,6 @@ async def test_an_expired_attempt_is_counted_only_on_the_row_and_binding_the_sto
     """Round 16 item 6: after the takeover claim, the row's launch identity changes (or the row becomes a notebook
     session) before the expired attempt is counted. The count is one of the Stop's guarded writes: nothing is
     counted and the attempt is not marked finished."""
-    from datetime import timedelta
 
     from app.database import async_session_factory
     from app.services import work_node_lifecycle, work_node_service

@@ -428,9 +428,8 @@ class WorkNodeService:
             evidence = await serving_evidence(session, f)  # what the decision below rests on
             try:
                 pinned = await servable_version(session, f, storage)
+                # Already the immutable version the node copies (``servable_version`` pins it, once).
                 current = pinned is None or await storage.is_current_version(pinned)
-                if pinned is not None and current and not storage.is_local:
-                    pinned = await storage.pinned_identity(pinned)  # the immutable version the node copies
             except NotServable:
                 current = False
             except UnpinnableVersion:
@@ -1319,8 +1318,6 @@ class WorkNodeService:
         if attempt.get("finished") or started is None or datetime.now(timezone.utc) < started + ATTEMPT_BUDGET:
             return
         import json
-
-        from sqlalchemy import text
 
         # One statement: counted and marked settled together, only while that attempt is still unsettled, so
         # a repeated or concurrent settlement never counts it twice.

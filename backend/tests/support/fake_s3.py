@@ -121,6 +121,7 @@ class FakeS3:
     # -- client surface ---------------------------------------------------------------------
 
     def get_bucket_versioning(self, Bucket, ExpectedBucketOwner=None):
+        self.calls.append(("get_bucket_versioning", {"Bucket": Bucket}))
         # As the SDK answers: "Enabled" while versioning is on; a bucket never versioned has no Status.
         if self.suspended:
             return {"Status": "Suspended"}

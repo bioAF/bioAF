@@ -248,3 +248,9 @@
   evidence; legacy single-subnet launches bind at once; EC2 VMs are read only in their recorded Region; the
   object-version grant names the Work Node role exactly; legacy Files are served only from storage that keeps
   versions.
+- The launch contract covers the sending process, reservation time and requested machine allocation, and every
+  guarded write compares the complete launch evidence; incomplete modern journals are never read as legacy and
+  fail at their window; a bound VM needs one settled created request; Stop and key replacement share one
+  reading of a row's VM evidence; a Stop claims only the binding it selected, decides takeover from the row it
+  replaced and records every outcome only under its claim; S3 versioning is decided once per File read, for
+  content too.

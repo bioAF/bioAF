@@ -130,9 +130,9 @@ inputs under `/data` stay owned by root and are readable by the scientist.
 
 Supported storage versions every bucket (bioAF's Terraform enables S3 versioning and GCS generations). An S3
 bucket that was never versioned, or whose versioning is suspended, is not a supported installation: no File
-stored there can be downloaded or staged (whether it was recorded by ETag, by version ID, or, for a File
-registered before versions were recorded, by nothing at all), and the request is refused rather than served
-from whatever is at the name. Objects written before versioning was turned on
+stored there can be shown, downloaded or staged (whether it was recorded by ETag, by version ID, or, for a
+File registered before versions were recorded, by nothing at all), and the request is refused rather than
+served from whatever is at the name. The bucket's versioning is read once for each File read. Objects written before versioning was turned on
 remain usable while it stays on.
 
 A GCP Work Node is read and acted on only in the project its row or launch recorded, and an AWS Work Node
@@ -141,9 +141,15 @@ only in the Region its launch recorded (or the one its recorded Availability Zon
 Stop ends `stop_failed` with an unknown state and the VM is left for an operator to check; the configured
 project or Region is never assumed.
 
-Each launch records its complete contract with its reservation (owner, route, the recorded target and journal
-version). A node whose row no longer matches it is never made available, observed, saved or deleted: a launch
-in progress fails with its keys kept, and a Stop ends `stop_failed` with an unknown state.
+Each launch records its complete contract with its reservation (owner, route, the recorded target, journal
+version, sending process, reservation time and requested machine allocation). A node whose row no longer
+matches it is never made available, observed, saved or deleted: a launch in progress fails with its keys kept,
+and a Stop ends `stop_failed` with an unknown state. A journal written by this release that has lost its target
+or version is unreadable, never treated as one from an earlier release; once the launch's window passes it
+fails with its keys and evidence kept. A VM is made available or released only when exactly one request of its
+launch is answered as having made it and every other was refused (a Stop or discovery that finds the VM records
+that answer when it binds it). A row that keeps a VM's immutable ID but neither its name nor its launch
+attempt keeps its key, and a Stop of it ends `stop_failed` with an unknown state.
 
 ## Upgrade and rollback
 

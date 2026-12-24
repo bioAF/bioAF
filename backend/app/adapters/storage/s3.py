@@ -975,16 +975,16 @@ class S3StorageProvider(StorageProvider):
             return
         creds = await self._get_credentials()
 
-        def status() -> str:
+        def check() -> None:
             bucket, _ = self._parse_uri(uri)
-            return str(self._get_s3_client(creds).get_bucket_versioning(Bucket=bucket).get("Status") or "")
+            _require_versioning_enabled(self._get_s3_client(creds), bucket)
 
         try:
-            enabled = await asyncio.to_thread(status) == "Enabled"
+            await asyncio.to_thread(check)
+        except UnpinnableVersion:
+            raise
         except Exception as exc:
             raise self.normalized_read_error(exc, uri) from exc
-        if not enabled:
-            raise UnpinnableVersion("the bucket does not keep versions (unsupported storage)")
 
     async def pinned_identity(self, identity: ObjectIdentity) -> ObjectIdentity:
         """The immutable S3 version ``identity`` names: its version ID, or (recorded as an ETag) the object's
@@ -1017,8 +1017,7 @@ class S3StorageProvider(StorageProvider):
                 current = str(head.get("VersionId") or "")
                 if not current or str(head.get("ETag") or "").strip('"') != value.strip('"'):
                     raise UnpinnableVersion("the recorded ETag has no immutable version to sign")
-            if client.get_bucket_versioning(Bucket=bucket).get("Status") != "Enabled":
-                raise UnpinnableVersion("the bucket does not keep versions (unsupported storage)")
+            _require_versioning_enabled(client, bucket)
             return current
 
         try:
@@ -1033,7 +1032,10 @@ class S3StorageProvider(StorageProvider):
         if self.is_local and identity.version.startswith("local:"):
             # The local store's own version stamp, already compared with the object by the caller.
             return await self.generate_signed_url(identity.uri, method="GET", expiry_seconds=expiry_seconds)
-        pinned = await self.pinned_identity(identity)
+        # A version ID is already pinned, by the one decision that pinned it (``servable_version`` through
+        # ``pinned_identity``, which enforced the support decision): signed as it is, never decided again. An ETag
+        # is pinned here first.
+        pinned = identity if identity.version.startswith("versionid:") else await self.pinned_identity(identity)
         creds = await self._get_credentials()
 
         def sign() -> str:
@@ -2259,3 +2261,12 @@ class S3StorageProvider(StorageProvider):
                 }
             )
         return results
+
+
+def _require_versioning_enabled(client, bucket: str) -> None:
+    """The one S3 statement of the documented support decision: a bucket keeps versions only while its
+    versioning is Enabled; a suspended or never-versioned bucket is unsupported storage (``UnpinnableVersion``)."""
+    from app.adapters.models import UnpinnableVersion
+
+    if str(client.get_bucket_versioning(Bucket=bucket).get("Status") or "") != "Enabled":
+        raise UnpinnableVersion("the bucket does not keep versions (unsupported storage)")

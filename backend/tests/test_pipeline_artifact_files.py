@@ -344,6 +344,17 @@ async def test_an_interrupted_moves_copy_never_costs_the_original(
 # the object being adopted; a destination replaced during publication is never adopted.
 
 
+def _assert_shown(content, fake, data: bytes) -> None:
+    """The File is shown as exactly ``data`` from supported storage. An S3 bucket that does not keep versions is
+    unsupported storage (the documented support decision), so nothing in it is shown: refused, never served."""
+    from tests.support.fake_s3 import FakeS3
+
+    if isinstance(fake, FakeS3) and not fake.versioning:
+        assert content.status_code == 409, content.text
+        return
+    assert (content.status_code, content.content) == (200, data)
+
+
 @pytest.fixture(
     params=[("gcs", True), ("gcs", False), ("s3", True), ("s3", False)],
     ids=["gcs-versioned", "gcs-unversioned", "s3-versioned", "s3-unversioned"],
@@ -480,7 +491,7 @@ async def test_a_retried_move_whose_source_is_gone_keeps_the_remaining_copy(
     # The move could not prove the copy (its source is gone), but the provider's digest recorded when the trace
     # was registered proves the copy's bytes: the File is shown, as exactly those bytes (round 10 item 7).
     content = await client.get(f"/api/files/{trace.id}/content", headers=_auth(admin_token))
-    assert (content.status_code, content.content) == (200, TRACE_ORIGINAL)
+    _assert_shown(content, fake, TRACE_ORIGINAL)
     if readiness == "awaiting":
         assert (await _retry(session, trace)).ready_at is None
 
@@ -529,7 +540,7 @@ async def test_an_inconclusive_comparison_keeps_every_copy(
     content = await client.get(f"/api/files/{trace.id}/content", headers=_auth(admin_token))
     if fault == "timeout":
         # The source was still there: the retried move proved its copy, so the File is shown.
-        assert (content.status_code, content.content) == (200, TRACE_ORIGINAL)
+        _assert_shown(content, fake, TRACE_ORIGINAL)
     else:
         # The source vanished before the copy could be proved: kept, not shown until verified again.
         assert content.status_code == 409
@@ -582,7 +593,7 @@ async def test_returning_to_an_earlier_experiment_keeps_the_file_readable(
     assert _live(fake, a_uri, adapter) == TRACE_ORIGINAL
     assert _live(fake, b_uri, adapter) is None
     content = await client.get(f"/api/files/{trace.id}/content", headers=_auth(admin_token))
-    assert (content.status_code, content.content) == (200, TRACE_ORIGINAL)
+    _assert_shown(content, fake, TRACE_ORIGINAL)
 
 
 async def test_a_destination_replaced_during_publication_is_never_adopted(
@@ -621,7 +632,7 @@ async def test_a_destination_replaced_during_publication_is_never_adopted(
     await session.refresh(trace)
     assert trace.storage_uri == source_uri
     content = await client.get(f"/api/files/{trace.id}/content", headers=_auth(admin_token))
-    assert (content.status_code, content.content) == (200, TRACE_ORIGINAL)
+    _assert_shown(content, fake, TRACE_ORIGINAL)
 
 
 # -- deletion needs positive evidence (tenth review) ----------------------------------------------

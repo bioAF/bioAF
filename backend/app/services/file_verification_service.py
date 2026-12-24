@@ -196,23 +196,25 @@ async def serving_evidence(session: AsyncSession, file: File) -> dict:
 
 
 async def servable_version(session: AsyncSession, file: File, adapter):
-    """The one decision of which stored version may be served as ``file``: its recorded version (callers pin
-    to it); for evidence a move invalidated, the live object only when it is positively proven to be the
-    File's recorded bytes (``recorded_bytes_evidence`` True), pinned to that version; None for a legacy File
-    with no recorded version. Every answer is only for storage that keeps versions (``require_kept_versions``,
-    the documented support decision, decided here once for content, download and Work Node staging alike:
-    ``UnpinnableVersion`` otherwise). Raises ``NotServable`` otherwise."""
+    """The one decision of which stored version may be served as ``file``, made once per read for content,
+    download and Work Node staging alike: its recorded version, pinned (``pinned_identity``: the immutable
+    version every caller reads, signs or copies, never re-pinned); for evidence a move invalidated, the live
+    object only when it is positively proven to be the File's recorded bytes (``recorded_bytes_evidence``
+    True), pinned the same way; None for a legacy File with no recorded version. Every answer is only for
+    storage that keeps versions, the documented support decision, which the storage BAL enforces in exactly
+    those two calls (``pinned_identity``, and ``require_kept_versions`` for a legacy File): ``UnpinnableVersion``
+    otherwise. Raises ``NotServable`` otherwise."""
     if file.storage_deleted or file.deleted_at is not None:
         raise NotServable()  # its bytes are gone, or the File is: nothing is served as it
-    await adapter.require_kept_versions(file.storage_uri or file.gcs_uri)
     recorded = await recorded_version(session, file)
     if recorded.identity is not None:
-        return recorded.identity
+        return await adapter.pinned_identity(recorded.identity)
     if not recorded.invalidated:
+        await adapter.require_kept_versions(file.storage_uri or file.gcs_uri)
         return None
     live = await adapter.current_identity(file.storage_uri or file.gcs_uri)
     if await recorded_bytes_evidence(session, file, live) is True:
-        return live
+        return await adapter.pinned_identity(live)
     raise NotServable()
 
 
