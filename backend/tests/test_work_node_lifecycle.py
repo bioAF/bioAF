@@ -3710,3 +3710,55 @@ async def test_readiness_resumed_after_a_restart_verifies_the_machine_the_launch
         assert row.status == "running" and row.access_url
     else:
         assert row.status != "running" and row.access_url is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("which", ["no_target", "no_version"])
+@pytest.mark.parametrize("bound", [False, True], ids=["unbound", "bound"])
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+async def test_a_launch_whose_journal_cannot_be_read_fails_unresolved_at_its_window(
+    session,
+    comp_bio_user,
+    seed_environment,
+    seed_project,
+    seed_session_credentials,
+    seed_platform_config,
+    cloud,
+    bound,
+    which,
+):
+    """Round 16 item 4: a modern journal loses its target or version, and its launch's readiness window passes.
+    The heartbeat applies the same unresolved-launch deadline: the node fails (it no longer holds admission),
+    keeps its credentials and keeps its recorded evidence exactly as it was; nothing is sent or deleted."""
+    from datetime import datetime, timedelta, timezone
+
+    from app.database import async_session_factory
+    from app.services import work_node_lifecycle
+    from app.services.work_node_lifecycle import Placed
+
+    fake: Any = FakeEc2() if cloud == "aws" else FakeGce()
+    async with _cloud(session, cloud, fake) as adapter:
+        placed = (
+            None if bound else patch.object(work_node_lifecycle, "place", AsyncMock(return_value=Placed("uncertain")))
+        )
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(patch("app.services.work_node_lifecycle.start_readiness"))
+            if placed is not None:
+                stack.enter_context(placed)
+            node_id = await _launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+        await _change_contract(node_id, which)
+        long_ago = datetime.now(timezone.utc) - timedelta(hours=3)
+        async with async_session_factory() as db:
+            await db.execute(
+                text("UPDATE compute_sessions SET created_at = :t WHERE id = :id"), {"t": long_ago, "id": node_id}
+            )
+            await db.commit()
+        before = (await _fresh(node_id)).provider_metadata["launch_journal"]
+        sent = len(_sends(cloud, fake))
+        with patch.object(work_node_lifecycle, "runner_may_still_run", return_value=False):
+            await work_node_lifecycle.advance_launches(adapter, async_session_factory)
+    row = await _fresh(node_id)
+    assert row.status == "failed", row.status
+    assert row.sync_private_key and row.access_url is None
+    assert row.provider_metadata["launch_journal"] == before
+    assert len(_sends(cloud, fake)) == sent and not _vm_deletes(cloud, fake)

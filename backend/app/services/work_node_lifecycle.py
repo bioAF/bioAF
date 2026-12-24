@@ -548,8 +548,12 @@ async def advance_launches(adapter, session_factory) -> None:
         try:
             journal = read_journal(node.provider_metadata)
         except JournalError:
-            continue
+            journal = None
         if journal is None:
+            # Unreadable or missing launch evidence is unresolved, never skipped: once the launch's window (from
+            # its reservation) has passed, it fails as unresolved like any other, keeping its credentials and its
+            # recorded evidence exactly as they are. Nothing is sent, bound or deleted on it.
+            await _expire_unreadable(session_factory, node)
             continue
         try:
             if node.gce_instance_name and node.status == "starting":
@@ -569,6 +573,25 @@ async def advance_launches(adapter, session_factory) -> None:
                         await _release_round(session_factory, node, token)
         except Exception:
             logger.exception("Advancing the launch of work node %s raised; next pass retries", node.id)
+
+
+async def _expire_unreadable(session_factory, node) -> None:
+    if node.status != "starting":
+        return
+    try:
+        if _now() < readiness_deadline_from(node.created_at or _now()):
+            return
+        await _fail(
+            session_factory,
+            node.id,
+            node.organization_id,
+            node.launch_attempt_id,
+            FAILURE_REASON_UNKNOWN,
+            UNRESOLVED_MESSAGE,
+        )
+        logger.warning("Work node %s: launch evidence unreadable past its readiness window; failed unresolved", node.id)
+    except Exception:
+        logger.exception("Expiring the unreadable launch of work node %s raised; next pass retries", node.id)
 
 
 async def recorded_binding(session_factory, node_id: int, org_id: int) -> dict | None:
