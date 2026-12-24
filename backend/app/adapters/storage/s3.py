@@ -968,9 +968,9 @@ class S3StorageProvider(StorageProvider):
 
     async def pinned_identity(self, identity: ObjectIdentity) -> ObjectIdentity:
         """The immutable S3 version ``identity`` names: its version ID, or (recorded as an ETag) the object's
-        current version ID while its ETag is exactly the recorded one. The null version (written before
-        versioning) counts only while the bucket's versioning is Enabled. Anything else is unsupported storage:
-        ``UnpinnableVersion``, never a read by name."""
+        current version ID while its ETag is exactly the recorded one. Only a bucket whose versioning is
+        Enabled is supported: a suspended or never-versioned bucket is ``UnpinnableVersion`` for every pin
+        (null or real version ID), never a read by name. SDK read errors leave as the BAL's normalized errors."""
         from app.adapters.models import UnpinnableVersion
 
         if self.is_local and identity.version.startswith("local:"):
@@ -997,11 +997,17 @@ class S3StorageProvider(StorageProvider):
                 current = str(head.get("VersionId") or "")
                 if not current or str(head.get("ETag") or "").strip('"') != value.strip('"'):
                     raise UnpinnableVersion("the recorded ETag has no immutable version to sign")
-            if current == "null" and client.get_bucket_versioning(Bucket=bucket).get("Status") != "Enabled":
-                raise UnpinnableVersion("the bucket does not version this object")
+            if client.get_bucket_versioning(Bucket=bucket).get("Status") != "Enabled":
+                raise UnpinnableVersion("the bucket does not keep versions (unsupported storage)")
             return current
 
-        return identity.model_copy(update={"version": f"versionid:{await asyncio.to_thread(resolve)}"})
+        try:
+            pinned = await asyncio.to_thread(resolve)
+        except UnpinnableVersion:
+            raise
+        except Exception as exc:
+            raise self.normalized_read_error(exc, identity.uri) from exc
+        return identity.model_copy(update={"version": f"versionid:{pinned}"})
 
     async def sign_version_read(self, identity: ObjectIdentity, *, expiry_seconds: int = 3600) -> str:
         if self.is_local and identity.version.startswith("local:"):

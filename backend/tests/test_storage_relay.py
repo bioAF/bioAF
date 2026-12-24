@@ -281,6 +281,7 @@ async def test_each_store_signs_a_read_of_exactly_one_version():
 
     s3 = S3StorageProvider(mode=ComputeMode.KUBERNETES)
     client = MagicMock()
+    client.get_bucket_versioning.return_value = {"Status": "Enabled"}
     client.generate_presigned_url.return_value = "https://signed"
     with (
         patch.object(s3, "_get_credentials", AsyncMock(return_value=None)),
@@ -294,6 +295,7 @@ async def test_each_store_signs_a_read_of_exactly_one_version():
         assert client.head_object.call_args.kwargs["IfMatch"] == "x"
         assert client.generate_presigned_url.call_args.kwargs["Params"]["VersionId"] == "v7"
         # No immutable version (an unversioned bucket), or another ETag: never signed by name.
+        client.get_bucket_versioning.return_value = {}
         for head in ({"VersionId": "null", "ETag": '"x"'}, {"ETag": '"x"'}, {"VersionId": "v8", "ETag": '"y"'}):
             client.head_object.return_value = head
             with pytest.raises(ValueError):
@@ -431,9 +433,80 @@ async def test_an_etag_recorded_s3_input_is_staged_as_its_version_or_refused():
         patch.object(s3, "_get_s3_client", return_value=client),
     ):
         client.head_object.return_value = {"VersionId": "v7", "ETag": '"x"'}
+        client.get_bucket_versioning.return_value = {"Status": "Enabled"}
         assert (await s3.pinned_identity(identity)).version == "versionid:v7"
         client.head_object.return_value = {"VersionId": "null", "ETag": '"x"'}
         for status in ({"Status": "Suspended"}, {}):
             client.get_bucket_versioning.return_value = status
             with pytest.raises(UnpinnableVersion):
                 await s3.pinned_identity(identity)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version", ["etag:x", "versionid:v7"])
+async def test_s3_pinning_refuses_every_bucket_that_is_not_versioning_enabled(version):
+    """Round 13 item 7: a bucket that does not version (suspended, or never enabled) is unsupported storage
+    for every pin, not only the null version: an ETag that resolves to an older real version ID left over
+    from before a suspension is refused too."""
+    from unittest.mock import AsyncMock, MagicMock
+
+    from app.adapters.models import ObjectIdentity, UnpinnableVersion
+    from app.adapters.storage.s3 import S3StorageProvider
+    from app.settings_contract import ComputeMode
+
+    s3 = S3StorageProvider(mode=ComputeMode.KUBERNETES)
+    client = MagicMock()
+    client.head_object.return_value = {"VersionId": "v7", "ETag": '"x"'}
+    identity = ObjectIdentity(uri="s3://bioaf-raw/k", size_bytes=1, version=version)
+    with (
+        patch.object(s3, "_get_credentials", AsyncMock(return_value=None)),
+        patch.object(s3, "_get_s3_client", return_value=client),
+    ):
+        client.get_bucket_versioning.return_value = {"Status": "Enabled"}
+        assert (await s3.pinned_identity(identity)).version == "versionid:v7"
+        for status in ({"Status": "Suspended"}, {}):
+            client.get_bucket_versioning.return_value = status
+            with pytest.raises(UnpinnableVersion):
+                await s3.pinned_identity(identity)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call", ["head_object", "get_bucket_versioning"])
+@pytest.mark.parametrize("failure", ["unavailable", "denied", "missing", "network"])
+async def test_s3_pinning_raises_only_normalized_errors(call, failure):
+    """Round 13 item 7: the pin's HeadObject and GetBucketVersioning reads map SDK errors to the BAL's own
+    normalized errors, like every other serving read."""
+    from unittest.mock import AsyncMock, MagicMock
+
+    from botocore.exceptions import ClientError, EndpointConnectionError
+
+    from app.adapters.models import ObjectIdentity, StorageAccessDenied, StorageObjectNotFound, StorageUnavailable
+    from app.adapters.storage.s3 import S3StorageProvider
+    from app.settings_contract import ComputeMode
+
+    def s3_error(code, status):
+        return ClientError({"Error": {"Code": code}, "ResponseMetadata": {"HTTPStatusCode": status}}, "Op")
+
+    raised = {
+        "unavailable": s3_error("ServiceUnavailable", 503),
+        "denied": s3_error("AccessDenied", 403),
+        "missing": s3_error("NoSuchBucket", 404),
+        "network": EndpointConnectionError(endpoint_url="https://s3"),
+    }[failure]
+    expected = {
+        "unavailable": StorageUnavailable,
+        "denied": StorageAccessDenied,
+        "missing": StorageObjectNotFound,
+        "network": StorageUnavailable,
+    }[failure]
+    s3 = S3StorageProvider(mode=ComputeMode.KUBERNETES)
+    client = MagicMock()
+    client.head_object.return_value = {"VersionId": "v7", "ETag": '"x"'}
+    client.get_bucket_versioning.return_value = {"Status": "Enabled"}
+    getattr(client, call).side_effect = raised
+    with (
+        patch.object(s3, "_get_credentials", AsyncMock(return_value=None)),
+        patch.object(s3, "_get_s3_client", return_value=client),
+        pytest.raises(expected),
+    ):
+        await s3.pinned_identity(ObjectIdentity(uri="s3://bioaf-raw/k", size_bytes=1, version="etag:x"))
