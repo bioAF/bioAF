@@ -88,7 +88,8 @@ async def _locked_journal(db: AsyncSession, *, node_id: int, org_id: int, attemp
     row = (
         await db.execute(
             text(
-                "SELECT status, stop_claimed_at, gce_instance_name, provider_metadata FROM compute_sessions "
+                f"SELECT status, stop_claimed_at, gce_instance_name, provider_metadata, {_LAUNCH_DOC} AS launch_doc "
+                "FROM compute_sessions "
                 f"WHERE {_GUARD} AND launch_attempt_id = :attempt {extra} FOR UPDATE"
             ),
             {"id": node_id, "org": org_id, "attempt": attempt_id},
@@ -108,12 +109,17 @@ async def _store_journal(db: AsyncSession, *, node_id: int, org_id: int, journal
     )
 
 
-# The parts of a recorded launch target a send or a bind was decided on: any change refuses it.
-TARGET_CORE = ("provider", "location", "region", "placements", "network", "deployment", "simulated")
-
-
-def target_core(target: dict | None) -> dict:
-    return {k: (target or {}).get(k) for k in TARGET_CORE}
+async def read_launch_doc(session_factory, *, node_id: int, org_id: int) -> dict | None:
+    """The launch's complete recorded evidence (``_LAUNCH_DOC``) as it stands now: what a placement decides on,
+    and every send and bind of that placement requires unchanged."""
+    async with session_factory() as db:
+        row = (
+            await db.execute(
+                text(f"SELECT {_LAUNCH_DOC} AS doc FROM compute_sessions WHERE {_GUARD}"),
+                {"id": node_id, "org": org_id},
+            )
+        ).first()
+        return dict(row.doc) if row is not None and row.doc is not None else None
 
 
 async def open_request(
@@ -123,7 +129,7 @@ async def open_request(
     org_id: int,
     attempt_id: str,
     entry: LaunchRequest,
-    expected_target: dict | None = None,
+    expected_launch: dict | None = None,
 ) -> bool:
     """Record a request as ``requested`` before it is sent, only while this launch still owns the node.
 
@@ -141,9 +147,11 @@ async def open_request(
         except JournalError:
             await db.rollback()
             return False  # unreadable launch evidence: nothing more is ever sent on it
-        if expected_target is not None and target_core(journal.target) != target_core(expected_target):
+        if expected_launch is not None and dict(row.launch_doc or {}) != expected_launch:
             await db.rollback()
-            logger.warning("Work node %s: the recorded launch target changed; request %s not sent", node_id, entry.key)
+            logger.warning(
+                "Work node %s: the recorded launch evidence changed; request %s not sent", node_id, entry.key
+            )
             return False
         if not may_send(journal, entry):
             await db.rollback()
@@ -202,7 +210,7 @@ async def bind_instance(
     location: str | None,
     provider_instance_id: str | None,
     expected: dict | None = None,
-    expected_target: dict | None = None,
+    expected_launch: dict | None = None,
 ) -> bool:
     """Fill the row's missing VM binding from a correlated create, only while the row's binding is still
     ``expected`` (``binding_doc``) when given: the evidence the settlement read was decided on. Never overwrites a recorded binding:
@@ -219,11 +227,11 @@ async def bind_instance(
                 "provider_instance_id = COALESCE(:iid, provider_instance_id) "
                 f"WHERE {_GUARD} AND launch_attempt_id = :attempt AND gce_instance_name IS NULL "
                 "AND (provider_instance_id IS NULL OR provider_instance_id = CAST(:iid AS text)) "
-                f"AND {_BINDING_HELD} AND {_TARGET_HELD}"
+                f"AND {_BINDING_HELD} AND {_LAUNCH_HELD} AND {_NO_CONTRADICTING_ID}"
             ),
             {
                 "binding": _doc(expected),
-                "core": _doc(target_core(expected_target)) if expected_target is not None else None,
+                "launch": _doc(expected_launch),
                 "name": instance_name,
                 "zone": zone,
                 "location": location,
@@ -340,14 +348,19 @@ _BINDING_DOC = (
     "'discovery', provider_metadata #> '{launch_journal,discovery}')"
 )
 _BINDING_HELD = f"(CAST(:binding AS jsonb) IS NULL OR {_BINDING_DOC} = CAST(:binding AS jsonb))"
-# The recorded launch target's core (``TARGET_CORE``) is still the one a write was decided on.
-_TARGET_HELD = (
-    "(CAST(:core AS jsonb) IS NULL OR jsonb_build_object("
-    + ", ".join(
-        f"'{k}', provider_metadata #> '{{launch_journal,target,{k}}}'"
-        for k in ("provider", "location", "region", "placements", "network", "deployment", "simulated")
-    )
-    + ") = CAST(:core AS jsonb))"
+# The launch's complete recorded evidence a placement is decided on: attempt, owner, route, the whole recorded
+# target (deployment, image, storage) and the journal's version. Its requests change as the placement sends.
+_LAUNCH_DOC = (
+    "jsonb_build_object('attempt', launch_attempt_id, 'user', user_id, 'route', sync_route, "
+    "'target', provider_metadata #> '{launch_journal,target}', 'version', provider_metadata #> '{launch_journal,version}')"
+)
+_LAUNCH_HELD = f"(CAST(:launch AS jsonb) IS NULL OR {_LAUNCH_DOC} = CAST(:launch AS jsonb))"
+# A bound immutable ID never contradicts one a created request recorded.
+_NO_CONTRADICTING_ID = (
+    "(CAST(:iid AS text) IS NULL OR jsonb_typeof(provider_metadata #> '{launch_journal,requests}') IS DISTINCT FROM 'array' "
+    "OR NOT EXISTS (SELECT 1 FROM jsonb_array_elements(provider_metadata #> '{launch_journal,requests}') AS r(req) "
+    "WHERE jsonb_typeof(req) = 'object' AND req ->> 'state' = 'created' AND req ? 'instance_id' "
+    "AND req ->> 'instance_id' <> CAST(:iid AS text)))"
 )
 
 

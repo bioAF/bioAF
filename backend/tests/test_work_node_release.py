@@ -1368,3 +1368,122 @@ async def test_a_failed_delete_of_the_same_vm_name_in_another_project_never_sett
     assert result.stop_failure == "delete_unconfirmed"
     saver.assert_not_awaited()
     assert not _deletes("gcp", fake)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["replacement_vm", "storage"])
+async def test_a_binding_changed_after_the_stop_attempt_began_is_never_released(session, comp_bio_user, change):
+    """Round 12 item 1: through stop_work_node with the real EC2 adapter: the bound instance (or the recorded
+    storage) changes after the attempt began. The replacement is never saved to or terminated, nothing is
+    recorded released, and the Stop ends stop_failed/state_unknown."""
+    from sqlalchemy import text
+
+    from app.database import async_session_factory
+    from app.services.work_node_service import WorkNodeService
+
+    row, provider, ec2, patches = await _stored_ec2_node(session, comp_bio_user, stop={})
+    for key, value in (("working_bucket_name", "bioaf-working"), ("storage_stack_uid", "g1")):
+        await session.execute(
+            text(
+                "INSERT INTO platform_config (key, value) VALUES (:k, :v) "
+                "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value"
+            ),
+            {"k": key, "v": value},
+        )
+    await session.execute(
+        text("UPDATE compute_sessions SET status = 'running', provider_metadata = CAST(:md AS jsonb) WHERE id = :id"),
+        {
+            "md": json.dumps(
+                {
+                    "launch_journal": {
+                        "version": 2,
+                        "requests": [],
+                        "target": {"storage": {"generation": "g1", "working_bucket": "bioaf-working"}},
+                    }
+                }
+            ),
+            "id": row.id,
+        },
+    )
+    await session.commit()
+    replacement = ec2._make(
+        {
+            "TagSpecifications": [
+                {"ResourceType": "instance", "Tags": ec2.instances[row.provider_instance_id]["Tags"]}
+            ],
+            "InstanceType": "m5.xlarge",
+        },
+        "other-token",
+        "subnet-a",
+    )
+    ec2.boot(replacement["InstanceId"], "34.0.0.10")
+    sql = {
+        "replacement_vm": "UPDATE compute_sessions SET provider_instance_id = :iid, gce_instance_name = :iid WHERE id = :id",
+        "storage": "UPDATE compute_sessions SET provider_metadata = jsonb_set(provider_metadata, "
+        '\'{launch_journal,target,storage}\', \'{"generation": "g1", "working_bucket": "elsewhere"}\') '
+        "WHERE id = :id",
+    }[change]
+    real_begin = work_node_stop.begin_attempt
+
+    async def begin_then_change(n, claim, *, resuming):
+        attempt = await real_begin(n, claim, resuming=resuming)
+        async with async_session_factory() as db:
+            await db.execute(text(sql), {"iid": replacement["InstanceId"], "id": row.id})
+            await db.commit()
+        return attempt
+
+    saver = AsyncMock(return_value=work_node_stop.SaveResult(True))
+    import contextlib
+
+    with contextlib.ExitStack() as stack:
+        for p in [
+            *patches,
+            patch("app.services.work_node_service.get_work_node_adapter", return_value=provider),
+            patch.object(work_node_stop, "begin_attempt", side_effect=begin_then_change),
+            patch.object(work_node_stop, "save_with_recovery", saver),
+            patch.object(work_node_stop, "revalidate_save", AsyncMock(return_value=None)),
+            patch.object(work_node_stop, "DELETE_POLL_INTERVAL", 0),
+        ]:
+            stack.enter_context(p)
+        async with async_session_factory() as db:
+            await WorkNodeService.stop_work_node(db, row.id, comp_bio_user.id, org_id=comp_bio_user.organization_id)
+    stored = await _fresh_row(row.id)
+    assert (stored.status, stored.stop_failure) == ("stop_failed", "state_unknown")
+    assert not _deletes("aws", ec2) and not saver.await_args_list
+    assert "gone" not in ((stored.provider_metadata or {}).get("stop") or {})
+
+
+@pytest.mark.asyncio
+async def test_a_legacy_journal_project_contradicting_the_row_is_never_observed_or_released():
+    """Round 12 item 3: a version 1 journal recorded project A; the row says project B. Neither is guessed:
+    nothing is observed as evidence, saved, deleted or recorded released."""
+    provider, fake, instance, patches = _gce_cloud()
+    legacy = {
+        "requests": [{"key": instance["zone"], "zone": instance["zone"], "project": "project-a", "state": "created"}]
+    }
+    node = _node("gcp", instance, metadata={"launch_journal": legacy})
+    node.gce_project_id = "proj"
+    result, saver, claim = await _release(provider, patches, node)
+    assert result.stop_failure == work_node_stop.STOP_STATE_UNKNOWN
+    assert not saver.await_args_list and not _deletes("gcp", fake) and not any("gone" in s for s in claim.stored)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+@pytest.mark.parametrize(
+    "journal",
+    [
+        {"version": 2, "requests": [{"key": "a", "state": "refused", "reason": "capacity"}]},
+        {"version": 2, "requests": [], "target": {"image": {"id": 12345}}},
+        {"version": 2, "requests": [{"key": "a", "state": "created", "location": 7}]},
+    ],
+    ids=["only_refused_requests", "numeric_image_id", "numeric_request_location"],
+)
+async def test_contradictory_or_malformed_request_evidence_never_permits_termination(cloud, journal):
+    """Round 12 item 4: the versioned reader rejects inconsistent evidence centrally: no save, no deletion."""
+    provider, fake, instance, patches = CLOUDS[cloud]()
+    result, saver, claim = await _release(
+        provider, patches, _node(cloud, instance, metadata={"launch_journal": journal})
+    )
+    assert result.stop_failure == work_node_stop.STOP_STATE_UNKNOWN
+    assert not saver.await_args_list and not _deletes(cloud, fake) and not any("gone" in s for s in claim.stored)

@@ -650,6 +650,9 @@ async def test_an_incompatible_image_sends_nothing():
         attempt_id="a",
         vm_spec={},
         target=LaunchTarget("gce", "proj", "us-central1", (Placement(zone="us-central1-b"),)),
+        expected_launch={
+            "target": LaunchTarget("gce", "proj", "us-central1", (Placement(zone="us-central1-b"),)).to_dict()
+        },
     )
     assert (placed.kind, placed.reason) == ("refused", "invalid_configuration")
     adapter.send_request.assert_not_awaited()
@@ -762,6 +765,7 @@ async def test_ec2_requests_use_the_targets_deployment_snapshot_not_a_later_conf
             attempt_id="attempt-1",
             vm_spec=_spec(native_machine_type="m5.xlarge"),
             target=target,
+            expected_launch={"target": target.to_dict()},
         )
     (request,) = ec2.requests()
     assert request["NetworkInterfaces"][0]["Groups"][0] == "sg-1"
@@ -895,7 +899,14 @@ async def test_a_launch_revalidates_offerings_instead_of_reusing_the_listing_cac
     spec = {"machine_type": "n2-standard-4", "native_machine_type": "n2-standard-4"}
     with patch("app.services.machine_types.work_node_provider", return_value="gcp"):
         placed = await work_node_lifecycle.place(
-            adapter, None, node_id=1, org_id=1, attempt_id="a", vm_spec=spec, target=target
+            adapter,
+            None,
+            node_id=1,
+            org_id=1,
+            attempt_id="a",
+            vm_spec=spec,
+            target=target,
+            expected_launch={"target": target.to_dict()},
         )
     assert adapter.offered_zones.await_count == 2  # read again for the launch
     assert (placed.kind, placed.reason) == ("refused", "invalid_configuration")
@@ -927,7 +938,16 @@ async def test_the_listing_and_a_launch_decide_availability_the_same_way(offered
         patch.object(work_node_lifecycle.records, "open_request", AsyncMock(return_value=True)),
         patch.object(work_node_lifecycle, "_record_answer", AsyncMock()),
     ):
-        await work_node_lifecycle.place(adapter, None, node_id=1, org_id=1, attempt_id="a", vm_spec=spec, target=target)
+        await work_node_lifecycle.place(
+            adapter,
+            None,
+            node_id=1,
+            org_id=1,
+            attempt_id="a",
+            vm_spec=spec,
+            target=target,
+            expected_launch={"target": target.to_dict()},
+        )
     assert listed == bool(adapter.send_request.await_count)
 
 
@@ -974,7 +994,14 @@ async def test_candidates_sharing_one_request_key_send_nothing_and_record_nothin
     )
     with patch.object(work_node_lifecycle.records, "open_request", opened):
         placed = await work_node_lifecycle.place(
-            adapter, None, node_id=1, org_id=1, attempt_id="a", vm_spec={}, target=target
+            adapter,
+            None,
+            node_id=1,
+            org_id=1,
+            attempt_id="a",
+            vm_spec={},
+            target=target,
+            expected_launch={"target": target.to_dict()},
         )
     assert (placed.kind, placed.reason) == ("refused", "invalid_configuration")
     adapter.send_request.assert_not_awaited()

@@ -169,6 +169,15 @@ def _target(raw) -> dict | None:
     for key in ("deployment", "image", "storage"):
         if raw.get(key) is not None and not isinstance(raw[key], dict):
             raise JournalError(f"malformed launch target {key}")
+    for key in ("provider", "location", "region", "network"):
+        if raw.get(key) is not None and not isinstance(raw[key], str):
+            raise JournalError(f"malformed launch target {key}")
+    image = raw.get("image") or {}
+    if image.get("id") is not None and not isinstance(image["id"], str):
+        raise JournalError("malformed launch target image id")
+    for placement in placements or []:
+        if any(placement.get(k) is not None and not isinstance(placement[k], str) for k in ("zone", "subnet_id")):
+            raise JournalError("malformed launch target placement")
     return raw
 
 
@@ -215,9 +224,19 @@ def read_journal(metadata: dict | None) -> LaunchJournal | None:
     raise JournalError(f"unknown launch journal version {version!r}")
 
 
+def _text_fields(raw: dict, fields) -> None:
+    """Every recorded request field is text (or absent): a number, list or document where a zone, project,
+    subnet, token or immutable ID belongs is unreadable evidence, never coerced."""
+    for name in fields:
+        value = raw.get(name)
+        if value is not None and not isinstance(value, str):
+            raise JournalError(f"malformed launch request field {name}")
+
+
 def _v1_request(raw: dict) -> LaunchRequest:
     if not isinstance(raw, dict):
         raise JournalError("malformed version 1 launch request")
+    _text_fields(raw, ("key", "client_token", "zone", "project", "region", "state"))
     key = raw.get("key") or raw.get("client_token") or raw.get("zone")
     if not key:
         raise JournalError("malformed version 1 launch request")
@@ -241,6 +260,7 @@ _V2_FIELDS = frozenset(LaunchRequest.__dataclass_fields__)
 def _v2_request(raw: dict) -> LaunchRequest:
     if not isinstance(raw, dict) or not raw.get("key") or raw.get("state") not in REQUEST_STATES:
         raise JournalError("malformed launch request")
+    _text_fields(raw, _V2_FIELDS)
     return LaunchRequest(**{k: v for k, v in raw.items() if k in _V2_FIELDS})
 
 

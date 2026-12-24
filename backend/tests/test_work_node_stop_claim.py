@@ -754,8 +754,15 @@ async def test_a_vm_replaced_while_a_recorded_release_is_recovered_is_never_mark
         {"version": 2, "target": {}},
         {"version": 2, "target": {"provider": "gce", "placements": 5}},
         {"version": 2, "target": {"provider": "gce", "deployment": "x"}},
+        {"version": 2, "requests": [{"key": "a", "state": "created", "location": 7}]},
     ],
-    ids=["unsupported_version_with_target", "empty_target", "numeric_placements", "string_deployment"],
+    ids=[
+        "unsupported_version_with_target",
+        "empty_target",
+        "numeric_placements",
+        "string_deployment",
+        "numeric_request_location",
+    ],
 )
 async def test_a_stop_with_any_malformed_launch_evidence_ends_recoverable_and_keeps_its_key(
     session, comp_bio_user, journal

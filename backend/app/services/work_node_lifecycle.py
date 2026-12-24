@@ -92,8 +92,18 @@ async def place(
     attempt_id: str,
     vm_spec: dict,
     target: LaunchTarget,
+    expected_launch: dict | None = None,
 ) -> Placed:
-    """Send one candidate request at a time, in order, and decide from each reply (the one loop)."""
+    """Send one candidate request at a time, in order, and decide from each reply (the one loop).
+
+    ``expected_launch``: the launch's complete recorded evidence the placement is decided on
+    (``records.read_launch_doc``); every send requires it unchanged, and ``target`` must be what it records."""
+    if expected_launch is None:
+        expected_launch = await records.read_launch_doc(session_factory, node_id=node_id, org_id=org_id)
+    recorded_target = (expected_launch or {}).get("target") or {}
+    if not isinstance(recorded_target, dict) or any(recorded_target.get(k) != v for k, v in target.to_dict().items()):
+        logger.warning("Work node %s: the target to place is not the launch's recorded target; nothing sent", node_id)
+        return Placed("stopped")
     # Every request carries the one deployment snapshot the target was read with.
     vm_spec = {**vm_spec, "deployment": dict(target.deployment)}
     keys = [p.key or str(i) for i, p in enumerate(target.placements)]
@@ -138,7 +148,7 @@ async def place(
             org_id=org_id,
             attempt_id=attempt_id,
             entry=entry,
-            expected_target=target.to_dict(),  # the deployment this send was decided on
+            expected_launch=expected_launch,  # the complete evidence this send was decided on
         ):
             return Placed("stopped", sent=sent)
         sent += 1

@@ -98,7 +98,18 @@ def launch_runner() -> dict:
 
 
 async def _apply_placement(
-    adapter, session_factory, placed, *, node_id, org_id, attempt_id, target, machine, ssh_username, image_id=None
+    adapter,
+    session_factory,
+    placed,
+    *,
+    node_id,
+    org_id,
+    attempt_id,
+    target,
+    machine,
+    ssh_username,
+    image_id=None,
+    expected_launch=None,
 ) -> None:
     """Record what the placement loop decided, through the guarded lifecycle writes only."""
     from app.services import work_node_lifecycle as lifecycle
@@ -115,7 +126,7 @@ async def _apply_placement(
             zone=instance.zone,
             location=target.location,
             provider_instance_id=instance.provider_instance_id,
-            expected_target=target.to_dict(),  # the deployment the request that made it was sent in
+            expected_launch=expected_launch,  # the complete evidence the request that made it was sent on
         ):
             # Another binding is recorded (or the row moved on): this created VM is not the node's. Nothing
             # else is recorded for it here; discovery and Stop work from the recorded binding.
@@ -795,6 +806,10 @@ class WorkNodeService:
                 compute_session.launch_attempt_id,
             )
             _LAUNCHING.add(node_id)
+            from app.services import work_node_records as _records
+
+            # The launch's complete recorded evidence, decided on once: every send and the bind require it.
+            expected_launch = await _records.read_launch_doc(async_session_factory, node_id=node_id, org_id=node_org)
             try:
                 placed = await lifecycle.place(
                     adapter,
@@ -804,6 +819,7 @@ class WorkNodeService:
                     attempt_id=attempt_id,
                     vm_spec=vm_spec,
                     target=target,
+                    expected_launch=expected_launch,
                 )
             finally:
                 _LAUNCHING.discard(node_id)
@@ -818,6 +834,7 @@ class WorkNodeService:
                 machine=machine,
                 ssh_username=cred.username,
                 image_id=image.image_id,
+                expected_launch=expected_launch,
             )
         except _NotLaunched:
             pass
@@ -1034,12 +1051,16 @@ class WorkNodeService:
             return False
         attempt = await work_node_stop.begin_attempt(node, claim, resuming=old_status == "stopping")
         outcome = released or work_node_stop.StopResult(None)
+        # The claim's binding changes only through a settlement this Stop itself made (a verified, guarded
+        # bind of the launch's VM); any other change found later ends the Stop without touching a VM.
+        settled_here = False
         if released is None and not node.gce_instance_name and node.launch_attempt_id:
             # The launch was committed before the provider call; a restart can lose the result.
             # Only the provider can say whether a VM exists, so ask it before anything is discarded.
             unresolved = await WorkNodeService._bind_unrecorded_launch(session, node, budget=_settlement_budget(claim))
             if unresolved:
                 outcome = work_node_stop.StopResult(unresolved)
+            settled_here = bool(node.gce_instance_name)
         from app.platform.work_node_inventory import binding_of
 
         # A simulated node has no VM to settle (baseline ones never recorded an immutable ID): released below.
@@ -1062,15 +1083,20 @@ class WorkNodeService:
             )
             if not completed:
                 outcome = work_node_stop.StopResult(STOP_STATE_UNKNOWN)
+            settled_here = bool(completed)
             await session.refresh(node)
         if released is None and node.gce_instance_name and not outcome.stop_failure:
             try:
                 await session.refresh(node)
-                claim.vm = node.provider_instance_id or None
                 from app.platform.work_node_inventory import binding_of as _binding_of
                 from app.services.work_node_records import binding_doc
 
-                claim.binding = binding_doc(_binding_of(node))
+                current = binding_doc(_binding_of(node))
+                if settled_here:
+                    claim.binding = current  # the binding this Stop's own verified settlement recorded
+                elif current != claim.binding:
+                    raise work_node_stop.ClaimLost()  # changed since the claim: handled as a changed binding
+                claim.vm = node.provider_instance_id or None
                 outcome = await work_node_stop.release(
                     node,
                     adapter=get_work_node_adapter(),

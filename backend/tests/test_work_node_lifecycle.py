@@ -2522,3 +2522,127 @@ async def test_a_version_1_gce_launch_is_settled_in_its_recorded_project_after_t
             await work_node_lifecycle.advance_launches(adapter, async_session_factory)
     row = await _fresh(node_id)
     assert row.gce_instance_name == name and row.gce_project_id == "test-project"
+
+
+_LAUNCH_EVIDENCE_CHANGES = {
+    "image": "UPDATE compute_sessions SET provider_metadata = jsonb_set(provider_metadata, "
+    "'{launch_journal,target,image}', '{\"id\": \"another-image\"}') WHERE id = :id",
+    "storage": "UPDATE compute_sessions SET provider_metadata = jsonb_set(provider_metadata, "
+    "'{launch_journal,target,storage}', '{\"generation\": \"another\"}') WHERE id = :id",
+    "route": "UPDATE compute_sessions SET sync_route = CASE WHEN sync_route = 'public' THEN 'private-v1' "
+    "ELSE 'public' END WHERE id = :id",
+}
+
+
+async def _change_launch_evidence(node_id, which: str) -> None:
+    from app.database import async_session_factory
+
+    async with async_session_factory() as db:
+        await db.execute(text(_LAUNCH_EVIDENCE_CHANGES[which]), {"id": node_id})
+        await db.commit()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("which", sorted(_LAUNCH_EVIDENCE_CHANGES))
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+async def test_a_send_is_refused_once_any_recorded_launch_evidence_changed(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config, cloud, which
+):
+    """Round 12 item 2: one complete launch contract: the recorded image, storage or route changed after the
+    placement was decided, and nothing is sent."""
+    from app.services import work_node_lifecycle
+
+    fake: Any = FakeEc2() if cloud == "aws" else FakeGce()
+    async with _cloud(session, cloud, fake) as adapter:
+        real_send = adapter.send_request
+        real_place = work_node_lifecycle.place
+
+        async def place(adapter_, session_factory, **kw):
+            await _change_launch_evidence(kw["node_id"], which)  # after the decision, before any send
+            return await real_place(adapter_, session_factory, **kw)
+
+        with patch.object(work_node_lifecycle, "place", side_effect=place):
+            node_id = await _launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+        assert real_send is not None
+    assert not _sends(cloud, fake)
+    assert (await _fresh(node_id)).gce_instance_name is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+async def test_a_created_vm_is_never_bound_once_the_recorded_image_changed(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config, cloud
+):
+    from app.services import work_node_lifecycle
+
+    fake: Any = FakeEc2() if cloud == "aws" else FakeGce()
+    async with _cloud(session, cloud, fake) as adapter:
+        real_send = adapter.send_request
+        holder: dict = {}
+
+        async def send_then_change(vm_spec, placement, **kw):
+            outcome = await real_send(vm_spec, placement, **kw)
+            await _change_launch_evidence(holder["node_id"], "image")
+            return outcome
+
+        real_place = work_node_lifecycle.place
+
+        async def place(adapter_, session_factory, **kw):
+            holder["node_id"] = kw["node_id"]
+            return await real_place(adapter_, session_factory, **kw)
+
+        with (
+            patch.object(adapter, "send_request", side_effect=send_then_change),
+            patch.object(work_node_lifecycle, "place", side_effect=place),
+            patch.object(work_node_lifecycle, "start_readiness") as readiness,
+        ):
+            node_id = await _launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+    row = await _fresh(node_id)
+    assert row.gce_instance_name is None and row.provider_instance_id is None
+    readiness.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+async def test_a_vm_contradicting_the_immutable_id_its_request_recorded_is_never_bound(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config, cloud
+):
+    """Round 12 item 2: the request was recorded `created` with one immutable ID; a bind of another ID is a
+    contradiction and is refused."""
+    from app.database import async_session_factory
+    from app.services import work_node_lifecycle
+
+    fake: Any = FakeEc2() if cloud == "aws" else FakeGce()
+    async with _cloud(session, cloud, fake) as adapter:
+        real_send = adapter.send_request
+        holder: dict = {}
+
+        async def send_then_contradict(vm_spec, placement, **kw):
+            outcome = await real_send(vm_spec, placement, **kw)
+            async with async_session_factory() as db:
+                await db.execute(
+                    text(
+                        "UPDATE compute_sessions SET provider_metadata = jsonb_set(jsonb_set(provider_metadata, "
+                        "'{launch_journal,requests,0,state}', '\"created\"'), "
+                        "'{launch_journal,requests,0,instance_id}', '\"i-someone-else\"') WHERE id = :id"
+                    ),
+                    {"id": holder["node_id"]},
+                )
+                await db.commit()
+            return outcome
+
+        real_place = work_node_lifecycle.place
+
+        async def place(adapter_, session_factory, **kw):
+            holder["node_id"] = kw["node_id"]
+            return await real_place(adapter_, session_factory, **kw)
+
+        with (
+            patch.object(adapter, "send_request", side_effect=send_then_contradict),
+            patch.object(work_node_lifecycle, "place", side_effect=place),
+            patch.object(work_node_lifecycle, "start_readiness") as readiness,
+        ):
+            node_id = await _launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+    row = await _fresh(node_id)
+    assert row.provider_instance_id is None and row.gce_instance_name is None
+    readiness.assert_not_called()
