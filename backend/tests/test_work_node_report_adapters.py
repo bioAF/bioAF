@@ -22,6 +22,7 @@ _RECORD = dict(
     provider_instance_id="555",
     launch_attempt_id="attempt-1",
     user_id=3,
+    location="proj",  # a bound VM's recorded project (never the configured one)
 )
 
 

@@ -310,10 +310,12 @@ def _binding_conflict(node, target: dict, placements: list[dict], requests) -> s
     row_location, row_zone = node.gce_project_id, node.gce_zone
     if target.get("location") and row_location and str(row_location) != str(target["location"]):
         return "location"
-    # A request's own recorded project (version 1 records it there) contradicting the row is the same conflict:
+    # One launch is sent in one project or account: the row, the target and every request it recorded (refused
+    # ones included; version 1 records it on the request) name the same one. Any two that differ is a conflict:
     # which project is authoritative is never guessed.
-    request_locations = {str(r.location) for r in requests if r.state != "refused" and r.location}
-    if row_location and request_locations and str(row_location) not in request_locations:
+    locations = {str(r.location) for r in requests if r.location}
+    locations |= {str(v) for v in (row_location, target.get("location")) if v}
+    if len(locations) > 1:
         return "location"
     # A bound VM whose launch recorded requests, every one refused, has no request it could have come from.
     vm_bound = bool(node.gce_instance_name or node.provider_instance_id)

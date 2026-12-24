@@ -573,8 +573,10 @@ class GceVmInstance(VmInstance):
         try:
             from google.cloud import compute_v1
 
-            await self.load_gcp_config()
-            project = binding.get("location") or (self._gcp_config or {}).get("gcp_project_id", "")
+            project = _bound_project(binding)
+            if not project:
+                # No project recorded for this VM: the configured one is never taken as its (nothing is read).
+                return InstanceObservation(state="unknown")
             client = compute_v1.InstancesClient(credentials=self._get_gcp_credentials())
         except Exception:
             return InstanceObservation(state="unknown")
@@ -655,7 +657,9 @@ class GceVmInstance(VmInstance):
             return False  # never acted on a binding its row and journal disagree on, or another backend's
         from google.cloud import compute_v1
 
-        project = binding.get("location") or (self._gcp_config or {}).get("gcp_project_id", "")
+        project = _bound_project(binding)
+        if not project:
+            return False  # no recorded project: nothing is deleted in the configured one
         zone, name = binding.get("zone") or "", binding["instance_name"]
 
         sent: list[bool] = []
@@ -733,7 +737,11 @@ class GceVmInstance(VmInstance):
         """Why a bound VM did not become ready, from its zone's operations (failure_reason, message)."""
         from google.cloud import compute_v1
 
-        project = binding.get("location") or (self._gcp_config or {}).get("gcp_project_id", "")
+        project = _bound_project(binding)
+        if not project:
+            from app.adapters.failure_classification import FAILURE_REASON_UNKNOWN
+
+            return (FAILURE_REASON_UNKNOWN, "VM did not start within 5 minutes.")
         terminal = {"stopped": "TERMINATED", "stopping": "STOPPING"}.get(last_state or "")
 
         def classify():
@@ -1270,6 +1278,12 @@ def _inserted_since(op, sent_at: str | None) -> bool:
     except ValueError:
         return True
     return (inserted - sent).total_seconds() >= -_INSERT_SKEW_SECONDS
+
+
+def _bound_project(binding: dict) -> str:
+    """The project a bound VM lives in: the row's, else the one its launch recorded (``binding_of`` has
+    already refused a binding whose recorded projects disagree). Never the configured project."""
+    return str(binding.get("location") or binding.get("recorded_location") or "")
 
 
 class GCEWorkNodeProvider(GceVmInstance, WorkNodeProvider):

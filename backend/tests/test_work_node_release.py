@@ -1506,3 +1506,53 @@ async def test_contradictory_or_malformed_request_evidence_never_permits_termina
     )
     assert result.stop_failure == work_node_stop.STOP_STATE_UNKNOWN
     assert not saver.await_args_list and not _deletes(cloud, fake) and not any("gone" in s for s in claim.stored)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "requests",
+    [
+        [
+            {"key": "a", "zone": "us-central1-b", "state": "created", "location": "proj"},
+            {"key": "b", "zone": "us-central1-c", "state": "requested", "location": "project-b"},
+        ],
+        [
+            {"key": "a", "zone": "us-central1-b", "state": "created", "location": "proj"},
+            {"key": "b", "zone": "us-central1-c", "state": "refused", "location": "project-b"},
+        ],
+    ],
+    ids=["outstanding_in_another_project", "refused_in_another_project"],
+)
+async def test_requests_recorded_in_two_projects_are_never_observed_or_released(requests):
+    """Round 13 item 4: one launch is sent in one project. A created request in A and another request in B
+    is contradictory project evidence, even though the row's project matches one of them: nothing is
+    observed as evidence, saved, deleted or recorded released."""
+    provider, fake, instance, patches = _gce_cloud()
+    node = _node("gcp", instance, metadata={"launch_journal": {"version": 2, "requests": requests}})
+    result, saver, claim = await _release(provider, patches, node)
+    assert result.stop_failure == work_node_stop.STOP_STATE_UNKNOWN
+    assert not saver.await_args_list and not _deletes("gcp", fake) and not any("gone" in s for s in claim.stored)
+
+
+@pytest.mark.asyncio
+async def test_a_binding_without_a_recorded_project_is_never_read_or_deleted_in_the_configured_one():
+    """Round 13 item 4: no project on the row and none recorded by the launch: the configured project is
+    never taken as the VM's. Nothing is read from it, saved, deleted or recorded released."""
+    provider, fake, instance, patches = _gce_cloud()
+    node = _node("gcp", instance, metadata={"launch_journal": {"version": 2, "requests": []}})
+    node.gce_project_id = None
+    result, saver, claim = await _release(provider, patches, node)
+    assert result.stop_failure == work_node_stop.STOP_STATE_UNKNOWN
+    assert not [c for c in fake.calls if c[0] in ("get", "delete", "list")]
+    assert not saver.await_args_list and not any("gone" in s for s in claim.stored)
+
+
+def test_every_gce_binding_action_uses_only_the_recorded_project():
+    """Round 13 item 4: no Work Node binding read or action in the GCE adapter falls back to the configured
+    project."""
+    import inspect
+
+    from app.adapters.work_nodes import gce
+
+    source = inspect.getsource(gce)
+    assert 'binding.get("location") or (self._gcp_config' not in source
