@@ -160,10 +160,12 @@ async def open_request(
             await db.rollback()
             return False
         try:
-            journal = read_journal(row.provider_metadata) or LaunchJournal(version=2)
+            journal = read_journal(row.provider_metadata)
         except JournalError:
+            journal = None
+        if journal is None:
             await db.rollback()
-            return False  # unreadable launch evidence: nothing more is ever sent on it
+            return False  # unreadable or missing launch evidence: nothing is ever sent on it
         if expected_launch is not None and dict(row.launch_doc or {}) != expected_launch:
             await db.rollback()
             logger.warning(
@@ -206,7 +208,14 @@ async def update_journal(
         if row is None:
             await db.rollback()
             return None
-        journal = read_journal(row.provider_metadata) or LaunchJournal(version=2)
+        try:
+            journal = read_journal(row.provider_metadata)
+        except JournalError:
+            journal = None
+        if journal is None:
+            # Missing or unreadable launch evidence is never rebuilt from nothing: nothing is written.
+            await db.rollback()
+            return None
         updated = change(journal)
         if updated is None:
             await db.rollback()

@@ -509,7 +509,7 @@ async def test_an_uncertain_answer_keeps_its_operation_reference_for_settlement(
         memory_gb=16,
         status="starting",
         launch_attempt_id="attempt-1",
-        provider_metadata={"launch_journal": {"version": 2}},
+        provider_metadata={"launch_journal": {"version": 2, "requests": []}},
     )
     session.add(node)
     await session.commit()

@@ -418,13 +418,13 @@ async def test_a_vm_failing_any_part_of_the_recorded_target_is_never_saved_or_de
     elif mismatch == "no_recorded_id":
         node.provider_instance_id = None
     elif mismatch == "image":
-        metadata["launch_journal"] = {"version": 2, "target": {"image": {"id": "image-recorded"}}}
+        metadata["launch_journal"] = {"version": 2, "requests": [], "target": {"image": {"id": "image-recorded"}}}
     else:
         if cloud == "aws":
             target = {"placements": [{"zone": "us-west-1c", "subnet_id": "subnet-other"}]}
         else:
             target = {"placements": [{"zone": "us-central1-b"}], "network": "another-network"}
-        metadata["launch_journal"] = {"version": 2, "target": target}
+        metadata["launch_journal"] = {"version": 2, "requests": [], "target": target}
     result, saver, claim = await _release(provider, patches, node)
     assert result.stop_failure == "state_unknown"
     saver.assert_not_awaited()
@@ -504,7 +504,7 @@ async def test_an_ec2_vm_from_another_deployment_is_never_saved_or_deleted(confl
     elif conflict == "provider":
         target["provider"] = "gce"
     node = _node("aws", instance)
-    node.provider_metadata = {"launch_journal": {"version": 2, "target": target}}
+    node.provider_metadata = {"launch_journal": {"version": 2, "requests": [], "target": target}}
     tags = {t["Key"]: t["Value"] for t in fake.instances[instance["id"]]["Tags"]}
     if conflict != "installation":
         tags["bioaf:installation"] = "111122223333-us-west-1"
@@ -529,6 +529,7 @@ async def test_an_ec2_vm_reads_and_terminates_in_its_recorded_region():
     node.provider_metadata = {
         "launch_journal": {
             "version": 2,
+            "requests": [],
             "target": {"provider": "ec2", "location": "111122223333", "region": "us-east-2"},
         }
     }
@@ -564,7 +565,9 @@ async def test_a_binding_whose_row_and_journal_disagree_is_never_observed_releas
     """Review round 5: an absence read against another project or zone than the launch recorded proves nothing."""
     provider, fake, instance, patches = CLOUDS[cloud]()
     node = _node(cloud, instance)
-    node.provider_metadata = {"launch_journal": {"version": 2, "target": {"location": "the-launchs-own-project"}}}
+    node.provider_metadata = {
+        "launch_journal": {"version": 2, "requests": [], "target": {"location": "the-launchs-own-project"}}
+    }
     result, saver, claim = await _release(provider, patches, node)
     assert result.stop_failure == "state_unknown"
     saver.assert_not_awaited()
@@ -854,7 +857,7 @@ async def test_a_vm_bound_by_another_backend_is_never_released_by_the_active_one
     answer from the wrong cloud proves nothing) and never deletes or records it gone."""
     provider, fake, instance, patches = CLOUDS[cloud]()
     other = "gce" if cloud == "aws" else "ec2"
-    journal = {"version": 2, "target": {"provider": other, "placements": [{"zone": instance["zone"]}]}}
+    journal = {"version": 2, "requests": [], "target": {"provider": other, "placements": [{"zone": instance["zone"]}]}}
     node = _node(cloud, instance, metadata={"launch_journal": journal})
     result, saver, claim = await _release(provider, patches, node)
     assert result.stop_failure == work_node_stop.STOP_STATE_UNKNOWN
@@ -884,7 +887,9 @@ async def test_local_mode_never_releases_a_real_vm(cloud):
     assert await local.delete_instance(binding_of(node)) is False
     # A simulated node is still released in local mode, and never by a real backend.
     simulated = _node(
-        cloud, instance, metadata={"launch_journal": {"version": 2, "target": {**journal["target"], "simulated": True}}}
+        cloud,
+        instance,
+        metadata={"launch_journal": {"version": 2, "requests": [], "target": {**journal["target"], "simulated": True}}},
     )
     result, _, claim = await _release(local, patches, simulated)
     assert result.stop_failure is None and claim.stored[-1]["gone"]["state"] == "simulated"
@@ -901,7 +906,7 @@ async def test_a_local_mode_launch_records_its_binding_as_simulated(cloud):
     local = build_mode_adapter(type(provider), mode=ComputeMode.LOCAL)
     target = (await local.launch_target({"machine_type": "n2-standard-4"})).to_dict()
     assert target["simulated"] is True
-    node = _node(cloud, instance, metadata={"launch_journal": {"version": 2, "target": target}})
+    node = _node(cloud, instance, metadata={"launch_journal": {"version": 2, "requests": [], "target": target}})
     assert binding_of(node)["simulated"] is True
 
 
@@ -1250,7 +1255,7 @@ async def test_launch_evidence_changed_during_a_save_stops_the_release_before_de
     [
         {"version": 99},
         "not a document",
-        {"version": 2, "discovery": {"rounds": "many"}},
+        {"version": 2, "requests": [], "discovery": {"rounds": "many"}},
         {"version": 2, "requests": ["x"]},
     ],
     ids=["unsupported_version", "string", "malformed_count", "malformed_request"],

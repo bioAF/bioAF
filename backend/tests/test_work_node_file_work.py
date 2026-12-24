@@ -324,7 +324,11 @@ async def test_an_untagged_object_left_by_a_retired_transfer_is_never_registered
         await store.write_bytes_create_only(capture, b"print(1)", metadata=SessionOutputService.capture_tags(node.id))
         node.provider_metadata = {
             "file_work": {"state": "pending", "files": []},
-            "launch_journal": {"version": 2, "target": {"capture": "tagged"}},  # a node that tags its captures
+            "launch_journal": {
+                "version": 2,
+                "requests": [],
+                "target": {"capture": "tagged"},
+            },  # a node that tags its captures
         }
         await session.commit()
 
@@ -342,7 +346,11 @@ async def test_a_changed_storage_generation_publishes_and_registers_nothing(sess
         saved = await _put(store, _recovery(store, node.id, "a.bin"), b"verified")
         node.provider_metadata = {
             "file_work": {"state": "pending", "files": [_entry("a.bin", saved)]},
-            "launch_journal": {"version": 2, "target": {"storage": {"generation": "gen-1", "working_bucket": WORKING}}},
+            "launch_journal": {
+                "version": 2,
+                "requests": [],
+                "target": {"storage": {"generation": "gen-1", "working_bucket": WORKING}},
+            },
         }
         await session.commit()
 
@@ -480,7 +488,7 @@ async def test_a_tagged_capture_arriving_after_the_first_pass_is_registered_with
         node = await _released(session, comp_bio_user, [])
         node.provider_metadata = {
             "file_work": {"state": "pending", "files": [], "released_at": datetime.now(timezone.utc).isoformat()},
-            "launch_journal": {"version": 2, "target": {"capture": "tagged"}},
+            "launch_journal": {"version": 2, "requests": [], "target": {"capture": "tagged"}},
         }
         await session.commit()
         assert await _settle(comp_bio_user, node.id)

@@ -1102,7 +1102,7 @@ async def test_a_binding_never_replaces_a_recorded_immutable_id(session, comp_bi
     from app.database import async_session_factory
     from app.services import work_node_records as records
 
-    node_id = await _starting_row(session, comp_bio_user, {"version": 2})
+    node_id = await _starting_row(session, comp_bio_user, {"version": 2, "requests": []})
     await session.execute(
         text("UPDATE compute_sessions SET provider_instance_id = 'i-1' WHERE id = :id"), {"id": node_id}
     )
@@ -1310,7 +1310,7 @@ async def test_a_created_answer_without_an_immutable_id_records_none_and_is_reco
     from app.platform.work_node_journal import LaunchRequest, read_journal
     from app.services import work_node_lifecycle, work_node_records
 
-    node_id = await _starting_row(session, comp_bio_user, {"version": 2})
+    node_id = await _starting_row(session, comp_bio_user, {"version": 2, "requests": []})
     entry = LaunchRequest(key="us-central1-b", state="requested", zone="us-central1-b")
     await work_node_records.open_request(
         async_session_factory,
@@ -1521,7 +1521,7 @@ async def test_a_readiness_result_never_applies_to_a_binding_recorded_after_it_s
     from app.platform.work_node_inventory import InstanceObservation
     from app.services import work_node_lifecycle
 
-    node_id = await _starting_row(session, comp_bio_user, {"version": 2})
+    node_id = await _starting_row(session, comp_bio_user, {"version": 2, "requests": []})
     await session.execute(
         text(
             "UPDATE compute_sessions SET gce_instance_name = 'vm-old', gce_zone = 'z', provider_instance_id = 'i-old' "
@@ -1647,7 +1647,7 @@ async def test_a_readiness_result_never_applies_after_the_recorded_project_chang
     from app.services import work_node_lifecycle
 
     node_id = await _starting_row(
-        session, comp_bio_user, {"version": 2, "target": {"provider": "gce", "location": "p1"}}
+        session, comp_bio_user, {"version": 2, "requests": [], "target": {"provider": "gce", "location": "p1"}}
     )
     await session.execute(
         text(
@@ -1931,7 +1931,7 @@ async def test_one_malformed_journal_never_stops_the_heartbeat_from_advancing_ot
     from app.services import work_node_lifecycle
 
     now = datetime.now(timezone.utc).isoformat()
-    await _starting_row(session, comp_bio_user, {"version": 2, "discovery": {"rounds": "many"}})
+    await _starting_row(session, comp_bio_user, {"version": 2, "requests": [], "discovery": {"rounds": "many"}})
     good = await _starting_row(
         session,
         comp_bio_user,
@@ -2471,7 +2471,7 @@ async def test_a_late_refusal_never_undoes_a_created_answer_or_reopens_sending(s
     from app.platform.work_node_journal import LaunchRequest, read_journal
     from app.services import work_node_lifecycle, work_node_records
 
-    node_id = await _starting_row(session, comp_bio_user, {"version": 2})
+    node_id = await _starting_row(session, comp_bio_user, {"version": 2, "requests": []})
     entry = LaunchRequest(key="us-central1-b", state="requested", zone="us-central1-b")
     org = comp_bio_user.organization_id
     assert await work_node_records.open_request(
@@ -2990,3 +2990,52 @@ async def test_a_stop_releases_only_the_exact_binding_its_own_settlement_verifie
     assert (status, row.stop_failure) == ("stop_failed", "state_unknown")
     assert not [c for c in gce.calls if c[0] == "delete"]
     assert row.sync_private_key
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+@pytest.mark.parametrize("evidence", ["never_sent", "missing", "null"])
+async def test_an_unbound_launch_without_its_request_list_keeps_its_key_through_a_stop(
+    session,
+    comp_bio_user,
+    seed_environment,
+    seed_project,
+    seed_session_credentials,
+    seed_platform_config,
+    cloud,
+    evidence,
+):
+    """Round 14 item 3: every journal writer records the request list (empty before the first send). A real
+    reservation that never sent ends `stopped` on Stop; the same reservation with its list missing or null is
+    missing evidence: the Stop never ends `stopped` or discards the sync key as though nothing was sent."""
+    from app.database import async_session_factory
+    from app.services import work_node_lifecycle
+    from app.services.work_node_lifecycle import Placed
+
+    fake: Any = FakeEc2() if cloud == "aws" else FakeGce()
+    async with _cloud(session, cloud, fake):
+        with patch.object(work_node_lifecycle, "place", AsyncMock(return_value=Placed("uncertain"))):
+            node_id = await _launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+        change = {
+            "never_sent": "provider_metadata",
+            "missing": "provider_metadata #- '{launch_journal,requests}'",
+            "null": "jsonb_set(provider_metadata, '{launch_journal,requests}', 'null')",
+        }[evidence]
+        async with async_session_factory() as db:
+            await db.execute(
+                text(
+                    f"UPDATE compute_sessions SET provider_metadata = jsonb_set({change}, '{{launch_journal,runner}}', "
+                    '\'{"process": "gone"}\') WHERE id = :id'
+                ),
+                {"id": node_id},
+            )
+            await db.commit()
+        with patch.object(work_node_lifecycle, "runner_may_still_run", return_value=False):
+            status = await _stop(comp_bio_user, node_id)
+    row = await _fresh(node_id)
+    assert not _sends(cloud, fake)
+    if evidence == "never_sent":
+        assert (status, row.sync_private_key) == ("stopped", None)
+    else:
+        assert status != "stopped" and row.status != "stopped"
+        assert row.sync_private_key

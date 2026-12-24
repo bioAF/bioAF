@@ -292,13 +292,22 @@ def _field(doc: dict, name: str, kind: type):
     return value
 
 
+def _requests(doc: dict) -> list:
+    """The recorded request list. Every writer of either version records it (empty before the first send), so
+    a reservation that never sent is ``[]``: a missing or null list is missing evidence, never "nothing sent"."""
+    requests = _field(doc, "requests", list)
+    if requests is None:
+        raise JournalError("launch journal has no request list")
+    return requests
+
+
 def _read_v1(doc: dict) -> LaunchJournal:
-    requests = [_v1_request(raw) for raw in _field(doc, "requests", list) or []]
+    requests = [_v1_request(raw) for raw in _requests(doc)]
     return LaunchJournal(version=1, requests=tuple(requests), runner=_field(doc, "runner", dict))
 
 
 def _read_v2(doc: dict) -> LaunchJournal:
-    requests = [_v2_request(raw) for raw in _field(doc, "requests", list) or []]
+    requests = [_v2_request(raw) for raw in _requests(doc)]
     discovery_raw = _field(doc, "discovery", dict) or {}
     _text_fields(discovery_raw, ("cutoff", "next_check", "ended"))
     discovery = Discovery(

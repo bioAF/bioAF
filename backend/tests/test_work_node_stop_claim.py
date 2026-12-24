@@ -182,7 +182,7 @@ async def test_a_takeover_of_an_attempt_past_its_time_records_that_attempts_fail
         claimed=datetime.now(timezone.utc) - STOP_CLAIM_TTL - timedelta(seconds=5),
         metadata={
             "stop": {"attempt": {"id": "old", "started_at": started.isoformat()}},
-            "launch_journal": {"version": 2, "target": {"provider": "gce", "simulated": True}},
+            "launch_journal": {"version": 2, "requests": [], "target": {"provider": "gce", "simulated": True}},
         },
     )
     with patch("app.services.work_node_service.get_work_node_adapter") as adapter:
@@ -628,7 +628,9 @@ async def test_a_read_marker_lasts_as_long_as_the_read_it_covers(session, comp_b
     from app.database import async_session_factory
     from app.services import work_node_lifecycle, work_node_records as records
 
-    node = await _row(session, comp_bio_user, status="starting", metadata={"launch_journal": {"version": 2}})
+    node = await _row(
+        session, comp_bio_user, status="starting", metadata={"launch_journal": {"version": 2, "requests": []}}
+    )
     budget = 300.0
     now = datetime.now(timezone.utc)
     started = asyncio.Event()
@@ -681,7 +683,7 @@ async def test_a_baseline_simulated_node_without_an_immutable_id_stops_in_local_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("journal", ["not a document", {"version": 2, "discovery": {"rounds": "many"}}])
+@pytest.mark.parametrize("journal", ["not a document", {"version": 2, "requests": [], "discovery": {"rounds": "many"}}])
 async def test_a_stop_of_a_bound_vm_with_an_unreadable_journal_keeps_it_and_its_credentials(
     session, comp_bio_user, journal
 ):
@@ -751,9 +753,9 @@ async def test_a_vm_replaced_while_a_recorded_release_is_recovered_is_never_mark
     "journal",
     [
         {"version": 99, "target": {"provider": "gce", "location": "p"}},
-        {"version": 2, "target": {}},
-        {"version": 2, "target": {"provider": "gce", "placements": 5}},
-        {"version": 2, "target": {"provider": "gce", "deployment": "x"}},
+        {"version": 2, "requests": [], "target": {}},
+        {"version": 2, "requests": [], "target": {"provider": "gce", "placements": 5}},
+        {"version": 2, "requests": [], "target": {"provider": "gce", "deployment": "x"}},
         {"version": 2, "requests": [{"key": "a", "state": "created", "location": 7}]},
     ],
     ids=[
@@ -794,8 +796,23 @@ async def test_a_stop_with_any_malformed_launch_evidence_ends_recoverable_and_ke
         {"version": 2, "requests": 0},
         {"version": 2, "requests": [], "target": {"provider": "gce", "image": {"id": ""}}},
         {"version": 2, "requests": [], "target": {"provider": "gce", "storage": {"working_bucket": 7}}},
+        # Round 14 item 3: every writer records the request list (empty before the first send): a missing or
+        # null list is missing evidence, never a launch that sent nothing.
+        {"version": 2},
+        {"version": 2, "requests": None},
+        {"runner": {"process": "gone"}},
+        {"runner": {"process": "gone"}, "requests": None},
     ],
-    ids=["requests_document", "requests_zero", "empty_image_id", "numeric_storage_bucket"],
+    ids=[
+        "requests_document",
+        "requests_zero",
+        "empty_image_id",
+        "numeric_storage_bucket",
+        "v2_requests_missing",
+        "v2_requests_null",
+        "v1_requests_missing",
+        "v1_requests_null",
+    ],
 )
 async def test_an_unbound_launch_with_unreadable_requests_is_never_stopped_as_launching_nothing(
     session, comp_bio_user, journal
