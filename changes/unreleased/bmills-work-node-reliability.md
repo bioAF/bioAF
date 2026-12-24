@@ -221,3 +221,11 @@
 - Stage Work Node inputs only as their recorded version, refusing a File whose stored copy changed.
 - Keep the provider digest recorded at registration, so a copy a move could not prove is shown again when
   its digest matches; download unchanged S3 objects written before versioning as their pinned null version.
+- Require the recorded deployment at every launch send and bind; a later answer never contradicts a
+  created one.
+- Fingerprint the raw recorded launch evidence (version and discovery included) and validate nested target
+  evidence; a Stop whose binding changes ends recoverable with its key kept.
+- Stage inputs as their exact recorded version with the Work Node role's new read of object versions, a
+  single shared fetch helper and scientist-owned files; read input storage before the credential lock.
+- Recover a launch's recorded project from either journal version; require the complete target on GCE
+  delete evidence; claim report rounds only for the binding selected; keep a saved output's digest.

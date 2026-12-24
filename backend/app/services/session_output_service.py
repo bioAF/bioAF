@@ -161,11 +161,7 @@ class SessionOutputService:
                     "version": version,
                     # The whole-file digest the save proved (a native or streamed MD5), when it proved one: kept
                     # as independent evidence of the File's bytes (a create-only publication copies them).
-                    **(
-                        {"md5": f["md5"]}
-                        if f.get("method") in ("native_md5", "stream_md5") and f.get("md5")
-                        else {}
-                    ),
+                    **({"md5": f["md5"]} if f.get("method") in ("native_md5", "stream_md5") and f.get("md5") else {}),
                 }
             )
         return entries, unsafe

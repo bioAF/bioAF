@@ -1119,4 +1119,5 @@ async def test_a_saved_outputs_whole_file_digest_is_kept_as_independent_evidence
         assert await _settle(comp_bio_user, node.id)
         f = (await session.execute(select(File).where(File.source_notebook_session_id == node.id))).scalar_one()
         record = await current_record(session, f.id)
-        assert record.discovery_context["resolved_identity"].get("md5") == md5
+        assert record is not None
+        assert (record.discovery_context or {})["resolved_identity"].get("md5") == md5
