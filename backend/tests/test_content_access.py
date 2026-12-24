@@ -33,7 +33,10 @@ NEITHER = [("audit_log", "view")]
 
 @pytest.fixture(autouse=True)
 def storage():
-    adapter = SimpleNamespace(read_bytes=AsyncMock(return_value=b"bytes"))
+    # Storage that keeps versions (a legacy File is served only from such storage).
+    adapter = SimpleNamespace(
+        read_bytes=AsyncMock(return_value=b"bytes"), require_kept_versions=AsyncMock(return_value=None)
+    )
     with patch("app.adapters.registry.get_storage_adapter", return_value=adapter):
         yield adapter
 
