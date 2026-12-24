@@ -130,14 +130,20 @@ inputs under `/data` stay owned by root and are readable by the scientist.
 
 Supported storage versions every bucket (bioAF's Terraform enables S3 versioning and GCS generations). An S3
 bucket that was never versioned, or whose versioning is suspended, is not a supported installation: no File
-stored there can be downloaded or staged (whether it was recorded by ETag or by version ID), and the request
-is refused rather than served from whatever is at the name. Objects written before versioning was turned on
+stored there can be downloaded or staged (whether it was recorded by ETag, by version ID, or, for a File
+registered before versions were recorded, by nothing at all), and the request is refused rather than served
+from whatever is at the name. Objects written before versioning was turned on
 remain usable while it stays on.
 
-A GCP Work Node is read and acted on only in the project its row and launch recorded. When those disagree
-(including two requests of one launch recorded in different projects), or no project was recorded, a Stop
-ends `stop_failed` with an unknown state and the VM is left for an operator to check; the configured project
-is never assumed.
+A GCP Work Node is read and acted on only in the project its row or launch recorded, and an AWS Work Node
+only in the Region its launch recorded (or the one its recorded Availability Zone names). When those disagree
+(including two requests of one launch recorded in different projects or Regions), or none was recorded, a
+Stop ends `stop_failed` with an unknown state and the VM is left for an operator to check; the configured
+project or Region is never assumed.
+
+Each launch records its complete contract with its reservation (owner, route, the recorded target and journal
+version). A node whose row no longer matches it is never made available, observed, saved or deleted: a launch
+in progress fails with its keys kept, and a Stop ends `stop_failed` with an unknown state.
 
 ## Upgrade and rollback
 

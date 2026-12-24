@@ -241,3 +241,10 @@
 - Launch journals with a present field of the wrong type are unreadable; GCP bindings require one recorded
   project; object-version reads are granted by the Work Node role's tag; S3 pins require a versioning-enabled
   bucket and report normalized storage errors.
+- A Stop works only from the claim and binding its own claim write won; a launch records its complete
+  contract with its reservation, and no phase binds, publishes, observes or acts on a row that no longer
+  matches it.
+- A missing launch request list is missing evidence; login-key replacement compares the complete binding
+  evidence; legacy single-subnet launches bind at once; EC2 VMs are read only in their recorded Region; the
+  object-version grant names the Work Node role exactly; legacy Files are served only from storage that keeps
+  versions.
