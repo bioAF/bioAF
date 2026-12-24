@@ -712,6 +712,18 @@ def reserve(node):
         simulated = str(getattr(node, "gce_instance_name", "") or "").startswith(LOCAL_NODE_PREFIX)
         journal = {**journal, "target": {"simulated": simulated}}
         node.provider_metadata = metadata = {**metadata, "launch_journal": journal}
+    if (
+        isinstance(journal, dict)
+        and journal.get("version") == 2
+        and journal.get("requests") == []
+        and getattr(node, "gce_instance_name", None)
+    ):
+        # A bound VM's launch recorded the answer that made it: a fixture bound with no request gets that one.
+        answer = {"key": "answer", "state": "created", "zone": getattr(node, "gce_zone", None)}
+        if getattr(node, "provider_instance_id", None):
+            answer["instance_id"] = str(node.provider_instance_id)
+        journal = {**journal, "requests": [{k: v for k, v in answer.items() if v is not None}]}
+        node.provider_metadata = metadata = {**metadata, "launch_journal": journal}
     if isinstance(journal, dict) and isinstance(journal.get("target"), dict) and "reservation" not in journal:
         node.provider_metadata = {**metadata, "launch_journal": {**journal, "reservation": launch_doc(node)}}
     return node

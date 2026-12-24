@@ -1647,7 +1647,13 @@ async def test_a_readiness_result_never_applies_after_the_recorded_project_chang
     from app.services import work_node_lifecycle
 
     node_id = await _starting_row(
-        session, comp_bio_user, {"version": 2, "requests": [], "target": {"provider": "gce", "location": "p1"}}
+        session,
+        comp_bio_user,
+        {
+            "version": 2,
+            "requests": [{"key": "z", "state": "created", "zone": "z", "instance_id": "i-1"}],
+            "target": {"provider": "gce", "location": "p1"},
+        },
     )
     await session.execute(
         text(
@@ -3547,3 +3553,110 @@ async def test_a_row_keeping_only_its_vms_immutable_id_is_never_stopped_without_
     assert status != "stopped" and row.status != "stopped"
     assert row.sync_private_key
     assert not _vm_deletes(cloud, fake)
+
+
+_REQUEST_CHANGES = {
+    "empty": "UPDATE compute_sessions SET provider_metadata = jsonb_set(provider_metadata, "
+    "'{launch_journal,requests}', '[]') WHERE id = :id",
+    "second_outstanding": "UPDATE compute_sessions SET provider_metadata = jsonb_set(provider_metadata, "
+    "'{launch_journal,requests}', (provider_metadata #> '{launch_journal,requests}') || jsonb_build_array("
+    "jsonb_build_object('key', 'another', 'state', 'requested', 'zone', gce_zone))) WHERE id = :id",
+}
+
+
+async def _change_requests(node_id, which: str) -> None:
+    from app.database import async_session_factory
+
+    async with async_session_factory() as db:
+        await db.execute(text(_REQUEST_CHANGES[which]), {"id": node_id})
+        await db.commit()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("which", sorted(_REQUEST_CHANGES))
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+async def test_a_bound_vm_without_one_settled_created_request_gets_no_access_and_no_deletion(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config, cloud, which
+):
+    """Round 16 item 2: after the bind, the request list is emptied, or a second request is recorded still
+    outstanding. A modern bound VM is authorized only by exactly one created request with every other refused:
+    readiness never publishes access, and a Stop never deletes it or discards the key."""
+    from app.database import async_session_factory
+    from app.services import work_node_lifecycle, work_node_records
+
+    fake: Any = FakeEc2() if cloud == "aws" else FakeGce()
+    async with _cloud(session, cloud, fake) as adapter:
+        real_bind = work_node_records.bind_instance
+
+        async def bind_then_change(*args, **kwargs):
+            doc = await real_bind(*args, **kwargs)
+            if doc:
+                await _change_requests(kwargs["node_id"], which)
+            return doc
+
+        with patch.object(work_node_records, "bind_instance", side_effect=bind_then_change):
+            node_id = await _launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+            if cloud == "aws":
+                (iid,) = fake.instances
+                fake.boot(iid, "34.0.0.7")
+            else:
+                ((zone, name),) = fake.instances
+                fake.boot(zone, name, "34.0.0.7")
+            with patch.object(work_node_lifecycle, "runner_may_still_run", return_value=False):
+                for _ in range(2):
+                    await work_node_lifecycle.advance_launches(adapter, async_session_factory)
+                    for task in await _readiness_tasks():
+                        await asyncio.wait_for(task, 10)
+        row = await _fresh(node_id)
+        assert row.gce_instance_name, "the launch bound its VM"
+        assert row.status != "running" and row.access_url is None
+        await _seed(session, working_bucket_name="bioaf-working")
+        with contextlib.ExitStack() as stack:
+            for p in [*_saved_then(), patch.object(work_node_lifecycle, "runner_may_still_run", return_value=False)]:
+                stack.enter_context(p)
+            status = await _stop(comp_bio_user, node_id)
+    row = await _fresh(node_id)
+    assert not _vm_deletes(cloud, fake)
+    assert status != "stopped" and row.sync_private_key
+
+
+@pytest.mark.asyncio
+async def test_a_gce_reply_is_never_bound_once_its_recorded_operation_changed(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config
+):
+    """Round 16 item 2: the GCE answer records its insert operation with the request; the operation recorded
+    there changes before the bind. The bind compares the whole answered request: nothing is bound or published."""
+    from app.database import async_session_factory
+    from app.platform.work_node_journal import read_journal
+    from app.services import work_node_records
+
+    fake = FakeGce()
+    async with _cloud(session, "gcp", fake):
+        real_bind = work_node_records.bind_instance
+        seen: list = []
+
+        async def change_then_bind(*args, **kwargs):
+            if kwargs.get("request") is not None:
+                seen.append(kwargs["request"])
+                async with async_session_factory() as db:
+                    await db.execute(
+                        text(
+                            "UPDATE compute_sessions SET provider_metadata = jsonb_set(provider_metadata, "
+                            "'{launch_journal,requests,0,operation}', '\"operation-someone-else\"') WHERE id = :id"
+                        ),
+                        {"id": kwargs["node_id"]},
+                    )
+                    await db.commit()
+            return await real_bind(*args, **kwargs)
+
+        with (
+            patch.object(work_node_records, "bind_instance", side_effect=change_then_bind),
+            patch("app.services.work_node_lifecycle.start_readiness") as readiness,
+        ):
+            node_id = await _launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+    row = await _fresh(node_id)
+    assert seen and seen[0].get("operation"), "the answer recorded its operation"
+    (request,) = read_journal(row.provider_metadata).requests
+    assert request.operation == "operation-someone-else"
+    assert row.gce_instance_name is None and row.provider_instance_id is None
+    readiness.assert_not_called()

@@ -235,23 +235,34 @@ async def bind_instance(
     expected: dict | None = None,
     expected_launch: dict | None = None,
     request: dict | None = None,
+    settled_requests: list | None = None,
 ) -> dict | None:
     """Fill the row's missing VM binding from a correlated create, only while the row's binding is still
     ``expected`` (``binding_doc``) when given: the evidence the settlement read was decided on. Never overwrites a recorded binding:
     any identity already recorded (instance name, or an immutable ID recorded without one) must agree.
     ``request`` (``request_doc``): the created request the reply answered, required unchanged and in ``zone``.
+    ``settled_requests``: the request list a settlement concluded (its correlated request ``created`` with this
+    VM, every other one it proved made nothing ``refused``), recorded with the binding in the same statement;
+    only with ``expected``, so it replaces exactly the list the settlement read.
     Returns the complete binding this write recorded (``_BINDING_DOC``, read in the same statement), or None
     when nothing was written: the exact binding a caller that settled it may then require unchanged.
 
     Independent of status: a late reply adds matching evidence (so a Stop can find the VM) without
     winning ownership or changing the node's state.
     """
+    if settled_requests is not None and expected is None:
+        raise ValueError("a settlement's requests are recorded only over the exact binding it read")
+    answers = (
+        ", provider_metadata = jsonb_set(provider_metadata, '{launch_journal,requests}', CAST(:answers AS jsonb))"
+        if settled_requests is not None
+        else ""
+    )
     async with session_factory() as db:
         result = await db.execute(
             text(
                 "UPDATE compute_sessions SET gce_instance_name = :name, gce_zone = :zone, "
                 "gce_project_id = COALESCE(:location, gce_project_id), "
-                "provider_instance_id = COALESCE(:iid, provider_instance_id) "
+                f"provider_instance_id = COALESCE(:iid, provider_instance_id){answers} "
                 f"WHERE {_GUARD} AND launch_attempt_id = :attempt AND gce_instance_name IS NULL "
                 "AND (provider_instance_id IS NULL OR provider_instance_id = CAST(:iid AS text)) "
                 f"AND {_BINDING_HELD} AND {_LAUNCH_HELD} AND {_RESERVATION_HELD} AND {_NO_CONTRADICTING_ID} "
@@ -261,6 +272,7 @@ async def bind_instance(
                 "binding": _doc(expected),
                 "launch": _doc(expected_launch),
                 "request": _doc(request),
+                "answers": json.dumps(settled_requests) if settled_requests is not None else None,
                 "name": instance_name,
                 "zone": zone,
                 "location": location,
@@ -454,13 +466,10 @@ def journal_evidence(raw):
     return raw
 
 
-_REQUEST_FIELDS = ("key", "state", "zone", "subnet", "idempotency", "location", "region", "instance_id")
-
-
 def request_doc(request: LaunchRequest) -> dict:
-    """The recorded request a reply answered, as ``_REQUEST_HELD`` requires it unchanged at the bind."""
-    recorded = request.to_dict()
-    return {k: recorded[k] for k in _REQUEST_FIELDS if k in recorded}
+    """The recorded request a reply answered, whole (state, placement, token, deployment, operation, immutable
+    ID, times), as ``_REQUEST_HELD`` requires it unchanged at the bind."""
+    return request.to_dict()
 
 
 def binding_guard(binding: dict):

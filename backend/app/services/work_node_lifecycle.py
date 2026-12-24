@@ -760,11 +760,16 @@ async def settled_outcome(adapter, node, *, timeout: float | None = None):
 
 
 def settlement_binding(node, instance) -> dict:
-    """The binding a settled VM would have: the row's recorded launch with the VM's own name, zone and ID."""
+    """The binding a settled VM would have, exactly as its bind records it: the row's recorded launch with the
+    VM's own name, zone and ID and the settled answers (``settled_answers``) recorded with it."""
     from types import SimpleNamespace
 
     from app.platform.work_node_inventory import binding_of
 
+    answers = settled_answers(node, instance)
+    metadata = node.provider_metadata
+    if answers is not None and isinstance(metadata, dict) and isinstance(metadata.get("launch_journal"), dict):
+        metadata = {**metadata, "launch_journal": {**metadata["launch_journal"], "requests": answers}}
     row = SimpleNamespace(
         id=node.id,
         user_id=getattr(node, "user_id", None),
@@ -776,9 +781,10 @@ def settlement_binding(node, instance) -> dict:
         provider_instance_id=str(instance.provider_instance_id or "") or None,
         launch_attempt_id=node.launch_attempt_id,
         sync_route=getattr(node, "sync_route", None),
-        provider_metadata=node.provider_metadata,
+        provider_metadata=metadata,
     )
-    return binding_of(row)
+    binding = binding_of(row)
+    return binding if answers is not None else {**binding, "conflict": binding.get("conflict") or "requests"}
 
 
 def _recorded_location(node) -> str | None:
@@ -894,6 +900,10 @@ async def bind_found(session_factory, node, instance, *, journal=None) -> dict |
     if instance.session_id not in (None, str(node.id)):
         return None
     location = node.gce_project_id or _recorded_location(node)  # one owner, both journal versions
+    answers = settled_answers(node, instance)
+    if answers is None:
+        logger.warning("Work node %s: the settled VM matches no one recorded request; not bound", node.id)
+        return None
     return await records.bind_instance(
         session_factory,
         node_id=node.id,
@@ -904,7 +914,52 @@ async def bind_found(session_factory, node, instance, *, journal=None) -> dict |
         location=location,
         provider_instance_id=instance.provider_instance_id,
         expected=_settled_on(node),
+        settled_requests=answers,
     )
+
+
+def settled_answers(node, instance) -> list | None:
+    """The request list a settlement concluded, recorded with its binding: the one request the settled VM answers
+    (the only one outstanding, else the only outstanding one in the VM's zone) becomes ``created`` with the VM's
+    immutable ID, and every other outstanding request, which the provider's settlement proved made nothing,
+    ``refused``. None when no single request is correlated (or it recorded another immutable ID)."""
+    from dataclasses import replace
+
+    from app.platform.work_node_journal import JournalError, read_journal
+
+    try:
+        journal = read_journal(node.provider_metadata)
+    except JournalError:
+        return None
+    if journal is None:
+        return None
+    iid = str(instance.provider_instance_id or "") or None
+    outstanding = [r for r in journal.requests if r.state != "refused"]
+    created = [r for r in outstanding if r.state == "created"]
+    chosen = created or outstanding
+    if len(chosen) > 1:
+        zone = str(instance.zone or "").rstrip("/").rsplit("/", 1)[-1]
+        chosen = [r for r in chosen if r.zone and str(r.zone).rsplit("/", 1)[-1] == zone]
+    if len(chosen) != 1 or (len(created) > 1):
+        return None
+    (answer,) = chosen
+    if answer.instance_id and iid and answer.instance_id != iid:
+        return None
+    now = _now().isoformat()
+    settled = []
+    for request in journal.requests:
+        if request is answer:
+            request = replace(
+                request, state="created", instance_id=request.instance_id or iid, answered_at=request.answered_at or now
+            )
+        elif request.state != "refused":
+            request = replace(request, state="refused", reason=SETTLED_NONE, answered_at=now)
+        settled.append(request.to_dict())
+    return settled
+
+
+# The reason recorded on a request the provider's settlement proved made no VM (another request made it).
+SETTLED_NONE = "settled_none"
 
 
 def _settled_on(node) -> dict:

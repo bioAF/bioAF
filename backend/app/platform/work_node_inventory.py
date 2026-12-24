@@ -295,7 +295,7 @@ def binding_of(node) -> dict:
         # whose journal cannot be read) is never interpreted (no observation of it is evidence of anything).
         "conflict": unreadable
         or _reservation_conflict(node, journal)
-        or _binding_conflict(node, target, placements, requests),
+        or _binding_conflict(node, target, placements, requests, modern=journal is not None and journal.version != 1),
     }
 
 
@@ -346,7 +346,7 @@ def _reservation_conflict(node, journal) -> str | None:
     return None
 
 
-def _binding_conflict(node, target: dict, placements: list[dict], requests) -> str | None:
+def _binding_conflict(node, target: dict, placements: list[dict], requests, *, modern: bool = False) -> str | None:
     row_location, row_zone = node.gce_project_id, node.gce_zone
     if target.get("location") and row_location and str(row_location) != str(target["location"]):
         return "location"
@@ -367,6 +367,13 @@ def _binding_conflict(node, target: dict, placements: list[dict], requests) -> s
     vm_bound = bool(node.gce_instance_name or node.provider_instance_id)
     if vm_bound and requests and all(r.state == "refused" for r in requests):
         return "requests"
+    # A launch of this release binds a VM only with its settled answer recorded: exactly one request answered
+    # "created" (by its reply, or by the settlement that bound it) and every other one refused. An empty list, a
+    # second created answer or any request still outstanding is unsettled evidence nothing is authorized on.
+    if modern and vm_bound:
+        created_answers = [r for r in requests if r.state == "created"]
+        if len(created_answers) != 1 or any(r.state == "requested" for r in requests):
+            return "requests"
     # The zone must be one a request was actually sent to (the one answered "created", when one was), never
     # merely a candidate of the deployment.
     live = [r for r in requests if r.state != "refused"]
