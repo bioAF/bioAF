@@ -474,11 +474,7 @@ def test_the_build_role_cleans_up_only_owned_images_and_never_shares(build_role)
             "bioaf-role-s3-readwrite",
             "s3:GetObjectVersion",
             "bioaf-raw-x/a",
-            {
-                "aws:ResourceAccount": A,
-                "aws:PrincipalTag/purpose": "work-node",
-                "aws:PrincipalTag/bioaf:installation": ID,
-            },
+            {"aws:ResourceAccount": A, "aws:PrincipalArn": f"arn:aws:iam::{A}:role/bioaf/bioaf-work-node-124abc"},
         ),
         ("bioaf-role-s3-readonly", "s3:GetObject", "bioaf-results-x/a", {"aws:ResourceAccount": A}),
         # The viewer downloads exactly the published object version (dec-aws step 10).
@@ -799,43 +795,68 @@ def test_the_work_node_role_reads_object_versions_only_where_it_reads_objects():
     """Round 11 item 3: GetObjectVersion is granted with exactly GetObject's scope: this account's bioaf
     buckets, never another account's or another bucket."""
     doc = [_doc("bioaf-role-s3-readwrite")]
-    work_node = f"arn:aws:iam::{A}:role/bioaf/bioaf-work-node-x"
-    # The Work Node role is the only role Terraform tags purpose=work-node (compute module).
-    own = {
-        "aws:ResourceAccount": A,
-        "aws:PrincipalArn": work_node,
-        "aws:PrincipalTag/purpose": "work-node",
-        "aws:PrincipalTag/bioaf:installation": ID,
-    }
+    own = {"aws:ResourceAccount": A, "aws:PrincipalArn": f"arn:aws:iam::{A}:role/bioaf/bioaf-work-node-124abc"}
     assert allowed(doc, Request("s3:GetObjectVersion", "arn:aws:s3:::bioaf-raw-x/a", own))
     assert not allowed(doc, Request("s3:GetObjectVersion", "arn:aws:s3:::other-bucket/a", own))
     assert not allowed(
         doc,
         Request("s3:GetObjectVersion", "arn:aws:s3:::bioaf-raw-x/a", {**own, "aws:ResourceAccount": "999999999999"}),
     )
-    # Round 12 item 6: the same policy is attached to EKS nodes and writable runners; neither gains it.
-    # Round 13 item 6: the EKS node role of an organization slugged "work-node" is named like a Work Node
-    # role (Terraform: "<cluster>-node"); a name pattern cannot tell them apart, the role's purpose tag can.
+    # Round 14 item 6: a tag the application may write is never the authority: a role tagged like a Work Node
+    # (an EKS node or runner role) gains nothing from the tag.
     for other in (
-        f"arn:aws:iam::{A}:role/bioaf/bioaf-node-x",
-        f"arn:aws:iam::{A}:role/bioaf/bioaf-runner-x",
         f"arn:aws:iam::{A}:role/bioaf/bioaf-work-node-124abc-node",
+        f"arn:aws:iam::{A}:role/bioaf/bioaf-writable-runner-124abc",
     ):
-        context = {"aws:ResourceAccount": A, "aws:PrincipalArn": other, "aws:PrincipalTag/bioaf:installation": ID}
+        context = {"aws:ResourceAccount": A, "aws:PrincipalArn": other, "aws:PrincipalTag/purpose": "work-node"}
         assert not allowed(doc, Request("s3:GetObjectVersion", "arn:aws:s3:::bioaf-raw-x/a", context))
         assert allowed(doc, Request("s3:GetObject", "arn:aws:s3:::bioaf-raw-x/a", context))  # unchanged
 
 
-def test_only_the_terraform_work_node_role_carries_the_tag_the_version_grant_keys_on():
-    """Round 13 item 6: the version grant keys on the role's purpose tag, not its name. Terraform
-    names the EKS node role "<cluster>-node", so an organization slugged "work-node" gets
-    "bioaf-work-node-<uid>-node"; only the Work Node role may carry purpose=work-node."""
+def _terraform_role_names(slug: str, uid: str) -> dict[str, str]:
+    """Every IAM role name the AWS Terraform modules create, rendered for one organization slug and stack uid
+    (``secrets.token_hex(3)``: six lowercase hex). An expression this does not know fails the test."""
     import re
 
-    main = (REPO / "backend/terraform/aws/modules/compute/main.tf").read_text()
-    roles = dict(re.findall(r'resource "aws_iam_role" "(\w+)" \{(.*?)\n\}', main, re.S))
-    tagged = sorted(name for name, body in roles.items() if 'purpose = "work-node"' in body)
-    assert tagged == ["work_node"]
-    assert 'name                 = "bioaf-work-node-${var.stack_uid}"' in roles["work_node"]
-    assert any('"${local.cluster_name}-node"' in body for body in roles.values())
-    assert not re.search(r'purpose\s*=\s*"work-node"', main.replace(roles["work_node"], ""))
+    names: dict[str, str] = {}
+    for module in ("compute", "image_build"):
+        main = (REPO / f"backend/terraform/aws/modules/{module}/main.tf").read_text()
+        local_names = dict(re.findall(r'^\s+(\w+)\s*=\s*"([^"$]*)"\s*$', main, re.M))
+        for resource, body in re.findall(r'resource "aws_iam_role" "(\w+)" \{(.*?)\n\}', main, re.S):
+            expression = re.search(r"^  name\s+=\s+(.+)$", body, re.M).group(1).strip()
+            if expression.startswith("local."):
+                rendered = local_names[expression.removeprefix("local.")]
+                names[resource] = rendered
+                continue
+            rendered = expression.strip('"')
+            rendered = (
+                rendered.replace("${local.cluster_name}", f"bioaf-{slug}-{uid}")
+                .replace("${var.stack_uid}", uid)
+                .replace("${var.org_slug}", slug)
+            )
+            if "${each.key}" in rendered:
+                # The runner roles, one per runner kind: any key, including one spelled like a Work Node.
+                for key in ("writable", "readonly", "work-node", "work"):
+                    names[f"{resource}[{key}]"] = rendered.replace("${each.key}", key)
+                continue
+            assert "${" not in rendered, (resource, rendered)
+            names[resource] = rendered
+    return names
+
+
+@pytest.mark.parametrize("slug", ["acme", "work", "work-node", "work-node-1", "node"])
+@pytest.mark.parametrize("uid", ["124abc", "000000", "ffffff"])
+def test_only_the_terraform_work_node_role_reads_object_versions_for_any_organization(slug, uid):
+    """Round 13/14 item 6: the version grant names the Work Node role by its Terraform name
+    (``bioaf-work-node-<six hex>``, at either role path), never by a tag the application can write. Rendered
+    for organization slugs spelled like it (``work-node`` gives an EKS node role ``bioaf-work-node-<uid>-node``),
+    every other role Terraform creates is denied and keeps its object reads."""
+    doc = [_doc("bioaf-role-s3-readwrite")]
+    names = _terraform_role_names(slug, uid)
+    assert names["work_node"] == f"bioaf-work-node-{uid}"
+    for resource, name in names.items():
+        for path in ("", "bioaf/"):
+            context = {"aws:ResourceAccount": A, "aws:PrincipalArn": f"arn:aws:iam::{A}:role/{path}{name}"}
+            versions = allowed(doc, Request("s3:GetObjectVersion", "arn:aws:s3:::bioaf-raw-x/a", context))
+            assert versions == (resource == "work_node"), (resource, name)
+            assert allowed(doc, Request("s3:GetObject", "arn:aws:s3:::bioaf-raw-x/a", context))
