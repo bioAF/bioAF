@@ -235,3 +235,9 @@
 - Work Node input eligibility is one shared decision (deleted Files refused); storage read errors are
   normalized at the BAL; S3 inputs stage only as a pinned immutable version.
 - Only Work Node roles may read object versions; staged inputs stay root-owned and readable.
+- A Stop releases only the exact binding its own settlement recorded, and ends recoverable (never left
+  stopping) when its binding changes while it still holds the claim; a launch's contract is captured at
+  its reservation and a reply binds only while the request it answers is unchanged.
+- Launch journals with a present field of the wrong type are unreadable; GCP bindings require one recorded
+  project; object-version reads are granted by the Work Node role's tag; S3 pins require a versioning-enabled
+  bucket and report normalized storage errors.

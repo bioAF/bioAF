@@ -122,16 +122,22 @@ automatically. Check each one (bucket listing with versions), keep what is uniqu
 ## Inputs and stored versions
 
 A Work Node stages each input File as the exact version it was registered with: a GCS generation, or an
-S3 version ID (only Work Node roles may read object versions of the bioAF buckets they already read). A File
+S3 version ID (only the Work Node role, the one role bioAF tags `purpose = work-node`, may read object
+versions of the bioAF buckets it already reads). A File
 whose stored copy changed since registration, or whose storage was deleted, refuses the launch with a message
 naming it; nothing is staged from it. Re-register the file (upload it again) to use the new bytes. Staged
 inputs under `/data` stay owned by root and are readable by the scientist.
 
 Supported storage versions every bucket (bioAF's Terraform enables S3 versioning and GCS generations). An S3
-bucket that was never versioned, or whose versioning is suspended, is not a supported installation: Files
-recorded there by ETag alone cannot be downloaded or staged, and the request is refused rather than served
-from whatever is at the name. Objects written before versioning was turned on remain usable while it stays
-on.
+bucket that was never versioned, or whose versioning is suspended, is not a supported installation: no File
+stored there can be downloaded or staged (whether it was recorded by ETag or by version ID), and the request
+is refused rather than served from whatever is at the name. Objects written before versioning was turned on
+remain usable while it stays on.
+
+A GCP Work Node is read and acted on only in the project its row and launch recorded. When those disagree
+(including two requests of one launch recorded in different projects), or no project was recorded, a Stop
+ends `stop_failed` with an unknown state and the VM is left for an operator to check; the configured project
+is never assumed.
 
 ## Upgrade and rollback
 
