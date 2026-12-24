@@ -1355,3 +1355,16 @@ async def test_launch_evidence_made_unreadable_during_a_save_stops_the_release_b
         await _db_release(row, provider, patches, saver=AsyncMock(side_effect=save_while_corrupted))
     assert not _deletes("aws", ec2)
     assert "gone" not in (await _fresh_row(row.id)).provider_metadata["stop"]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_delete_of_the_same_vm_name_in_another_project_never_settles_a_deletion():
+    """Round 11 item 5: deletion evidence must target this project, zone and VM, not only the zone and name."""
+    provider, fake, instance, patches = _gce_cloud()
+    _, metadata = _outstanding_deletion("gcp", instance, operation="operation-own-delete")
+    _gce_delete_operation(fake, instance, name="operation-own-delete", error="PERMISSION_DENIED")
+    fake.operations[-1]["project"] = "another-project"
+    result, saver, _ = await _release(provider, patches, _node("gcp", instance, metadata=metadata))
+    assert result.stop_failure == "delete_unconfirmed"
+    saver.assert_not_awaited()
+    assert not _deletes("gcp", fake)

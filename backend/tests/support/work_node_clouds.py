@@ -463,8 +463,9 @@ class _OpRow:
         self.insert_time = op.get("insert_time", "")
         self.user = op.get("user", "")
         self.operation_type = op.get("type", "insert")
+        where = op.get("project", project)
         self.target_link = (
-            f"https://www.googleapis.com/compute/v1/projects/{project}/zones/{op['zone']}/instances/{op['name']}"
+            f"https://www.googleapis.com/compute/v1/projects/{where}/zones/{op['zone']}/instances/{op['name']}"
         )
 
 

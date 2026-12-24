@@ -256,6 +256,9 @@ def binding_of(node) -> dict:
         "subnets": sorted({str(p["subnet_id"]) for p in placements if p.get("subnet_id")}),
         "network": target.get("network") or None,
         "simulated": _simulated(node, target),
+        # Where the launch recorded it was sent: its target's project or account (version 2), else the
+        # project its live request recorded (version 1). The one answer every recovery path uses.
+        "recorded_location": target.get("location") or _request_location(requests),
         # The deployment snapshot every request was sent with (EC2: security group, instance profile).
         "deployment": dict(target.get("deployment") or {}) if isinstance(target.get("deployment"), dict) else {},
         # The exact places requests were sent (zone and, on EC2, the subnet with it): the created request's
@@ -284,6 +287,13 @@ def _simulated(node, target: dict) -> bool:
     if target:
         return bool(target.get("simulated"))
     return str(getattr(node, "gce_instance_name", "") or "").startswith(LOCAL_NODE_PREFIX)
+
+
+def _request_location(requests) -> str | None:
+    live = [r for r in requests if r.state != "refused"]
+    created = [r for r in live if r.state == "created"]
+    locations = {r.location for r in (created or live) if r.location}
+    return next(iter(locations)) if len(locations) == 1 else None
 
 
 def _request_pairs(requests, placements: list[dict]) -> list[list]:

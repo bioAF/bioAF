@@ -745,7 +745,7 @@ def settlement_binding(node, instance) -> dict:
 def _recorded_location(node) -> str | None:
     from app.platform.work_node_inventory import binding_of
 
-    return (binding_of(node).get("target_doc") or {}).get("location") or None
+    return binding_of(node).get("recorded_location") or None
 
 
 async def _verified_settlement(adapter, node, instance) -> bool:
@@ -834,7 +834,7 @@ async def bind_found(session_factory, node, instance, *, journal=None) -> bool:
         return False
     if instance.session_id not in (None, str(node.id)):
         return False
-    location = ((journal.target or {}).get("location") if journal is not None else None) or node.gce_project_id
+    location = node.gce_project_id or _recorded_location(node)  # one owner, both journal versions
     return await records.bind_instance(
         session_factory,
         node_id=node.id,

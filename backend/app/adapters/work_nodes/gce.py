@@ -715,8 +715,10 @@ class GceVmInstance(VmInstance):
             op = operations.get(project=project, zone=zone, operation=operation)
             if str(getattr(op, "operation_type", "") or "") != "delete":
                 return "unknown"  # only this VM's own delete operation is evidence about its deletion
-            if not str(getattr(op, "target_link", "") or "").endswith(f"/zones/{zone}/instances/{name}"):
-                return "unknown"
+            if not str(getattr(op, "target_link", "") or "").endswith(
+                f"/projects/{project}/zones/{zone}/instances/{name}"
+            ):
+                return "unknown"  # the complete target: this project, zone and VM
             if str(getattr(op, "target_id", "") or "") != recorded or not _finished(op):
                 return "unknown"
             return "refused" if op.error else "accepted"

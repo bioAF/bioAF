@@ -2484,3 +2484,41 @@ async def test_a_late_refusal_never_undoes_a_created_answer_or_reopens_sending(s
     assert not await work_node_records.open_request(
         async_session_factory, node_id=node_id, org_id=org, attempt_id="attempt-1", entry=other
     )
+
+
+@pytest.mark.asyncio
+async def test_a_version_1_gce_launch_is_settled_in_its_recorded_project_after_the_configured_project_changed(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config
+):
+    """Round 11 item 5: a version 1 journal records the project on its request; discovery and verification
+    both use it (one owner, ``recorded_location``), never the current default project."""
+    from google.api_core.exceptions import DeadlineExceeded
+
+    from app.database import async_session_factory
+    from app.services import work_node_lifecycle
+
+    gce = FakeGce(zone_behaviors={"us-central1-b": ("made", DeadlineExceeded("no answer"))})
+    async with _cloud(session, "gcp", gce) as adapter:
+        node_id = await _launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+        ((zone, name),) = gce.instances
+        legacy = {
+            "requests": [{"key": zone, "zone": zone, "project": "test-project", "state": "requested"}],
+            "runner": {"process": "gone"},
+        }
+        async with async_session_factory() as db:
+            await db.execute(
+                text(
+                    "UPDATE compute_sessions SET provider_metadata = jsonb_set(provider_metadata, '{launch_journal}', CAST(:j AS jsonb)) WHERE id = :id"
+                ),
+                {"j": __import__("json").dumps(legacy), "id": node_id},
+            )
+            await db.commit()
+        await _seed(session, gcp_project_id="another-project")
+        adapter._gcp_config = None
+        with (
+            patch.object(work_node_lifecycle, "runner_may_still_run", return_value=False),
+            patch.object(work_node_lifecycle, "start_readiness"),
+        ):
+            await work_node_lifecycle.advance_launches(adapter, async_session_factory)
+    row = await _fresh(node_id)
+    assert row.gce_instance_name == name and row.gce_project_id == "test-project"
