@@ -115,6 +115,7 @@ async def _apply_placement(
             zone=instance.zone,
             location=target.location,
             provider_instance_id=instance.provider_instance_id,
+            expected_target=target.to_dict(),  # the deployment the request that made it was sent in
         ):
             # Another binding is recorded (or the row moved on): this created VM is not the node's. Nothing
             # else is recorded for it here; discovery and Stop work from the recorded binding.

@@ -83,27 +83,6 @@ async def write_file_work(db: AsyncSession, *, node_id: int, org_id: int, pass_i
     return bool(result.rowcount)
 
 
-async def write_journal(session_factory, *, node_id: int, org_id: int, attempt_id: str, journal: LaunchJournal) -> bool:
-    """Store ``journal`` as the row's launch journal if the row still belongs to ``attempt_id``."""
-    async with session_factory() as db:
-        result = await db.execute(
-            text(
-                "UPDATE compute_sessions SET provider_metadata = "
-                "COALESCE(provider_metadata, '{}'::jsonb) || jsonb_build_object(CAST(:key AS text), CAST(:doc AS jsonb)) "
-                f"WHERE {_GUARD} AND launch_attempt_id = :attempt"
-            ),
-            {
-                "key": JOURNAL_KEY,
-                "doc": json.dumps(journal.to_dict()),
-                "id": node_id,
-                "org": org_id,
-                "attempt": attempt_id,
-            },
-        )
-        await db.commit()
-        return bool(result.rowcount)
-
-
 async def _locked_journal(db: AsyncSession, *, node_id: int, org_id: int, attempt_id: str, extra: str = ""):
     """The row's status, stop claim and journal, locked for a read-merge-write; None when not this attempt."""
     row = (
@@ -129,7 +108,23 @@ async def _store_journal(db: AsyncSession, *, node_id: int, org_id: int, journal
     )
 
 
-async def open_request(session_factory, *, node_id: int, org_id: int, attempt_id: str, entry: LaunchRequest) -> bool:
+# The parts of a recorded launch target a send or a bind was decided on: any change refuses it.
+TARGET_CORE = ("provider", "location", "region", "placements", "network", "deployment", "simulated")
+
+
+def target_core(target: dict | None) -> dict:
+    return {k: (target or {}).get(k) for k in TARGET_CORE}
+
+
+async def open_request(
+    session_factory,
+    *,
+    node_id: int,
+    org_id: int,
+    attempt_id: str,
+    entry: LaunchRequest,
+    expected_target: dict | None = None,
+) -> bool:
     """Record a request as ``requested`` before it is sent, only while this launch still owns the node.
 
     The launch owns it while the row is ``starting`` for this attempt with no Stop claimed and no VM
@@ -146,6 +141,10 @@ async def open_request(session_factory, *, node_id: int, org_id: int, attempt_id
         except JournalError:
             await db.rollback()
             return False  # unreadable launch evidence: nothing more is ever sent on it
+        if expected_target is not None and target_core(journal.target) != target_core(expected_target):
+            await db.rollback()
+            logger.warning("Work node %s: the recorded launch target changed; request %s not sent", node_id, entry.key)
+            return False
         if not may_send(journal, entry):
             await db.rollback()
             logger.warning("Work node %s: request %s refused by its launch journal; not sent", node_id, entry.key)
@@ -203,6 +202,7 @@ async def bind_instance(
     location: str | None,
     provider_instance_id: str | None,
     expected: dict | None = None,
+    expected_target: dict | None = None,
 ) -> bool:
     """Fill the row's missing VM binding from a correlated create, only while the row's binding is still
     ``expected`` (``binding_doc``) when given: the evidence the settlement read was decided on. Never overwrites a recorded binding:
@@ -219,10 +219,11 @@ async def bind_instance(
                 "provider_instance_id = COALESCE(:iid, provider_instance_id) "
                 f"WHERE {_GUARD} AND launch_attempt_id = :attempt AND gce_instance_name IS NULL "
                 "AND (provider_instance_id IS NULL OR provider_instance_id = CAST(:iid AS text)) "
-                f"AND {_BINDING_HELD}"
+                f"AND {_BINDING_HELD} AND {_TARGET_HELD}"
             ),
             {
                 "binding": _doc(expected),
+                "core": _doc(target_core(expected_target)) if expected_target is not None else None,
                 "name": instance_name,
                 "zone": zone,
                 "location": location,
@@ -337,6 +338,15 @@ _BINDING_DOC = (
     "'requests', provider_metadata #> '{launch_journal,requests}')"
 )
 _BINDING_HELD = f"(CAST(:binding AS jsonb) IS NULL OR {_BINDING_DOC} = CAST(:binding AS jsonb))"
+# The recorded launch target's core (``TARGET_CORE``) is still the one a write was decided on.
+_TARGET_HELD = (
+    "(CAST(:core AS jsonb) IS NULL OR jsonb_build_object("
+    + ", ".join(
+        f"'{k}', provider_metadata #> '{{launch_journal,target,{k}}}'"
+        for k in ("provider", "location", "region", "placements", "network", "deployment", "simulated")
+    )
+    + ") = CAST(:core AS jsonb))"
+)
 
 
 def binding_doc(binding: dict) -> dict:

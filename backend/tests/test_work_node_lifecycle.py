@@ -2366,3 +2366,121 @@ async def test_an_unreadable_input_refuses_the_launch_with_an_application_error(
             with pytest.raises(DomainError):
                 await _launch_with_inputs(comp_bio_user, seed_environment, seed_project, [f.id])
     assert not [c for c in fake.calls if c[0] == "insert"]
+
+
+async def _rewrite_target_region(node_id, region: str) -> None:
+    from app.database import async_session_factory
+
+    async with async_session_factory() as db:
+        await db.execute(
+            text(
+                "UPDATE compute_sessions SET provider_metadata = jsonb_set(provider_metadata, "
+                "'{launch_journal,target,region}', to_jsonb(CAST(:r AS text))) WHERE id = :id"
+            ),
+            {"r": region, "id": node_id},
+        )
+        await db.commit()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+async def test_a_send_is_refused_once_the_recorded_deployment_changed(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config, cloud
+):
+    """Round 11 item 1: every send requires the deployment it was decided on: the recorded target changed
+    before sending, so nothing is sent."""
+    from botocore.exceptions import ReadTimeoutError
+    from google.api_core.exceptions import DeadlineExceeded
+
+    from app.database import async_session_factory
+    from app.services import work_node_lifecycle
+
+    if cloud == "aws":
+        fake: Any = FakeEc2(run_behaviors=[("lost", ReadTimeoutError(endpoint_url="https://ec2"))] * 2)
+    else:
+        fake = FakeGce(zone_behaviors={"us-central1-b": ("made", DeadlineExceeded("no answer"))})
+    async with _cloud(session, cloud, fake):
+        node_id, placement = await _captured_placement(
+            session, cloud, fake, comp_bio_user, seed_environment, seed_project
+        )
+        async with async_session_factory() as db:
+            await db.execute(
+                text(
+                    "UPDATE compute_sessions SET provider_metadata = jsonb_set(provider_metadata, "
+                    "'{launch_journal,requests}', '[]'::jsonb) WHERE id = :id"
+                ),
+                {"id": node_id},
+            )
+            await db.commit()
+        await _rewrite_target_region(node_id, "somewhere-else")
+        fake.calls.clear()
+        placed = await work_node_lifecycle.place(**placement)
+    assert placed.sent == 0 and not _sends(cloud, fake)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+async def test_a_created_vm_is_never_bound_once_the_recorded_deployment_changed(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config, cloud
+):
+    """Round 11 item 1: the deployment changed between the provider creating the VM and its binding: it is not
+    bound and readiness never starts (discovery and Stop work from the recorded evidence)."""
+    from app.services import work_node_lifecycle
+
+    fake: Any = FakeEc2() if cloud == "aws" else FakeGce()
+    async with _cloud(session, cloud, fake) as adapter:
+        real_send = adapter.send_request
+        holder: dict = {}
+
+        async def send_then_change(vm_spec, placement, **kw):
+            outcome = await real_send(vm_spec, placement, **kw)
+            await _rewrite_target_region(holder["node_id"], "somewhere-else")
+            return outcome
+
+        real_place = work_node_lifecycle.place
+
+        async def place(adapter_, session_factory, **kw):
+            holder["node_id"] = kw["node_id"]
+            return await real_place(adapter_, session_factory, **kw)
+
+        with (
+            patch.object(adapter, "send_request", side_effect=send_then_change),
+            patch.object(work_node_lifecycle, "place", side_effect=place),
+            patch.object(work_node_lifecycle, "start_readiness") as readiness,
+        ):
+            node_id = await _launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+    row = await _fresh(node_id)
+    assert row.gce_instance_name is None and row.provider_instance_id is None
+    readiness.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_a_late_refusal_never_undoes_a_created_answer_or_reopens_sending(session, comp_bio_user):
+    """Round 11 item 1: a capacity refusal arriving after the request was answered `created` changes nothing:
+    the created answer and its immutable ID stand, the request is not outstanding-free, nothing more is sent."""
+    from app.database import async_session_factory
+    from app.platform.work_node_inventory import ManagedInstance, RequestOutcome
+    from app.platform.work_node_journal import LaunchRequest, read_journal
+    from app.services import work_node_lifecycle, work_node_records
+
+    node_id = await _starting_row(session, comp_bio_user, {"version": 2})
+    entry = LaunchRequest(key="us-central1-b", state="requested", zone="us-central1-b")
+    org = comp_bio_user.organization_id
+    assert await work_node_records.open_request(
+        async_session_factory, node_id=node_id, org_id=org, attempt_id="attempt-1", entry=entry
+    )
+    vm = ManagedInstance(
+        name="bioaf-worknode-x", session_id=str(node_id), zone="us-central1-b", provider_instance_id="77"
+    )
+    await work_node_lifecycle._record_answer(
+        async_session_factory, node_id, org, "attempt-1", "us-central1-b", RequestOutcome("created", instance=vm)
+    )
+    await work_node_lifecycle._record_answer(
+        async_session_factory, node_id, org, "attempt-1", "us-central1-b", RequestOutcome("refused", reason="capacity")
+    )
+    (request,) = read_journal((await _fresh(node_id)).provider_metadata).requests
+    assert (request.state, request.instance_id) == ("created", "77")
+    other = LaunchRequest(key="us-central1-c", state="requested", zone="us-central1-c")
+    assert not await work_node_records.open_request(
+        async_session_factory, node_id=node_id, org_id=org, attempt_id="attempt-1", entry=other
+    )

@@ -159,6 +159,10 @@ class LaunchJournal:
 def _merge_request(existing: LaunchRequest, entry: LaunchRequest) -> LaunchRequest:
     if existing.state != "requested" and entry.state == "requested":
         return existing  # a late or repeated "requested" never undoes a known answer
+    if existing.state == "created" and entry.state != "created":
+        return existing  # a contradictory later refusal never undoes a VM the provider said it made
+    if existing.state == "created" and existing.instance_id and entry.instance_id not in (None, existing.instance_id):
+        return existing  # another immutable ID for the same request is a contradiction, never a replacement
     fields = {k: v for k, v in asdict(entry).items() if v is not None}
     return replace(existing, **fields)
 

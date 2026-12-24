@@ -133,7 +133,12 @@ async def place(
             sent_at=_now().isoformat(),
         )
         if not await records.open_request(
-            session_factory, node_id=node_id, org_id=org_id, attempt_id=attempt_id, entry=entry
+            session_factory,
+            node_id=node_id,
+            org_id=org_id,
+            attempt_id=attempt_id,
+            entry=entry,
+            expected_target=target.to_dict(),  # the deployment this send was decided on
         ):
             return Placed("stopped", sent=sent)
         sent += 1
