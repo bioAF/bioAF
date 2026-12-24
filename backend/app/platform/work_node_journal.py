@@ -173,8 +173,12 @@ def _target(raw) -> dict | None:
         if raw.get(key) is not None and not isinstance(raw[key], str):
             raise JournalError(f"malformed launch target {key}")
     image = raw.get("image") or {}
-    if image.get("id") is not None and not isinstance(image["id"], str):
+    if image.get("id") is not None and not (isinstance(image["id"], str) and image["id"]):
         raise JournalError("malformed launch target image id")
+    storage = raw.get("storage") or {}
+    for key in ("generation", "working_bucket"):
+        if storage.get(key) is not None and not isinstance(storage[key], str):
+            raise JournalError(f"malformed launch target storage {key}")
     for placement in placements or []:
         if any(placement.get(k) is not None and not isinstance(placement[k], str) for k in ("zone", "subnet_id")):
             raise JournalError("malformed launch target placement")
@@ -279,29 +283,37 @@ def coerce_requests(requests) -> tuple[LaunchRequest, ...]:
     return tuple(out)
 
 
+def _field(doc: dict, name: str, kind: type):
+    """A journal field: absent (or null) is None; present, it must be ``kind``. A present field of another type
+    (``requests: {}``, a text runner) is unreadable evidence, never read as empty or absent."""
+    value = doc.get(name)
+    if value is not None and not isinstance(value, kind):
+        raise JournalError(f"malformed launch journal field {name}")
+    return value
+
+
 def _read_v1(doc: dict) -> LaunchJournal:
-    requests = [_v1_request(raw) for raw in doc.get("requests") or []]
-    runner = doc.get("runner") if isinstance(doc.get("runner"), dict) else None
-    return LaunchJournal(version=1, requests=tuple(requests), runner=runner)
+    requests = [_v1_request(raw) for raw in _field(doc, "requests", list) or []]
+    return LaunchJournal(version=1, requests=tuple(requests), runner=_field(doc, "runner", dict))
 
 
 def _read_v2(doc: dict) -> LaunchJournal:
-    requests = [_v2_request(raw) for raw in doc.get("requests") or []]
-    discovery_raw = doc.get("discovery") or {}
+    requests = [_v2_request(raw) for raw in _field(doc, "requests", list) or []]
+    discovery_raw = _field(doc, "discovery", dict) or {}
+    _text_fields(discovery_raw, ("cutoff", "next_check", "ended"))
     discovery = Discovery(
         cutoff=discovery_raw.get("cutoff"),
         rounds=int(discovery_raw.get("rounds") or 0),
         next_check=discovery_raw.get("next_check"),
         ended=discovery_raw.get("ended"),
     )
-    runner = doc.get("runner") if isinstance(doc.get("runner"), dict) else None
     return LaunchJournal(
         version=JOURNAL_VERSION,
         requests=tuple(requests),
-        runner=runner,
+        runner=_field(doc, "runner", dict),
         target=_target(doc.get("target")),
-        reserved_at=doc.get("reserved_at"),
-        readiness_deadline=doc.get("readiness_deadline"),
-        readiness_runner=doc.get("readiness_runner") if isinstance(doc.get("readiness_runner"), dict) else None,
+        reserved_at=_field(doc, "reserved_at", str),
+        readiness_deadline=_field(doc, "readiness_deadline", str),
+        readiness_runner=_field(doc, "readiness_runner", dict),
         discovery=discovery,
     )

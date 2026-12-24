@@ -1476,8 +1476,27 @@ async def test_a_legacy_journal_project_contradicting_the_row_is_never_observed_
         {"version": 2, "requests": [{"key": "a", "state": "refused", "reason": "capacity"}]},
         {"version": 2, "requests": [], "target": {"image": {"id": 12345}}},
         {"version": 2, "requests": [{"key": "a", "state": "created", "location": 7}]},
+        # Round 13 item 3: a present field of the wrong type is unreadable, never read as empty or absent.
+        {"version": 2, "requests": {}},
+        {"version": 2, "requests": "a"},
+        {"version": 2, "requests": [], "target": {"provider": "gce", "storage": {"working_bucket": 7}}},
+        {"version": 2, "requests": [], "target": {"provider": "gce", "storage": {"generation": ["g"]}}},
+        {"version": 2, "requests": [], "target": {"provider": "gce", "image": {"id": ""}}},
+        {"version": 2, "requests": [], "discovery": []},
+        {"version": 2, "requests": [], "runner": "gone"},
     ],
-    ids=["only_refused_requests", "numeric_image_id", "numeric_request_location"],
+    ids=[
+        "only_refused_requests",
+        "numeric_image_id",
+        "numeric_request_location",
+        "requests_document",
+        "requests_text",
+        "numeric_storage_bucket",
+        "list_storage_generation",
+        "empty_image_id",
+        "discovery_list",
+        "runner_text",
+    ],
 )
 async def test_contradictory_or_malformed_request_evidence_never_permits_termination(cloud, journal):
     """Round 12 item 4: the versioned reader rejects inconsistent evidence centrally: no save, no deletion."""

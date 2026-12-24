@@ -786,6 +786,43 @@ async def test_a_stop_with_any_malformed_launch_evidence_ends_recoverable_and_ke
 
 
 @pytest.mark.asyncio
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "journal",
+    [
+        {"version": 2, "requests": {}},
+        {"version": 2, "requests": 0},
+        {"version": 2, "requests": [], "target": {"provider": "gce", "image": {"id": ""}}},
+        {"version": 2, "requests": [], "target": {"provider": "gce", "storage": {"working_bucket": 7}}},
+    ],
+    ids=["requests_document", "requests_zero", "empty_image_id", "numeric_storage_bucket"],
+)
+async def test_an_unbound_launch_with_unreadable_requests_is_never_stopped_as_launching_nothing(
+    session, comp_bio_user, journal
+):
+    """Round 13 item 3: `requests: {}` (or any other wrong type) is unreadable evidence, never "no request was
+    sent": the unbound launch's Stop ends recoverable, never `stopped`."""
+    from app.database import async_session_factory
+    from app.services.work_node_service import WorkNodeService
+
+    node = await _row(session, comp_bio_user, status="starting", metadata={"launch_journal": journal})
+    node.gce_instance_name = None
+    node.gce_zone = None
+    node.provider_instance_id = None
+    node.sync_private_key = "sync-private"
+    await session.commit()
+    with patch("app.services.work_node_service.get_work_node_adapter") as adapter:
+        adapter.return_value.is_local = False
+        adapter.return_value.observe_instance = AsyncMock(side_effect=AssertionError("read the provider"))
+        adapter.return_value.settle_launch = AsyncMock(side_effect=AssertionError("settled unreadable evidence"))
+        async with async_session_factory() as db:
+            await WorkNodeService.stop_work_node(db, node.id, comp_bio_user.id, org_id=comp_bio_user.organization_id)
+    row = await _fresh(node.id)
+    assert (row.status, row.stop_failure) == ("stop_failed", "state_unknown")
+    assert row.sync_private_key == "sync-private"
+
+
+@pytest.mark.asyncio
 async def test_launch_evidence_made_unreadable_during_a_stops_save_ends_recoverable_with_its_key(
     session, comp_bio_user
 ):
