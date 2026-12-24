@@ -703,12 +703,18 @@ async def download_file(
     from app.adapters.registry import get_storage_adapter
     from app.services.file_verification_service import NotServable, servable_version
 
+    from app.adapters.models import UnpinnableVersion
+
     adapter = get_storage_adapter()
     try:
         pinned = await servable_version(session, file, adapter)
     except NotServable:
         # Its recorded evidence no longer proves its stored bytes (a move published unproven bytes): refused.
         raise HTTPException(409, "This file's stored copy changed since it was registered, so it cannot be downloaded.")
+    except UnpinnableVersion:
+        raise HTTPException(
+            409, "This file's storage can't guarantee its registered version, so it cannot be downloaded."
+        )
     except Exception:
         raise HTTPException(502, "Could not generate download URL")
     if pinned is not None:
@@ -724,8 +730,6 @@ async def download_file(
     # Generate signed download URL. A File registered as one exact version is signed as that version only, and
     # the storage BAL alone decides what it can pin: a version it cannot pin is refused, never signed as
     # whatever is at the name. A File with no recorded version keeps the ordinary signed read.
-    from app.adapters.models import UnpinnableVersion
-
     try:
         if pinned is not None:
             url = await adapter.sign_version_read(pinned, expiry_seconds=3600)
@@ -775,7 +779,7 @@ async def file_content(
     if file.storage_deleted:
         raise HTTPException(410, "File storage has been deleted")
 
-    from app.adapters.models import ObjectChanged
+    from app.adapters.models import ObjectChanged, UnpinnableVersion
     from app.adapters.registry import get_storage_adapter
     from app.services.file_verification_service import NotServable, servable_version
 
@@ -788,6 +792,10 @@ async def file_content(
         except NotServable:
             raise HTTPException(
                 409, "This file's stored copy changed since it was registered, so it cannot be shown."
+            ) from None
+        except UnpinnableVersion:
+            raise HTTPException(
+                409, "This file's storage can't guarantee its registered version, so it cannot be shown."
             ) from None
         if pinned is not None:
             data = await adapter.read_version(pinned, max_bytes=pinned.size_bytes)

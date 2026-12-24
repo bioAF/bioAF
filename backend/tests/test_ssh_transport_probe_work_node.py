@@ -313,7 +313,7 @@ def test_the_command_exits_on_time_when_gce_credentials_block():
         "    with patch.object(provider, '_get_gcp_credentials', side_effect=lambda: time.sleep(30)):\n"
         "        from app.services.work_node_contact import read_report\n"
         "        await read_report(provider, {'instance_name': 'bioaf-worknode-1', 'zone': 'us-central1-b',\n"
-        "            'session_id': 1}, sync_private_key='k', host_public_key='h', timeout=timeout)\n"
+        "            'location': 'proj', 'session_id': 1}, sync_private_key='k', host_public_key='h', timeout=timeout)\n"
         "    return {'error': None}\n"
     )
     assert done.returncode == 1, done.stderr

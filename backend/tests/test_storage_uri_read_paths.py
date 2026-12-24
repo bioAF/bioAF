@@ -96,6 +96,7 @@ async def test_file_download_signs_storage_uri(client, admin_token, sample_file,
     await _diverge_file_storage_uri(session, sample_file.id, neutral)
 
     adapter = MagicMock()
+    adapter.require_kept_versions = AsyncMock(return_value=None)  # its storage keeps versions
     adapter.generate_signed_url = AsyncMock(side_effect=lambda uri, **_: f"https://signed/{uri}")
     monkeypatch.setattr("app.adapters.registry.get_storage_adapter", lambda: adapter)
 
@@ -107,3 +108,31 @@ async def test_file_download_signs_storage_uri(client, admin_token, sample_file,
     assert resp.status_code == 200
     assert resp.json()["download_url"] == f"https://signed/{neutral}"
     assert adapter.generate_signed_url.await_args.args[0] == neutral
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("versioning", [False, True], ids=["never_versioned", "versioned"])
+async def test_a_legacy_file_downloads_only_from_storage_that_keeps_versions(
+    client, admin_token, sample_file, session, monkeypatch, mode_adapter_factory, versioning
+):
+    """Round 14 item 7: a File with no recorded version is served only from storage that keeps versions (the
+    documented support decision), through the real S3 adapter: never from a never-versioned bucket."""
+    from app.adapters.storage.s3 import S3StorageProvider
+    from app.settings_contract import ComputeMode
+    from tests.support.fake_s3 import FakeS3
+
+    uri = "s3://bioaf-raw-t/legacy.fastq.gz"
+    await _diverge_file_storage_uri(session, sample_file.id, uri)
+    adapter = mode_adapter_factory(S3StorageProvider, org_slug="t", mode=ComputeMode.KUBERNETES)
+    adapter._region = "us-east-1"
+    fake = FakeS3(versioning=versioning)
+    fake.put("bioaf-raw-t", "legacy.fastq.gz", b"reads")
+
+    async def creds():
+        return None
+
+    monkeypatch.setattr(adapter, "_get_credentials", creds)
+    monkeypatch.setattr(adapter, "_get_s3_client", lambda credentials=None, **_: fake)
+    monkeypatch.setattr("app.adapters.registry.get_storage_adapter", lambda: adapter)
+    resp = await client.get(f"/api/files/{sample_file.id}/download", headers={"Authorization": f"Bearer {admin_token}"})
+    assert resp.status_code == (200 if versioning else 409)

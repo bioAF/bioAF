@@ -872,6 +872,12 @@ class StorageProvider(ABC):
             return exc
         return StorageUnavailable(uri, type(exc).__name__)
 
+    async def require_kept_versions(self, uri: str) -> None:
+        """Raise ``UnpinnableVersion`` when the store holding ``uri`` does not keep object versions (the
+        documented support decision), with read errors normalized. GCS keeps generations and the local store its
+        own stamps, so by default every store does."""
+        return None
+
     async def pinned_identity(self, identity: ObjectIdentity) -> ObjectIdentity:
         """The immutable version ``identity`` names, in the form a pinned read or copy uses; raises
         ``UnpinnableVersion`` when the store has none (the one decision for download and staging)."""

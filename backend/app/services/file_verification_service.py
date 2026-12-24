@@ -199,13 +199,15 @@ async def servable_version(session: AsyncSession, file: File, adapter):
     """The one decision of which stored version may be served as ``file``: its recorded version (callers pin
     to it); for evidence a move invalidated, the live object only when it is positively proven to be the
     File's recorded bytes (``recorded_bytes_evidence`` True), pinned to that version; None for a legacy File
-    with no recorded version. Raises ``NotServable`` otherwise."""
+    with no recorded version, and only in storage that keeps versions (``require_kept_versions``: the
+    documented support decision, ``UnpinnableVersion`` otherwise). Raises ``NotServable`` otherwise."""
     if file.storage_deleted or file.deleted_at is not None:
         raise NotServable()  # its bytes are gone, or the File is: nothing is served as it
     recorded = await recorded_version(session, file)
     if recorded.identity is not None:
         return recorded.identity
     if not recorded.invalidated:
+        await adapter.require_kept_versions(file.storage_uri or file.gcs_uri)
         return None
     live = await adapter.current_identity(file.storage_uri or file.gcs_uri)
     if await recorded_bytes_evidence(session, file, live) is True:

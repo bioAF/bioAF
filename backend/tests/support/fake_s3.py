@@ -118,6 +118,10 @@ class FakeS3:
 
     # -- client surface ---------------------------------------------------------------------
 
+    def get_bucket_versioning(self, Bucket, ExpectedBucketOwner=None):
+        # As the SDK answers: "Enabled" while versioning is on; a bucket never versioned has no Status.
+        return {"Status": "Enabled"} if self.versioning else {}
+
     def head_object(self, Bucket, Key, VersionId=None, IfMatch=None, ExpectedBucketOwner=None):
         self.calls.append(("head_object", {"Key": Key, "VersionId": VersionId, "IfMatch": IfMatch}))
         self._check_owner(Bucket, ExpectedBucketOwner, "HeadObject")

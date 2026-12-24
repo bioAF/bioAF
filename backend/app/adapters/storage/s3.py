@@ -966,6 +966,26 @@ class S3StorageProvider(StorageProvider):
         except Exception as exc:
             raise self.normalized_read_error(exc, identity.uri) from exc
 
+    async def require_kept_versions(self, uri: str) -> None:
+        """An S3 bucket keeps versions only while its versioning is Enabled: a suspended or never-versioned bucket
+        is unsupported storage (``UnpinnableVersion``). Read errors leave as the BAL's normalized errors."""
+        from app.adapters.models import UnpinnableVersion
+
+        if self.is_local:
+            return
+        creds = await self._get_credentials()
+
+        def status() -> str:
+            bucket, _ = self._parse_uri(uri)
+            return str(self._get_s3_client(creds).get_bucket_versioning(Bucket=bucket).get("Status") or "")
+
+        try:
+            enabled = await asyncio.to_thread(status) == "Enabled"
+        except Exception as exc:
+            raise self.normalized_read_error(exc, uri) from exc
+        if not enabled:
+            raise UnpinnableVersion("the bucket does not keep versions (unsupported storage)")
+
     async def pinned_identity(self, identity: ObjectIdentity) -> ObjectIdentity:
         """The immutable S3 version ``identity`` names: its version ID, or (recorded as an ETag) the object's
         current version ID while its ETag is exactly the recorded one. Only a bucket whose versioning is

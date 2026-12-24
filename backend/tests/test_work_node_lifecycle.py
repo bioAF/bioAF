@@ -2152,6 +2152,7 @@ async def test_an_input_replaced_since_it_was_registered_refuses_the_launch(
     storage = MagicMock(object_identity=AsyncMock(return_value=ObjectIdentity(uri=uri, size_bytes=5, version="x:2")))
     storage.is_current_version = AsyncMock(return_value=False)
     storage.pinned_identity = AsyncMock(side_effect=lambda identity: identity)
+    storage.require_kept_versions = AsyncMock(return_value=None)
     async with _cloud(session, cloud, fake):
         with patch("app.adapters.registry.get_storage_adapter", return_value=storage):
             async with async_session_factory() as db:
@@ -2326,6 +2327,7 @@ async def test_input_storage_is_read_with_no_credential_row_lock_held(
     storage.current_identity = storage.object_identity
     storage.is_current_version = AsyncMock(side_effect=probe)
     storage.pinned_identity = AsyncMock(side_effect=lambda identity: identity)
+    storage.require_kept_versions = AsyncMock(return_value=None)
     async with _cloud(session, cloud, fake):
         with patch("app.adapters.registry.get_storage_adapter", return_value=storage):
             await _launch_with_inputs(comp_bio_user, seed_environment, seed_project, [f.id])
@@ -2366,6 +2368,7 @@ async def test_an_unreadable_input_refuses_the_launch_with_an_application_error(
     error = StorageObjectNotFound("gs://bioaf-raw/reads.fastq") if failure == "missing" else TimeoutError()
     storage.is_current_version = AsyncMock(side_effect=error)
     storage.pinned_identity = AsyncMock(side_effect=lambda identity: identity)
+    storage.require_kept_versions = AsyncMock(return_value=None)
     storage.object_identity = AsyncMock(side_effect=error)
     storage.current_identity = storage.object_identity
     async with _cloud(session, "gcp", fake):
@@ -2804,6 +2807,7 @@ async def test_an_unchanged_digest_proven_input_is_accepted_through_revalidation
     storage.current_identity = storage.object_identity
     storage.is_current_version = AsyncMock(return_value=True)
     storage.pinned_identity = AsyncMock(side_effect=lambda identity: identity)
+    storage.require_kept_versions = AsyncMock(return_value=None)
     node = await _launch_input_case(session, comp_bio_user, seed_environment, seed_project, "gcp", f, storage)
     assert node.status in ("starting", "running")
     assert async_session_factory is not None
@@ -2838,6 +2842,7 @@ async def test_an_input_whose_evidence_changed_before_the_lock_refuses_the_launc
     storage.current_identity = storage.object_identity
     storage.is_current_version = AsyncMock(return_value=True)
     storage.pinned_identity = AsyncMock(side_effect=lambda identity: identity)
+    storage.require_kept_versions = AsyncMock(return_value=None)
     sql = {
         "relocated": "UPDATE files SET storage_uri = 'gs://bioaf-raw/elsewhere.fastq' WHERE id = :id",
         "storage_deleted": "UPDATE files SET storage_deleted = true WHERE id = :id",
@@ -2880,6 +2885,7 @@ async def test_a_storage_deleted_input_is_refused(
     storage.current_identity = storage.object_identity
     storage.is_current_version = AsyncMock(return_value=True)
     storage.pinned_identity = AsyncMock(side_effect=lambda identity: identity)
+    storage.require_kept_versions = AsyncMock(return_value=None)
     with pytest.raises(DomainError):
         await _launch_input_case(session, comp_bio_user, seed_environment, seed_project, "gcp", f, storage)
 
@@ -3164,3 +3170,38 @@ async def test_a_launch_records_its_reservation_and_a_row_that_no_longer_matches
             await db.execute(text(change), {"id": node_id})
             await db.commit()
         assert binding_of(await _fresh(node_id))["conflict"] == "reservation"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [{"Status": "Suspended"}, {}], ids=["suspended", "never_versioned"])
+async def test_a_legacy_input_in_an_unversioned_s3_bucket_refuses_the_launch(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config, status
+):
+    """Round 14 item 7: the documented support decision holds for a legacy File with no recorded version too:
+    through the real S3 storage adapter, a bucket that does not keep versions refuses the input."""
+    from app.adapters.storage.s3 import S3StorageProvider
+    from app.exceptions import DomainError
+    from app.models.file import File
+    from app.settings_contract import ComputeMode
+
+    f = File(
+        organization_id=comp_bio_user.organization_id,
+        filename="reads.fastq",
+        storage_uri="s3://bioaf-raw/reads.fastq",
+        size_bytes=5,
+        file_type="fastq",
+        uploader_user_id=comp_bio_user.id,
+        source_type="upload",
+    )
+    session.add(f)
+    await session.commit()
+    s3 = S3StorageProvider(mode=ComputeMode.KUBERNETES)
+    client = MagicMock()
+    client.get_bucket_versioning.return_value = status
+    with (
+        patch.object(s3, "_get_credentials", AsyncMock(return_value=None)),
+        patch.object(s3, "_get_s3_client", return_value=client),
+        pytest.raises(DomainError),
+    ):
+        await _launch_input_case(session, comp_bio_user, seed_environment, seed_project, "aws", f, s3)
+    client.get_bucket_versioning.assert_called()

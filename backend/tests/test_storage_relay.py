@@ -510,3 +510,48 @@ async def test_s3_pinning_raises_only_normalized_errors(call, failure):
         pytest.raises(expected),
     ):
         await s3.pinned_identity(ObjectIdentity(uri="s3://bioaf-raw/k", size_bytes=1, version="etag:x"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("answer", "expected"),
+    [
+        ({"Status": "Enabled"}, None),
+        ({"Status": "Suspended"}, "UnpinnableVersion"),
+        ({}, "UnpinnableVersion"),
+        ("denied", "StorageAccessDenied"),
+        ("unavailable", "StorageUnavailable"),
+    ],
+)
+async def test_s3_storage_keeps_versions_only_while_its_bucket_versioning_is_enabled(answer, expected):
+    """Round 14 item 7: the BAL's one check of the documented support decision, with normalized errors."""
+    from unittest.mock import AsyncMock, MagicMock
+
+    from botocore.exceptions import ClientError
+
+    from app.adapters import models
+    from app.adapters.storage.s3 import S3StorageProvider
+    from app.settings_contract import ComputeMode
+
+    s3 = S3StorageProvider(mode=ComputeMode.KUBERNETES)
+    client = MagicMock()
+    if answer == "denied":
+        client.get_bucket_versioning.side_effect = ClientError(
+            {"Error": {"Code": "AccessDenied"}, "ResponseMetadata": {"HTTPStatusCode": 403}}, "GetBucketVersioning"
+        )
+    elif answer == "unavailable":
+        client.get_bucket_versioning.side_effect = ClientError(
+            {"Error": {"Code": "ServiceUnavailable"}, "ResponseMetadata": {"HTTPStatusCode": 503}},
+            "GetBucketVersioning",
+        )
+    else:
+        client.get_bucket_versioning.return_value = answer
+    with (
+        patch.object(s3, "_get_credentials", AsyncMock(return_value=None)),
+        patch.object(s3, "_get_s3_client", return_value=client),
+    ):
+        if expected is None:
+            await s3.require_kept_versions("s3://bioaf-raw/k")
+        else:
+            with pytest.raises(getattr(models, expected)):
+                await s3.require_kept_versions("s3://bioaf-raw/k")
