@@ -254,3 +254,6 @@
   reading of a row's VM evidence; a Stop claims only the binding it selected, decides takeover from the row it
   replaced and records every outcome only under its claim; S3 versioning is decided once per File read, for
   content too.
+- A damaged modern record (missing journal, attempt or valid times) is never read as legacy and expires at its
+  window; settlement correlates a VM with its own request; negative settlements and expired-attempt counts are
+  guarded like bindings and live claims.

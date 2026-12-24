@@ -144,9 +144,11 @@ project or Region is never assumed.
 Each launch records its complete contract with its reservation (owner, route, the recorded target, journal
 version, sending process, reservation time and requested machine allocation). A node whose row no longer
 matches it is never made available, observed, saved or deleted: a launch in progress fails with its keys kept,
-and a Stop ends `stop_failed` with an unknown state. A journal written by this release that has lost its target
-or version is unreadable, never treated as one from an earlier release; once the launch's window passes it
-fails with its keys and evidence kept. A VM is made available or released only when exactly one request of its
+and a Stop ends `stop_failed` with an unknown state. A record of this release that has lost its journal, its
+target or its version (or whose recorded times are not times, or whose launch attempt is gone) is damaged
+evidence, never treated as one from an earlier release: nothing is decided on it, its key is kept, and once the
+launch's window passes it fails with its evidence kept. A VM found by recovery answers a request only through
+that request's own ClientToken (EC2) or insert operation (GCE). A VM is made available or released only when exactly one request of its
 launch is answered as having made it and every other was refused (a Stop or discovery that finds the VM records
 that answer when it binds it). A row that keeps a VM's immutable ID but neither its name nor its launch
 attempt keeps its key, and a Stop of it ends `stop_failed` with an unknown state.
