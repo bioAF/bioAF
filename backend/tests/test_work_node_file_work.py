@@ -1090,3 +1090,33 @@ async def test_a_file_whose_recorded_evidence_was_invalidated_is_never_served(
         with patch.object(store, "generate_signed_url", AsyncMock(return_value="https://signed"), create=True):
             assert (await client.get(f"/api/files/{file_id}/download", headers=headers)).status_code == 409
             assert (await client.get(f"/api/files/{file_id}/content", headers=headers)).status_code == 409
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("recovered", [False, True], ids=["saved_in_place", "recovered_copy"])
+async def test_a_saved_outputs_whole_file_digest_is_kept_as_independent_evidence(
+    session, comp_bio_user, tmp_path, recovered
+):
+    """Round 11 item 7: the digest a save proved is carried through publication and registration into the
+    File's evidence, so a later copy is provable from it, for ordinary and recovered outputs alike."""
+    import hashlib
+
+    from app.models.file import File
+    from app.services.file_verification_service import current_record
+
+    await _config(session, working_bucket_name=WORKING, results_bucket_name=RESULTS)
+    with _store(tmp_path) as store:
+        node = await _released(session, comp_bio_user, [])
+        uri = (
+            _recovery(store, node.id, "a.txt")
+            if recovered
+            else store.build_uri(WORKING, f"sessions/{node.id}/outputs/a.txt")
+        )
+        saved = await _put(store, uri, b"saved")
+        md5 = hashlib.md5(b"saved").hexdigest()
+        node.provider_metadata = {"file_work": {"state": "pending", "files": [_entry("a.txt", saved, md5=md5)]}}
+        await session.commit()
+        assert await _settle(comp_bio_user, node.id)
+        f = (await session.execute(select(File).where(File.source_notebook_session_id == node.id))).scalar_one()
+        record = await current_record(session, f.id)
+        assert record.discovery_context["resolved_identity"].get("md5") == md5
