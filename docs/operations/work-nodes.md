@@ -119,6 +119,19 @@ registered, moved or removed. Recover the outputs from the old store by hand.
 not record: partial copies of abandoned attempts, late arrivals, replaced versions. They are never deleted
 automatically. Check each one (bucket listing with versions), keep what is unique, then delete the rest.
 
+## Inputs and stored versions
+
+A Work Node stages each input File as the exact version it was registered with: a GCS generation, or an
+S3 version ID (the Work Node role reads object versions of the bioAF buckets it already reads). A File whose
+stored copy changed since registration refuses the launch with a message naming it; nothing is staged from
+it. Re-register the file (upload it again) to use the new bytes.
+
+Supported storage versions every bucket (bioAF's Terraform enables S3 versioning and GCS generations). An S3
+bucket that was never versioned, or whose versioning is suspended, is not a supported installation: Files
+recorded there by ETag alone cannot be downloaded or staged, and the request is refused rather than served
+from whatever is at the name. Objects written before versioning was turned on remain usable while it stays
+on.
+
 ## Upgrade and rollback
 
 - Readers ship before writers: version 1 launch journals, nodes with no Stop state and Stops interrupted
