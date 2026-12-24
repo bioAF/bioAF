@@ -127,6 +127,7 @@ async def _apply_placement(
             location=target.location,
             provider_instance_id=instance.provider_instance_id,
             expected_launch=expected_launch,  # the complete evidence the request that made it was sent on
+            request=placed.request,  # the created request the reply answered, unchanged
         ):
             # Another binding is recorded (or the row moved on): this created VM is not the node's. Nothing
             # else is recorded for it here; discovery and Stop work from the recorded binding.
@@ -804,6 +805,11 @@ class WorkNodeService:
                 ).to_dict(),
             }
             compute_session.status = "starting"
+            from app.services import work_node_records as _records
+
+            # The launch's complete evidence, captured from what this reservation commits (never re-read
+            # after it): every send and the bind require it unchanged.
+            expected_launch = _records.launch_doc_of(compute_session)
             await session.commit()
             reserved = True
 
@@ -815,12 +821,8 @@ class WorkNodeService:
                 compute_session.organization_id,
                 compute_session.launch_attempt_id,
             )
-            _LAUNCHING.add(node_id)
-            from app.services import work_node_records as _records
-
-            # The launch's complete recorded evidence, decided on once: every send and the bind require it.
-            expected_launch = await _records.read_launch_doc(async_session_factory, node_id=node_id, org_id=node_org)
             try:
+                _LAUNCHING.add(node_id)
                 placed = await lifecycle.place(
                     adapter,
                     async_session_factory,

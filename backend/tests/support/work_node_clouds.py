@@ -535,7 +535,8 @@ def adapter_double(name: str = "work node adapter"):
             instance=ManagedInstance(
                 name=info.instance_name,
                 session_id=str(vm_spec.get("session_id")),
-                zone=info.zone,
+                # A provider creates the VM in the zone it was asked for (``launch_vm``'s zone is a placeholder).
+                zone=placement.zone,
                 provider_instance_id=details.get("provider_instance_id"),
                 launch_attempt_id=vm_spec.get("launch_attempt_id"),
             ),

@@ -109,6 +109,23 @@ async def _store_journal(db: AsyncSession, *, node_id: int, org_id: int, journal
     )
 
 
+def launch_doc_of(node) -> dict:
+    """The document ``_LAUNCH_DOC`` computes, from the row a launch is reserving (its own values, as it
+    commits them): the contract every send and bind of that launch then requires unchanged."""
+    journal = (node.provider_metadata or {}).get(JOURNAL_KEY) or {}
+    return json.loads(
+        json.dumps(
+            {
+                "attempt": node.launch_attempt_id,
+                "user": node.user_id,
+                "route": node.sync_route,
+                "target": journal.get("target"),
+                "version": journal.get("version"),
+            }
+        )
+    )
+
+
 async def read_launch_doc(session_factory, *, node_id: int, org_id: int) -> dict | None:
     """The launch's complete recorded evidence (``_LAUNCH_DOC``) as it stands now: what a placement decides on,
     and every send and bind of that placement requires unchanged."""
@@ -211,10 +228,12 @@ async def bind_instance(
     provider_instance_id: str | None,
     expected: dict | None = None,
     expected_launch: dict | None = None,
+    request: dict | None = None,
 ) -> bool:
     """Fill the row's missing VM binding from a correlated create, only while the row's binding is still
     ``expected`` (``binding_doc``) when given: the evidence the settlement read was decided on. Never overwrites a recorded binding:
     any identity already recorded (instance name, or an immutable ID recorded without one) must agree.
+    ``request`` (``request_doc``): the created request the reply answered, required unchanged and in ``zone``.
 
     Independent of status: a late reply adds matching evidence (so a Stop can find the VM) without
     winning ownership or changing the node's state.
@@ -227,11 +246,12 @@ async def bind_instance(
                 "provider_instance_id = COALESCE(:iid, provider_instance_id) "
                 f"WHERE {_GUARD} AND launch_attempt_id = :attempt AND gce_instance_name IS NULL "
                 "AND (provider_instance_id IS NULL OR provider_instance_id = CAST(:iid AS text)) "
-                f"AND {_BINDING_HELD} AND {_LAUNCH_HELD} AND {_NO_CONTRADICTING_ID}"
+                f"AND {_BINDING_HELD} AND {_LAUNCH_HELD} AND {_NO_CONTRADICTING_ID} AND {_REQUEST_HELD}"
             ),
             {
                 "binding": _doc(expected),
                 "launch": _doc(expected_launch),
+                "request": _doc(request),
                 "name": instance_name,
                 "zone": zone,
                 "location": location,
@@ -355,6 +375,13 @@ _LAUNCH_DOC = (
     "'target', provider_metadata #> '{launch_journal,target}', 'version', provider_metadata #> '{launch_journal,version}')"
 )
 _LAUNCH_HELD = f"(CAST(:launch AS jsonb) IS NULL OR {_LAUNCH_DOC} = CAST(:launch AS jsonb))"
+# The created request a reply answered is still recorded exactly so (``request_doc``), in the zone bound.
+_REQUEST_HELD = (
+    "(CAST(:request AS jsonb) IS NULL OR (jsonb_typeof(provider_metadata #> '{launch_journal,requests}') = 'array' "
+    "AND EXISTS (SELECT 1 FROM jsonb_array_elements(provider_metadata #> '{launch_journal,requests}') AS r(req) "
+    "WHERE jsonb_typeof(req) = 'object' AND req @> CAST(:request AS jsonb) "
+    "AND req ->> 'zone' = CAST(:zone AS text))))"
+)
 # A bound immutable ID never contradicts one a created request recorded.
 _NO_CONTRADICTING_ID = (
     "(CAST(:iid AS text) IS NULL OR jsonb_typeof(provider_metadata #> '{launch_journal,requests}') IS DISTINCT FROM 'array' "
@@ -379,6 +406,15 @@ def binding_doc(binding: dict) -> dict:
         "version": binding.get("raw_version"),
         "discovery": binding.get("raw_discovery"),
     }
+
+
+_REQUEST_FIELDS = ("key", "state", "zone", "subnet", "idempotency", "location", "region", "instance_id")
+
+
+def request_doc(request: LaunchRequest) -> dict:
+    """The recorded request a reply answered, as ``_REQUEST_HELD`` requires it unchanged at the bind."""
+    recorded = request.to_dict()
+    return {k: recorded[k] for k in _REQUEST_FIELDS if k in recorded}
 
 
 def binding_guard(binding: dict):

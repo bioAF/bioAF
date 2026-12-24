@@ -1325,7 +1325,7 @@ async def test_a_created_answer_without_an_immutable_id_records_none_and_is_reco
         node_id,
         comp_bio_user.organization_id,
         "attempt-1",
-        "us-central1-b",
+        entry,
         RequestOutcome("created", instance=vm),
     )
     (request,) = read_journal((await _fresh(node_id)).provider_metadata).requests
@@ -2481,10 +2481,10 @@ async def test_a_late_refusal_never_undoes_a_created_answer_or_reopens_sending(s
         name="bioaf-worknode-x", session_id=str(node_id), zone="us-central1-b", provider_instance_id="77"
     )
     await work_node_lifecycle._record_answer(
-        async_session_factory, node_id, org, "attempt-1", "us-central1-b", RequestOutcome("created", instance=vm)
+        async_session_factory, node_id, org, "attempt-1", entry, RequestOutcome("created", instance=vm)
     )
     await work_node_lifecycle._record_answer(
-        async_session_factory, node_id, org, "attempt-1", "us-central1-b", RequestOutcome("refused", reason="capacity")
+        async_session_factory, node_id, org, "attempt-1", entry, RequestOutcome("refused", reason="capacity")
     )
     (request,) = read_journal((await _fresh(node_id)).provider_metadata).requests
     assert (request.state, request.instance_id) == ("created", "77")
@@ -2656,6 +2656,111 @@ async def test_a_vm_contradicting_the_immutable_id_its_request_recorded_is_never
     readiness.assert_not_called()
 
 
+@contextlib.asynccontextmanager
+async def _after_reservation(change):
+    """Run ``change(node_id)`` once, right after the launch commits its reservation (``starting`` with its
+    journal), before anything else of the launch runs."""
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    from app.models.notebook_session import ComputeSession
+
+    real_commit = AsyncSession.commit
+    done: dict = {}
+
+    async def commit(self):
+        await real_commit(self)
+        if done:
+            return
+        for obj in list(self.sync_session.identity_map.values()):
+            if (
+                isinstance(obj, ComputeSession)
+                and obj.status == "starting"
+                and (obj.provider_metadata or {}).get("launch_journal")
+            ):
+                done["id"] = obj.id
+                await change(obj.id)
+                return
+
+    with patch.object(AsyncSession, "commit", commit):
+        yield done
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("which", sorted(_LAUNCH_EVIDENCE_CHANGES))
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+async def test_the_launch_contract_is_the_one_its_reservation_committed(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config, cloud, which
+):
+    """Round 13 item 2: the contract every send and bind requires is what this launch reserved, never a
+    re-read after it: evidence changed right after the reservation commit is a contradiction, nothing is sent."""
+    fake: Any = FakeEc2() if cloud == "aws" else FakeGce()
+    async with (
+        _cloud(session, cloud, fake),
+        _after_reservation(lambda node_id: _change_launch_evidence(node_id, which)) as done,
+    ):
+        node_id = await _launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+    assert done.get("id") == node_id
+    assert not _sends(cloud, fake)
+    assert (await _fresh(node_id)).gce_instance_name is None
+
+
+_REQUEST_CHANGES = {
+    "zone": "'{launch_journal,requests,0,zone}', '\"elsewhere-a\"'",
+    "token": "'{launch_journal,requests,0,idempotency}', '\"another-token\"'",
+    "refused": "'{launch_journal,requests,0,state}', '\"refused\"'",
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("which", sorted(_REQUEST_CHANGES))
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+async def test_a_reply_binds_only_while_its_correlated_request_is_unchanged(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config, cloud, which
+):
+    """Round 13 item 2: the reply is decided against the request it answers: once that request's zone, token
+    or state was changed after the send, the answer is not recorded over it and the VM is never bound."""
+    from app.database import async_session_factory
+    from app.platform.work_node_journal import read_journal
+    from app.services import work_node_lifecycle
+
+    fake: Any = FakeEc2() if cloud == "aws" else FakeGce()
+    async with _cloud(session, cloud, fake) as adapter:
+        real_send = adapter.send_request
+        holder: dict = {}
+
+        async def send_then_change(vm_spec, placement, **kw):
+            outcome = await real_send(vm_spec, placement, **kw)
+            async with async_session_factory() as db:
+                await db.execute(
+                    text(
+                        "UPDATE compute_sessions SET provider_metadata = jsonb_set(provider_metadata, "
+                        f"{_REQUEST_CHANGES[which]}) WHERE id = :id"
+                    ),
+                    {"id": holder["node_id"]},
+                )
+                await db.commit()
+            return outcome
+
+        real_place = work_node_lifecycle.place
+
+        async def place(adapter_, session_factory, **kw):
+            holder["node_id"] = kw["node_id"]
+            return await real_place(adapter_, session_factory, **kw)
+
+        with (
+            patch.object(adapter, "send_request", side_effect=send_then_change),
+            patch.object(work_node_lifecycle, "place", side_effect=place),
+            patch.object(work_node_lifecycle, "start_readiness") as readiness,
+        ):
+            node_id = await _launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+    row = await _fresh(node_id)
+    assert row.gce_instance_name is None and row.provider_instance_id is None
+    readiness.assert_not_called()
+    (request,) = read_journal(row.provider_metadata).requests
+    assert request.state != "created" or which == "refused"
+    assert request.instance_id is None
+
+
 async def _launch_input_case(session, user, seed_environment, seed_project, cloud, file, storage, between=None):
     """Launch with one input; ``between`` runs after the inputs were resolved and before the lock is taken."""
     from app.services.work_node_service import WorkNodeService
@@ -2798,3 +2903,28 @@ async def test_an_input_in_an_unversioned_s3_bucket_refuses_the_launch(
     storage.pinned_identity = AsyncMock(side_effect=UnpinnableVersion("not versioned"))
     with pytest.raises(DomainError):
         await _launch_input_case(session, comp_bio_user, seed_environment, seed_project, "aws", f, storage)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+async def test_a_launch_that_fails_after_its_reservation_never_leaves_its_in_flight_marker(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config, cloud
+):
+    """Round 13 item 5: the in-flight marker is held only inside the cleanup that removes it: a database
+    timeout (or anything else) after the reservation never leaves it set, so the node is never treated as
+    still being sent forever."""
+    from app.services import work_node_lifecycle, work_node_service
+
+    fake: Any = FakeEc2() if cloud == "aws" else FakeGce()
+    seen: dict = {}
+
+    async def failing_place(adapter_, session_factory, **kw):
+        seen["held"] = kw["node_id"] in work_node_service._LAUNCHING
+        raise TimeoutError("database timeout")
+
+    async with _cloud(session, cloud, fake):
+        with patch.object(work_node_lifecycle, "place", side_effect=failing_place):
+            node_id = await _launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+    assert seen == {"held": True}
+    assert node_id not in work_node_service._LAUNCHING
+    assert (await _fresh(node_id)).status == "failed"

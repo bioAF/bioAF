@@ -76,6 +76,8 @@ class Placed:
     local: bool = False
     # A refusal raised before anything was sent carries its own user-facing message.
     message: str | None = None
+    # ``created``: the request the reply answered, as recorded (``records.request_doc``); the bind requires it.
+    request: dict | None = None
 
 
 def candidate_key(attempt_id: str, index: int) -> str:
@@ -162,9 +164,20 @@ async def place(
             # A failure the adapter did not classify is no proof either way: the request stays outstanding.
             logger.warning("Work node %s request %s raised %s; kept unresolved", node_id, key, type(exc).__name__)
             outcome = RequestOutcome("uncertain", detail=type(exc).__name__)
-        await _record_answer(session_factory, node_id, org_id, attempt_id, key, outcome)
+        answered = await _record_answer(session_factory, node_id, org_id, attempt_id, entry, outcome)
+        if answered is None:
+            # The request this reply answers is no longer the one sent (its zone, token or state changed): the
+            # reply is not recorded over it and nothing is decided from it; reconciliation reads the journal.
+            logger.warning("Work node %s request %s changed after it was sent; reply not recorded", node_id, key)
+            return Placed("uncertain", sent=sent)
         if outcome.kind == "created" and outcome.instance is not None:
-            return Placed("created", instance=outcome.instance, sent=sent, local=outcome.detail == "local")
+            return Placed(
+                "created",
+                instance=outcome.instance,
+                sent=sent,
+                local=outcome.detail == "local",
+                request=records.request_doc(answered),
+            )
         if outcome.kind == "refused" and outcome.reason == REFUSAL_CAPACITY:
             logger.info("Work node %s: no capacity in %s, trying the next zone", node_id, key)
             continue
@@ -175,36 +188,49 @@ async def place(
     return Placed("exhausted", sent=sent)
 
 
-async def _record_answer(session_factory, node_id, org_id, attempt_id, key, outcome: RequestOutcome) -> None:
+async def _record_answer(
+    session_factory, node_id, org_id, attempt_id, opened: LaunchRequest, outcome: RequestOutcome
+) -> LaunchRequest | None:
+    """Record the reply to the request ``opened`` sent, only while the journal's request under its key is still
+    exactly that one, unanswered (state, zone, subnet, token, deployment): the request as recorded with the
+    answer, or None when it changed and nothing was written."""
+    key = opened.key
+    if outcome.kind == "uncertain" and not outcome.operation:
+        return opened  # nothing to record: it stays "requested", and nothing is decided from the reply
     if outcome.kind == "uncertain":
-        if not outcome.operation:
-            return  # stays "requested"
         # Still "requested", but its own operation is kept: settlement reads exactly that one later.
-        pending = LaunchRequest(key=key, state="requested", operation=outcome.operation)
-        await records.update_journal(
-            session_factory,
-            node_id=node_id,
-            org_id=org_id,
-            attempt_id=attempt_id,
-            change=lambda journal: journal.with_request(pending),
+        answer = LaunchRequest(key=key, state="requested", operation=outcome.operation)
+    else:
+        answer = LaunchRequest(
+            key=key,
+            state="created" if outcome.kind == "created" else "refused",
+            reason=outcome.reason,
+            operation=outcome.operation,
+            # Only the provider's own immutable ID: a name never stands in for it (a missing ID stays missing
+            # and is recovered from correlated evidence later).
+            instance_id=(outcome.instance.provider_instance_id or None) if outcome.instance else None,
+            answered_at=_now().isoformat(),
         )
-        return
-    answer = LaunchRequest(
-        key=key,
-        state="created" if outcome.kind == "created" else "refused",
-        reason=outcome.reason,
-        operation=outcome.operation,
-        # Only the provider's own immutable ID: a name never stands in for it (a missing ID stays missing and
-        # is recovered from correlated evidence later).
-        instance_id=(outcome.instance.provider_instance_id or None) if outcome.instance else None,
-        answered_at=_now().isoformat(),
+
+    def change(journal):
+        current = journal.request(key)
+        if current is None or not _still_opened(current, opened):
+            return None
+        return journal.with_request(answer)
+
+    updated = await records.update_journal(
+        session_factory, node_id=node_id, org_id=org_id, attempt_id=attempt_id, change=change
     )
-    await records.update_journal(
-        session_factory,
-        node_id=node_id,
-        org_id=org_id,
-        attempt_id=attempt_id,
-        change=lambda journal: journal.with_request(answer),
+    return updated.request(key) if updated is not None else None
+
+
+_OPENED_FIELDS = ("zone", "subnet", "idempotency", "location", "region")
+
+
+def _still_opened(current: LaunchRequest, opened: LaunchRequest) -> bool:
+    """The journal's request is still the one ``opened`` sent, with no answer recorded."""
+    return current.state == "requested" and all(
+        getattr(current, field) == getattr(opened, field) for field in _OPENED_FIELDS
     )
 
 

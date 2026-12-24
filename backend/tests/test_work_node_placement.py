@@ -522,7 +522,7 @@ async def test_an_uncertain_answer_keeps_its_operation_reference_for_settlement(
         node.id,
         node.organization_id,
         "attempt-1",
-        "us-central1-b",
+        entry,
         RequestOutcome("uncertain", operation="operation-us-central1-b-x"),
     )
     await session.refresh(node)
@@ -753,7 +753,7 @@ async def test_ec2_requests_use_the_targets_deployment_snapshot_not_a_later_conf
     with (
         patch.object(provider, "_client", return_value=ec2),
         patch.object(work_node_lifecycle.records, "open_request", AsyncMock(return_value=True)),
-        patch.object(work_node_lifecycle.records, "update_journal", AsyncMock()),
+        patch.object(work_node_lifecycle.records, "update_journal", AsyncMock(return_value=None)),
         patch.object(provider, "incompatible_image", AsyncMock(return_value=None)),
         patch.object(provider, "offered_zones", AsyncMock(return_value=None)),
     ):
