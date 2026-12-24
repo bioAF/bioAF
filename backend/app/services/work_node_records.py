@@ -110,20 +110,11 @@ async def _store_journal(db: AsyncSession, *, node_id: int, org_id: int, journal
 
 
 def launch_doc_of(node) -> dict:
-    """The document ``_LAUNCH_DOC`` computes, from the row a launch is reserving (its own values, as it
-    commits them): the contract every send and bind of that launch then requires unchanged."""
-    journal = (node.provider_metadata or {}).get(JOURNAL_KEY) or {}
-    return json.loads(
-        json.dumps(
-            {
-                "attempt": node.launch_attempt_id,
-                "user": node.user_id,
-                "route": node.sync_route,
-                "target": journal.get("target"),
-                "version": journal.get("version"),
-            }
-        )
-    )
+    """The document ``_LAUNCH_DOC`` computes, from a row (``work_node_journal.launch_doc``): what a reservation
+    records as its contract (``reservation``) and every send and bind of that launch then requires."""
+    from app.platform.work_node_journal import launch_doc
+
+    return launch_doc(node)
 
 
 async def read_launch_doc(session_factory, *, node_id: int, org_id: int) -> dict | None:
@@ -166,6 +157,12 @@ async def open_request(
         if journal is None:
             await db.rollback()
             return False  # unreadable or missing launch evidence: nothing is ever sent on it
+        if journal.target is not None and journal.reservation != dict(row.launch_doc or {}):
+            await db.rollback()
+            logger.warning(
+                "Work node %s: the row no longer matches its reservation; request %s not sent", node_id, entry.key
+            )
+            return False
         if expected_launch is not None and dict(row.launch_doc or {}) != expected_launch:
             await db.rollback()
             logger.warning(
@@ -257,8 +254,8 @@ async def bind_instance(
                 "provider_instance_id = COALESCE(:iid, provider_instance_id) "
                 f"WHERE {_GUARD} AND launch_attempt_id = :attempt AND gce_instance_name IS NULL "
                 "AND (provider_instance_id IS NULL OR provider_instance_id = CAST(:iid AS text)) "
-                f"AND {_BINDING_HELD} AND {_LAUNCH_HELD} AND {_NO_CONTRADICTING_ID} AND {_REQUEST_HELD} "
-                f"RETURNING {_BINDING_DOC} AS doc"
+                f"AND {_BINDING_HELD} AND {_LAUNCH_HELD} AND {_RESERVATION_HELD} AND {_NO_CONTRADICTING_ID} "
+                f"AND {_REQUEST_HELD} RETURNING {_BINDING_DOC} AS doc"
             ),
             {
                 "binding": _doc(expected),
@@ -296,7 +293,8 @@ async def complete_binding(
             text(
                 "UPDATE compute_sessions SET provider_instance_id = :iid "
                 f"WHERE {_GUARD} AND launch_attempt_id = :attempt AND gce_instance_name = :name "
-                f"AND provider_instance_id IS NULL AND {_BINDING_HELD} RETURNING {_BINDING_DOC} AS doc"
+                f"AND provider_instance_id IS NULL AND {_BINDING_HELD} AND {_RESERVATION_HELD} "
+                f"RETURNING {_BINDING_DOC} AS doc"
             ),
             {
                 "iid": provider_instance_id,
@@ -349,6 +347,8 @@ async def transition(
         # and requests. A row rebound or re-evidenced since never gets this observation's result.
         bound = f" AND {_BINDING_HELD}"
         params.update(binding=_doc(binding_doc(binding)))
+    # Access is published only while the row still matches the contract its reservation recorded.
+    reserved = f" AND {_RESERVATION_HELD}" if to == "running" else ""
     if failure_reason is not None or failure_message is not None:
         sets += ", failure_reason = :reason, failure_message = :msg"
         params.update(reason=failure_reason, msg=failure_message)
@@ -356,7 +356,7 @@ async def transition(
         result = await db.execute(
             text(
                 f"UPDATE compute_sessions SET {sets} WHERE {_GUARD} AND launch_attempt_id = :attempt "
-                f"AND status = ANY(:from_statuses) AND stop_claimed_at IS NULL{bound}"
+                f"AND status = ANY(:from_statuses) AND stop_claimed_at IS NULL{bound}{reserved}"
             ),
             params,
         )
@@ -396,6 +396,13 @@ _REQUEST_HELD = (
     "AND EXISTS (SELECT 1 FROM jsonb_array_elements(provider_metadata #> '{launch_journal,requests}') AS r(req) "
     "WHERE jsonb_typeof(req) = 'object' AND req @> CAST(:request AS jsonb) "
     "AND req ->> 'zone' = CAST(:zone AS text))))"
+)
+# The row still matches the contract its reservation recorded (``launch_journal.reservation``): a journal that
+# records a target was written by a reservation that records its contract with it. One without a target is a
+# legacy (version 1) launch, which recorded no contract.
+_RESERVATION_HELD = (
+    "(jsonb_typeof(provider_metadata #> '{launch_journal,target}') IS NULL "
+    f"OR provider_metadata #> '{{launch_journal,reservation}}' = {_LAUNCH_DOC})"
 )
 # A bound immutable ID never contradicts one a created request recorded.
 _NO_CONTRADICTING_ID = (

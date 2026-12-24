@@ -274,7 +274,9 @@ def binding_of(node) -> dict:
         "raw_discovery": raw_journal.get("discovery") if isinstance(raw_journal, dict) else None,
         # The row and its launch's journal must describe the same deployment: a binding they disagree on (or
         # whose journal cannot be read) is never interpreted (no observation of it is evidence of anything).
-        "conflict": unreadable or _binding_conflict(node, target, placements, requests),
+        "conflict": unreadable
+        or _reservation_conflict(node, journal)
+        or _binding_conflict(node, target, placements, requests),
     }
 
 
@@ -304,6 +306,19 @@ def _request_pairs(requests, placements: list[dict]) -> list[list]:
     if not pairs:
         pairs = [[p.get("zone"), p.get("subnet_id")] for p in placements if p.get("zone") or p.get("subnet_id")]
     return pairs
+
+
+def _reservation_conflict(node, journal) -> str | None:
+    """A launch that recorded a target recorded its complete contract with it (``reservation``): a row whose
+    attempt, owner, route, target or journal version no longer matches it is never read or acted on. A journal
+    without a target is a legacy (version 1) launch, which recorded no contract."""
+    from app.platform.work_node_journal import launch_doc
+
+    if journal is None or journal.target is None:
+        return None
+    if journal.reservation is None or journal.reservation != launch_doc(node):
+        return "reservation"
+    return None
 
 
 def _binding_conflict(node, target: dict, placements: list[dict], requests) -> str | None:

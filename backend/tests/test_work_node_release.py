@@ -19,7 +19,7 @@ from app.settings_contract import ComputeMode
 from tests.support.mode_adapters import build_mode_adapter
 from google.api_core.exceptions import Forbidden
 
-from tests.support.work_node_clouds import FakeEc2, FakeGce, client_error, patch_gce
+from tests.support.work_node_clouds import FakeEc2, FakeGce, client_error, patch_gce, reserve
 
 
 class Claim:
@@ -152,7 +152,7 @@ async def _release(provider, patches, node, *, save=None, claim=None, changed=No
         ]:
             stack.enter_context(p)
         result = await work_node_stop.release(
-            node, adapter=provider, storage=Storage(), working_bucket="bioaf-working", claim=claim
+            reserve(node), adapter=provider, storage=Storage(), working_bucket="bioaf-working", claim=claim
         )
     return result, saver, claim
 

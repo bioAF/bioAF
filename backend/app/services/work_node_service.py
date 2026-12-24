@@ -807,9 +807,14 @@ class WorkNodeService:
             compute_session.status = "starting"
             from app.services import work_node_records as _records
 
-            # The launch's complete evidence, captured from what this reservation commits (never re-read
-            # after it): every send and the bind require it unchanged.
+            # The launch's complete contract, captured from what this reservation commits (never re-read after
+            # it) and recorded with it (``reservation``): every send, bind, discovery and readiness result, Stop
+            # and report then requires the row to still match it.
             expected_launch = _records.launch_doc_of(compute_session)
+            compute_session.provider_metadata = {
+                **compute_session.provider_metadata,
+                JOURNAL_KEY: {**compute_session.provider_metadata[JOURNAL_KEY], "reservation": expected_launch},
+            }
             await session.commit()
             reserved = True
 

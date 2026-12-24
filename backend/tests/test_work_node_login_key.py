@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import asyncssh
 import pytest
 
-from tests.support.work_node_clouds import adapter_double
+from tests.support.work_node_clouds import adapter_double, reserve
 
 from app.platform.work_node_journal import coerce_requests
 import pytest_asyncio
@@ -46,15 +46,17 @@ async def keyed_user(session, comp_bio_user):
 
 
 def _node(user, status, **extra):
-    return ComputeSession(
-        user_id=user.id,
-        organization_id=user.organization_id,
-        session_type="ssh",
-        resource_profile="custom",
-        cpu_cores=2,
-        memory_gb=4,
-        status=status,
-        **extra,
+    return reserve(
+        ComputeSession(
+            user_id=user.id,
+            organization_id=user.organization_id,
+            session_type="ssh",
+            resource_profile="custom",
+            cpu_cores=2,
+            memory_gb=4,
+            status=status,
+            **extra,
+        )
     )
 
 
@@ -410,7 +412,7 @@ async def test_key_replacement_works_after_a_simulated_stop(client, session, com
         "launch_journal": {"version": 2, "requests": [], "target": {"provider": "gce", "simulated": True}}
     }
     node.stop_claimed_at = datetime.now(timezone.utc)
-    session.add(node)
+    session.add(reserve(node))
     await session.commit()
     local = MagicMock()
     local.is_local = True

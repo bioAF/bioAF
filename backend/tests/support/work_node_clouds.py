@@ -694,3 +694,17 @@ def local_node_command(*, calls: list | None = None, expect_keys: dict | None = 
         return proc.returncode, bytes(received)
 
     return run_node_command
+
+
+def reserve(node):
+    """Stamp a hand-built row's launch journal with the contract a real reservation records with its target
+    (``reservation``: the row's own ``launch_doc``), as ``launch_work_node`` does. Rows without a target (legacy
+    version 1 launches) record none; a journal already carrying one (or a test's deliberate absence through
+    ``"reservation": None``) is left as it is."""
+    from app.platform.work_node_journal import launch_doc
+
+    metadata = node.provider_metadata or {}
+    journal = metadata.get("launch_journal") if isinstance(metadata, dict) else None
+    if isinstance(journal, dict) and isinstance(journal.get("target"), dict) and "reservation" not in journal:
+        node.provider_metadata = {**metadata, "launch_journal": {**journal, "reservation": launch_doc(node)}}
+    return node

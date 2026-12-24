@@ -19,7 +19,7 @@ from app.models.notebook_session import ComputeSession
 from app.settings_contract import ComputeMode
 from tests import test_work_nodes as _work_node_suite
 from tests.support.mode_adapters import build_mode_adapter
-from tests.support.work_node_clouds import adapter_double, FakeEc2
+from tests.support.work_node_clouds import adapter_double, FakeEc2, reserve
 
 seed_environment = _work_node_suite.seed_environment
 seed_platform_config = _work_node_suite.seed_platform_config
@@ -1011,7 +1011,7 @@ async def _starting_row(session, user, journal: dict, *, attempt: str = "attempt
         launch_attempt_id=attempt,
         provider_metadata={"launch_journal": journal},
     )
-    session.add(node)
+    session.add(reserve(node))
     await session.commit()
     return node.id
 
@@ -3039,3 +3039,129 @@ async def test_an_unbound_launch_without_its_request_list_keeps_its_key_through_
     else:
         assert status != "stopped" and row.status != "stopped"
         assert row.sync_private_key
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("which", ["route", "storage"])
+@pytest.mark.parametrize("when", ["during_reply", "after_bind"])
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+async def test_launch_evidence_changed_around_the_bind_never_publishes_ssh_access(
+    session,
+    comp_bio_user,
+    seed_environment,
+    seed_project,
+    seed_session_credentials,
+    seed_platform_config,
+    cloud,
+    when,
+    which,
+):
+    """Round 14 item 2: the route or storage generation changes while the provider answers, or right after the
+    VM was bound. No phase (the placement bind, discovery, readiness) adopts the changed evidence: the node
+    never becomes `running` and no SSH address is published."""
+    from app.database import async_session_factory
+    from app.services import work_node_lifecycle, work_node_records
+
+    fake: Any = FakeEc2() if cloud == "aws" else FakeGce()
+    async with _cloud(session, cloud, fake) as adapter:
+        real_send = adapter.send_request
+        real_bind = work_node_records.bind_instance
+
+        async def send_then_change(vm_spec, placement, **kw):
+            outcome = await real_send(vm_spec, placement, **kw)
+            if when == "during_reply":
+                await _change_launch_evidence(int(vm_spec["session_id"]), which)
+            return outcome
+
+        async def bind_then_change(*args, **kwargs):
+            doc = await real_bind(*args, **kwargs)
+            if doc and when == "after_bind":
+                await _change_launch_evidence(kwargs["node_id"], which)
+            return doc
+
+        with (
+            patch.object(adapter, "send_request", side_effect=send_then_change),
+            patch.object(work_node_records, "bind_instance", side_effect=bind_then_change),
+        ):
+            node_id = await _launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+            if cloud == "aws":
+                (iid,) = fake.instances
+                fake.boot(iid, "34.0.0.7")
+            else:
+                ((zone, name),) = fake.instances
+                fake.boot(zone, name, "34.0.0.7")
+            with patch.object(work_node_lifecycle, "runner_may_still_run", return_value=False):
+                for _ in range(2):
+                    await work_node_lifecycle.advance_launches(adapter, async_session_factory)
+                    for task in await _readiness_tasks():
+                        await asyncio.wait_for(task, 10)
+    row = await _fresh(node_id)
+    assert row.status != "running", (row.status, row.access_url)
+    assert row.access_url is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+async def test_a_reply_never_overwrites_an_immutable_id_recorded_on_its_request_meanwhile(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config, cloud
+):
+    """Round 14 item 2: while the provider answered, the request was recorded with another immutable ID (still
+    `requested`). The reply is not recorded over it and the VM is never bound."""
+    from app.database import async_session_factory
+    from app.platform.work_node_journal import read_journal
+
+    fake: Any = FakeEc2() if cloud == "aws" else FakeGce()
+    async with _cloud(session, cloud, fake) as adapter:
+        real_send = adapter.send_request
+
+        async def send_then_record_another_id(vm_spec, placement, **kw):
+            outcome = await real_send(vm_spec, placement, **kw)
+            async with async_session_factory() as db:
+                await db.execute(
+                    text(
+                        "UPDATE compute_sessions SET provider_metadata = jsonb_set(provider_metadata, "
+                        "'{launch_journal,requests,0,instance_id}', '\"i-someone-else\"') WHERE id = :id"
+                    ),
+                    {"id": int(vm_spec["session_id"])},
+                )
+                await db.commit()
+            return outcome
+
+        with (
+            patch.object(adapter, "send_request", side_effect=send_then_record_another_id),
+            patch("app.services.work_node_lifecycle.start_readiness") as readiness,
+        ):
+            node_id = await _launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+    row = await _fresh(node_id)
+    (request,) = read_journal(row.provider_metadata).requests
+    assert request.instance_id == "i-someone-else"
+    assert row.gce_instance_name is None and row.provider_instance_id is None
+    readiness.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+async def test_a_launch_records_its_reservation_and_a_row_that_no_longer_matches_it_is_a_conflict(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config, cloud
+):
+    """Round 14 item 2: the reservation records the launch's complete contract with its target; the one binding
+    owner (``binding_of``) reads a row whose contract changed, or whose reservation is missing, as a conflict
+    nothing reads or acts on (observation, release, reports, key replacement)."""
+    from app.database import async_session_factory
+    from app.platform.work_node_inventory import binding_of
+    from app.platform.work_node_journal import launch_doc
+
+    fake: Any = FakeEc2() if cloud == "aws" else FakeGce()
+    async with _cloud(session, cloud, fake):
+        node_id = await _launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+    row = await _fresh(node_id)
+    assert row.provider_metadata["launch_journal"]["reservation"] == launch_doc(row)
+    assert binding_of(row)["conflict"] is None
+    for change in (
+        "UPDATE compute_sessions SET sync_route = 'private-v1' WHERE id = :id",
+        "UPDATE compute_sessions SET provider_metadata = provider_metadata #- '{launch_journal,reservation}' WHERE id = :id",
+    ):
+        async with async_session_factory() as db:
+            await db.execute(text(change), {"id": node_id})
+            await db.commit()
+        assert binding_of(await _fresh(node_id))["conflict"] == "reservation"

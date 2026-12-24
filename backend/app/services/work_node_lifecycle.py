@@ -224,14 +224,10 @@ async def _record_answer(
     return updated.request(key) if updated is not None else None
 
 
-_OPENED_FIELDS = ("zone", "subnet", "idempotency", "location", "region")
-
-
 def _still_opened(current: LaunchRequest, opened: LaunchRequest) -> bool:
-    """The journal's request is still the one ``opened`` sent, with no answer recorded."""
-    return current.state == "requested" and all(
-        getattr(current, field) == getattr(opened, field) for field in _OPENED_FIELDS
-    )
+    """The journal's request is exactly the one ``opened`` sent, with nothing recorded on it since (no answer,
+    operation or immutable ID another writer added)."""
+    return current.to_dict() == opened.to_dict()
 
 
 def failure_for(placed: Placed, *, machine_type: str, region: str) -> tuple[str, str] | None:
@@ -324,6 +320,11 @@ async def _observe(
     adapter, session_factory, node_id, org_id, attempt_id, binding, deadline, ssh_username, allocation, expected_image
 ):
     last_state: str | None = None
+    if binding.get("conflict"):
+        # The row no longer matches what its launch recorded (its reservation, journal or project evidence):
+        # nothing is observed or published; the launch fails with its keys kept, possible charges said.
+        logger.warning("Work node %s: its binding conflicts (%s); not made available", node_id, binding["conflict"])
+        return await _fail(session_factory, node_id, org_id, attempt_id, *_MISMATCH, binding=binding)
     while True:
         observation = await adapter.observe_instance(binding)
         if observation.state != "unknown":

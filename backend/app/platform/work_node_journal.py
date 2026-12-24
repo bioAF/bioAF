@@ -107,6 +107,9 @@ class LaunchJournal:
     # The process observing readiness, so a restart's successor resumes it without overlapping it.
     readiness_runner: dict | None = None
     discovery: Discovery = field(default_factory=Discovery)
+    # The launch's complete contract as its reservation committed it (``launch_doc``: attempt, owner, route,
+    # recorded target, journal version): every later phase requires the row to still match it.
+    reservation: dict | None = None
 
     @property
     def sent_any(self) -> bool:
@@ -144,6 +147,8 @@ class LaunchJournal:
             doc["runner"] = self.runner
         if self.target is not None:
             doc["target"] = self.target
+        if self.reservation is not None:
+            doc["reservation"] = self.reservation
         if self.reserved_at:
             doc["reserved_at"] = self.reserved_at
         if self.readiness_deadline:
@@ -194,6 +199,27 @@ def _merge_request(existing: LaunchRequest, entry: LaunchRequest) -> LaunchReque
         return existing  # another immutable ID for the same request is a contradiction, never a replacement
     fields = {k: v for k, v in asdict(entry).items() if v is not None}
     return replace(existing, **fields)
+
+
+def launch_doc(node) -> dict:
+    """The launch's complete contract, from a row: the document ``work_node_records._LAUNCH_DOC`` computes
+    (attempt, owner, route, the journal's raw target and version), JSON-normalized."""
+    import json
+
+    metadata = getattr(node, "provider_metadata", None)
+    journal = metadata.get(JOURNAL_KEY) if isinstance(metadata, dict) else None
+    journal = journal if isinstance(journal, dict) else {}
+    return json.loads(
+        json.dumps(
+            {
+                "attempt": node.launch_attempt_id,
+                "user": node.user_id,
+                "route": node.sync_route,
+                "target": journal.get("target"),
+                "version": journal.get("version"),
+            }
+        )
+    )
 
 
 def new_journal(*, runner: dict, reserved_at: datetime, target: dict | None = None) -> LaunchJournal:
@@ -325,4 +351,5 @@ def _read_v2(doc: dict) -> LaunchJournal:
         readiness_deadline=_field(doc, "readiness_deadline", str),
         readiness_runner=_field(doc, "readiness_runner", dict),
         discovery=discovery,
+        reservation=_field(doc, "reservation", dict),
     )

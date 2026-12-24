@@ -11,6 +11,8 @@ from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, patch
 
 import pytest
+
+from tests.support.work_node_clouds import reserve
 from sqlalchemy import select, text
 
 from app.models.notebook_session import ComputeSession
@@ -33,7 +35,7 @@ async def _row(session, user, *, status="running", session_type="ssh", claimed=N
         stop_claimed_at=claimed,
         provider_metadata=metadata or {},
     )
-    session.add(node)
+    session.add(reserve(node))
     await session.commit()
     return node
 
