@@ -1371,11 +1371,13 @@ async def test_a_failed_delete_of_the_same_vm_name_in_another_project_never_sett
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("when", ["after_begin", "during_save", "after_release"])
 @pytest.mark.parametrize("change", ["replacement_vm", "storage"])
-async def test_a_binding_changed_after_the_stop_attempt_began_is_never_released(session, comp_bio_user, change):
+async def test_a_binding_changed_after_the_stop_attempt_began_is_never_released(session, comp_bio_user, change, when):
     """Round 12 item 1: through stop_work_node with the real EC2 adapter: the bound instance (or the recorded
     storage) changes after the attempt began. The replacement is never saved to or terminated, nothing is
-    recorded released, and the Stop ends stop_failed/state_unknown."""
+    recorded released, and the Stop ends stop_failed/state_unknown. Round 13 item 1: the same when the change
+    lands while the save runs (never left `stopping`)."""
     from sqlalchemy import text
 
     from app.database import async_session_factory
@@ -1425,14 +1427,31 @@ async def test_a_binding_changed_after_the_stop_attempt_began_is_never_released(
     }[change]
     real_begin = work_node_stop.begin_attempt
 
-    async def begin_then_change(n, claim, *, resuming):
-        attempt = await real_begin(n, claim, resuming=resuming)
+    async def apply_change():
         async with async_session_factory() as db:
             await db.execute(text(sql), {"iid": replacement["InstanceId"], "id": row.id})
             await db.commit()
+
+    async def begin_then_change(n, claim, *, resuming):
+        attempt = await real_begin(n, claim, resuming=resuming)
+        if when == "after_begin":
+            await apply_change()
         return attempt
 
-    saver = AsyncMock(return_value=work_node_stop.SaveResult(True))
+    async def save(*args, **kwargs):
+        if when == "during_save":
+            await apply_change()
+        return work_node_stop.SaveResult(True)
+
+    saver = AsyncMock(side_effect=save)
+    real_release = work_node_stop.release
+
+    async def release_then_change(*args, **kwargs):
+        result = await real_release(*args, **kwargs)
+        if when == "after_release":
+            await apply_change()
+        return result
+
     import contextlib
 
     with contextlib.ExitStack() as stack:
@@ -1440,6 +1459,7 @@ async def test_a_binding_changed_after_the_stop_attempt_began_is_never_released(
             *patches,
             patch("app.services.work_node_service.get_work_node_adapter", return_value=provider),
             patch.object(work_node_stop, "begin_attempt", side_effect=begin_then_change),
+            patch.object(work_node_stop, "release", side_effect=release_then_change),
             patch.object(work_node_stop, "save_with_recovery", saver),
             patch.object(work_node_stop, "revalidate_save", AsyncMock(return_value=None)),
             patch.object(work_node_stop, "DELETE_POLL_INTERVAL", 0),
@@ -1448,9 +1468,14 @@ async def test_a_binding_changed_after_the_stop_attempt_began_is_never_released(
         async with async_session_factory() as db:
             await WorkNodeService.stop_work_node(db, row.id, comp_bio_user.id, org_id=comp_bio_user.organization_id)
     stored = await _fresh_row(row.id)
+    # Whenever the change lands, the claim is still this Stop's: it records the recoverable failure, never
+    # leaves the node `stopping` and never records it stopped on a binding it did not release.
     assert (stored.status, stored.stop_failure) == ("stop_failed", "state_unknown")
-    assert not _deletes("aws", ec2) and not saver.await_args_list
-    assert "gone" not in ((stored.provider_metadata or {}).get("stop") or {})
+    assert stored.sync_private_key
+    if when != "after_release":
+        assert not _deletes("aws", ec2)
+        assert when == "during_save" or not saver.await_args_list
+        assert "gone" not in ((stored.provider_metadata or {}).get("stop") or {})
 
 
 @pytest.mark.asyncio

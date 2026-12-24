@@ -794,23 +794,24 @@ async def _verified_settlement(adapter, node, instance) -> bool:
     return bool(observation.identity_matches) and observation.state not in ("unknown", "absent")
 
 
-async def complete_partial_binding(adapter, session_factory, node, *, timeout: float | None = None) -> bool:
+async def complete_partial_binding(adapter, session_factory, node, *, timeout: float | None = None) -> dict | None:
     """Complete a binding recorded without its immutable ID from this launch's correlated settlement (the
-    same name, this attempt's labels). True when the row now has an ID; nothing is acted on before that.
-    Callers hold the launch's in-flight read (a discovery round, or ``coordinated_settlement``)."""
+    same name, this attempt's labels): the complete binding this settlement recorded, or None (nothing is
+    acted on before that). Callers hold the launch's in-flight read (a discovery round, or
+    ``coordinated_settlement``)."""
     if node.provider_instance_id or not node.gce_instance_name:
-        return bool(node.provider_instance_id)
+        return None
     outcome = await settled_outcome(adapter, node, timeout=timeout)
     instance = outcome.instance if outcome.state == "created" else None
     if instance is None or instance.name != node.gce_instance_name or not instance.provider_instance_id:
-        return False
+        return None
     if instance.launch_attempt_id not in (None, node.launch_attempt_id):
-        return False
+        return None
     # Every fact the settlement reports must agree with what the row recorded: session and zone too.
     if instance.session_id not in (None, str(node.id)):
-        return False
+        return None
     if node.gce_zone and instance.zone and instance.zone != node.gce_zone:
-        return False
+        return None
     return await records.complete_binding(
         session_factory,
         node_id=node.id,
@@ -822,17 +823,18 @@ async def complete_partial_binding(adapter, session_factory, node, *, timeout: f
     )
 
 
-async def settle_unbound(adapter, session_factory, node, *, timeout: float | None = None) -> str:
-    """Settle an unbound launch for a Stop: ``"none"``, ``"bound"`` (the settled VM is now the row's
-    binding, through ``bind_found``) or ``"unknown"`` (including a settled VM that conflicts with the row)."""
+async def settle_unbound(adapter, session_factory, node, *, timeout: float | None = None) -> str | dict:
+    """Settle an unbound launch for a Stop: ``"none"``, the complete binding this settlement recorded (the
+    settled VM, through ``bind_found``), or ``"unknown"`` (including a settled VM that conflicts with the row)."""
     from app.platform.work_node_journal import read_journal
 
     outcome = await settled_outcome(adapter, node, timeout=timeout)
     if outcome.state == "none":
         return "none"
     if outcome.state == "created" and outcome.instance is not None:
-        if await bind_found(session_factory, node, outcome.instance, journal=read_journal(node.provider_metadata)):
-            return "bound"
+        bound = await bind_found(session_factory, node, outcome.instance, journal=read_journal(node.provider_metadata))
+        if bound:
+            return bound
     return "unknown"
 
 
@@ -856,20 +858,20 @@ async def _advance_unbound(adapter, session_factory, node, journal) -> None:
     await _discovery_round(adapter, session_factory, node, journal, now)
 
 
-async def bind_found(session_factory, node, instance, *, journal=None) -> bool:
+async def bind_found(session_factory, node, instance, *, journal=None) -> dict | None:
     """Bind ``instance`` (a ManagedInstance the provider correlated with this launch) to the row: the one
     binding owner for discovery and for a Stop that finds an unrecorded launch's VM.
 
     Only this launch attempt's VM, only while the row has no binding, through the
-    guarded write (never an ORM assignment). True when this call recorded it.
+    guarded write (never an ORM assignment). The complete binding this call recorded, or None.
     """
     # An instance correlated through this launch's own recorded requests (``journal``) may lack the label;
     # one found by listing must carry this launch's.
     labelled = instance.launch_attempt_id == node.launch_attempt_id
     if not (labelled or (journal is not None and instance.launch_attempt_id is None)) or not instance.zone:
-        return False
+        return None
     if instance.session_id not in (None, str(node.id)):
-        return False
+        return None
     location = node.gce_project_id or _recorded_location(node)  # one owner, both journal versions
     return await records.bind_instance(
         session_factory,

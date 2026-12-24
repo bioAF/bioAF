@@ -229,11 +229,13 @@ async def bind_instance(
     expected: dict | None = None,
     expected_launch: dict | None = None,
     request: dict | None = None,
-) -> bool:
+) -> dict | None:
     """Fill the row's missing VM binding from a correlated create, only while the row's binding is still
     ``expected`` (``binding_doc``) when given: the evidence the settlement read was decided on. Never overwrites a recorded binding:
     any identity already recorded (instance name, or an immutable ID recorded without one) must agree.
     ``request`` (``request_doc``): the created request the reply answered, required unchanged and in ``zone``.
+    Returns the complete binding this write recorded (``_BINDING_DOC``, read in the same statement), or None
+    when nothing was written: the exact binding a caller that settled it may then require unchanged.
 
     Independent of status: a late reply adds matching evidence (so a Stop can find the VM) without
     winning ownership or changing the node's state.
@@ -246,7 +248,8 @@ async def bind_instance(
                 "provider_instance_id = COALESCE(:iid, provider_instance_id) "
                 f"WHERE {_GUARD} AND launch_attempt_id = :attempt AND gce_instance_name IS NULL "
                 "AND (provider_instance_id IS NULL OR provider_instance_id = CAST(:iid AS text)) "
-                f"AND {_BINDING_HELD} AND {_LAUNCH_HELD} AND {_NO_CONTRADICTING_ID} AND {_REQUEST_HELD}"
+                f"AND {_BINDING_HELD} AND {_LAUNCH_HELD} AND {_NO_CONTRADICTING_ID} AND {_REQUEST_HELD} "
+                f"RETURNING {_BINDING_DOC} AS doc"
             ),
             {
                 "binding": _doc(expected),
@@ -261,8 +264,9 @@ async def bind_instance(
                 "attempt": attempt_id,
             },
         )
+        row = result.first()
         await db.commit()
-        return bool(result.rowcount)
+        return dict(row.doc) if row is not None else None
 
 
 async def complete_binding(
@@ -274,15 +278,16 @@ async def complete_binding(
     instance_name: str,
     provider_instance_id: str,
     expected: dict | None = None,
-) -> bool:
+) -> dict | None:
     """Fill the immutable ID of a binding recorded without one (its name was recorded, its ID could not be
-    read), only for the same launch attempt and the same name, and only while no ID is recorded."""
+    read), only for the same launch attempt and the same name, and only while no ID is recorded. Returns the
+    complete binding recorded (``_BINDING_DOC``), or None when nothing was written."""
     async with session_factory() as db:
         result = await db.execute(
             text(
                 "UPDATE compute_sessions SET provider_instance_id = :iid "
                 f"WHERE {_GUARD} AND launch_attempt_id = :attempt AND gce_instance_name = :name "
-                f"AND provider_instance_id IS NULL AND {_BINDING_HELD}"
+                f"AND provider_instance_id IS NULL AND {_BINDING_HELD} RETURNING {_BINDING_DOC} AS doc"
             ),
             {
                 "iid": provider_instance_id,
@@ -293,8 +298,9 @@ async def complete_binding(
                 "binding": _doc(expected),
             },
         )
+        row = result.first()
         await db.commit()
-        return bool(result.rowcount)
+        return dict(row.doc) if row is not None else None
 
 
 async def transition(

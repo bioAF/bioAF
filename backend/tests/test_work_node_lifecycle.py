@@ -2928,3 +2928,65 @@ async def test_a_launch_that_fails_after_its_reservation_never_leaves_its_in_fli
     assert seen == {"held": True}
     assert node_id not in work_node_service._LAUNCHING
     assert (await _fresh(node_id)).status == "failed"
+
+
+@pytest.mark.asyncio
+async def test_a_stop_releases_only_the_exact_binding_its_own_settlement_verified(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config
+):
+    """Round 13 item 1: the Stop settles a lost launch reply and binds the launch's VM; another writer then
+    replaces the binding before the release. The Stop keeps only the binding its own settlement returned: the
+    replacement is never saved to or deleted, and the Stop ends stop_failed/state_unknown."""
+    from google.api_core.exceptions import DeadlineExceeded
+    from google.cloud import compute_v1
+
+    from app.database import async_session_factory
+    from app.services import work_node_lifecycle, work_node_records
+
+    gce = FakeGce(zone_behaviors={"us-central1-b": ("made", DeadlineExceeded("no answer"))})
+    async with _cloud(session, "gcp", gce):
+        node_id = await _launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+        ((zone, name),) = gce.instances
+        original = gce.instances[(zone, name)]
+        # The same launch's every fact (labels, image, type, network), under another name and ID.
+        replacement = compute_v1.Instance.deserialize(compute_v1.Instance.serialize(original))
+        replacement.name = "bioaf-worknode-replacement"
+        gce._make(zone, replacement)
+        gce.boot(zone, "bioaf-worknode-replacement", "34.0.0.9")
+        gce.boot(zone, name, "34.0.0.7")
+        replacement_id = str(gce.instances[(zone, "bioaf-worknode-replacement")].id)
+        real_bind = work_node_records.bind_instance
+        bound: list = []
+
+        async def bind_then_replace(*args, **kwargs):
+            doc = await real_bind(*args, **kwargs)
+            if doc:
+                bound.append(doc)
+                async with async_session_factory() as db:
+                    # A replacement consistent with every recorded fact (its request names it too): only the
+                    # binding this Stop's settlement returned can tell it apart.
+                    await db.execute(
+                        text(
+                            "UPDATE compute_sessions SET gce_instance_name = 'bioaf-worknode-replacement', "
+                            "provider_instance_id = CAST(:iid AS text), provider_metadata = jsonb_set(provider_metadata, "
+                            "'{launch_journal,requests}', (SELECT jsonb_agg(CASE WHEN r ? 'instance_id' "
+                            "THEN jsonb_set(r, '{instance_id}', to_jsonb(CAST(:iid AS text))) ELSE r END) "
+                            "FROM jsonb_array_elements(provider_metadata #> '{launch_journal,requests}') AS r)) "
+                            "WHERE id = :id"
+                        ),
+                        {"iid": replacement_id, "id": node_id},
+                    )
+                    await db.commit()
+            return doc
+
+        await _seed(session, working_bucket_name="bioaf-working")
+        with (
+            patch.object(work_node_lifecycle, "runner_may_still_run", return_value=False),
+            patch.object(work_node_records, "bind_instance", side_effect=bind_then_replace),
+        ):
+            status = await _stop(comp_bio_user, node_id)
+    row = await _fresh(node_id)
+    assert bound, "the Stop's own settlement bound the launch's VM"
+    assert (status, row.stop_failure) == ("stop_failed", "state_unknown")
+    assert not [c for c in gce.calls if c[0] == "delete"]
+    assert row.sync_private_key

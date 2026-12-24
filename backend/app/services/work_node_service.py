@@ -984,11 +984,14 @@ class WorkNodeService:
         return outcome if outcome is not None else LaunchOutcome("unknown")
 
     @staticmethod
-    async def _bind_unrecorded_launch(session: AsyncSession, node: ComputeSession, *, budget: float) -> str | None:
+    async def _bind_unrecorded_launch(
+        session: AsyncSession, node: ComputeSession, *, budget: float
+    ) -> tuple[str | None, dict | None]:
         """Settle a launch whose provider result was never recorded, through the lifecycle's one settlement.
 
-        Returns None when the node is now bound, or when the settled outcome is that no VM was made;
-        otherwise a stop failure reason, and the node keeps its credentials.
+        Returns (failure, settled): failure None when this settlement bound the node (``settled``: the exact
+        binding it recorded) or proved no VM was made; otherwise a stop failure reason, and the node keeps its
+        credentials.
         """
         from app.database import async_session_factory
         from app.services.work_node_lifecycle import coordinated_settlement, settle_unbound
@@ -1000,11 +1003,13 @@ class WorkNodeService:
             lambda remaining: settle_unbound(adapter, async_session_factory, node, timeout=remaining),
             budget=budget,
         )
-        await session.refresh(node)  # whatever binding was recorded (here or meanwhile) is the one that stands
-        if settled in ("unknown", None):
-            logger.info("Work node %d: its launch has no settled outcome yet; keeping it", node.id)
-            return STOP_STATE_UNKNOWN
-        return None
+        await session.refresh(node)
+        if isinstance(settled, dict):
+            return None, settled
+        if settled == "none":
+            return None, None
+        logger.info("Work node %d: its launch has no settled outcome yet; keeping it", node.id)
+        return STOP_STATE_UNKNOWN, None
 
     @staticmethod
     async def _finish_stop(
@@ -1063,16 +1068,17 @@ class WorkNodeService:
             return False
         attempt = await work_node_stop.begin_attempt(node, claim, resuming=old_status == "stopping")
         outcome = released or work_node_stop.StopResult(None)
-        # The claim's binding changes only through a settlement this Stop itself made (a verified, guarded
-        # bind of the launch's VM); any other change found later ends the Stop without touching a VM.
-        settled_here = False
+        # The claim's binding changes only to the exact binding a settlement this Stop itself made recorded
+        # (returned by its guarded write); any other binding found later ends the Stop without touching a VM.
+        settled: dict | None = None
         if released is None and not node.gce_instance_name and node.launch_attempt_id:
             # The launch was committed before the provider call; a restart can lose the result.
             # Only the provider can say whether a VM exists, so ask it before anything is discarded.
-            unresolved = await WorkNodeService._bind_unrecorded_launch(session, node, budget=_settlement_budget(claim))
+            unresolved, settled = await WorkNodeService._bind_unrecorded_launch(
+                session, node, budget=_settlement_budget(claim)
+            )
             if unresolved:
                 outcome = work_node_stop.StopResult(unresolved)
-            settled_here = bool(node.gce_instance_name)
         from app.platform.work_node_inventory import binding_of
 
         # A simulated node has no VM to settle (baseline ones never recorded an immutable ID): released below.
@@ -1093,9 +1099,10 @@ class WorkNodeService:
                 lambda budget: complete_partial_binding(adapter, async_session_factory, node, timeout=budget),
                 budget=_settlement_budget(claim),
             )
-            if not completed:
+            if isinstance(completed, dict):
+                settled = completed
+            else:
                 outcome = work_node_stop.StopResult(STOP_STATE_UNKNOWN)
-            settled_here = bool(completed)
             await session.refresh(node)
         if released is None and node.gce_instance_name and not outcome.stop_failure:
             try:
@@ -1103,11 +1110,12 @@ class WorkNodeService:
                 from app.platform.work_node_inventory import binding_of as _binding_of
                 from app.services.work_node_records import binding_doc
 
-                current = binding_doc(_binding_of(node))
-                if settled_here:
-                    claim.binding = current  # the binding this Stop's own verified settlement recorded
-                elif current != claim.binding:
-                    raise work_node_stop.ClaimLost()  # changed since the claim: handled as a changed binding
+                # The binding this Stop may release: the one it began on, or exactly the one its own verified
+                # settlement recorded. Every write through the release requires it unchanged (``claim.binding``).
+                expected = settled if settled is not None else claim.binding
+                if binding_doc(_binding_of(node)) != expected:
+                    raise work_node_stop.ClaimLost()  # changed since: handled as a changed binding
+                claim.binding = expected
                 claim.vm = node.provider_instance_id or None
                 outcome = await work_node_stop.release(
                     node,
@@ -1119,8 +1127,10 @@ class WorkNodeService:
             except work_node_stop.ClaimLost:
                 await session.rollback()
                 # Still this worker's claim, but the binding it began on changed (or became unreadable): nothing
-                # more is done to the VM, and the Stop ends in the recoverable failure with its key kept.
+                # more is done to the VM, and the Stop ends in the recoverable failure with its key kept. The
+                # claim is then checked as a claim alone (its binding and VM are what changed, not its owner).
                 claim.binding = None
+                claim.vm = None
                 if await WorkNodeService._still_claimed(session, node, claim):
                     logger.warning("Work node %d: its binding changed during the Stop; keeping it", claim.node_id)
                     outcome = work_node_stop.StopResult(STOP_STATE_UNKNOWN)
@@ -1135,8 +1145,19 @@ class WorkNodeService:
         # Every outcome is recorded only while this worker still holds the claim.
         node_id = claim.node_id  # never read from the row after a rollback expired it
         if not await WorkNodeService._still_claimed(session, node, claim):
-            logger.warning("Stop of work node %d lost its claim; its outcome is not recorded", node_id)
-            return False
+            if claim.binding is None and claim.vm is None:
+                logger.warning("Stop of work node %d lost its claim; its outcome is not recorded", node_id)
+                return False
+            # The full guard failed: either another worker owns the Stop, or the claim is still this one's and
+            # the binding it released changed meanwhile. Checked as a claim alone, the latter records the
+            # recoverable failure (never left `stopping`, never recorded stopped on another binding).
+            claim.binding = None
+            claim.vm = None
+            if not await WorkNodeService._still_claimed(session, node, claim):
+                logger.warning("Stop of work node %d lost its claim; its outcome is not recorded", node_id)
+                return False
+            logger.warning("Work node %d: its binding changed before the Stop's outcome was recorded", node_id)
+            outcome = work_node_stop.StopResult(STOP_STATE_UNKNOWN)
 
         await work_node_stop.finish_attempt(session, node, attempt)
         if outcome.stop_failure:
