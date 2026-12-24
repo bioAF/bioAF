@@ -941,7 +941,11 @@ class WorkNodeService:
 
     @staticmethod
     async def _claim_stop(session: AsyncSession, node: ComputeSession) -> bool:
-        """Atomically mark the node 'stopping' unless another Stop holds a fresh claim. Commits."""
+        """Atomically mark the node 'stopping' unless another Stop holds a fresh claim. Commits.
+
+        ``node`` becomes the row exactly as this claim write left it (``RETURNING``, in the same statement): its
+        claim (``stop_claimed_at``) and binding are the ones this Stop won, never a later reader's view of a
+        successor's claim or a replaced VM."""
         now = datetime.now(timezone.utc)
         claim = await session.execute(
             update(ComputeSession)
@@ -957,13 +961,12 @@ class WorkNodeService:
                 ),
             )
             .values(status="stopping", stop_claimed_at=now)
-            .execution_options(synchronize_session=False)
+            .returning(ComputeSession)
+            .execution_options(synchronize_session=False, populate_existing=True)
         )
+        claimed = claim.scalars().first()
         await session.commit()
-        if not claim.rowcount:
-            return False
-        await session.refresh(node)
-        return True
+        return claimed is not None
 
     @staticmethod
     async def launch_outcome(node: ComputeSession):
@@ -1050,97 +1053,105 @@ class WorkNodeService:
             get_storage_adapter().build_uri(working_bucket, f"sessions/{node.id}/outputs/") if working_bucket else ""
         )
         released = work_node_stop.recorded_release(node, prefix=prefix)
-        if claim.takeover and released is None:
-            await WorkNodeService._settle_expired_attempt(session, node, actor_user_id=actor_user_id, held=claim.held)
-        if (
-            released is None
-            and background
-            and (node.stop_attempts or 0) >= MAX_BACKGROUND_STOP_ATTEMPTS
-            and not _resumable_attempt(node)
-        ):
-            # The bound is rechecked under the claim, after any expired attempt was counted: background work
-            # never starts another attempt past it. The node waits for its owner's Retry stop.
-            node.status = "stop_failed"
-            node.stop_failure = node.stop_failure or STOP_STATE_UNKNOWN
-            node.stop_claimed_at = None
-            await session.commit()
-            logger.warning("Work node %d: background Stop attempts exhausted; left for Retry stop", node.id)
-            return False
-        attempt = await work_node_stop.begin_attempt(node, claim, resuming=old_status == "stopping")
+        attempt: dict | None = None
         outcome = released or work_node_stop.StopResult(None)
-        # The claim's binding changes only to the exact binding a settlement this Stop itself made recorded
-        # (returned by its guarded write); any other binding found later ends the Stop without touching a VM.
-        settled: dict | None = None
-        if released is None and not node.gce_instance_name and node.launch_attempt_id:
-            # The launch was committed before the provider call; a restart can lose the result.
-            # Only the provider can say whether a VM exists, so ask it before anything is discarded.
-            unresolved, settled = await WorkNodeService._bind_unrecorded_launch(
-                session, node, budget=_settlement_budget(claim)
-            )
-            if unresolved:
-                outcome = work_node_stop.StopResult(unresolved)
-        from app.platform.work_node_inventory import binding_of
-
-        # A simulated node has no VM to settle (baseline ones never recorded an immutable ID): released below.
-        simulated = bool(binding_of(node).get("simulated"))
-        if (
-            released is None
-            and not simulated
-            and node.gce_instance_name
-            and not node.provider_instance_id
-            and not outcome.stop_failure
-        ):
-            from app.services.work_node_lifecycle import complete_partial_binding, coordinated_settlement
-
-            adapter = get_work_node_adapter()
-            completed = await coordinated_settlement(
-                async_session_factory,
-                node,
-                lambda budget: complete_partial_binding(adapter, async_session_factory, node, timeout=budget),
-                budget=_settlement_budget(claim),
-            )
-            if isinstance(completed, dict):
-                settled = completed
-            else:
-                outcome = work_node_stop.StopResult(STOP_STATE_UNKNOWN)
-            await session.refresh(node)
-        if released is None and node.gce_instance_name and not outcome.stop_failure:
-            try:
-                await session.refresh(node)
-                from app.platform.work_node_inventory import binding_of as _binding_of
-                from app.services.work_node_records import binding_doc
-
-                # The binding this Stop may release: the one it began on, or exactly the one its own verified
-                # settlement recorded. Every write through the release requires it unchanged (``claim.binding``).
-                expected = settled if settled is not None else claim.binding
-                if binding_doc(_binding_of(node)) != expected:
-                    raise work_node_stop.ClaimLost()  # changed since: handled as a changed binding
-                claim.binding = expected
-                claim.vm = node.provider_instance_id or None
-                outcome = await work_node_stop.release(
-                    node,
-                    adapter=get_work_node_adapter(),
-                    storage=get_storage_adapter(),
-                    working_bucket=working_bucket,
-                    claim=claim,
+        # One decision for a lost guard anywhere in this Stop (the expired attempt's record, the new attempt,
+        # settlement, release): every guarded write requires the claim and binding this Stop's claim write won.
+        try:
+            if claim.takeover and released is None:
+                await WorkNodeService._settle_expired_attempt(
+                    session, node, actor_user_id=actor_user_id, held=claim.held
                 )
-            except work_node_stop.ClaimLost:
-                await session.rollback()
-                # Still this worker's claim, but the binding it began on changed (or became unreadable): nothing
-                # more is done to the VM, and the Stop ends in the recoverable failure with its key kept. The
-                # claim is then checked as a claim alone (its binding and VM are what changed, not its owner).
-                claim.binding = None
-                claim.vm = None
-                if await WorkNodeService._still_claimed(session, node, claim):
-                    logger.warning("Work node %d: its binding changed during the Stop; keeping it", claim.node_id)
-                    outcome = work_node_stop.StopResult(STOP_STATE_UNKNOWN)
+            if (
+                released is None
+                and background
+                and (node.stop_attempts or 0) >= MAX_BACKGROUND_STOP_ATTEMPTS
+                and not _resumable_attempt(node)
+            ):
+                # The bound is rechecked under the claim, after any expired attempt was counted: background work
+                # never starts another attempt past it. The node waits for its owner's Retry stop.
+                node.status = "stop_failed"
+                node.stop_failure = node.stop_failure or STOP_STATE_UNKNOWN
+                node.stop_claimed_at = None
+                await session.commit()
+                logger.warning("Work node %d: background Stop attempts exhausted; left for Retry stop", node.id)
+                return False
+            attempt = await work_node_stop.begin_attempt(node, claim, resuming=old_status == "stopping")
+            # The claim's binding changes only to the exact binding a settlement this Stop itself made recorded
+            # (returned by its guarded write); any other binding found later ends the Stop without touching a VM.
+            settled: dict | None = None
+            if released is None and not node.gce_instance_name and node.launch_attempt_id:
+                # The launch was committed before the provider call; a restart can lose the result.
+                # Only the provider can say whether a VM exists, so ask it before anything is discarded.
+                unresolved, settled = await WorkNodeService._bind_unrecorded_launch(
+                    session, node, budget=_settlement_budget(claim)
+                )
+                if unresolved:
+                    outcome = work_node_stop.StopResult(unresolved)
+            from app.platform.work_node_inventory import binding_of
+
+            # A simulated node has no VM to settle (baseline ones never recorded an immutable ID): released below.
+            simulated = bool(binding_of(node).get("simulated"))
+            if (
+                released is None
+                and not simulated
+                and node.gce_instance_name
+                and not node.provider_instance_id
+                and not outcome.stop_failure
+            ):
+                from app.services.work_node_lifecycle import complete_partial_binding, coordinated_settlement
+
+                adapter = get_work_node_adapter()
+                completed = await coordinated_settlement(
+                    async_session_factory,
+                    node,
+                    lambda budget: complete_partial_binding(adapter, async_session_factory, node, timeout=budget),
+                    budget=_settlement_budget(claim),
+                )
+                if isinstance(completed, dict):
+                    settled = completed
                 else:
-                    # Displaced: another worker owns this Stop now. Nothing is recorded or counted here.
-                    logger.warning("Stop of work node %d was taken over; leaving it to its new owner", claim.node_id)
-                    return False
-            except Exception:
-                logger.exception("Stopping work node %d raised; keeping it", node.id)
+                    outcome = work_node_stop.StopResult(STOP_STATE_UNKNOWN)
+                await session.refresh(node)
+            if released is None and node.gce_instance_name and not outcome.stop_failure:
+                try:
+                    await session.refresh(node)
+                    from app.platform.work_node_inventory import binding_of as _binding_of
+                    from app.services.work_node_records import binding_doc
+
+                    # The binding this Stop may release: the one it began on, or exactly the one its own verified
+                    # settlement recorded. Every write through the release requires it unchanged (``claim.binding``).
+                    expected = settled if settled is not None else claim.binding
+                    if binding_doc(_binding_of(node)) != expected:
+                        raise work_node_stop.ClaimLost()  # changed since: handled as a changed binding
+                    claim.binding = expected
+                    claim.vm = node.provider_instance_id or None
+                    outcome = await work_node_stop.release(
+                        node,
+                        adapter=get_work_node_adapter(),
+                        storage=get_storage_adapter(),
+                        working_bucket=working_bucket,
+                        claim=claim,
+                    )
+                except work_node_stop.ClaimLost:
+                    raise  # decided below, with every other step of this Stop
+                except Exception:
+                    logger.exception("Stopping work node %d raised; keeping it", node.id)
+                    outcome = work_node_stop.StopResult(STOP_STATE_UNKNOWN)
+
+        except work_node_stop.ClaimLost:
+            await session.rollback()
+            # The full guard failed. Checked as a claim alone (its binding and VM cleared): still this worker's,
+            # the binding changed (or became unreadable) and the Stop ends in the recoverable failure with its key
+            # kept, nothing more done to any VM; otherwise another worker owns the Stop and nothing is recorded.
+            claim.binding = None
+            claim.vm = None
+            if await WorkNodeService._still_claimed(session, node, claim):
+                logger.warning("Work node %d: its binding changed during the Stop; keeping it", claim.node_id)
                 outcome = work_node_stop.StopResult(STOP_STATE_UNKNOWN)
+            else:
+                logger.warning("Stop of work node %d was taken over; leaving it to its new owner", claim.node_id)
+                return False
 
         # Every outcome is recorded only while this worker still holds the claim.
         node_id = claim.node_id  # never read from the row after a rollback expired it
@@ -1159,7 +1170,8 @@ class WorkNodeService:
             logger.warning("Work node %d: its binding changed before the Stop's outcome was recorded", node_id)
             outcome = work_node_stop.StopResult(STOP_STATE_UNKNOWN)
 
-        await work_node_stop.finish_attempt(session, node, attempt)
+        if attempt is not None:
+            await work_node_stop.finish_attempt(session, node, attempt)
         if outcome.stop_failure:
             node.status = "stop_failed"
             node.stop_failure = outcome.stop_failure

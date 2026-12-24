@@ -1581,3 +1581,87 @@ def test_every_gce_binding_action_uses_only_the_recorded_project():
 
     source = inspect.getsource(gce)
     assert 'binding.get("location") or (self._gcp_config' not in source
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interference", ["successor_claim", "replacement_vm"])
+async def test_a_stop_works_only_from_the_claim_and_binding_its_own_claim_write_won(
+    session, comp_bio_user, interference
+):
+    """Round 14 item 1: right after this Stop's claim commits, another worker takes the claim over (or the VM is
+    replaced). The Stop never adopts the successor's claim or the replacement binding: nothing is saved to or
+    terminated, and only the successor may record an outcome."""
+    from sqlalchemy import text
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    from app.database import async_session_factory
+    from app.exceptions import ConflictError
+    from app.services.work_node_service import WorkNodeService
+
+    row, provider, ec2, patches = await _stored_ec2_node(session, comp_bio_user, stop={})
+    await session.execute(
+        text("UPDATE compute_sessions SET status = 'running', stop_claimed_at = NULL WHERE id = :id"), {"id": row.id}
+    )
+    await session.commit()
+    replacement = ec2._make(
+        {
+            "TagSpecifications": [
+                {"ResourceType": "instance", "Tags": ec2.instances[row.provider_instance_id]["Tags"]}
+            ],
+            "InstanceType": "m5.xlarge",
+        },
+        "other-token",
+        "subnet-a",
+    )
+    ec2.boot(replacement["InstanceId"], "34.0.0.10")
+    sql = {
+        "successor_claim": "UPDATE compute_sessions SET stop_claimed_at = now() + interval '1 second' WHERE id = :id",
+        "replacement_vm": "UPDATE compute_sessions SET provider_instance_id = :iid, gce_instance_name = :iid WHERE id = :id",
+    }[interference]
+    real_commit = AsyncSession.commit
+    done: list = []
+
+    async def commit(self):
+        await real_commit(self)
+        if done:
+            return
+        async with async_session_factory() as db:
+            claimed = (
+                await db.execute(
+                    text("SELECT status, stop_claimed_at FROM compute_sessions WHERE id = :id"), {"id": row.id}
+                )
+            ).first()
+            if claimed.status == "stopping" and claimed.stop_claimed_at is not None:
+                done.append(True)
+                await db.execute(text(sql), {"iid": replacement["InstanceId"], "id": row.id})
+                await db.commit()
+
+    saver = AsyncMock(return_value=work_node_stop.SaveResult(True))
+    import contextlib
+
+    with contextlib.ExitStack() as stack:
+        for p in [
+            *patches,
+            patch("app.services.work_node_service.get_work_node_adapter", return_value=provider),
+            patch.object(work_node_stop, "save_with_recovery", saver),
+            patch.object(work_node_stop, "revalidate_save", AsyncMock(return_value=None)),
+            patch.object(work_node_stop, "DELETE_POLL_INTERVAL", 0),
+            patch.object(AsyncSession, "commit", commit),
+        ]:
+            stack.enter_context(p)
+        async with async_session_factory() as db:
+            if interference == "successor_claim":
+                with pytest.raises(ConflictError):
+                    await WorkNodeService.stop_work_node(
+                        db, row.id, comp_bio_user.id, org_id=comp_bio_user.organization_id
+                    )
+            else:
+                await WorkNodeService.stop_work_node(db, row.id, comp_bio_user.id, org_id=comp_bio_user.organization_id)
+    stored = await _fresh_row(row.id)
+    assert done
+    assert not _deletes("aws", ec2) and not saver.await_args_list
+    assert stored.sync_private_key
+    if interference == "successor_claim":
+        assert stored.status == "stopping"  # the successor's to finish
+    else:
+        assert (stored.status, stored.stop_failure) == ("stop_failed", "state_unknown")
