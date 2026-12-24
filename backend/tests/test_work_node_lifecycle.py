@@ -2287,3 +2287,82 @@ def test_a_gce_startup_script_staging_many_inputs_stays_inside_the_metadata_limi
     script = render_startup_script(spec, GCE_STARTUP_TOOLING)
     assert len(script.encode()) < 256 * 1024
     assert script.count("bioaf_fetch_version() {") == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+async def test_input_storage_is_read_with_no_credential_row_lock_held(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config, cloud
+):
+    """Round 11 item 4: an input's storage evidence is read before the credential row is locked, so key
+    replacement and other launches are never held behind a storage read."""
+    from app.adapters.models import ObjectIdentity
+    from app.database import async_session_factory
+
+    fake: Any = FakeEc2() if cloud == "aws" else FakeGce()
+    uri = "s3://bioaf-raw/reads.fastq" if cloud == "aws" else "gs://bioaf-raw/reads.fastq"
+    recorded = "versionid:v1" if cloud == "aws" else "generation:1"
+    f = await _registered_input(session, comp_bio_user, uri, recorded)
+    seen: list[bool] = []
+
+    async def probe(identity):
+        async with async_session_factory() as other:
+            try:
+                await other.execute(
+                    text("SELECT id FROM session_credentials WHERE user_id = :u FOR UPDATE NOWAIT"),
+                    {"u": comp_bio_user.id},
+                )
+                seen.append(True)
+            except Exception:
+                seen.append(False)
+            await other.rollback()
+        return True
+
+    storage = MagicMock(is_local=False)
+    storage.object_identity = AsyncMock(return_value=ObjectIdentity(uri=uri, size_bytes=5, version=recorded))
+    storage.is_current_version = AsyncMock(side_effect=probe)
+    async with _cloud(session, cloud, fake):
+        with patch("app.adapters.registry.get_storage_adapter", return_value=storage):
+            await _launch_with_inputs(comp_bio_user, seed_environment, seed_project, [f.id])
+    assert seen and all(seen)
+
+
+async def _launch_with_inputs(user, seed_environment, seed_project, file_ids):
+    from app.database import async_session_factory
+    from app.services.work_node_service import WorkNodeService
+
+    async with async_session_factory() as db:
+        node = await WorkNodeService.launch_work_node(
+            db,
+            user_id=user.id,
+            org_id=user.organization_id,
+            project_id=seed_project.id,
+            environment_version_id=seed_environment["ready_version"].id,
+            machine_type="n2-standard-4",
+            input_file_ids=file_ids,
+        )
+        await db.commit()
+        return node
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["missing", "timeout"])
+async def test_an_unreadable_input_refuses_the_launch_with_an_application_error(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config, failure
+):
+    """Round 11 item 4: a missing input object or a storage timeout is an established application error,
+    never a raw storage exception; nothing is sent."""
+    from app.adapters.models import StorageObjectNotFound
+    from app.exceptions import DomainError
+
+    fake = FakeGce()
+    f = await _registered_input(session, comp_bio_user, "gs://bioaf-raw/reads.fastq", "generation:1")
+    storage = MagicMock(is_local=False)
+    error = StorageObjectNotFound("gs://bioaf-raw/reads.fastq") if failure == "missing" else TimeoutError()
+    storage.is_current_version = AsyncMock(side_effect=error)
+    storage.object_identity = AsyncMock(side_effect=error)
+    async with _cloud(session, "gcp", fake):
+        with patch("app.adapters.registry.get_storage_adapter", return_value=storage):
+            with pytest.raises(DomainError):
+                await _launch_with_inputs(comp_bio_user, seed_environment, seed_project, [f.id])
+    assert not [c for c in fake.calls if c[0] == "insert"]

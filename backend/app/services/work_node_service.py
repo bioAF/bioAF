@@ -380,6 +380,68 @@ def _request_from_adapter(entry: dict):
 
 class WorkNodeService:
     @staticmethod
+    async def _resolve_inputs(session, org_id: int, input_file_ids: list[int] | None) -> tuple[list[dict], dict]:
+        """Each input File, its staging entry and the recorded version it will be staged as (the same decision
+        download makes, ``servable_version``), with its storage evidence read now, before any lock. A File
+        whose stored copy is not what it recorded, or that cannot be read, refuses the launch."""
+        from app.adapters.models import StorageObjectNotFound
+        from app.adapters.registry import get_storage_adapter
+        from app.exceptions import StorageUnavailableError
+        from app.models.file import File
+        from app.services.file_verification_service import NotServable, servable_version
+        from app.services.notebook_service import _build_relative_path, _resolve_input_file_context
+
+        specs: list[dict] = []
+        recorded: dict[int, str | None] = {}
+        if not input_file_ids:
+            return specs, recorded
+        rows = (await session.execute(select(File).where(File.id.in_(input_file_ids)))).scalars().all()
+        found = {f.id: f for f in rows}
+        name_cache = await _resolve_input_file_context(session, found)
+        storage = get_storage_adapter()
+        for fid in input_file_ids:
+            f = found.get(fid)
+            if not f or f.organization_id != org_id:
+                raise ValidationError(f"File {fid} not found or not accessible")
+            try:
+                pinned = await servable_version(session, f, storage)
+                current = pinned is None or await storage.is_current_version(pinned)
+            except NotServable:
+                current = False
+            except StorageObjectNotFound:
+                raise ValidationError(
+                    f"The file {f.filename} is missing from storage, so it cannot be used as an input."
+                ) from None
+            except (TimeoutError, OSError):
+                raise StorageUnavailableError(
+                    f"Storage did not answer for {f.filename}. Try launching again in a few minutes."
+                ) from None
+            if not current:
+                raise ValidationError(
+                    f"The file {f.filename} changed since it was registered, so it cannot be used as an input."
+                )
+            entry = {"file_id": f.id, "gcs_uri": f.storage_uri, "relative_path": _build_relative_path(f, name_cache)}
+            if pinned is not None and not storage.is_local:
+                entry["version"] = pinned.version
+            recorded[f.id] = pinned.version if pinned is not None else None
+            specs.append(entry)
+        return specs, recorded
+
+    @staticmethod
+    async def _revalidate_inputs(session, recorded: dict) -> None:
+        """Under the credential lock: each input's recorded version is still the one its storage evidence was
+        read for (the File was not re-registered or relocated meanwhile)."""
+        from app.models.file import File
+        from app.services.file_verification_service import recorded_version
+
+        for fid, version in recorded.items():
+            f = (await session.execute(select(File).where(File.id == fid))).scalar_one_or_none()
+            now = await recorded_version(session, f) if f is not None else None
+            current = now.identity.version if now is not None and now.identity is not None else None
+            if f is None or current != version:
+                raise ConflictError("An input file changed while the work node was being prepared. Try again.")
+
+    @staticmethod
     async def launch_work_node(
         session: AsyncSession,
         user_id: int,
@@ -451,6 +513,9 @@ class WorkNodeService:
 
         route = await ensure_backend_sync_route(session)
 
+        # Inputs and their storage evidence, read before any lock: a storage read never holds the credential row.
+        input_files_spec, input_recorded = await WorkNodeService._resolve_inputs(session, org_id, input_file_ids)
+
         # The credential row stays locked until 'starting' is committed below, so a concurrent key
         # replacement either finishes first (this launch uses the new key) or sees this launch.
         cred = await SessionCredentialService.lock_for_user(session, user_id)
@@ -519,42 +584,9 @@ class WorkNodeService:
         # Generate heartbeat token
         heartbeat_token = secrets.token_urlsafe(32)
 
-        # Validate and resolve input files
-        input_files_spec: list[dict] = []
-        if input_file_ids:
-            from app.models.file import File
-            from app.services.notebook_service import _resolve_input_file_context, _build_relative_path
-
-            file_results = await session.execute(select(File).where(File.id.in_(input_file_ids)))
-            found_files = {f.id: f for f in file_results.scalars().all()}
-
-            name_cache = await _resolve_input_file_context(session, found_files)
-
-            from app.adapters.registry import get_storage_adapter
-            from app.services.file_verification_service import NotServable, servable_version
-
-            storage = get_storage_adapter()
-            for fid in input_file_ids:
-                f = found_files.get(fid)
-                if not f or f.organization_id != org_id:
-                    raise ValidationError(f"File {fid} not found or not accessible")
-                rel_path = _build_relative_path(f, name_cache)
-                # The same decision download makes (``servable_version``): a File is staged only as its
-                # recorded version, copied exactly that version on the node; a File whose stored copy is not
-                # what it recorded is never staged. A legacy File with no recorded version is copied as before.
-                try:
-                    pinned = await servable_version(session, f, storage)
-                    current = pinned is None or await storage.is_current_version(pinned)
-                except NotServable:
-                    current = False
-                if not current:
-                    raise ValidationError(
-                        f"The file {f.filename} changed since it was registered, so it cannot be used as an input."
-                    )
-                entry = {"file_id": f.id, "gcs_uri": f.storage_uri, "relative_path": rel_path}
-                if pinned is not None and not storage.is_local:
-                    entry["version"] = pinned.version
-                input_files_spec.append(entry)
+        # The inputs were resolved, with their storage evidence, before the credential row was locked;
+        # their recorded evidence is revalidated here, under the lock (``_revalidate_inputs``).
+        await WorkNodeService._revalidate_inputs(session, input_recorded)
 
         # Create session record
         compute_session = ComputeSession(
