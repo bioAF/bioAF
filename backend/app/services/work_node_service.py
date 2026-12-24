@@ -396,15 +396,20 @@ class WorkNodeService:
         """Each input File, its staging entry and the recorded version it will be staged as (the same decision
         download makes, ``servable_version``), with its storage evidence read now, before any lock. A File
         whose stored copy is not what it recorded, or that cannot be read, refuses the launch."""
-        from app.adapters.models import StorageObjectNotFound
+        from app.adapters.models import (
+            StorageAccessDenied,
+            StorageObjectNotFound,
+            StorageUnavailable,
+            UnpinnableVersion,
+        )
         from app.adapters.registry import get_storage_adapter
         from app.exceptions import StorageUnavailableError
         from app.models.file import File
-        from app.services.file_verification_service import NotServable, servable_version
+        from app.services.file_verification_service import NotServable, servable_version, serving_evidence
         from app.services.notebook_service import _build_relative_path, _resolve_input_file_context
 
         specs: list[dict] = []
-        recorded: dict[int, str | None] = {}
+        recorded: dict[int, dict] = {}
         if not input_file_ids:
             return specs, recorded
         rows = (await session.execute(select(File).where(File.id.in_(input_file_ids)))).scalars().all()
@@ -415,16 +420,23 @@ class WorkNodeService:
             f = found.get(fid)
             if not f or f.organization_id != org_id:
                 raise ValidationError(f"File {fid} not found or not accessible")
+            evidence = await serving_evidence(session, f)  # what the decision below rests on
             try:
                 pinned = await servable_version(session, f, storage)
                 current = pinned is None or await storage.is_current_version(pinned)
+                if pinned is not None and current and not storage.is_local:
+                    pinned = await storage.pinned_identity(pinned)  # the immutable version the node copies
             except NotServable:
                 current = False
+            except UnpinnableVersion:
+                raise ValidationError(
+                    f"The file {f.filename} is in storage that does not keep versions, so it cannot be used as an input."
+                ) from None
             except StorageObjectNotFound:
                 raise ValidationError(
                     f"The file {f.filename} is missing from storage, so it cannot be used as an input."
                 ) from None
-            except (TimeoutError, OSError):
+            except (StorageUnavailable, StorageAccessDenied, TimeoutError, OSError):
                 raise StorageUnavailableError(
                     f"Storage did not answer for {f.filename}. Try launching again in a few minutes."
                 ) from None
@@ -435,22 +447,20 @@ class WorkNodeService:
             entry = {"file_id": f.id, "gcs_uri": f.storage_uri, "relative_path": _build_relative_path(f, name_cache)}
             if pinned is not None and not storage.is_local:
                 entry["version"] = pinned.version
-            recorded[f.id] = pinned.version if pinned is not None else None
+            recorded[f.id] = evidence
             specs.append(entry)
         return specs, recorded
 
     @staticmethod
     async def _revalidate_inputs(session, recorded: dict) -> None:
-        """Under the credential lock: each input's recorded version is still the one its storage evidence was
-        read for (the File was not re-registered or relocated meanwhile)."""
+        """Under the credential lock: everything each input's eligibility was decided on (``serving_evidence``:
+        place, deletion state, verification evidence) is unchanged since its storage was read."""
         from app.models.file import File
-        from app.services.file_verification_service import recorded_version
+        from app.services.file_verification_service import serving_evidence
 
-        for fid, version in recorded.items():
+        for fid, evidence in recorded.items():
             f = (await session.execute(select(File).where(File.id == fid))).scalar_one_or_none()
-            now = await recorded_version(session, f) if f is not None else None
-            current = now.identity.version if now is not None and now.identity is not None else None
-            if f is None or current != version:
+            if f is None or await serving_evidence(session, f) != evidence:
                 raise ConflictError("An input file changed while the work node was being prepared. Try again.")
 
     @staticmethod

@@ -2152,6 +2152,7 @@ async def test_an_input_replaced_since_it_was_registered_refuses_the_launch(
     f = await _registered_input(session, comp_bio_user, uri, recorded)
     storage = MagicMock(object_identity=AsyncMock(return_value=ObjectIdentity(uri=uri, size_bytes=5, version="x:2")))
     storage.is_current_version = AsyncMock(return_value=False)
+    storage.pinned_identity = AsyncMock(side_effect=lambda identity: identity)
     async with _cloud(session, cloud, fake):
         with patch("app.adapters.registry.get_storage_adapter", return_value=storage):
             async with async_session_factory() as db:
@@ -2323,7 +2324,9 @@ async def test_input_storage_is_read_with_no_credential_row_lock_held(
 
     storage = MagicMock(is_local=False)
     storage.object_identity = AsyncMock(return_value=ObjectIdentity(uri=uri, size_bytes=5, version=recorded))
+    storage.current_identity = storage.object_identity
     storage.is_current_version = AsyncMock(side_effect=probe)
+    storage.pinned_identity = AsyncMock(side_effect=lambda identity: identity)
     async with _cloud(session, cloud, fake):
         with patch("app.adapters.registry.get_storage_adapter", return_value=storage):
             await _launch_with_inputs(comp_bio_user, seed_environment, seed_project, [f.id])
@@ -2363,7 +2366,9 @@ async def test_an_unreadable_input_refuses_the_launch_with_an_application_error(
     storage = MagicMock(is_local=False)
     error = StorageObjectNotFound("gs://bioaf-raw/reads.fastq") if failure == "missing" else TimeoutError()
     storage.is_current_version = AsyncMock(side_effect=error)
+    storage.pinned_identity = AsyncMock(side_effect=lambda identity: identity)
     storage.object_identity = AsyncMock(side_effect=error)
+    storage.current_identity = storage.object_identity
     async with _cloud(session, "gcp", fake):
         with patch("app.adapters.registry.get_storage_adapter", return_value=storage):
             with pytest.raises(DomainError):
@@ -2649,3 +2654,147 @@ async def test_a_vm_contradicting_the_immutable_id_its_request_recorded_is_never
     row = await _fresh(node_id)
     assert row.provider_instance_id is None and row.gce_instance_name is None
     readiness.assert_not_called()
+
+
+async def _launch_input_case(session, user, seed_environment, seed_project, cloud, file, storage, between=None):
+    """Launch with one input; ``between`` runs after the inputs were resolved and before the lock is taken."""
+    from app.services.work_node_service import WorkNodeService
+
+    fake: Any = FakeEc2() if cloud == "aws" else FakeGce()
+    real = WorkNodeService._resolve_inputs
+
+    async def resolve_then(*a, **kw):
+        result = await real(*a, **kw)
+        if between is not None:
+            await between()
+        return result
+
+    async with _cloud(session, cloud, fake):
+        with (
+            patch("app.adapters.registry.get_storage_adapter", return_value=storage),
+            patch.object(WorkNodeService, "_resolve_inputs", side_effect=resolve_then),
+        ):
+            return await _launch_with_inputs(user, seed_environment, seed_project, [file.id])
+
+
+@pytest.mark.asyncio
+async def test_an_unchanged_digest_proven_input_is_accepted_through_revalidation(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config
+):
+    """Round 12 item 5: one shared decision: an input whose evidence a move left unproven but whose digest
+    proves its bytes is servable, and unchanged evidence passes revalidation under the lock."""
+    from app.adapters.models import ObjectIdentity
+    from app.database import async_session_factory
+    from app.models.file_verification import FileVerification
+
+    uri = "gs://bioaf-raw/reads.fastq"
+    f = await _registered_input(session, comp_bio_user, uri, "generation:1")
+    record = (await session.execute(select(FileVerification).where(FileVerification.file_id == f.id))).scalar_one()
+    record.discovery_context = {
+        "resolved_identity": {"uri": uri, "version": "unproven-copy", "size_bytes": 5, "md5": "a" * 32}
+    }
+    await session.commit()
+    live = ObjectIdentity(uri=uri, size_bytes=5, version="generation:2", native_md5="a" * 32)
+    storage = MagicMock(is_local=False)
+    storage.object_identity = AsyncMock(return_value=live)
+    storage.current_identity = storage.object_identity
+    storage.is_current_version = AsyncMock(return_value=True)
+    storage.pinned_identity = AsyncMock(side_effect=lambda identity: identity)
+    node = await _launch_input_case(session, comp_bio_user, seed_environment, seed_project, "gcp", f, storage)
+    assert node.status in ("starting", "running")
+    assert async_session_factory is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["relocated", "storage_deleted"])
+async def test_an_input_whose_evidence_changed_before_the_lock_refuses_the_launch(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config, change
+):
+    """Round 12 item 5: a legacy File relocated, or its storage deleted, between resolution and the lock is
+    refused: the complete evidence (URI and eligibility) is compared, not only a recorded version."""
+    from app.adapters.models import ObjectIdentity
+    from app.database import async_session_factory
+    from app.exceptions import DomainError
+    from app.models.file import File
+
+    uri = "gs://bioaf-raw/legacy.fastq"
+    f = File(
+        organization_id=comp_bio_user.organization_id,
+        filename="legacy.fastq",
+        storage_uri=uri,
+        size_bytes=5,
+        file_type="fastq",
+        uploader_user_id=comp_bio_user.id,
+        source_type="upload",
+    )
+    session.add(f)
+    await session.commit()
+    storage = MagicMock(is_local=False)
+    storage.object_identity = AsyncMock(return_value=ObjectIdentity(uri=uri, size_bytes=5, version="generation:1"))
+    storage.current_identity = storage.object_identity
+    storage.is_current_version = AsyncMock(return_value=True)
+    storage.pinned_identity = AsyncMock(side_effect=lambda identity: identity)
+    sql = {
+        "relocated": "UPDATE files SET storage_uri = 'gs://bioaf-raw/elsewhere.fastq' WHERE id = :id",
+        "storage_deleted": "UPDATE files SET storage_deleted = true WHERE id = :id",
+    }[change]
+
+    async def change_it():
+        async with async_session_factory() as db:
+            await db.execute(text(sql), {"id": f.id})
+            await db.commit()
+
+    with pytest.raises(DomainError):
+        await _launch_input_case(
+            session, comp_bio_user, seed_environment, seed_project, "gcp", f, storage, between=change_it
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_storage_deleted_input_is_refused(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config
+):
+    from app.adapters.models import ObjectIdentity
+    from app.exceptions import DomainError
+    from app.models.file import File
+
+    uri = "gs://bioaf-raw/gone.fastq"
+    f = File(
+        organization_id=comp_bio_user.organization_id,
+        filename="gone.fastq",
+        storage_uri=uri,
+        size_bytes=5,
+        file_type="fastq",
+        uploader_user_id=comp_bio_user.id,
+        source_type="upload",
+        storage_deleted=True,
+    )
+    session.add(f)
+    await session.commit()
+    storage = MagicMock(is_local=False)
+    storage.object_identity = AsyncMock(return_value=ObjectIdentity(uri=uri, size_bytes=5, version="generation:1"))
+    storage.current_identity = storage.object_identity
+    storage.is_current_version = AsyncMock(return_value=True)
+    storage.pinned_identity = AsyncMock(side_effect=lambda identity: identity)
+    with pytest.raises(DomainError):
+        await _launch_input_case(session, comp_bio_user, seed_environment, seed_project, "gcp", f, storage)
+
+
+@pytest.mark.asyncio
+async def test_an_input_in_an_unversioned_s3_bucket_refuses_the_launch(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config
+):
+    """Round 12 item 9: the documented support decision holds for staging: an ETag-only input whose bucket
+    does not version is refused, never staged by If-Match on a mutable name."""
+    from app.adapters.models import ObjectIdentity, UnpinnableVersion
+    from app.exceptions import DomainError
+
+    uri = "s3://bioaf-raw/reads.fastq"
+    f = await _registered_input(session, comp_bio_user, uri, "etag:abc")
+    storage = MagicMock(is_local=False)
+    storage.object_identity = AsyncMock(return_value=ObjectIdentity(uri=uri, size_bytes=5, version="etag:abc"))
+    storage.current_identity = storage.object_identity
+    storage.is_current_version = AsyncMock(return_value=True)
+    storage.pinned_identity = AsyncMock(side_effect=UnpinnableVersion("not versioned"))
+    with pytest.raises(DomainError):
+        await _launch_input_case(session, comp_bio_user, seed_environment, seed_project, "aws", f, storage)

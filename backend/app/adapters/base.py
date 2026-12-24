@@ -854,8 +854,32 @@ class StorageProvider(ABC):
     async def is_current_version(self, identity: ObjectIdentity) -> bool:
         """Whether the object now at ``identity.uri`` is exactly the recorded version, whatever form the
         recorded version takes (the store's own comparison: an S3 ETag and its version ID name one object).
-        Raises when the store cannot be read."""
-        return (await self.object_identity(identity.uri)).version == identity.version
+        Raises only normalized errors (``StorageObjectNotFound``, ``StorageAccessDenied``, ``StorageUnavailable``)."""
+        return (await self.current_identity(identity.uri)).version == identity.version
+
+    async def current_identity(self, uri: str) -> ObjectIdentity:
+        """``object_identity`` for a serving decision, raising only normalized errors."""
+        try:
+            return await self.object_identity(uri)
+        except Exception as exc:
+            raise self.normalized_read_error(exc, uri) from exc
+
+    def normalized_read_error(self, exc: Exception, uri: str) -> Exception:
+        """The BAL's own error for a provider read error (each provider maps its SDK's errors)."""
+        from app.adapters.models import StorageAccessDenied, StorageObjectNotFound, StorageUnavailable
+
+        if isinstance(exc, (StorageObjectNotFound, StorageAccessDenied, StorageUnavailable)):
+            return exc
+        return StorageUnavailable(uri, type(exc).__name__)
+
+    async def pinned_identity(self, identity: ObjectIdentity) -> ObjectIdentity:
+        """The immutable version ``identity`` names, in the form a pinned read or copy uses; raises
+        ``UnpinnableVersion`` when the store has none (the one decision for download and staging)."""
+        from app.adapters.models import UnpinnableVersion, immutable_version
+
+        if immutable_version(identity.version):
+            return identity
+        raise UnpinnableVersion("this version is not immutable")
 
     async def sign_version_read(self, identity: ObjectIdentity, *, expiry_seconds: int = 3600) -> str:
         """A time-limited signed read of exactly the object version ``identity`` names (a GCS generation, an S3

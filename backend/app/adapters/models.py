@@ -359,6 +359,15 @@ class StorageAccessDenied(Exception):
         super().__init__(f"Storage access denied: {uri}")
 
 
+class StorageUnavailable(Exception):
+    """The store did not answer a read, or failed it (a timeout, a server error): no answer about the object."""
+
+    def __init__(self, uri: str, reason: str | None = None) -> None:
+        self.uri = uri
+        self.reason = reason
+        super().__init__(f"Storage unavailable: {uri}")
+
+
 class StorageOutcomeUnknown(Exception):
     """A change request may or may not have applied (lost reply, conflict, provider error).
 

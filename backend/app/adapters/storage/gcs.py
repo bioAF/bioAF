@@ -817,6 +817,19 @@ class GcsStorageProvider(StorageProvider):
         creds = await self._get_credentials()
         return await asyncio.to_thread(self._gcs_get_object_metadata, uri, creds)
 
+    def normalized_read_error(self, exc: Exception, uri: str) -> Exception:
+        from google.api_core import exceptions as gexc
+
+        from app.adapters.models import StorageAccessDenied, StorageObjectNotFound, StorageUnavailable
+
+        if isinstance(exc, gexc.NotFound):
+            return StorageObjectNotFound(uri)
+        if isinstance(exc, (gexc.Forbidden, gexc.Unauthorized, gexc.PermissionDenied)):
+            return StorageAccessDenied(uri, type(exc).__name__)
+        if isinstance(exc, gexc.GoogleAPICallError):
+            return StorageUnavailable(uri, type(exc).__name__)
+        return super().normalized_read_error(exc, uri)
+
     async def object_identity(self, uri: str) -> ObjectIdentity:
         if self.is_local:
             size, version = await asyncio.to_thread(self._local_fs().identity, uri)

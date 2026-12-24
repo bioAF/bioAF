@@ -177,17 +177,37 @@ class NotServable(Exception):
     """The File's recorded evidence no longer proves its stored bytes: they are never served as the File's."""
 
 
+async def serving_evidence(session: AsyncSession, file: File) -> dict:
+    """Everything recorded that ``servable_version`` decides on, from the database alone: the File's place and
+    deletion state and its verification evidence. Two equal snapshots mean the decision still stands."""
+    record = await current_record(session, file.id)
+    context = (record.discovery_context or {}) if record is not None else {}
+    return {
+        "uri": file.storage_uri or file.gcs_uri,
+        "storage_deleted": bool(file.storage_deleted),
+        "deleted": file.deleted_at is not None,
+        "resolved": context.get(_RESOLVED_IDENTITY),
+        "status": record.status if record is not None else None,
+        "observed": [record.observed_uri, record.observed_object_version, record.observed_checksum]
+        if record is not None
+        else None,
+        "expected": record.expected_checksum if record is not None else None,
+    }
+
+
 async def servable_version(session: AsyncSession, file: File, adapter):
     """The one decision of which stored version may be served as ``file``: its recorded version (callers pin
     to it); for evidence a move invalidated, the live object only when it is positively proven to be the
     File's recorded bytes (``recorded_bytes_evidence`` True), pinned to that version; None for a legacy File
     with no recorded version. Raises ``NotServable`` otherwise."""
+    if file.storage_deleted or file.deleted_at is not None:
+        raise NotServable()  # its bytes are gone, or the File is: nothing is served as it
     recorded = await recorded_version(session, file)
     if recorded.identity is not None:
         return recorded.identity
     if not recorded.invalidated:
         return None
-    live = await adapter.object_identity(file.storage_uri or file.gcs_uri)
+    live = await adapter.current_identity(file.storage_uri or file.gcs_uri)
     if await recorded_bytes_evidence(session, file, live) is True:
         return live
     raise NotServable()

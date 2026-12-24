@@ -380,8 +380,8 @@ class S3StorageProvider(StorageProvider):
     def cli_copy_in_version(self, uri: str, local_path: str, version: str) -> str:
         # Exactly the recorded version: its VersionId, or (unversioned bucket) only while its ETag matches.
         bucket, key = self._parse_uri(self._remote(uri))
-        if version.startswith("versionid:") and version != "versionid:null":
-            pin = ["--version-id", version.removeprefix("versionid:")]
+        if version.startswith("versionid:"):
+            pin = ["--version-id", version.removeprefix("versionid:")]  # a pinned identity (``pinned_identity``)
         elif version.startswith("etag:"):
             pin = ["--if-match", version.removeprefix("etag:")]
         else:
@@ -933,6 +933,21 @@ class S3StorageProvider(StorageProvider):
         creds = await self._get_credentials()
         return await asyncio.to_thread(self._s3_generate_signed_url, uri, method, expiry_seconds, content_type, creds)
 
+    def normalized_read_error(self, exc: Exception, uri: str) -> Exception:
+        from botocore.exceptions import ClientError
+
+        from app.adapters.models import StorageAccessDenied, StorageObjectNotFound, StorageUnavailable
+
+        if isinstance(exc, ClientError):
+            code = str(exc.response.get("Error", {}).get("Code", ""))
+            status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+            if code in ("404", "NoSuchKey", "NotFound", "NoSuchVersion") or status == 404:
+                return StorageObjectNotFound(uri)
+            if code in ("AccessDenied", "403") or status == 403:
+                return StorageAccessDenied(uri, code or "403")
+            return StorageUnavailable(uri, code or str(status))
+        return super().normalized_read_error(exc, uri)
+
     async def is_current_version(self, identity: ObjectIdentity) -> bool:
         kind, _, value = identity.version.partition(":")
         if self.is_local or kind not in ("versionid", "etag") or not value:
@@ -940,61 +955,64 @@ class S3StorageProvider(StorageProvider):
         creds = await self._get_credentials()
 
         def head() -> bool:
-            from botocore.exceptions import ClientError
-
             bucket, key = self._parse_uri(identity.uri)
-            try:
-                found = self._get_s3_client(creds).head_object(Bucket=bucket, Key=key)
-            except ClientError as exc:
-                if str(exc.response.get("Error", {}).get("Code", "")) in ("404", "NoSuchKey", "NotFound"):
-                    return False
-                raise
+            found = self._get_s3_client(creds).head_object(Bucket=bucket, Key=key)
             if kind == "versionid":
                 return str(found.get("VersionId") or "") == value
             return str(found.get("ETag") or "").strip('"') == value.strip('"')
 
-        return await asyncio.to_thread(head)
+        try:
+            return await asyncio.to_thread(head)
+        except Exception as exc:
+            raise self.normalized_read_error(exc, identity.uri) from exc
 
-    async def sign_version_read(self, identity: ObjectIdentity, *, expiry_seconds: int = 3600) -> str:
+    async def pinned_identity(self, identity: ObjectIdentity) -> ObjectIdentity:
+        """The immutable S3 version ``identity`` names: its version ID, or (recorded as an ETag) the object's
+        current version ID while its ETag is exactly the recorded one. The null version (written before
+        versioning) counts only while the bucket's versioning is Enabled. Anything else is unsupported storage:
+        ``UnpinnableVersion``, never a read by name."""
         from app.adapters.models import UnpinnableVersion
 
         if self.is_local and identity.version.startswith("local:"):
-            # The local store's own version stamp, already compared with the object by the caller.
-            return await self.generate_signed_url(identity.uri, method="GET", expiry_seconds=expiry_seconds)
+            return identity
         kind, _, value = identity.version.partition(":")
         if kind not in ("versionid", "etag") or not value:
             raise UnpinnableVersion("only an S3 version ID or ETag can be pinned")
         creds = await self._get_credentials()
 
-        def pinned_version() -> str:
-            if kind == "versionid":
-                return value
-            # Recorded as an ETag (a write the bucket did not version, or an older record): pinned to the
-            # object's current immutable version only when its ETag is exactly the recorded one. A bucket
-            # without versioning has no immutable version to sign: refused, never signed by name.
+        def resolve() -> str:
             from botocore.exceptions import ClientError
 
             bucket, key = self._parse_uri(identity.uri)
-            try:
-                head = self._get_s3_client(creds).head_object(Bucket=bucket, Key=key, IfMatch=value)
-            except ClientError as exc:
-                if str(exc.response.get("Error", {}).get("Code", "")) in ("PreconditionFailed", "412"):
-                    raise UnpinnableVersion("the object at the name is no longer the recorded one") from exc
-                raise
-            current = str(head.get("VersionId") or "")
-            if not current or str(head.get("ETag") or "").strip('"') != value.strip('"'):
-                raise UnpinnableVersion("the recorded ETag has no immutable version to sign")
-            if current == "null":
-                # Written before versioning was enabled: S3's null version, immutable only while the bucket
-                # versions (a new write then makes a new version). Suspended or never enabled: nothing to pin.
-                status = self._get_s3_client(creds).get_bucket_versioning(Bucket=bucket).get("Status")
-                if status != "Enabled":
-                    raise UnpinnableVersion("the bucket does not version this object")
+            client = self._get_s3_client(creds)
+            if kind == "versionid":
+                current = value
+            else:
+                try:
+                    head = client.head_object(Bucket=bucket, Key=key, IfMatch=value)
+                except ClientError as exc:
+                    if str(exc.response.get("Error", {}).get("Code", "")) in ("PreconditionFailed", "412"):
+                        raise UnpinnableVersion("the object at the name is no longer the recorded one") from exc
+                    raise
+                current = str(head.get("VersionId") or "")
+                if not current or str(head.get("ETag") or "").strip('"') != value.strip('"'):
+                    raise UnpinnableVersion("the recorded ETag has no immutable version to sign")
+            if current == "null" and client.get_bucket_versioning(Bucket=bucket).get("Status") != "Enabled":
+                raise UnpinnableVersion("the bucket does not version this object")
             return current
+
+        return identity.model_copy(update={"version": f"versionid:{await asyncio.to_thread(resolve)}"})
+
+    async def sign_version_read(self, identity: ObjectIdentity, *, expiry_seconds: int = 3600) -> str:
+        if self.is_local and identity.version.startswith("local:"):
+            # The local store's own version stamp, already compared with the object by the caller.
+            return await self.generate_signed_url(identity.uri, method="GET", expiry_seconds=expiry_seconds)
+        pinned = await self.pinned_identity(identity)
+        creds = await self._get_credentials()
 
         def sign() -> str:
             bucket, key = self._parse_uri(identity.uri)
-            params = {"Bucket": bucket, "Key": key, "VersionId": pinned_version()}
+            params = {"Bucket": bucket, "Key": key, "VersionId": pinned.version.removeprefix("versionid:")}
             return self._get_s3_client(creds).generate_presigned_url(
                 "get_object", Params=params, ExpiresIn=expiry_seconds
             )

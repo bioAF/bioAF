@@ -361,3 +361,79 @@ async def test_s3_pins_an_object_written_before_versioning_while_its_bucket_vers
             client.get_bucket_versioning.return_value = status
             with pytest.raises(ValueError):
                 await s3.sign_version_read(identity)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+@pytest.mark.parametrize("failure", ["unavailable", "denied", "missing"])
+async def test_storage_reads_for_serving_raise_only_normalized_errors(cloud, failure):
+    """Round 12 item 8: provider SDK errors never escape the storage BAL's serving reads: each maps to the
+    BAL's own normalized error."""
+    from unittest.mock import AsyncMock, MagicMock
+
+    from botocore.exceptions import ClientError
+    from google.api_core.exceptions import Forbidden, NotFound, ServiceUnavailable
+
+    from app.adapters.models import ObjectIdentity, StorageAccessDenied, StorageObjectNotFound, StorageUnavailable
+    from app.adapters.storage.gcs import GcsStorageProvider
+    from app.adapters.storage.s3 import S3StorageProvider
+    from app.settings_contract import ComputeMode
+
+    def s3_error(code, status):
+        return ClientError({"Error": {"Code": code}, "ResponseMetadata": {"HTTPStatusCode": status}}, "HeadObject")
+
+    raised = {
+        ("aws", "unavailable"): s3_error("ServiceUnavailable", 503),
+        ("aws", "denied"): s3_error("AccessDenied", 403),
+        ("aws", "missing"): s3_error("404", 404),
+        ("gcp", "unavailable"): ServiceUnavailable("down"),
+        ("gcp", "denied"): Forbidden("no"),
+        ("gcp", "missing"): NotFound("gone"),
+    }[(cloud, failure)]
+    expected = {"unavailable": StorageUnavailable, "denied": StorageAccessDenied, "missing": StorageObjectNotFound}[
+        failure
+    ]
+    uri = "s3://bioaf-raw/k" if cloud == "aws" else "gs://bioaf-raw/k"
+    version = "versionid:v1" if cloud == "aws" else "generation:1"
+    store = (S3StorageProvider if cloud == "aws" else GcsStorageProvider)(mode=ComputeMode.KUBERNETES)
+    with (
+        patch.object(store, "_get_credentials", AsyncMock(return_value=None)),
+        patch.object(store, "object_identity", AsyncMock(side_effect=raised)),
+    ):
+        if cloud == "aws":
+            client = MagicMock()
+            client.head_object.side_effect = raised
+            with patch.object(store, "_get_s3_client", return_value=client), pytest.raises(expected):
+                await store.is_current_version(ObjectIdentity(uri=uri, size_bytes=1, version=version))
+        else:
+            with pytest.raises(expected):
+                await store.is_current_version(ObjectIdentity(uri=uri, size_bytes=1, version=version))
+        with pytest.raises(expected):
+            await store.current_identity(uri)
+
+
+@pytest.mark.asyncio
+async def test_an_etag_recorded_s3_input_is_staged_as_its_version_or_refused():
+    """Round 12 item 9: one BAL decision (``pinned_identity``) for download and staging: an ETag-recorded
+    object stages as its immutable version ID while the bucket versions; a suspended or never-versioned
+    bucket refuses (the documented support decision)."""
+    from unittest.mock import AsyncMock, MagicMock
+
+    from app.adapters.models import ObjectIdentity, UnpinnableVersion
+    from app.adapters.storage.s3 import S3StorageProvider
+    from app.settings_contract import ComputeMode
+
+    s3 = S3StorageProvider(mode=ComputeMode.KUBERNETES)
+    client = MagicMock()
+    identity = ObjectIdentity(uri="s3://bioaf-raw/k", size_bytes=1, version="etag:x")
+    with (
+        patch.object(s3, "_get_credentials", AsyncMock(return_value=None)),
+        patch.object(s3, "_get_s3_client", return_value=client),
+    ):
+        client.head_object.return_value = {"VersionId": "v7", "ETag": '"x"'}
+        assert (await s3.pinned_identity(identity)).version == "versionid:v7"
+        client.head_object.return_value = {"VersionId": "null", "ETag": '"x"'}
+        for status in ({"Status": "Suspended"}, {}):
+            client.get_bucket_versioning.return_value = status
+            with pytest.raises(UnpinnableVersion):
+                await s3.pinned_identity(identity)
