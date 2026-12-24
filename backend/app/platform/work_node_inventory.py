@@ -224,6 +224,10 @@ def vm_evidence(node) -> str:
     ``unbound_launch`` (no name, a launch attempt whose settlement says whether a VM exists), ``none``
     (no VM identity and nothing ever launched), or ``unresolved``: an immutable ID with neither the name it was
     bound with nor the launch attempt that could correlate it again, or launch requests without an attempt. Unresolved evidence is never read as "no VM"."""
+    if binding_of(node).get("conflict"):
+        # The binding owner's validated reading comes first: conflicting or unreadable evidence never means "no
+        # VM", whatever the row's identity columns say.
+        return "unresolved"
     name, iid = getattr(node, "gce_instance_name", None), getattr(node, "provider_instance_id", None)
     if name:
         return "bound" if iid else "partial"
@@ -291,6 +295,7 @@ def binding_of(node) -> dict:
         # The raw recorded documents the database fingerprint reads (``work_node_records._BINDING_DOC``),
         # exactly as stored, so both sides compare the same thing however malformed it is.
         "raw_journal": raw_journal,
+        "raw_allocation": metadata.get("allocation") if isinstance(metadata, dict) else None,
         # The row and its launch's journal must describe the same deployment: a binding they disagree on (or
         # whose journal cannot be read) is never interpreted (no observation of it is evidence of anything).
         "conflict": unreadable
@@ -340,6 +345,11 @@ def _reservation_conflict(node, journal) -> str | None:
     from app.platform.work_node_journal import launch_doc
 
     if journal is None or journal.version == 1:
+        # Only this release's reservation records the machine allocation: with one, a missing or legacy-shaped
+        # journal is damaged modern evidence, never a legacy launch.
+        metadata = getattr(node, "provider_metadata", None)
+        if isinstance(metadata, dict) and "allocation" in metadata:
+            return "journal"
         return None
     if journal.reservation is None or journal.reservation != launch_doc(node):
         return "reservation"

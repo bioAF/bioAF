@@ -330,6 +330,10 @@ async def _bound_working_bucket(session, node) -> str:
     current = "" if current == "null" else current
     recorded = _recorded_storage(node)
     if not recorded:
+        from app.platform.work_node_inventory import binding_of
+
+        if binding_of(node).get("conflict"):
+            return ""  # damaged evidence never selects the configured bucket: nothing is saved
         return current
     generation = (await PlatformConfigService.get(session, "storage_stack_uid") or "").strip()
     if recorded.get("generation") and recorded.get("generation") != generation:
@@ -1324,11 +1328,14 @@ class WorkNodeService:
         from app.services.work_node_records import count_expired_attempt
 
         # The Stop's own guarded write: this Work Node row, this claim and the complete binding it claimed.
+        now = datetime.now(timezone.utc)
         count = await count_expired_attempt(
             session,
             node_id=node.id,
             org_id=node.organization_id,
             held=held if held is not None else node.stop_claimed_at,
+            now=now,
+            fresh_after=now - STOP_CLAIM_TTL,
             attempt_id=str(attempt.get("id") or ""),
             settled=json.dumps({**attempt, "finished": True, "expired": True}),
             binding=binding,

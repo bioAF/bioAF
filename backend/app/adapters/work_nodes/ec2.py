@@ -860,6 +860,14 @@ class Ec2VmInstance(VmInstance):
                 logger.warning("Work node %s: the listed instance is not the recorded answer", session_id)
                 return LaunchOutcome("unknown")
             token = inst.get("ClientToken")
+            # Correlation: the instance answers a request only through that request's own recorded ClientToken.
+            # One found by an answered ID whose request recorded another token (or found under no recorded
+            # token at all) is not this launch's answer.
+            if (tokens and token not in tokens) or any(
+                r.idempotency and r.idempotency != token for r in live if r.instance_id == inst["InstanceId"]
+            ):
+                logger.warning("Work node %s: the instance is not correlated with a recorded request", session_id)
+                return LaunchOutcome("unknown")
             unanswered_elsewhere = [r for r in live if r.state == "requested" and r.idempotency != token]
             if unanswered_elsewhere:
                 return LaunchOutcome("unknown")

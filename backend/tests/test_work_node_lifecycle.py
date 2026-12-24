@@ -2524,7 +2524,10 @@ async def test_a_version_1_gce_launch_is_settled_in_its_recorded_project_after_t
         async with async_session_factory() as db:
             await db.execute(
                 text(
-                    "UPDATE compute_sessions SET provider_metadata = jsonb_set(provider_metadata, '{launch_journal}', CAST(:j AS jsonb)) WHERE id = :id"
+                    # As the earlier release recorded it: its journal, and no machine allocation (only this
+                    # release's reservation records one).
+                    "UPDATE compute_sessions SET provider_metadata = jsonb_set(provider_metadata #- '{allocation}', "
+                    "'{launch_journal}', CAST(:j AS jsonb)) WHERE id = :id"
                 ),
                 {"j": __import__("json").dumps(legacy), "id": node_id},
             )
@@ -3226,6 +3229,16 @@ _CONTRACT_CHANGES = {
     "WHERE id = :id",
     "no_version": "UPDATE compute_sessions SET provider_metadata = provider_metadata #- '{launch_journal,version}' "
     "WHERE id = :id",
+    # Round 17: the whole journal removed (its allocation, which only this release records, remains), the
+    # allocation removed or changed, the launch attempt removed, and a recorded time that is not a time.
+    "no_journal": "UPDATE compute_sessions SET provider_metadata = provider_metadata #- '{launch_journal}' WHERE id = :id",
+    "allocation_removed": "UPDATE compute_sessions SET provider_metadata = provider_metadata #- '{allocation}' "
+    "WHERE id = :id",
+    "allocation_changed": "UPDATE compute_sessions SET provider_metadata = jsonb_set(provider_metadata, "
+    "'{allocation,native_type}', '\"another-type\"') WHERE id = :id",
+    "no_attempt": "UPDATE compute_sessions SET launch_attempt_id = NULL WHERE id = :id",
+    "bad_time": "UPDATE compute_sessions SET provider_metadata = jsonb_set(provider_metadata, "
+    "'{launch_journal,reserved_at}', '\"not a time\"') WHERE id = :id",
 }
 
 
@@ -3357,7 +3370,7 @@ async def test_readiness_never_publishes_ssh_access_once_the_launch_contract_cha
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("which", ["unchanged", "reservation", "runner", "no_target", "no_version"])
+@pytest.mark.parametrize("which", ["unchanged", *sorted(_CONTRACT_CHANGES)])
 @pytest.mark.parametrize("cloud", ["aws", "gcp"])
 async def test_an_unbound_launch_with_a_conflicting_contract_never_settles_to_no_vm(
     session,
@@ -3713,7 +3726,7 @@ async def test_readiness_resumed_after_a_restart_verifies_the_machine_the_launch
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("which", ["no_target", "no_version"])
+@pytest.mark.parametrize("which", ["no_target", "no_version", "no_journal", "no_attempt", "bad_time"])
 @pytest.mark.parametrize("bound", [False, True], ids=["unbound", "bound"])
 @pytest.mark.parametrize("cloud", ["aws", "gcp"])
 async def test_a_launch_whose_journal_cannot_be_read_fails_unresolved_at_its_window(
@@ -3753,14 +3766,14 @@ async def test_a_launch_whose_journal_cannot_be_read_fails_unresolved_at_its_win
                 text("UPDATE compute_sessions SET created_at = :t WHERE id = :id"), {"t": long_ago, "id": node_id}
             )
             await db.commit()
-        before = (await _fresh(node_id)).provider_metadata["launch_journal"]
+        before = ((await _fresh(node_id)).provider_metadata or {}).get("launch_journal")
         sent = len(_sends(cloud, fake))
         with patch.object(work_node_lifecycle, "runner_may_still_run", return_value=False):
             await work_node_lifecycle.advance_launches(adapter, async_session_factory)
     row = await _fresh(node_id)
     assert row.status == "failed", row.status
     assert row.sync_private_key and row.access_url is None
-    assert row.provider_metadata["launch_journal"] == before
+    assert (row.provider_metadata or {}).get("launch_journal") == before
     assert len(_sends(cloud, fake)) == sent and not _vm_deletes(cloud, fake)
 
 
@@ -3903,3 +3916,154 @@ async def test_an_expired_attempt_is_counted_only_on_the_row_and_binding_the_sto
     if change == "notebook_session":
         assert row.stop_attempts == 0  # no Stop write lands on a row that is not a Work Node
     assert not _vm_deletes("aws", fake)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+async def test_a_reply_whose_request_changed_before_the_bind_is_never_recovered_into_access_or_release(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config, cloud
+):
+    """Round 17 item 4: the answered request's ClientToken (EC2) or insert operation (GCE) is changed before the
+    bind, which is refused. Neither the following discovery passes nor a Stop recover the VM through the changed
+    request: settlement requires the VM to be correlated with that request's own token or operation, so no
+    access is published, nothing is deleted and the key is kept."""
+    from app.database import async_session_factory
+    from app.services import work_node_lifecycle, work_node_records
+
+    field = "idempotency" if cloud == "aws" else "operation"
+    fake: Any = FakeEc2() if cloud == "aws" else FakeGce()
+    async with _cloud(session, cloud, fake) as adapter:
+        real_bind = work_node_records.bind_instance
+
+        async def change_then_bind(*args, **kwargs):
+            if kwargs.get("request") is not None:
+                async with async_session_factory() as db:
+                    await db.execute(
+                        text(
+                            "UPDATE compute_sessions SET provider_metadata = jsonb_set(provider_metadata, "
+                            f"'{{launch_journal,requests,0,{field}}}', '\"someone-else\"') WHERE id = :id"
+                        ),
+                        {"id": kwargs["node_id"]},
+                    )
+                    await db.commit()
+            return await real_bind(*args, **kwargs)
+
+        with (
+            patch.object(work_node_records, "bind_instance", side_effect=change_then_bind),
+            patch("app.services.work_node_lifecycle.start_readiness"),
+        ):
+            node_id = await _launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+        assert (await _fresh(node_id)).gce_instance_name is None, "the changed request's reply was not bound"
+        if cloud == "aws":
+            (iid,) = fake.instances
+            fake.boot(iid, "34.0.0.7")
+        else:
+            ((zone, name),) = fake.instances
+            fake.boot(zone, name, "34.0.0.7")
+        with patch.object(work_node_lifecycle, "runner_may_still_run", return_value=False):
+            for _ in range(2):
+                await work_node_lifecycle.advance_launches(adapter, async_session_factory)
+                for task in await _readiness_tasks():
+                    await asyncio.wait_for(task, 10)
+        row = await _fresh(node_id)
+        assert row.status != "running" and row.access_url is None
+        await _seed(session, working_bucket_name="bioaf-working")
+        with contextlib.ExitStack() as stack:
+            for p in [*_saved_then(), patch.object(work_node_lifecycle, "runner_may_still_run", return_value=False)]:
+                stack.enter_context(p)
+            status = await _stop(comp_bio_user, node_id)
+    row = await _fresh(node_id)
+    assert not _vm_deletes(cloud, fake)
+    assert status != "stopped" and row.sync_private_key
+
+
+@pytest.mark.asyncio
+async def test_a_negative_settlement_applies_only_to_the_evidence_it_read(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config
+):
+    """Round 17 item 5: while a GCE settlement reads, the request is recorded answered `created` with the VM's
+    immutable ID; the settlement then answers "none". Its result is applied only to the evidence it read: the
+    launch is not failed as having made nothing, and its discovery is not ended."""
+    from google.api_core.exceptions import DeadlineExceeded
+
+    from app.database import async_session_factory
+    from app.platform.work_node_inventory import LaunchOutcome
+    from app.platform.work_node_journal import read_journal
+    from app.services import work_node_lifecycle
+
+    gce = FakeGce(zone_behaviors={"us-central1-b": ("made", DeadlineExceeded("no answer"))})
+    async with _cloud(session, "gcp", gce) as adapter:
+        with patch("app.services.work_node_lifecycle.start_readiness"):
+            node_id = await _launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+        ((zone, name),) = gce.instances
+        vm_id = str(gce.instances[(zone, name)].id)
+        assert (await _fresh(node_id)).gce_instance_name is None
+
+        async def answered_while_settling(*args, **kwargs):
+            async with async_session_factory() as db:
+                await db.execute(
+                    text(
+                        "UPDATE compute_sessions SET provider_metadata = jsonb_set(jsonb_set(provider_metadata, "
+                        "'{launch_journal,requests,0,state}', '\"created\"'), '{launch_journal,requests,0,instance_id}', "
+                        "to_jsonb(CAST(:iid AS text))) WHERE id = :id"
+                    ),
+                    {"iid": vm_id, "id": node_id},
+                )
+                await db.commit()
+            return LaunchOutcome("none")
+
+        with (
+            patch.object(work_node_lifecycle, "runner_may_still_run", return_value=False),
+            patch.object(adapter, "settle_launch", AsyncMock(side_effect=answered_while_settling)),
+        ):
+            await work_node_lifecycle.advance_launches(adapter, async_session_factory)
+    row = await _fresh(node_id)
+    assert adapter is not None
+    assert row.status == "starting", (row.status, row.failure_message)
+    journal = read_journal(row.provider_metadata)
+    assert journal is not None and not (journal.discovery.ended or "").endswith("none")
+    assert journal.requests[0].instance_id == vm_id
+
+
+@pytest.mark.asyncio
+async def test_an_expired_claim_never_counts_an_attempt(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config
+):
+    """Round 17 item 7: the Stop's claim is no longer live (past the takeover window) when the expired attempt
+    would be counted. The count uses the same live-claim guard as every Stop write: nothing is counted and the
+    attempt is not marked finished."""
+    from datetime import timedelta
+
+    from app.services import work_node_lifecycle, work_node_service
+    from app.services.work_node_stop import ATTEMPT_BUDGET
+
+    fake = FakeEc2()
+    async with _cloud(session, "aws", fake):
+        node_id = await _launched_vm(
+            session, "aws", fake, comp_bio_user, seed_environment["ready_version"].id, seed_project.id
+        )
+        await _competing_attempt(node_id, started_ago=ATTEMPT_BUDGET * 2)
+        real_settle = work_node_service.WorkNodeService._settle_expired_attempt
+
+        async def settle_once_stale(db, node, **kwargs):
+            # The claim this Stop just won is already past the takeover window when the count is written.
+            with patch.object(work_node_service, "STOP_CLAIM_TTL", timedelta(0)):
+                return await real_settle(db, node, **kwargs)
+
+        with contextlib.ExitStack() as stack:
+            for p in [
+                *_saved_then(),
+                patch.object(work_node_lifecycle, "runner_may_still_run", return_value=False),
+                patch.object(
+                    work_node_service.WorkNodeService,
+                    "_settle_expired_attempt",
+                    AsyncMock(side_effect=settle_once_stale),
+                ),
+            ]:
+                stack.enter_context(p)
+            with contextlib.suppress(Exception):
+                await _stop(comp_bio_user, node_id)
+    row = await _fresh(node_id)
+    earlier = ((row.provider_metadata or {}).get("stop") or {}).get("attempt") or {}
+    assert row.stop_attempts == 0
+    assert not (earlier.get("id") == "earlier" and earlier.get("finished"))

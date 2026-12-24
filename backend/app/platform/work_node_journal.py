@@ -297,6 +297,7 @@ def _v2_request(raw: dict) -> LaunchRequest:
     if not isinstance(raw, dict) or not raw.get("key") or raw.get("state") not in REQUEST_STATES:
         raise JournalError("malformed launch request")
     _text_fields(raw, _V2_FIELDS)
+    _timestamps(raw.get("sent_at"), raw.get("answered_at"))
     return LaunchRequest(**{k: v for k, v in raw.items() if k in _V2_FIELDS})
 
 
@@ -352,10 +353,19 @@ def _v1_shaped(raw) -> bool:
     return not isinstance(raw, dict) or not set(raw) <= _V2_FIELDS or "project" in raw or raw.get("state") == "failed"
 
 
+def _timestamps(*values) -> None:
+    """Recorded times are times: text that is not one is unreadable evidence here, never a parse failure later
+    that leaves a launch neither advanced nor expired."""
+    for value in values:
+        if value is not None:
+            parse_time(value)  # ValueError: read_journal's one unreadable result
+
+
 def _bookkeeping(doc: dict) -> dict:
     """The fields either version carries: its sender, readiness and discovery records."""
     discovery_raw = _field(doc, "discovery", dict) or {}
     _text_fields(discovery_raw, ("cutoff", "next_check", "ended"))
+    _timestamps(_field(doc, "readiness_deadline", str), discovery_raw.get("cutoff"), discovery_raw.get("next_check"))
     return {
         "runner": _field(doc, "runner", dict),
         "readiness_deadline": _field(doc, "readiness_deadline", str),
@@ -375,6 +385,7 @@ def _read_v2(doc: dict) -> LaunchJournal:
         # Every version 2 journal was written by a reservation that recorded its target: one without it is
         # incomplete evidence, never a legacy launch.
         raise JournalError("a version 2 launch journal has no recorded target")
+    _timestamps(_field(doc, "reserved_at", str))
     return LaunchJournal(
         version=JOURNAL_VERSION,
         requests=tuple(requests),

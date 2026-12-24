@@ -647,7 +647,21 @@ async def test_a_request_answered_created_during_the_provider_check_refuses_the_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("which", ["unchanged", "reservation", "runner", "no_target", "no_version"])
+@pytest.mark.parametrize(
+    "which",
+    [
+        "unchanged",
+        "reservation",
+        "runner",
+        "no_target",
+        "no_version",
+        "no_journal",
+        "allocation_removed",
+        "allocation_changed",
+        "no_attempt",
+        "bad_time",
+    ],
+)
 async def test_an_unsent_launch_lets_the_key_change_only_while_its_contract_holds(
     client, session, comp_bio_token, comp_bio_user, keyed_user, which
 ):
@@ -660,13 +674,14 @@ async def test_an_unsent_launch_lets_the_key_change_only_while_its_contract_hold
         launch_attempt_id="attempt-1",
         sync_route="public",
         provider_metadata={
+            "allocation": {"native_type": "m5.xlarge"},
             "launch_journal": {
                 "version": 2,
                 "runner": {"process": "gone"},
                 "requests": [],
                 "target": {"provider": "ec2"},
                 "reserved_at": "2026-12-24T00:00:00+00:00",
-            }
+            },
         },
     )
     session.add(node)
@@ -677,10 +692,16 @@ async def test_an_unsent_launch_lets_the_key_change_only_while_its_contract_hold
         "runner": "jsonb_set(provider_metadata, '{launch_journal,runner}', '{\"process\": \"another\"}')",
         "no_target": "provider_metadata #- '{launch_journal,target}'",
         "no_version": "provider_metadata #- '{launch_journal,version}'",
+        "no_journal": "provider_metadata #- '{launch_journal}'",
+        "allocation_removed": "provider_metadata #- '{allocation}'",
+        "allocation_changed": "jsonb_set(provider_metadata, '{allocation,native_type}', '\"another\"')",
+        "no_attempt": "provider_metadata",
+        "bad_time": "jsonb_set(provider_metadata, '{launch_journal,reserved_at}', '\"not a time\"')",
     }[which]
     if change:
+        attempt = ", launch_attempt_id = NULL" if which == "no_attempt" else ""
         await session.execute(
-            text(f"UPDATE compute_sessions SET provider_metadata = {change} WHERE id = :id"), {"id": node.id}
+            text(f"UPDATE compute_sessions SET provider_metadata = {change}{attempt} WHERE id = :id"), {"id": node.id}
         )
         await session.commit()
     adapter = adapter_double()
@@ -735,4 +756,59 @@ async def test_a_stopped_row_keeping_only_its_vms_immutable_id_keeps_the_key(
         response = await client.post("/api/auth/me/ssh-key/generate", headers=_bearer(comp_bio_token))
     await session.refresh(keyed_user)
     assert response.status_code == 409, response.text
+    assert keyed_user.ssh_public_key == before
+
+
+@pytest.mark.asyncio
+async def test_an_allocation_changed_during_the_provider_check_refuses_the_replacement(
+    client, session, comp_bio_token, comp_bio_user, keyed_user
+):
+    """Round 17 item 2: the requested allocation is part of the complete evidence the replacement decision
+    compares under the credential lock: changed while the provider was read, the key is kept (409)."""
+    from app.database import async_session_factory
+    from app.platform.work_node_inventory import LaunchOutcome
+
+    node = _node(
+        comp_bio_user,
+        "failed",
+        launch_attempt_id="attempt-1",
+        sync_route="public",
+        provider_metadata={
+            "allocation": {"native_type": "m5.xlarge"},
+            "launch_journal": {
+                "version": 2,
+                "runner": {"process": "gone"},
+                "requests": [{"key": "z", "state": "requested", "zone": "z"}],
+                "target": {"provider": "ec2"},
+            },
+        },
+    )
+    session.add(node)
+    await session.commit()
+
+    async def settle_while_the_allocation_changes(*args, **kwargs):
+        async with async_session_factory() as other:
+            await other.execute(
+                text(
+                    "UPDATE compute_sessions SET provider_metadata = jsonb_set(provider_metadata, "
+                    "'{allocation,native_type}', '\"m5.24xlarge\"') WHERE id = :id"
+                ),
+                {"id": node.id},
+            )
+            await other.commit()
+        return LaunchOutcome("none")
+
+    adapter = adapter_double()
+    adapter.inventory_instances = AsyncMock(return_value=[])
+    adapter.settle_launch = AsyncMock(side_effect=settle_while_the_allocation_changes)
+    before = keyed_user.ssh_public_key
+    with (
+        patch("app.services.session_credential_service.get_work_node_adapter", return_value=adapter),
+        patch("app.services.work_node_service.get_work_node_adapter", return_value=adapter),
+        patch("app.services.work_node_lifecycle.runner_may_still_run", return_value=False),
+    ):
+        response = await client.post("/api/auth/me/ssh-key/generate", headers=_bearer(comp_bio_token))
+    adapter.settle_launch.assert_awaited()
+    assert response.status_code == 409
+    await session.refresh(keyed_user)
     assert keyed_user.ssh_public_key == before

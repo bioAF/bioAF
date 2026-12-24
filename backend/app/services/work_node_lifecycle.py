@@ -23,7 +23,7 @@ from datetime import datetime, timedelta, timezone
 
 from app.adapters.failure_classification import FAILURE_REASON_QUOTA_EXCEEDED, FAILURE_REASON_UNKNOWN
 from app.exceptions import ValidationError
-from app.platform.work_node_inventory import LaunchTarget, ManagedInstance, Placement, RequestOutcome
+from app.platform.work_node_inventory import LaunchTarget, ManagedInstance, Placement, RequestOutcome, binding_of
 from app.platform.work_node_journal import REFUSAL_CAPACITY, REFUSAL_QUOTA, LaunchRequest, parse_time
 from app.services import work_node_records as records
 
@@ -528,14 +528,14 @@ async def advance_launches(adapter, session_factory) -> None:
                 await db.execute(
                     select(ComputeSession).where(
                         ComputeSession.session_type == "ssh",
-                        ComputeSession.launch_attempt_id.is_not(None),
                         or_(
                             ComputeSession.status == "starting",
                             (ComputeSession.status == "failed")
                             & (
                                 ComputeSession.gce_instance_name.is_(None)
                                 | ComputeSession.provider_instance_id.is_(None)
-                            ),
+                            )
+                            & ComputeSession.launch_attempt_id.is_not(None),
                         ),
                     )
                 )
@@ -549,8 +549,8 @@ async def advance_launches(adapter, session_factory) -> None:
             journal = read_journal(node.provider_metadata)
         except JournalError:
             journal = None
-        if journal is None:
-            # Unreadable or missing launch evidence is unresolved, never skipped: once the launch's window (from
+        if journal is None or not node.launch_attempt_id or binding_of(node).get("conflict") == "journal":
+            # Unreadable, missing or attempt-less launch evidence is unresolved, never skipped: once the launch's window (from
             # its reservation) has passed, it fails as unresolved like any other, keeping its credentials and its
             # recorded evidence exactly as they are. Nothing is sent, bound or deleted on it.
             await _expire_unreadable(session_factory, node)
@@ -1152,19 +1152,27 @@ async def _run_round(adapter, session_factory, node, journal, now: datetime, tok
             )
         return
     if outcome.state == "none":
-        await _end_discovery(session_factory, node, "none")
+        # Applied as strictly as a binding: only while the row's complete evidence is still exactly what the
+        # settlement read (a created answer or immutable ID recorded meanwhile leaves it unresolved).
+        settled_on = _settled_on(node)
         if node.status == "starting":
-            await _fail(
-                session_factory,
-                node.id,
-                node.organization_id,
-                node.launch_attempt_id,
-                FAILURE_REASON_UNKNOWN,
-                NOTHING_CREATED_MESSAGE,
-            )
+            if (
+                await _fail(
+                    session_factory,
+                    node.id,
+                    node.organization_id,
+                    node.launch_attempt_id,
+                    FAILURE_REASON_UNKNOWN,
+                    NOTHING_CREATED_MESSAGE,
+                    binding=binding_of(node),  # ``transition`` fingerprints it: the same evidence as ``settled_on``
+                )
+                != "failed"
+            ):
+                return
+        await _end_discovery(session_factory, node, "none", expected=settled_on)
 
 
-async def _end_discovery(session_factory, node, why: str) -> None:
+async def _end_discovery(session_factory, node, why: str, *, expected: dict | None = None) -> None:
     stamp = f"{_now().isoformat()} {why}"
     await records.update_journal(
         session_factory,
@@ -1172,6 +1180,7 @@ async def _end_discovery(session_factory, node, why: str) -> None:
         org_id=node.organization_id,
         attempt_id=node.launch_attempt_id,
         change=lambda j: replace(j, discovery=replace(j.discovery, ended=j.discovery.ended or stamp)),
+        expected=expected,
     )
 
 

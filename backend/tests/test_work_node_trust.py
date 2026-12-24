@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from tests.support.work_node_clouds import adapter_double, seed_working_bucket, stop_double
+from tests.support.work_node_clouds import adapter_double, reserve, seed_working_bucket, stop_double
 
 from app.platform.work_node_journal import coerce_requests
 import pytest_asyncio
@@ -712,6 +712,7 @@ async def _record_target(session, node, *, bucket: str, generation: str):
         },
     ).to_dict()
     node.provider_metadata = {"launch_journal": journal}
+    reserve(node)  # as the reservation that recorded this target records its contract
     await session.commit()
 
 

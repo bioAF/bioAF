@@ -1025,9 +1025,10 @@ class GceVmInstance(VmInstance):
                 target = f"https://www.googleapis.com/compute/v1/projects/{project}/zones/{zone}/instances/{name}"
                 query = f'(operationType = "insert") AND (targetLink = "{target}")'
                 if vm is not None:
-                    if not req.instance_id:
-                        # No recorded answer names it: the VM is this request's only when this request's own
-                        # insert operation names the same immutable ID.
+                    if not req.instance_id or req.operation:
+                        # The VM is this request's only when this request's own insert operation names the same
+                        # immutable ID: whenever an operation is recorded (even with an answered ID), and when no
+                        # recorded answer names it.
                         try:
                             ops = (
                                 [operations.get(project=project, zone=zone, operation=req.operation)]

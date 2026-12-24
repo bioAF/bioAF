@@ -11,6 +11,8 @@ import contextlib
 from unittest.mock import AsyncMock, patch
 
 import pytest
+
+from tests.support.work_node_clouds import reserve
 from sqlalchemy import select, text
 
 from app.models.notebook_session import ComputeSession
@@ -330,6 +332,7 @@ async def test_an_untagged_object_left_by_a_retired_transfer_is_never_registered
                 "target": {"capture": "tagged"},
             },  # a node that tags its captures
         }
+        reserve(node)  # as its reservation recorded the target
         await session.commit()
 
         assert await _settle(comp_bio_user, node.id)
@@ -490,6 +493,7 @@ async def test_a_tagged_capture_arriving_after_the_first_pass_is_registered_with
             "file_work": {"state": "pending", "files": [], "released_at": datetime.now(timezone.utc).isoformat()},
             "launch_journal": {"version": 2, "requests": [], "target": {"capture": "tagged"}},
         }
+        reserve(node)  # as its reservation recorded the target
         await session.commit()
         assert await _settle(comp_bio_user, node.id)
         assert (await _work(node.id))["state"] == "late"
