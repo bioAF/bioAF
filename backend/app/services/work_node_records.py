@@ -498,6 +498,34 @@ _CLAIM_LIVE = (
 )
 
 
+async def count_expired_attempt(
+    db, *, node_id: int, org_id: int, held, attempt_id: str, settled: str, binding: dict | None
+) -> int | None:
+    """Count the interrupted attempt ``attempt_id`` as failed and mark it settled, in one statement and only on
+    this Work Node row, while ``held`` is its Stop claim, the attempt is still unsettled and the row's complete
+    binding is still ``binding`` (the one the Stop claimed). The new count, or None when nothing was written.
+    In the caller's transaction."""
+    result = await db.execute(
+        text(
+            "UPDATE compute_sessions SET stop_attempts = COALESCE(stop_attempts, 0) + 1, "
+            "provider_metadata = jsonb_set(provider_metadata, '{stop,attempt}', CAST(:settled AS jsonb), true) "
+            f"WHERE {_GUARD} AND status = 'stopping' AND stop_claimed_at = :held "
+            "AND provider_metadata #>> '{stop,attempt,id}' = :attempt "
+            "AND COALESCE(provider_metadata #>> '{stop,attempt,finished}', 'false') <> 'true' "
+            f"AND {_BINDING_HELD} RETURNING stop_attempts"
+        ),
+        {
+            "settled": settled,
+            "held": held,
+            "id": node_id,
+            "org": org_id,
+            "attempt": attempt_id,
+            "binding": _doc(binding),
+        },
+    )
+    return result.scalar_one_or_none()
+
+
 async def hold_stop_claim(
     db, *, node_id: int, org_id: int, held, now, fresh_after, deadline, attempt_id=None, vm=None, binding=None
 ) -> bool:

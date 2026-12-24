@@ -939,9 +939,12 @@ class WorkNodeService:
         old_status = compute_session.status
         if old_status == "stopped":
             return compute_session  # already released: nothing to claim, nothing changes
-        if not await WorkNodeService._claim_stop(session, compute_session):
+        # The status the claim replaced (read under the row lock in the claim's own transaction): whether this
+        # Stop takes another one over, never the status read before it.
+        prior = await WorkNodeService._claim_stop(session, compute_session)
+        if prior is None:
             raise ConflictError("This work node is already stopping. Try again shortly.")
-        await WorkNodeService._finish_stop(session, compute_session, actor_user_id=user_id, old_status=old_status)
+        await WorkNodeService._finish_stop(session, compute_session, actor_user_id=user_id, old_status=prior)
         await session.refresh(compute_session)  # the committed outcome, whoever recorded it
         if compute_session.status == "stopping":
             # Displaced: another worker owns this Stop now and its outcome is not recorded yet.
@@ -949,8 +952,10 @@ class WorkNodeService:
         return compute_session
 
     @staticmethod
-    async def _claim_stop(session: AsyncSession, node: ComputeSession) -> bool:
-        """Atomically mark the node 'stopping' unless another Stop holds a fresh claim. Commits.
+    async def _claim_stop(session: AsyncSession, node: ComputeSession) -> str | None:
+        """Atomically mark the node 'stopping' unless another Stop holds a fresh claim. Commits. Returns the status
+        the claim replaced (read under the row's lock in the same transaction, so a Stop begun by another worker
+        just before is seen and taken over), or None when not claimed.
 
         The claim write requires the complete binding ``node`` was selected with (``binding_guard``): a VM replaced
         (or any launch evidence changed) between the selection and the claim is never claimed. ``node`` becomes
@@ -962,6 +967,17 @@ class WorkNodeService:
 
         selected = binding_guard(binding_of(node))
         now = datetime.now(timezone.utc)
+        prior = (
+            await session.execute(
+                select(ComputeSession.status)
+                .where(
+                    ComputeSession.id == node.id,
+                    ComputeSession.organization_id == node.organization_id,
+                    ComputeSession.session_type == "ssh",
+                )
+                .with_for_update()
+            )
+        ).scalar_one_or_none()
         claim = await session.execute(
             update(ComputeSession)
             .where(
@@ -982,7 +998,7 @@ class WorkNodeService:
         )
         claimed = claim.scalars().first()
         await session.commit()
-        return claimed is not None
+        return prior if claimed is not None else None
 
     @staticmethod
     async def launch_outcome(node: ComputeSession):
@@ -1076,7 +1092,7 @@ class WorkNodeService:
         try:
             if claim.takeover and released is None:
                 await WorkNodeService._settle_expired_attempt(
-                    session, node, actor_user_id=actor_user_id, held=claim.held
+                    session, node, actor_user_id=actor_user_id, held=claim.held, binding=claim.binding
                 )
             if (
                 released is None
@@ -1289,7 +1305,7 @@ class WorkNodeService:
 
     @staticmethod
     async def _settle_expired_attempt(
-        session: AsyncSession, node: ComputeSession, *, actor_user_id: int, held=None
+        session: AsyncSession, node: ComputeSession, *, actor_user_id: int, held=None, binding: dict | None = None
     ) -> None:
         """Before a takeover starts fresh: an interrupted attempt that ran out of its time is a failed attempt.
 
@@ -1308,24 +1324,18 @@ class WorkNodeService:
 
         # One statement: counted and marked settled together, only while that attempt is still unsettled, so
         # a repeated or concurrent settlement never counts it twice.
-        counted = await session.execute(
-            text(
-                "UPDATE compute_sessions SET stop_attempts = COALESCE(stop_attempts, 0) + 1, "
-                "provider_metadata = jsonb_set(provider_metadata, '{stop,attempt}', CAST(:settled AS jsonb), true) "
-                "WHERE id = :id AND organization_id = :org AND status = 'stopping' AND stop_claimed_at = :held "
-                "AND provider_metadata #>> '{stop,attempt,id}' = :attempt "
-                "AND COALESCE(provider_metadata #>> '{stop,attempt,finished}', 'false') <> 'true' "
-                "RETURNING stop_attempts"
-            ),
-            {
-                "settled": json.dumps({**attempt, "finished": True, "expired": True}),
-                "held": held if held is not None else node.stop_claimed_at,
-                "id": node.id,
-                "org": node.organization_id,
-                "attempt": attempt.get("id"),
-            },
+        from app.services.work_node_records import count_expired_attempt
+
+        # The Stop's own guarded write: this Work Node row, this claim and the complete binding it claimed.
+        count = await count_expired_attempt(
+            session,
+            node_id=node.id,
+            org_id=node.organization_id,
+            held=held if held is not None else node.stop_claimed_at,
+            attempt_id=str(attempt.get("id") or ""),
+            settled=json.dumps({**attempt, "finished": True, "expired": True}),
+            binding=binding,
         )
-        count = counted.scalar_one_or_none()
         if count is None:
             await session.rollback()
             await session.refresh(node)
@@ -1915,9 +1925,10 @@ class WorkNodeService:
                     and not _resumable_attempt(node)
                 ):
                     return  # rechecked when the Stop runs, not only when it was scheduled
-                if await WorkNodeService._claim_stop(session, node):
+                prior = await WorkNodeService._claim_stop(session, node)
+                if prior is not None:
                     await WorkNodeService._finish_stop(
-                        session, node, actor_user_id=node.user_id, old_status=old_status, background=True
+                        session, node, actor_user_id=node.user_id, old_status=prior, background=True
                     )
         except Exception:
             logger.exception("Background Stop of work node %d raised; the next pass retries", node_id)

@@ -3762,3 +3762,145 @@ async def test_a_launch_whose_journal_cannot_be_read_fails_unresolved_at_its_win
     assert row.sync_private_key and row.access_url is None
     assert row.provider_metadata["launch_journal"] == before
     assert len(_sends(cloud, fake)) == sent and not _vm_deletes(cloud, fake)
+
+
+async def _competing_attempt(node_id, *, started_ago, attempts: int = 0) -> None:
+    """Another worker's Stop of the node: its claim gone stale, its attempt started ``started_ago``."""
+    from datetime import datetime, timezone
+
+    from app.database import async_session_factory
+    from app.services.work_node_service import STOP_CLAIM_TTL
+
+    now = datetime.now(timezone.utc)
+    async with async_session_factory() as db:
+        await db.execute(
+            text(
+                "UPDATE compute_sessions SET status = 'stopping', stop_claimed_at = :stale, stop_attempts = :n, "
+                "provider_metadata = jsonb_set(provider_metadata, '{stop}', CAST(:stop AS jsonb), true) WHERE id = :id"
+            ),
+            {
+                "stale": now - STOP_CLAIM_TTL * 2,
+                "n": attempts,
+                "stop": json.dumps({"attempt": {"id": "earlier", "started_at": (now - started_ago).isoformat()}}),
+                "id": node_id,
+            },
+        )
+        await db.commit()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("attempt", ["in_time", "expired"])
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+async def test_a_stop_decides_its_takeover_from_the_row_its_claim_replaced(
+    session,
+    comp_bio_user,
+    seed_environment,
+    seed_project,
+    seed_session_credentials,
+    seed_platform_config,
+    cloud,
+    attempt,
+):
+    """Round 16 item 5: the Stop reads a running node; before its claim, another worker's Stop began (its claim
+    then went stale). The claim write itself says what it replaced: an attempt still in its time is resumed
+    (never given fresh time), and one past its time is counted as a failed attempt first."""
+    from datetime import timedelta
+
+    from app.services import work_node_lifecycle
+    from app.services.work_node_service import WorkNodeService
+    from app.services.work_node_stop import ATTEMPT_BUDGET
+
+    fake: Any = FakeEc2() if cloud == "aws" else FakeGce()
+    async with _cloud(session, cloud, fake):
+        node_id = await _launched_vm(
+            session, cloud, fake, comp_bio_user, seed_environment["ready_version"].id, seed_project.id
+        )
+        real_claim = WorkNodeService._claim_stop
+        ago = timedelta(minutes=1) if attempt == "in_time" else ATTEMPT_BUDGET * 2
+
+        async def compete_then_claim(db, node):
+            await _competing_attempt(node_id, started_ago=ago)
+            return await real_claim(db, node)
+
+        stored: list = []
+        from app.services import work_node_stop
+
+        real_store = work_node_stop.StopClaim.store
+
+        async def store(self, state, **kw):
+            stored.append(dict(state.get("attempt") or {}))
+            return await real_store(self, state, **kw)
+
+        with contextlib.ExitStack() as stack:
+            for p in [
+                *_saved_then(),
+                patch.object(work_node_lifecycle, "runner_may_still_run", return_value=False),
+                patch.object(WorkNodeService, "_claim_stop", AsyncMock(side_effect=compete_then_claim)),
+                patch.object(work_node_stop.StopClaim, "store", store),
+            ]:
+                stack.enter_context(p)
+            await _stop(comp_bio_user, node_id)
+    row = await _fresh(node_id)
+    begun = stored[0]
+    if attempt == "in_time":
+        assert begun.get("id") == "earlier" and begun.get("resumed") == 1, begun
+        assert row.stop_attempts in (0, None)
+    else:
+        assert begun.get("id") != "earlier", begun
+        assert row.stop_attempts == 1  # the expired attempt was counted before the new one began
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["launch_identity", "notebook_session"])
+async def test_an_expired_attempt_is_counted_only_on_the_row_and_binding_the_stop_claimed(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config, change
+):
+    """Round 16 item 6: after the takeover claim, the row's launch identity changes (or the row becomes a notebook
+    session) before the expired attempt is counted. The count is one of the Stop's guarded writes: nothing is
+    counted and the attempt is not marked finished."""
+    from datetime import timedelta
+
+    from app.database import async_session_factory
+    from app.services import work_node_lifecycle, work_node_service
+    from app.services.work_node_stop import ATTEMPT_BUDGET
+
+    fake = FakeEc2()
+    async with _cloud(session, "aws", fake):
+        node_id = await _launched_vm(
+            session, "aws", fake, comp_bio_user, seed_environment["ready_version"].id, seed_project.id
+        )
+        await _competing_attempt(node_id, started_ago=ATTEMPT_BUDGET * 2)
+        sql = {
+            "launch_identity": "UPDATE compute_sessions SET launch_attempt_id = 'another-attempt' WHERE id = :id",
+            "notebook_session": "UPDATE compute_sessions SET session_type = 'notebook' WHERE id = :id",
+        }[change]
+        real_bucket = work_node_service._recorded_working_bucket
+
+        async def change_then_bucket(db, node):
+            async with async_session_factory() as other:
+                await other.execute(text(sql), {"id": node_id})
+                await other.commit()
+            return await real_bucket(db, node)
+
+        with contextlib.ExitStack() as stack:
+            for p in [
+                *_saved_then(),
+                patch.object(work_node_lifecycle, "runner_may_still_run", return_value=False),
+                patch.object(work_node_service, "_recorded_working_bucket", side_effect=change_then_bucket),
+            ]:
+                stack.enter_context(p)
+            with contextlib.suppress(Exception):
+                await _stop(comp_bio_user, node_id)
+    row = await _fresh(node_id)
+    earlier = (row.provider_metadata.get("stop") or {}).get("attempt") or {}
+    # The interrupted attempt is left exactly as it was: never counted, finished or marked expired.
+    assert earlier.get("id") == "earlier" and not earlier.get("finished") and not earlier.get("expired")
+    from app.models.audit_log import AuditLog
+
+    expired = (
+        await session.execute(select(AuditLog).where(AuditLog.entity_id == node_id, AuditLog.action == "stop_failed"))
+    ).scalars()
+    assert not [a for a in expired if (a.details_json or {}).get("reason") == "attempt_expired"]
+    if change == "notebook_session":
+        assert row.stop_attempts == 0  # no Stop write lands on a row that is not a Work Node
+    assert not _vm_deletes("aws", fake)
