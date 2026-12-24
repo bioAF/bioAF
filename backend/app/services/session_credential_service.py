@@ -258,25 +258,30 @@ class SessionCredentialService:
         """
         from app.models.notebook_session import ComputeSession
 
+        from app.platform.work_node_inventory import vm_evidence
+
         rows = (
-            await session.execute(
-                select(
-                    ComputeSession.id,
-                    ComputeSession.status,
-                    ComputeSession.gce_instance_name,
-                    ComputeSession.launch_attempt_id,
-                ).where(
-                    ComputeSession.user_id == user_id,
-                    ComputeSession.organization_id == org_id,
-                    ComputeSession.session_type == "ssh",
+            (
+                await session.execute(
+                    select(ComputeSession).where(
+                        ComputeSession.user_id == user_id,
+                        ComputeSession.organization_id == org_id,
+                        ComputeSession.session_type == "ssh",
+                    )
                 )
             )
-        ).all()
+            .scalars()
+            .all()
+        )
         if any(r.status in _ACTIVE_NODE_STATUSES for r in rows):
+            raise ConflictError(KEY_REPLACEMENT_REFUSAL)
+        # The same reading of each row's VM evidence a Stop decides on (``vm_evidence``): evidence it cannot act
+        # on keeps the key.
+        if any(vm_evidence(r) == "unresolved" for r in rows):
             raise ConflictError(KEY_REPLACEMENT_REFUSAL)
         # A launch attempt with no recorded instance may still have created one: only its settled
         # outcome (no VM made) lets the key change.
-        unresolved_ids = [r.id for r in rows if not r.gce_instance_name and r.launch_attempt_id]
+        unresolved_ids = [r.id for r in rows if vm_evidence(r) == "unbound_launch"]
         if unresolved_ids:
             from app.services.work_node_service import WorkNodeService
 

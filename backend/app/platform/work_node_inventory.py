@@ -218,6 +218,26 @@ def released_record(node) -> dict | None:
     return None
 
 
+def vm_evidence(node) -> str:
+    """The one reading of what a row records about its VM, which every consumer (Stop, key replacement)
+    decides on: ``bound`` (its name and immutable ID), ``partial`` (its name, the ID not yet read),
+    ``unbound_launch`` (no name, a launch attempt whose settlement says whether a VM exists), ``none``
+    (no VM identity and nothing ever launched), or ``unresolved``: an immutable ID with neither the name it was
+    bound with nor the launch attempt that could correlate it again, or launch requests without an attempt. Unresolved evidence is never read as "no VM"."""
+    name, iid = getattr(node, "gce_instance_name", None), getattr(node, "provider_instance_id", None)
+    if name:
+        return "bound" if iid else "partial"
+    if getattr(node, "launch_attempt_id", None):
+        return "unbound_launch"  # its settlement correlates the VM again (a recorded ID must be the same one)
+    if iid:
+        return "unresolved"
+    metadata = getattr(node, "provider_metadata", None)
+    journal = metadata.get("launch_journal") if isinstance(metadata, dict) else None
+    if journal is not None and not (isinstance(journal, dict) and journal.get("requests") == []):
+        return "unresolved"  # a launch was journalled (or its record is unreadable): never "nothing launched"
+    return "none"
+
+
 def binding_of(node) -> dict:
     """The recorded binding a provider reads or acts on for ``node`` (a ComputeSession): the VM it bound and
     what its launch recorded about it (owner, image, deployment), which every observation is judged against."""

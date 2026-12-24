@@ -3510,3 +3510,40 @@ async def test_background_retry_exhaustion_never_clears_a_successors_claim(
     assert row.stop_attempts == 3  # the interrupted attempt was counted
     assert row.status == "stopping" and row.stop_claimed_at == successor  # the successor's claim stands
     assert row.sync_private_key
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kept", ["id_only", "id_and_attempt"])
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+async def test_a_row_keeping_only_its_vms_immutable_id_is_never_stopped_without_its_vm(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config, cloud, kept
+):
+    """Round 16 item 1: the row keeps its VM's immutable ID but lost the name it was bound with (and, in one
+    case, its launch attempt). That is unresolved evidence for every consumer: the Stop never records
+    `stopped`, discards the sync key or skips the VM it cannot act on."""
+    from app.database import async_session_factory
+    from app.services import work_node_lifecycle
+
+    fake: Any = FakeEc2() if cloud == "aws" else FakeGce()
+    async with _cloud(session, cloud, fake):
+        node_id = await _launched_vm(
+            session, cloud, fake, comp_bio_user, seed_environment["ready_version"].id, seed_project.id
+        )
+        clear = "gce_instance_name = NULL" + (", launch_attempt_id = NULL" if kept == "id_only" else "")
+        async with async_session_factory() as db:
+            await db.execute(text(f"UPDATE compute_sessions SET {clear} WHERE id = :id"), {"id": node_id})
+            await db.commit()
+        with contextlib.ExitStack() as stack:
+            for p in [*_saved_then(), patch.object(work_node_lifecycle, "runner_may_still_run", return_value=False)]:
+                stack.enter_context(p)
+            status = await _stop(comp_bio_user, node_id)
+    row = await _fresh(node_id)
+    if kept == "id_and_attempt":
+        # The launch attempt correlates the VM again (its settlement rebinds it): released only after its own
+        # save and deletion, never without them.
+        assert status == "stopped" and row.gce_instance_name and _vm_deletes(cloud, fake)
+        return
+    assert row.provider_instance_id
+    assert status != "stopped" and row.status != "stopped"
+    assert row.sync_private_key
+    assert not _vm_deletes(cloud, fake)

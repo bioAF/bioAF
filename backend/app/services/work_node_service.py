@@ -1092,7 +1092,14 @@ class WorkNodeService:
             # The claim's binding changes only to the exact binding a settlement this Stop itself made recorded
             # (returned by its guarded write); any other binding found later ends the Stop without touching a VM.
             settled: dict | None = None
-            if released is None and not node.gce_instance_name and node.launch_attempt_id:
+            from app.platform.work_node_inventory import vm_evidence
+
+            evidence = vm_evidence(node)
+            if released is None and evidence == "unresolved":
+                # A VM may exist that this row cannot name: kept, its key with it (the one shared decision).
+                logger.warning("Work node %d records VM evidence it cannot act on; keeping it", node.id)
+                outcome = work_node_stop.StopResult(STOP_STATE_UNKNOWN)
+            if released is None and evidence == "unbound_launch":
                 # The launch was committed before the provider call; a restart can lose the result.
                 # Only the provider can say whether a VM exists, so ask it before anything is discarded.
                 unresolved, settled = await WorkNodeService._bind_unrecorded_launch(

@@ -699,3 +699,40 @@ async def test_an_unsent_launch_lets_the_key_change_only_while_its_contract_hold
     else:
         assert response.status_code == 409, response.text
         assert keyed_user.ssh_public_key == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("attempt", [None, "attempt-1"], ids=["no_attempt", "attempt"])
+async def test_a_stopped_row_keeping_only_its_vms_immutable_id_keeps_the_key(
+    client, session, comp_bio_token, comp_bio_user, keyed_user, attempt
+):
+    """Round 16 item 1: the same unresolved-evidence decision the Stop makes: a row with its VM's immutable ID but
+    not the name it was bound with may still have a VM using the key, so the key is kept (409)."""
+    node = _node(
+        comp_bio_user,
+        "stopped",
+        launch_attempt_id=attempt,
+        provider_instance_id="i-0123456789abcdef0",
+        provider_metadata={
+            "launch_journal": {
+                "version": 2,
+                "runner": {"process": "gone"},
+                "requests": [{"key": "k", "state": "created", "zone": "z", "instance_id": "i-0123456789abcdef0"}],
+                "target": {"provider": "ec2"},
+            }
+        },
+    )
+    session.add(node)
+    await session.commit()
+    adapter = adapter_double()
+    adapter.inventory_instances = AsyncMock(return_value=[])
+    before = keyed_user.ssh_public_key
+    with (
+        patch("app.services.session_credential_service.get_work_node_adapter", return_value=adapter),
+        patch("app.services.work_node_service.get_work_node_adapter", return_value=adapter),
+        patch("app.services.work_node_lifecycle.runner_may_still_run", return_value=False),
+    ):
+        response = await client.post("/api/auth/me/ssh-key/generate", headers=_bearer(comp_bio_token))
+    await session.refresh(keyed_user)
+    assert response.status_code == 409, response.text
+    assert keyed_user.ssh_public_key == before
