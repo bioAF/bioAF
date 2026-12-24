@@ -176,8 +176,9 @@ def render_startup_script(vm_spec: dict, tooling: StartupTooling) -> str:
                 + fetch
                 + f" || echo {shell_word('Warning: failed to copy ' + rel_path)}"
             )
-        # The scientist owns the staged inputs (the script runs as root, and a verified fetch writes 0600).
-        lines.append(f"chown -R {username}:{username} /data")
+        # The inputs stay root's (the script runs as root at every boot, so the scientist never controls what
+        # it later writes into); everyone may read them and traverse their directories, nobody else may write.
+        lines.append("chmod -R u=rwX,go=rX /data")
 
     # 5. Create output and scratch directories
     lines += [

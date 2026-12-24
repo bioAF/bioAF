@@ -133,7 +133,7 @@ got=$(gcloud storage hash "$(printf '"'"'%s'"'"' "$tmp" | sed '"'"'s/[[*?]/[&]/g
 [ "$got" = "$want" ] || { echo "bioAF: checksum mismatch for $u" >&2; exit 1; }
 mv -f "$tmp" "$d" || exit 1
 trap - EXIT' sh 'gs://bioaf-raw/b[1].txt' '/data/b[1].txt' || echo 'Warning: failed to copy b[1].txt'
-chown -R scientist:scientist /data
+chmod -R u=rwX,go=rX /data
 
 # 5. Create output and scratch directories
 mkdir -p /outputs /scratch

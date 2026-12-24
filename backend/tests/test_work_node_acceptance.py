@@ -122,15 +122,11 @@ def _run_staging(script: str, data_dir, env: dict) -> None:
     """Run the startup script's input staging block (section 4) with /data at ``data_dir``."""
     import subprocess
 
-    import getpass
     import re
 
     block = script.split("# 4. Copy input files", 1)[1].split("# 5. ", 1)[0]
     block = "\n".join(block.splitlines()[1:]).replace("/data", str(data_dir))
-    # The staging ends by giving the scientist the inputs; that account is created earlier in the real
-    # script (useradd), so here the files are given to the user running the test.
-    assert re.search(r"^chown -R \S+:\S+ ", block, re.M)
-    block = re.sub(r"^chown -R \S+:\S+ ", f"chown -R {getpass.getuser()} ", block, flags=re.M)
+    assert "chown" not in block and re.search(r"^chmod -R u=rwX,go=rX ", block, re.M)  # root's, readable
     done = subprocess.run(["bash", "-ec", block], env={**__import__("os").environ, **env}, capture_output=True)
     assert done.returncode == 0, done.stderr
 

@@ -2255,15 +2255,18 @@ case "$url" in *fields=crc32c*) echo '{{"crc32c": "C"}}' ;; *) cp {tmp_path}/pay
         (bin_dir / name).write_text(body)
         (bin_dir / name).chmod(0o755)
     env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"}
-    assert f"chown -R {me}:{me} " in section
-    # On the VM `useradd` makes a group of the scientist's name; this machine may not have one.
-    runnable = section.replace(f"chown -R {me}:{me} ", f"chown -R {me} ")
-    run = subprocess.run(["bash", "-c", runnable], env=env, capture_output=True, text=True)
+    # Round 12 item 7: the staging never hands /data to the scientist (the script runs as root at every boot);
+    # it grants read access to root-owned inputs. Run twice, as a second boot would.
+    assert "chown" not in section
+    for _boot in (1, 2):
+        run = subprocess.run(["bash", "-c", section], env=env, capture_output=True, text=True)
+        assert run.returncode == 0, run.stderr
     staged = data / "runs" / "reads.fastq"
-    assert run.returncode == 0, run.stderr
     assert staged.read_bytes() == payload
-    st = staged.stat()
-    assert st.st_uid == os.getuid() and st.st_mode & stat.S_IRUSR  # owned by, and readable to, the scientist
+    assert staged.stat().st_mode & stat.S_IROTH  # readable to the scientist (any account)
+    for directory in (data, data / "runs"):
+        mode = directory.stat().st_mode
+        assert mode & stat.S_IXOTH and not mode & (stat.S_IWOTH | stat.S_IWGRP)  # traversable, not writable
 
 
 def test_a_gce_startup_script_staging_many_inputs_stays_inside_the_metadata_limit():

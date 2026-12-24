@@ -381,9 +381,9 @@ def test_work_node_startup_stages_inputs_literally(sh, tmp_path, module, builder
     files = [{"relative_path": f"P/{n}", "gcs_uri": f"{scheme}://raw/u/{n}"} for n in HOSTILE]
     script = build({"input_files": files, "username": "u", "session_id": 1})
     staging = script[script.index("mkdir -p /data") : script.index("# 5. Create output")]
-    # Staging ends by giving the scientist the inputs (`chown`); this harness's PATH has only stubs.
-    (sh.bin / "chown").write_text("#!/bin/sh\nexit 0\n")
-    (sh.bin / "chown").chmod(0o755)
+    # Staging ends by granting read access (`chmod`); this harness's PATH has only stubs.
+    (sh.bin / "chmod").write_text("#!/bin/sh\nexit 0\n")
+    (sh.bin / "chmod").chmod(0o755)
     if module == "gce":
         for f in files:
             sh.put(f["gcs_uri"], f["gcs_uri"].encode())
