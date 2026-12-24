@@ -87,7 +87,8 @@ EC2_STARTUP_TOOLING = StartupTooling(
     tool="aws s3",
     scheme="s3",
     copy_in=lambda uri, dest: shell_join(["aws", "s3", "cp", uri, dest]),
-    copy_in_version=lambda uri, dest, version: _s3_commands().cli_copy_in_version(uri, dest, version),
+    copy_in_version=lambda uri, dest, version: _s3_commands().cli_copy_in_version_call(uri, dest, version),
+    copy_in_version_setup=lambda: _s3_commands().cli_copy_in_version_setup(),
     sync_out=lambda local, prefix, metadata: shell_join(
         ["aws", "s3", "sync", "--no-follow-symlinks", *_s3_tags(metadata), local, prefix]
     ),

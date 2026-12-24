@@ -407,6 +407,15 @@ class StorageProvider(ABC):
         to ``local_path``; it fails, never falls back, when that version cannot be read."""
         raise NotImplementedError
 
+    def cli_copy_in_version_setup(self) -> str:
+        """Shell lines a script renders once before any ``cli_copy_in_version_call`` (shared helpers, so a
+        script staging many objects repeats only the short call). Empty when none is needed."""
+        return ""
+
+    def cli_copy_in_version_call(self, uri: str, local_path: str, version: str) -> str:
+        """``cli_copy_in_version`` for a script that rendered ``cli_copy_in_version_setup`` once."""
+        return self.cli_copy_in_version(uri, local_path, version)
+
     def cli_copy_out(self, local_path: str, uri: str) -> str:
         """Shell command to recursively copy ``local_path`` to a bucket ``uri`` in a container."""
         raise NotImplementedError

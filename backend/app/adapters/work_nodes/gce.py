@@ -139,7 +139,8 @@ GCE_STARTUP_TOOLING = StartupTooling(
     tool="gsutil",
     scheme="gs",
     copy_in=_gcs_copy_in,
-    copy_in_version=lambda uri, dest, version: _gcs_commands().cli_copy_in_version(uri, dest, version),
+    copy_in_version=lambda uri, dest, version: _gcs_commands().cli_copy_in_version_call(uri, dest, version),
+    copy_in_version_setup=lambda: _gcs_commands().cli_copy_in_version_setup(),
     sync_out=lambda local, prefix, metadata: shell_join(
         ["gsutil", *_gcs_tags(metadata), "-m", "rsync", "-r", "-e", local, prefix]
     ),

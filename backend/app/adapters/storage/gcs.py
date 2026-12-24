@@ -444,6 +444,16 @@ class GcsStorageProvider(StorageProvider):
             raise ValidationError("A Cloud Storage object version must be a generation")
         return shell_join(["sh", "-c", _VERIFIED_FETCH, "sh", self._remote(uri), absolute_path(local_path), generation])
 
+    def cli_copy_in_version_setup(self) -> str:
+        # The verified fetch defined once as a shell function: each staged object adds one short call.
+        return f'bioaf_fetch_version() {{ sh -c {shell_word(_VERIFIED_FETCH)} sh "$1" "$2" "$3"; }}'
+
+    def cli_copy_in_version_call(self, uri: str, local_path: str, version: str) -> str:
+        generation = version.removeprefix("generation:")
+        if not version.startswith("generation:") or not generation.isdigit():
+            raise ValidationError("A Cloud Storage object version must be a generation")
+        return shell_join(["bioaf_fetch_version", self._remote(uri), absolute_path(local_path), generation])
+
     def cli_copy_out(self, local_path: str, uri: str) -> str:
         return shell_join(["gcloud", "storage", "cp", "-r", self._source(absolute_path(local_path)), self._remote(uri)])
 

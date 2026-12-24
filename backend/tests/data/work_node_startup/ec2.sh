@@ -114,6 +114,7 @@ chown -R scientist:scientist /home/scientist/repos
 mkdir -p /data
 mkdir -p '/data/run 1' && aws s3 cp 's3://bioaf-raw/run 1/a.fastq.gz' '/data/run 1/a.fastq.gz' || echo 'Warning: failed to copy run 1/a.fastq.gz'
 mkdir -p /data && aws s3 cp 's3://bioaf-raw/b[1].txt' '/data/b[1].txt' || echo 'Warning: failed to copy b[1].txt'
+chown -R scientist:scientist /data
 
 # 5. Create output and scratch directories
 mkdir -p /outputs /scratch

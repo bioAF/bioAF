@@ -81,7 +81,7 @@ JSON
     bioaf-role-s3-readwrite)
         cat <<JSON
 {"Version":"2012-10-17","Statement":[
-{"Sid":"Objects","Effect":"Allow","Action":["s3:GetObject","s3:PutObject","s3:DeleteObject"],"Resource":"arn:aws:s3:::bioaf-*/*","Condition":{"StringEquals":{"aws:ResourceAccount":"${a}"}}},
+{"Sid":"Objects","Effect":"Allow","Action":["s3:GetObject","s3:GetObjectVersion","s3:PutObject","s3:DeleteObject"],"Resource":"arn:aws:s3:::bioaf-*/*","Condition":{"StringEquals":{"aws:ResourceAccount":"${a}"}}},
 {"Sid":"Buckets","Effect":"Allow","Action":["s3:ListBucket","s3:GetBucketLocation"],"Resource":"arn:aws:s3:::bioaf-*","Condition":{"StringEquals":{"aws:ResourceAccount":"${a}"}}}
 ]}
 JSON

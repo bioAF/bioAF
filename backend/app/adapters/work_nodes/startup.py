@@ -43,6 +43,8 @@ class StartupTooling:
     # (uri, dest path, recorded version) -> a copy of exactly that version, failing when it is gone (the
     # storage BAL's ``cli_copy_in_version``)
     copy_in_version: Callable[[str, str, str], str] | None = None
+    # Shell lines rendered once before the first exact-version copy (the BAL's shared helper)
+    copy_in_version_setup: Callable[[], str] | None = None
 
 
 def render_startup_script(vm_spec: dict, tooling: StartupTooling) -> str:
@@ -154,6 +156,10 @@ def render_startup_script(vm_spec: dict, tooling: StartupTooling) -> str:
             f"# 4. Copy input files from {tooling.label}",
             "mkdir -p /data",
         ]
+        if tooling.copy_in_version_setup is not None and any(f.get("version") for f in input_files):
+            setup = tooling.copy_in_version_setup()
+            if setup:
+                lines.append(setup)  # once, however many inputs are staged
         for input_file in input_files:
             # Every operand is one quoted literal (a filename is data, never shell) and the path
             # cannot leave /data. The provider's copy command (``tooling.copy_in``) handles names its
@@ -170,6 +176,8 @@ def render_startup_script(vm_spec: dict, tooling: StartupTooling) -> str:
                 + fetch
                 + f" || echo {shell_word('Warning: failed to copy ' + rel_path)}"
             )
+        # The scientist owns the staged inputs (the script runs as root, and a verified fetch writes 0600).
+        lines.append(f"chown -R {username}:{username} /data")
 
     # 5. Create output and scratch directories
     lines += [

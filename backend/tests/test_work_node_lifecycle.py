@@ -2191,5 +2191,99 @@ def test_a_recorded_input_is_staged_by_an_exact_version_copy(cloud):
         ],
     }
     script = render_startup_script(spec, tooling)
-    assert store.cli_copy_in_version(uri, "/data/reads.fastq", version) in script
+    assert store.cli_copy_in_version_call(uri, "/data/reads.fastq", version) in script
+    setup = store.cli_copy_in_version_setup()
+    assert not setup or script.count(setup) == 1
     assert tooling.copy_in(uri + ".legacy", "/data/old.fastq") in script
+
+
+def _staging_section(script: str) -> str:
+    start = script.index("# 4. Copy input files from")
+    end = script.index("# 5. Create output and scratch directories")
+    return script[start:end]
+
+
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+def test_rendered_staging_copies_the_recorded_version_and_leaves_it_to_the_scientist(cloud, tmp_path):
+    """Round 11 item 3: the rendered staging commands, executed (the storage CLIs stubbed at the network
+    boundary), copy the recorded version and leave each input owned by the scientist."""
+    import getpass
+    import os
+    import stat
+    import subprocess
+
+    from app.adapters.work_nodes.ec2 import EC2_STARTUP_TOOLING
+    from app.adapters.work_nodes.gce import GCE_STARTUP_TOOLING
+    from app.adapters.work_nodes.startup import render_startup_script
+
+    me = getpass.getuser()
+    tooling = EC2_STARTUP_TOOLING if cloud == "aws" else GCE_STARTUP_TOOLING
+    uri = "s3://bioaf-raw/runs/reads.fastq" if cloud == "aws" else "gs://bioaf-raw/runs/reads.fastq"
+    version = "versionid:v1" if cloud == "aws" else "generation:7"
+    spec = {
+        "session_id": 1,
+        "session_credentials": {"username": me, "password_hash": "x"},
+        "input_files": [{"file_id": 1, "gcs_uri": uri, "relative_path": "runs/reads.fastq", "version": version}],
+    }
+    data = tmp_path / "data"
+    section = _staging_section(render_startup_script(spec, tooling)).replace("/data", str(data))
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    payload = b"@r1\\nACGT\\n"
+    (tmp_path / "payload").write_bytes(payload)
+    stubs = {
+        # aws s3api get-object --bucket B --key K --version-id v1 DEST
+        "aws": f"""#!/bin/sh
+for a; do last=$a; done
+case "$*" in *"--version-id v1"*) cp {tmp_path}/payload "$last"; umask 077; chmod 600 "$last" ;; *) exit 1 ;; esac
+""",
+        "gcloud": """#!/bin/sh
+case "$1 $2" in
+  "config get-value") exit 0 ;;
+  "auth print-access-token") echo tok ;;
+  "storage hash") echo C ;;
+esac
+""",
+        "curl": f"""#!/bin/sh
+out=""; url=""
+while [ $# -gt 0 ]; do case "$1" in -o) out=$2; shift ;; -K) shift ;; -*) ;; *) url=$1 ;; esac; shift; done
+case "$url" in *generation=7*) ;; *) exit 22 ;; esac
+case "$url" in *fields=crc32c*) echo '{{"crc32c": "C"}}' ;; *) cp {tmp_path}/payload "$out"; chmod 600 "$out" ;; esac
+""",
+    }
+    for name, body in stubs.items():
+        (bin_dir / name).write_text(body)
+        (bin_dir / name).chmod(0o755)
+    env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"}
+    assert f"chown -R {me}:{me} " in section
+    # On the VM `useradd` makes a group of the scientist's name; this machine may not have one.
+    runnable = section.replace(f"chown -R {me}:{me} ", f"chown -R {me} ")
+    run = subprocess.run(["bash", "-c", runnable], env=env, capture_output=True, text=True)
+    staged = data / "runs" / "reads.fastq"
+    assert run.returncode == 0, run.stderr
+    assert staged.read_bytes() == payload
+    st = staged.stat()
+    assert st.st_uid == os.getuid() and st.st_mode & stat.S_IRUSR  # owned by, and readable to, the scientist
+
+
+def test_a_gce_startup_script_staging_many_inputs_stays_inside_the_metadata_limit():
+    """Round 11 item 3: the version-fetch helper is rendered once, so 200 inputs fit GCE's 256 KB limit."""
+    from app.adapters.work_nodes.gce import GCE_STARTUP_TOOLING
+    from app.adapters.work_nodes.startup import render_startup_script
+
+    spec = {
+        "session_id": 1,
+        "session_credentials": {"username": "u", "password_hash": "x"},
+        "input_files": [
+            {
+                "file_id": i,
+                "gcs_uri": f"gs://bioaf-raw/r/{i}.fq",
+                "relative_path": f"r/{i}.fq",
+                "version": f"generation:{i + 1}",
+            }
+            for i in range(200)
+        ],
+    }
+    script = render_startup_script(spec, GCE_STARTUP_TOOLING)
+    assert len(script.encode()) < 256 * 1024
+    assert script.count("bioaf_fetch_version() {") == 1

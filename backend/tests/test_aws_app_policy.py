@@ -469,6 +469,8 @@ def test_the_build_role_cleans_up_only_owned_images_and_never_shares(build_role)
         ("bioaf-role-image-build", "ec2:DeleteSnapshot", "snapshot/snap-1", OWNED),
         ("bioaf-role-image-build", "ec2:CreateKeyPair", "key-pair/packer_1", {}),
         ("bioaf-role-s3-readwrite", "s3:PutObject", "bioaf-results-x/a", {"aws:ResourceAccount": A}),
+        # A Work Node stages each input as its exact recorded version (owner decision, round 11).
+        ("bioaf-role-s3-readwrite", "s3:GetObjectVersion", "bioaf-raw-x/a", {"aws:ResourceAccount": A}),
         ("bioaf-role-s3-readonly", "s3:GetObject", "bioaf-results-x/a", {"aws:ResourceAccount": A}),
         # The viewer downloads exactly the published object version (dec-aws step 10).
         ("bioaf-role-s3-readonly", "s3:GetObjectVersion", "bioaf-results-x/a", {"aws:ResourceAccount": A}),
@@ -782,3 +784,15 @@ def test_the_app_never_reads_cloudtrail_history(app):
     stays delete_unconfirmed for the operator instead."""
     for action in ("cloudtrail:LookupEvents", "cloudtrail:StopLogging", "cloudtrail:DeleteTrail"):
         assert not allowed(app, Request(action, "*"))
+
+
+def test_the_work_node_role_reads_object_versions_only_where_it_reads_objects():
+    """Round 11 item 3: GetObjectVersion is granted with exactly GetObject's scope: this account's bioaf
+    buckets, never another account's or another bucket."""
+    doc = [_doc("bioaf-role-s3-readwrite")]
+    own = {"aws:ResourceAccount": A}
+    assert allowed(doc, Request("s3:GetObjectVersion", "arn:aws:s3:::bioaf-raw-x/a", own))
+    assert not allowed(doc, Request("s3:GetObjectVersion", "arn:aws:s3:::other-bucket/a", own))
+    assert not allowed(
+        doc, Request("s3:GetObjectVersion", "arn:aws:s3:::bioaf-raw-x/a", {"aws:ResourceAccount": "999999999999"})
+    )
