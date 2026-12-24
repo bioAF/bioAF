@@ -403,13 +403,15 @@ _BINDING_DOC = (
 )
 _BINDING_HELD = f"(CAST(:binding AS jsonb) IS NULL OR {_BINDING_DOC} = CAST(:binding AS jsonb))"
 # The launch's complete contract: attempt, owner, route, the whole recorded target (deployment, image, storage),
-# the journal's version, its sender and its reservation time: everything the reservation recorded that no later
-# phase changes (``work_node_journal.launch_doc``). Its requests change as the placement sends.
+# the journal's version, its sender and its reservation time, and the machine allocation it requested: everything
+# the reservation recorded that no later phase changes (``work_node_journal.launch_doc``). Its requests change as
+# the placement sends.
 _LAUNCH_DOC = (
     "jsonb_build_object('attempt', launch_attempt_id, 'user', user_id, 'route', sync_route, "
     "'target', provider_metadata #> '{launch_journal,target}', 'version', provider_metadata #> '{launch_journal,version}', "
     "'runner', provider_metadata #> '{launch_journal,runner}', "
-    "'reserved_at', provider_metadata #> '{launch_journal,reserved_at}')"
+    "'reserved_at', provider_metadata #> '{launch_journal,reserved_at}', "
+    "'allocation', provider_metadata -> 'allocation')"
 )
 _LAUNCH_HELD = f"(CAST(:launch AS jsonb) IS NULL OR {_LAUNCH_DOC} = CAST(:launch AS jsonb))"
 # The created request a reply answered is still recorded exactly so (``request_doc``), in the zone bound when it

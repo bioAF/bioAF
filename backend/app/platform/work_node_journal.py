@@ -204,8 +204,8 @@ def _merge_request(existing: LaunchRequest, entry: LaunchRequest) -> LaunchReque
 
 def launch_doc(node) -> dict:
     """The launch's complete contract, from a row: the document ``work_node_records._LAUNCH_DOC`` computes
-    (attempt, owner, route, and the journal's raw target, version, sender and reservation time: everything the
-    reservation recorded that no later phase changes), JSON-normalized."""
+    (attempt, owner, route, the journal's raw target, version, sender and reservation time, and the requested
+    machine allocation: everything the reservation recorded that no later phase changes), JSON-normalized."""
     import json
 
     metadata = getattr(node, "provider_metadata", None)
@@ -221,6 +221,8 @@ def launch_doc(node) -> dict:
                 "version": journal.get("version"),
                 "runner": journal.get("runner"),
                 "reserved_at": journal.get("reserved_at"),
+                # The machine it requested: readiness, after a restart too, verifies the VM against it.
+                "allocation": metadata.get("allocation") if isinstance(metadata, dict) else None,
             }
         )
     )

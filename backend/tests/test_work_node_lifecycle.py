@@ -3660,3 +3660,53 @@ async def test_a_gce_reply_is_never_bound_once_its_recorded_operation_changed(
     assert request.operation == "operation-someone-else"
     assert row.gce_instance_name is None and row.provider_instance_id is None
     readiness.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("which", ["control", "removed", "changed"])
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+async def test_readiness_resumed_after_a_restart_verifies_the_machine_the_launch_requested(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config, cloud, which
+):
+    """Round 16 item 3: the launch's VM is oversized, and its recorded allocation is removed or changed to match
+    it before readiness resumes after a restart. The requested allocation is part of the launch's contract:
+    readiness never publishes access (the unchanged, correctly sized launch does, so the path is real)."""
+    from app.database import async_session_factory
+    from app.services import work_node_lifecycle
+
+    fake: Any = FakeEc2() if cloud == "aws" else FakeGce()
+    async with _cloud(session, cloud, fake) as adapter:
+        with patch("app.services.work_node_lifecycle.start_readiness"):
+            node_id = await _launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+        oversized = "m5.24xlarge" if cloud == "aws" else "n2-standard-80"
+        if cloud == "aws":
+            (iid,) = fake.instances
+            if which != "control":
+                fake.instances[iid]["InstanceType"] = oversized
+            fake.boot(iid, "34.0.0.7")
+        else:
+            ((zone, name),) = fake.instances
+            if which != "control":
+                fake.instances[(zone, name)].machine_type = f"zones/{zone}/machineTypes/{oversized}"
+            fake.boot(zone, name, "34.0.0.7")
+        if which != "control":
+            change = (
+                "provider_metadata #- '{allocation}'"
+                if which == "removed"
+                else f"jsonb_set(provider_metadata, '{{allocation,native_type}}', '\"{oversized}\"')"
+            )
+            async with async_session_factory() as db:
+                await db.execute(
+                    text(f"UPDATE compute_sessions SET provider_metadata = {change} WHERE id = :id"), {"id": node_id}
+                )
+                await db.commit()
+        with patch.object(work_node_lifecycle, "runner_may_still_run", return_value=False):
+            for _ in range(2):
+                await work_node_lifecycle.advance_launches(adapter, async_session_factory)
+                for task in await _readiness_tasks():
+                    await asyncio.wait_for(task, 10)
+    row = await _fresh(node_id)
+    if which == "control":
+        assert row.status == "running" and row.access_url
+    else:
+        assert row.status != "running" and row.access_url is None
