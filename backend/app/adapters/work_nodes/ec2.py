@@ -20,6 +20,7 @@ providers); no explicit credentials object is threaded.
 """
 
 import asyncio
+import re
 import gzip
 import logging
 import uuid
@@ -168,6 +169,19 @@ def classify_run_instances_error(exc) -> tuple[str, str | None]:
     if isinstance(status, int) and 400 <= status < 500:
         return "refused", "invalid_configuration"
     return "uncertain", None
+
+
+_REGION_OF_ZONE = re.compile(r"^[a-z]{2}(?:-[a-z]+)+-\d+")
+
+
+def bound_region(binding: dict) -> str:
+    """The Region a bound EC2 instance lives in, from recorded evidence only: the launch's recorded Region,
+    else the one its recorded Availability Zone names (``us-west-1a``, a Local Zone ``us-west-2-lax-1a`` or a
+    Wavelength Zone ``us-east-1-wl1-bos-wlz-1`` all begin with their Region). Never the configured Region."""
+    if binding.get("region"):
+        return str(binding["region"])
+    match = _REGION_OF_ZONE.match(str(binding.get("zone") or ""))
+    return match.group(0) if match else ""
 
 
 class Ec2VmInstance(VmInstance):
@@ -613,9 +627,13 @@ class Ec2VmInstance(VmInstance):
             return InstanceObservation(state="unknown")
         if self.is_local:
             return InstanceObservation(state="running", identity_matches=True, external_address="127.0.0.1")
+        region = bound_region(binding)
+        if not region:
+            # No Region recorded for this VM: the configured one is never taken as its (nothing is read).
+            return InstanceObservation(state="unknown")
         try:
             await self.load_config()
-            ec2 = self._client("ec2", region=binding.get("region"))
+            ec2 = self._client("ec2", region=region)
         except Exception:
             return InstanceObservation(state="unknown")
         inst = await self._describe_instance(ec2, binding["instance_name"])
@@ -675,10 +693,13 @@ class Ec2VmInstance(VmInstance):
 
         if foreign_binding(binding, backend="ec2", simulated=self.is_local):
             return False  # never acted on a binding its row and journal disagree on, or another backend's
+        region = bound_region(binding)
+        if not region:
+            return False  # no recorded Region: nothing is terminated in the configured one
         instance_id = binding.get("provider_instance_id") or binding["instance_name"]
         try:
             await self.load_config()
-            ec2 = self._client("ec2", region=binding.get("region"))
+            ec2 = self._client("ec2", region=region)
             await asyncio.to_thread(lambda: ec2.terminate_instances(InstanceIds=[instance_id]))
             return True
         except Exception as exc:

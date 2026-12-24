@@ -1763,13 +1763,12 @@ async def test_a_work_node_launches_becomes_ready_and_stops_in_each_production_c
         else:
             ((zone, name),) = gce.instances
             gce.boot(zone, name, "34.0.0.7")
-        from app.database import async_session_factory
-        from app.services import work_node_lifecycle
-
-        with patch.object(work_node_lifecycle, "runner_may_still_run", return_value=False):
-            await work_node_lifecycle.advance_launches(adapter, async_session_factory)
-            for task in await _readiness_tasks():
-                await asyncio.wait_for(task, 10)
+        # Round 14 item 5: the launch itself binds its VM and starts readiness, in every configuration (the
+        # legacy single-subnet deployment records no zone on its request); no recovery pass runs first.
+        bound = await _fresh(node_id)
+        assert bound.gce_instance_name and bound.provider_instance_id, config
+        for task in await _readiness_tasks():
+            await asyncio.wait_for(task, 10)
         row = await _fresh(node_id)
         assert row.status == "running", (row.status, row.failure_reason, row.failure_message)
         assert row.access_url and row.access_url.endswith("@34.0.0.7:22")

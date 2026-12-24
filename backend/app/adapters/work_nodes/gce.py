@@ -590,7 +590,7 @@ class GceVmInstance(VmInstance):
             # and zone, and only when no VM there carries the recorded immutable ID under any name (a renamed
             # row, or a VM recreated under another name, is never proof the bound VM is gone).
             recorded = str(binding.get("provider_instance_id") or "")
-            if not (binding.get("location") and binding.get("zone") and recorded):
+            if not (project and binding.get("zone") and recorded):
                 return InstanceObservation(state="absent", absence_proven=False)
             holder = await asyncio.to_thread(self._instance_by_id, client, project, binding.get("zone") or "", recorded)
             if holder is _UNKNOWN or holder is not None:
@@ -707,7 +707,7 @@ class GceVmInstance(VmInstance):
         if foreign_binding(binding, backend="gce", simulated=self.is_local) or self.is_local or not operation:
             return "unknown"
         recorded = str(binding.get("provider_instance_id") or "")
-        project, zone = binding.get("location") or "", binding.get("zone") or ""
+        project, zone = _bound_project(binding), binding.get("zone") or ""
         name = str(binding.get("instance_name") or "")
         if not (recorded and project and zone and name):
             return "unknown"

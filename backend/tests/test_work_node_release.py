@@ -1670,3 +1670,90 @@ async def test_a_stop_works_only_from_the_claim_and_binding_its_own_claim_write_
         assert stored.status == "stopping"  # the successor's to finish
     else:
         assert (stored.status, stored.stop_failure) == ("stop_failed", "state_unknown")
+
+
+@pytest.mark.asyncio
+async def test_a_version_1_ec2_launch_is_read_and_terminated_in_the_region_its_request_recorded():
+    """Round 14 item 5: a version 1 EC2 journal recorded the Region on its request (no target). The Stop reads
+    and terminates there, never in the Region configured now."""
+    provider, fake, instance, patches = _ec2_cloud()
+    provider._aws_config = {**provider._aws_config, "aws_region": "us-west-1"}
+    regions: list = []
+
+    def client(service, region=None):
+        regions.append(region)
+        return fake
+
+    legacy = {
+        "runner": {"process": "gone"},
+        "requests": [{"key": "attempt-1-0", "client_token": "attempt-1-0", "region": "us-east-2", "state": "created"}],
+    }
+    node = _node("aws", instance, metadata={"launch_journal": legacy})
+    node.gce_project_id = None
+    with patch.object(provider, "_client", side_effect=client):
+        result, _, _ = await _release(provider, [], node)
+    assert regions and set(regions) == {"us-east-2"}
+    assert result.stop_failure is None
+
+
+@pytest.mark.asyncio
+async def test_a_gce_vm_whose_project_only_its_launch_recorded_is_released_and_its_deletion_settles():
+    """Round 14 item 5: no project on the row, the launch's target records it. Absence verification and
+    deletion settlement use the recorded project: the release completes, and a repeated Stop finds it settled
+    (never delete_unconfirmed for want of the row's project)."""
+    provider, fake, instance, patches = _gce_cloud()
+    target = {"provider": "gce", "location": "proj", "region": "us-central1"}
+    node = _node("gcp", instance, metadata={"launch_journal": {"version": 2, "requests": [], "target": target}})
+    node.gce_project_id = None
+    result, _, claim = await _release(provider, patches, node)
+    assert result.stop_failure is None, result
+    assert _deletes("gcp", fake)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "journal",
+    [
+        {
+            "runner": {"process": "gone"},
+            "requests": [{"key": "t", "client_token": "t", "region": "", "state": "created"}],
+        },
+        {
+            "runner": {"process": "gone"},
+            "requests": [
+                {"key": "t", "client_token": "t", "region": "us-east-2", "state": "created"},
+                {"key": "u", "client_token": "u", "region": "us-west-1", "state": "refused"},
+            ],
+        },
+    ],
+    ids=["no_recorded_region", "two_regions"],
+)
+async def test_an_ec2_vm_without_one_recorded_region_is_never_read_or_terminated(journal):
+    """Round 14 item 5 (parity with GCP's recorded project): no Region recorded, or requests naming two, and the
+    configured Region is never assumed: nothing is read, saved or terminated."""
+    provider, fake, instance, patches = _ec2_cloud()
+    node = _node("aws", instance, metadata={"launch_journal": journal})
+    node.gce_project_id = None
+    node.gce_zone = None  # no Availability Zone recorded either, so no Region can be read from it
+    result, saver, claim = await _release(provider, patches, node)
+    assert result.stop_failure == work_node_stop.STOP_STATE_UNKNOWN
+    assert not saver.await_args_list and not _deletes("aws", fake)
+    assert not [c for c in fake.calls if c[0] == "describe_instances"]
+
+
+@pytest.mark.parametrize(
+    ("zone", "region"),
+    [
+        ("us-west-1a", "us-west-1"),
+        ("us-gov-west-1a", "us-gov-west-1"),
+        ("us-west-2-lax-1a", "us-west-2"),
+        ("us-east-1-wl1-bos-wlz-1", "us-east-1"),
+        ("", ""),
+        ("not-a-zone", ""),
+    ],
+)
+def test_an_ec2_vms_region_comes_only_from_recorded_evidence(zone, region):
+    from app.adapters.work_nodes.ec2 import bound_region
+
+    assert bound_region({"zone": zone}) == region
+    assert bound_region({"zone": zone, "region": "eu-west-1"}) == "eu-west-1"

@@ -249,7 +249,8 @@ def binding_of(node) -> dict:
         "sync_route": node.sync_route,
         # The deployment the launch bound: every read and action uses it, never the current configuration.
         "provider": target.get("provider") or None,
-        "region": target.get("region") or None,
+        # The Region it was sent in: its target's (version 2), else the one its requests recorded (version 1).
+        "region": target.get("region") or _request_region(requests),
         "account": target.get("location") or None,
         "image_id": image.get("id") or None,
         "zones": sorted({str(p["zone"]) for p in placements if p.get("zone")}),
@@ -298,6 +299,11 @@ def _request_location(requests) -> str | None:
     return next(iter(locations)) if len(locations) == 1 else None
 
 
+def _request_region(requests) -> str | None:
+    regions = {r.region for r in requests if r.region}
+    return next(iter(regions)) if len(regions) == 1 else None
+
+
 def _request_pairs(requests, placements: list[dict]) -> list[list]:
     live = [r for r in requests if r.state != "refused"]
     created = [r for r in live if r.state == "created"]
@@ -332,6 +338,12 @@ def _binding_conflict(node, target: dict, placements: list[dict], requests) -> s
     locations |= {str(v) for v in (row_location, target.get("location")) if v}
     if len(locations) > 1:
         return "location"
+    # The same for the Region: the target and every request name one.
+    regions = {str(r.region) for r in requests if r.region} | (
+        {str(target["region"])} if target.get("region") else set()
+    )
+    if len(regions) > 1:
+        return "region"
     # A bound VM whose launch recorded requests, every one refused, has no request it could have come from.
     vm_bound = bool(node.gce_instance_name or node.provider_instance_id)
     if vm_bound and requests and all(r.state == "refused" for r in requests):

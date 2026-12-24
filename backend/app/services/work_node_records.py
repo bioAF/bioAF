@@ -390,12 +390,13 @@ _LAUNCH_DOC = (
     "'target', provider_metadata #> '{launch_journal,target}', 'version', provider_metadata #> '{launch_journal,version}')"
 )
 _LAUNCH_HELD = f"(CAST(:launch AS jsonb) IS NULL OR {_LAUNCH_DOC} = CAST(:launch AS jsonb))"
-# The created request a reply answered is still recorded exactly so (``request_doc``), in the zone bound.
+# The created request a reply answered is still recorded exactly so (``request_doc``), in the zone bound when it
+# recorded one (a legacy single-subnet EC2 deployment sends to a subnet whose zone it never recorded).
 _REQUEST_HELD = (
     "(CAST(:request AS jsonb) IS NULL OR (jsonb_typeof(provider_metadata #> '{launch_journal,requests}') = 'array' "
     "AND EXISTS (SELECT 1 FROM jsonb_array_elements(provider_metadata #> '{launch_journal,requests}') AS r(req) "
     "WHERE jsonb_typeof(req) = 'object' AND req @> CAST(:request AS jsonb) "
-    "AND req ->> 'zone' = CAST(:zone AS text))))"
+    "AND (req ->> 'zone' IS NULL OR req ->> 'zone' = CAST(:zone AS text)))))"
 )
 # The row still matches the contract its reservation recorded (``launch_journal.reservation``): a journal that
 # records a target was written by a reservation that records its contract with it. One without a target is a
