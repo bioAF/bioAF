@@ -211,29 +211,41 @@ class SessionCredentialService:
     @staticmethod
     async def key_state(session: AsyncSession, user_id: int, org_id: int) -> tuple:
         """What the replacement decision was made on, from the database alone: every Work Node row of the user
-        with its status, binding, launch attempt and recorded release proof. Compared under the credential lock
-        after the provider was read without it, so nothing that changed meanwhile is decided on stale evidence."""
+        with its status, its complete binding evidence (``binding_doc(binding_of(row))``: the fingerprint every
+        settlement and Stop write is guarded by, the launch journal's target, requests, version and discovery
+        included) and its recorded release proof. Compared under the credential lock after the provider was read
+        without it, so nothing that changed meanwhile is decided on stale evidence."""
+        import json
+
         from app.models.notebook_session import ComputeSession
+        from app.platform.work_node_inventory import binding_of
+        from app.services.work_node_records import binding_doc
 
         rows = (
-            await session.execute(
-                select(
-                    ComputeSession.id,
-                    ComputeSession.status,
-                    ComputeSession.gce_instance_name,
-                    ComputeSession.provider_instance_id,
-                    ComputeSession.launch_attempt_id,
-                    ComputeSession.provider_metadata["stop"]["gone"],
+            (
+                await session.execute(
+                    select(ComputeSession)
+                    .where(
+                        ComputeSession.user_id == user_id,
+                        ComputeSession.organization_id == org_id,
+                        ComputeSession.session_type == "ssh",
+                    )
+                    .order_by(ComputeSession.id)
+                    .execution_options(populate_existing=True)
                 )
-                .where(
-                    ComputeSession.user_id == user_id,
-                    ComputeSession.organization_id == org_id,
-                    ComputeSession.session_type == "ssh",
-                )
-                .order_by(ComputeSession.id)
             )
-        ).all()
-        return tuple(tuple(str(v) for v in r) for r in rows)
+            .scalars()
+            .all()
+        )
+        return tuple(
+            (
+                row.id,
+                row.status,
+                json.dumps(binding_doc(binding_of(row)), sort_keys=True, default=str),
+                json.dumps(((row.provider_metadata or {}).get("stop") or {}).get("gone"), sort_keys=True, default=str),
+            )
+            for row in rows
+        )
 
     @staticmethod
     async def assert_key_replaceable(session: AsyncSession, user_id: int, org_id: int) -> None:

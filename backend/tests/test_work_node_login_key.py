@@ -588,3 +588,57 @@ async def test_a_refused_replacement_never_rewrites_a_legacy_launch_journal(
     metadata = stored.provider_metadata or {}
     assert metadata["launch_journal"] == legacy
     assert "settlement_read" not in metadata
+
+
+@pytest.mark.asyncio
+async def test_a_request_answered_created_during_the_provider_check_refuses_the_replacement(
+    client, session, comp_bio_token, comp_bio_user, keyed_user
+):
+    """Round 14 item 4: the replacement decision compares, under the credential lock, the same complete evidence
+    settlement decides on: an unresolved request recorded `created` while the provider was read is a change,
+    and the key is kept."""
+    from app.database import async_session_factory
+    from app.platform.work_node_inventory import LaunchOutcome
+
+    node = _node(
+        comp_bio_user,
+        "failed",
+        launch_attempt_id="attempt-1",
+        provider_metadata={
+            "launch_journal": {
+                "version": 2,
+                "runner": {"process": "gone"},
+                "requests": [{"key": "z", "state": "requested", "zone": "z"}],
+            }
+        },
+    )
+    session.add(node)
+    await session.commit()
+
+    async def settle_while_the_request_is_answered(*args, **kwargs):
+        async with async_session_factory() as other:
+            await other.execute(
+                text(
+                    "UPDATE compute_sessions SET provider_metadata = jsonb_set(jsonb_set(provider_metadata, "
+                    "'{launch_journal,requests,0,state}', '\"created\"'), '{launch_journal,requests,0,instance_id}', "
+                    "'\"i-made\"') WHERE id = :id"
+                ),
+                {"id": node.id},
+            )
+            await other.commit()
+        return LaunchOutcome("none")
+
+    adapter = adapter_double()
+    adapter.inventory_instances = AsyncMock(return_value=[])
+    adapter.settle_launch = AsyncMock(side_effect=settle_while_the_request_is_answered)
+    before = keyed_user.ssh_public_key
+    with (
+        patch("app.services.session_credential_service.get_work_node_adapter", return_value=adapter),
+        patch("app.services.work_node_service.get_work_node_adapter", return_value=adapter),
+        patch("app.services.work_node_lifecycle.runner_may_still_run", return_value=False),
+    ):
+        response = await client.post("/api/auth/me/ssh-key/generate", headers=_bearer(comp_bio_token))
+    adapter.settle_launch.assert_awaited()
+    assert response.status_code == 409
+    await session.refresh(keyed_user)
+    assert keyed_user.ssh_public_key == before
