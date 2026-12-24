@@ -229,3 +229,9 @@
   single shared fetch helper and scientist-owned files; read input storage before the credential lock.
 - Recover a launch's recorded project from either journal version; require the complete target on GCE
   delete evidence; claim report rounds only for the binding selected; keep a saved output's digest.
+- A Stop acts only on the binding it claimed; launch sends and binds share one complete launch contract
+  (attempt, owner, route, the whole recorded target); contradictory project or request evidence and
+  malformed request fields are never acted on.
+- Work Node input eligibility is one shared decision (deleted Files refused); storage read errors are
+  normalized at the BAL; S3 inputs stage only as a pinned immutable version.
+- Only Work Node roles may read object versions; staged inputs stay root-owned and readable.

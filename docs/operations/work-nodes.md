@@ -122,9 +122,10 @@ automatically. Check each one (bucket listing with versions), keep what is uniqu
 ## Inputs and stored versions
 
 A Work Node stages each input File as the exact version it was registered with: a GCS generation, or an
-S3 version ID (the Work Node role reads object versions of the bioAF buckets it already reads). A File whose
-stored copy changed since registration refuses the launch with a message naming it; nothing is staged from
-it. Re-register the file (upload it again) to use the new bytes.
+S3 version ID (only Work Node roles may read object versions of the bioAF buckets they already read). A File
+whose stored copy changed since registration, or whose storage was deleted, refuses the launch with a message
+naming it; nothing is staged from it. Re-register the file (upload it again) to use the new bytes. Staged
+inputs under `/data` stay owned by root and are readable by the scientist.
 
 Supported storage versions every bucket (bioAF's Terraform enables S3 versioning and GCS generations). An S3
 bucket that was never versioned, or whose versioning is suspended, is not a supported installation: Files
