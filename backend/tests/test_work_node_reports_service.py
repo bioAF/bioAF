@@ -473,3 +473,26 @@ async def test_a_report_for_a_vm_rebound_while_it_was_read_records_nothing(node,
     assert (row.provider_metadata or {}).get("ssh_policy_status") == (before.provider_metadata or {}).get(
         "ssh_policy_status"
     )
+
+
+@pytest.mark.asyncio
+async def test_a_vm_rebound_between_selection_and_claim_is_neither_claimed_nor_contacted(node):
+    """Round 11 item 6: the claim applies the same complete binding comparison as completion: a row rebound
+    after it was selected is not claimed (its next report is not delayed) and the old VM is not contacted."""
+    real = work_node_reports._candidates
+
+    async def selected_then_rebound(factory, now):
+        targets = await real(factory, now)
+        async with _factory()() as s:
+            await s.execute(
+                text("UPDATE compute_sessions SET provider_instance_id = 'i-replacement' WHERE id = :id"),
+                {"id": node.id},
+            )
+            await s.commit()
+        return targets
+
+    adapter = _adapter(NodeReportResult(outcome="reported"))
+    with patch.object(work_node_reports, "_candidates", side_effect=selected_then_rebound):
+        await _round(adapter)
+    adapter.report.assert_not_called()
+    assert (await _row(node.id)).report_attempted_at is None

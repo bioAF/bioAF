@@ -139,6 +139,11 @@ def _same_launch(target: _Target):
 
 
 async def _claim(factory, target: _Target, now: datetime) -> bool:
+    """Claim this report round for ``target``, only while the row is still the binding it was selected for
+    (the complete fingerprint ``work_node_records._BINDING_HELD``): a row rebound since is neither claimed
+    (its next report is not delayed) nor contacted."""
+    from app.services.work_node_records import binding_guard
+
     async with factory() as session:
         claimed = await session.execute(
             update(ComputeSession)
@@ -150,6 +155,7 @@ async def _claim(factory, target: _Target, now: datetime) -> bool:
                     ComputeSession.report_attempted_at.is_(None),
                     ComputeSession.report_attempted_at < now - REPORT_INTERVAL,
                 ),
+                binding_guard(target.binding),
             )
             .values(report_attempted_at=now)
             .execution_options(synchronize_session=False)

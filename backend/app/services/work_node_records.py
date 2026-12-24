@@ -368,6 +368,11 @@ def binding_doc(binding: dict) -> dict:
     }
 
 
+def binding_guard(binding: dict):
+    """The complete binding comparison (``_BINDING_HELD``) as a SQL clause for an ORM statement on the row."""
+    return text(_BINDING_HELD).bindparams(binding=_doc(binding_doc(binding)))
+
+
 def _doc(binding: dict | None) -> str | None:
     return json.dumps(binding) if binding is not None else None
 
