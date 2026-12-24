@@ -3160,7 +3160,7 @@ async def test_a_launch_records_its_reservation_and_a_row_that_no_longer_matches
     async with _cloud(session, cloud, fake):
         node_id = await _launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
     row = await _fresh(node_id)
-    assert row.provider_metadata["launch_journal"]["reservation"] == launch_doc(row)
+    assert (row.provider_metadata or {})["launch_journal"]["reservation"] == launch_doc(row)
     assert binding_of(row)["conflict"] is None
     for change in (
         "UPDATE compute_sessions SET sync_route = 'private-v1' WHERE id = :id",
