@@ -139,10 +139,11 @@ class LaunchJournal:
         return replace(self, requests=tuple(merged))
 
     def to_dict(self) -> dict:
-        doc: dict[str, Any] = {
-            "version": JOURNAL_VERSION,
-            "requests": [r.to_dict() for r in self.requests],
-        }
+        # A legacy (version 1) journal stays one when this release updates it: it is written without a version
+        # and never gains the evidence only a reservation of this release records (``LEGACY_ABSENT``).
+        doc: dict[str, Any] = {"requests": [r.to_dict() for r in self.requests]}
+        if self.version != 1:
+            doc["version"] = JOURNAL_VERSION
         if self.runner is not None:
             doc["runner"] = self.runner
         if self.target is not None:
@@ -203,7 +204,8 @@ def _merge_request(existing: LaunchRequest, entry: LaunchRequest) -> LaunchReque
 
 def launch_doc(node) -> dict:
     """The launch's complete contract, from a row: the document ``work_node_records._LAUNCH_DOC`` computes
-    (attempt, owner, route, the journal's raw target and version), JSON-normalized."""
+    (attempt, owner, route, and the journal's raw target, version, sender and reservation time: everything the
+    reservation recorded that no later phase changes), JSON-normalized."""
     import json
 
     metadata = getattr(node, "provider_metadata", None)
@@ -217,6 +219,8 @@ def launch_doc(node) -> dict:
                 "route": node.sync_route,
                 "target": journal.get("target"),
                 "version": journal.get("version"),
+                "runner": journal.get("runner"),
+                "reserved_at": journal.get("reserved_at"),
             }
         )
     )
@@ -327,29 +331,53 @@ def _requests(doc: dict) -> list:
     return requests
 
 
+# Evidence only a reservation of this release records with its launch. A genuine legacy (version 1) journal, as
+# the earlier release wrote it, has none of it; a journal that has any of it is a modern record, and one with any
+# of it removed (its target, or its version) is incomplete evidence, never read as legacy.
+LEGACY_ABSENT = ("target", "reservation", "reserved_at")
+
+
 def _read_v1(doc: dict) -> LaunchJournal:
-    requests = [_v1_request(raw) for raw in _requests(doc)]
-    return LaunchJournal(version=1, requests=tuple(requests), runner=_field(doc, "runner", dict))
+    present = [k for k in LEGACY_ABSENT if k in doc]
+    if present:
+        raise JournalError(f"a legacy launch journal never records {', '.join(present)}")
+    # Its requests as the earlier release recorded them, or as this release rewrote them (``to_dict``).
+    requests = [_v1_request(raw) if _v1_shaped(raw) else _v2_request(raw) for raw in _requests(doc)]
+    return LaunchJournal(version=1, requests=tuple(requests), **_bookkeeping(doc))
+
+
+def _v1_shaped(raw) -> bool:
+    return not isinstance(raw, dict) or not set(raw) <= _V2_FIELDS or "project" in raw or raw.get("state") == "failed"
+
+
+def _bookkeeping(doc: dict) -> dict:
+    """The fields either version carries: its sender, readiness and discovery records."""
+    discovery_raw = _field(doc, "discovery", dict) or {}
+    _text_fields(discovery_raw, ("cutoff", "next_check", "ended"))
+    return {
+        "runner": _field(doc, "runner", dict),
+        "readiness_deadline": _field(doc, "readiness_deadline", str),
+        "readiness_runner": _field(doc, "readiness_runner", dict),
+        "discovery": Discovery(
+            cutoff=discovery_raw.get("cutoff"),
+            rounds=int(discovery_raw.get("rounds") or 0),
+            next_check=discovery_raw.get("next_check"),
+            ended=discovery_raw.get("ended"),
+        ),
+    }
 
 
 def _read_v2(doc: dict) -> LaunchJournal:
     requests = [_v2_request(raw) for raw in _requests(doc)]
-    discovery_raw = _field(doc, "discovery", dict) or {}
-    _text_fields(discovery_raw, ("cutoff", "next_check", "ended"))
-    discovery = Discovery(
-        cutoff=discovery_raw.get("cutoff"),
-        rounds=int(discovery_raw.get("rounds") or 0),
-        next_check=discovery_raw.get("next_check"),
-        ended=discovery_raw.get("ended"),
-    )
+    if doc.get("target") is None:
+        # Every version 2 journal was written by a reservation that recorded its target: one without it is
+        # incomplete evidence, never a legacy launch.
+        raise JournalError("a version 2 launch journal has no recorded target")
     return LaunchJournal(
         version=JOURNAL_VERSION,
         requests=tuple(requests),
-        runner=_field(doc, "runner", dict),
         target=_target(doc.get("target")),
         reserved_at=_field(doc, "reserved_at", str),
-        readiness_deadline=_field(doc, "readiness_deadline", str),
-        readiness_runner=_field(doc, "readiness_runner", dict),
-        discovery=discovery,
         reservation=_field(doc, "reservation", dict),
+        **_bookkeeping(doc),
     )

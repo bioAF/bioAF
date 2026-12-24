@@ -701,10 +701,17 @@ def reserve(node):
     (``reservation``: the row's own ``launch_doc``), as ``launch_work_node`` does. Rows without a target (legacy
     version 1 launches) record none; a journal already carrying one (or a test's deliberate absence through
     ``"reservation": None``) is left as it is."""
+    from app.platform.work_node_inventory import LOCAL_NODE_PREFIX
     from app.platform.work_node_journal import launch_doc
 
     metadata = node.provider_metadata or {}
     journal = metadata.get("launch_journal") if isinstance(metadata, dict) else None
+    if isinstance(journal, dict) and journal.get("version") == 2 and "target" not in journal:
+        # Every version 2 journal is a reservation's, which records its target: a fixture that names none gets
+        # the one that constrains nothing beyond what the row already says (a local node is simulated).
+        simulated = str(getattr(node, "gce_instance_name", "") or "").startswith(LOCAL_NODE_PREFIX)
+        journal = {**journal, "target": {"simulated": simulated}}
+        node.provider_metadata = metadata = {**metadata, "launch_journal": journal}
     if isinstance(journal, dict) and isinstance(journal.get("target"), dict) and "reservation" not in journal:
         node.provider_metadata = {**metadata, "launch_journal": {**journal, "reservation": launch_doc(node)}}
     return node

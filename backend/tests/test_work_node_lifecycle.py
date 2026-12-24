@@ -2905,6 +2905,8 @@ async def test_an_input_in_an_unversioned_s3_bucket_refuses_the_launch(
     storage.object_identity = AsyncMock(return_value=ObjectIdentity(uri=uri, size_bytes=5, version="etag:abc"))
     storage.current_identity = storage.object_identity
     storage.is_current_version = AsyncMock(return_value=True)
+    # As the real S3 adapter answers for a bucket that does not keep versions: the one eligibility decision.
+    storage.require_kept_versions = AsyncMock(side_effect=UnpinnableVersion("not versioned"))
     storage.pinned_identity = AsyncMock(side_effect=UnpinnableVersion("not versioned"))
     with pytest.raises(DomainError):
         await _launch_input_case(session, comp_bio_user, seed_environment, seed_project, "aws", f, storage)
@@ -3028,10 +3030,8 @@ async def test_an_unbound_launch_without_its_request_list_keeps_its_key_through_
         }[evidence]
         async with async_session_factory() as db:
             await db.execute(
-                text(
-                    f"UPDATE compute_sessions SET provider_metadata = jsonb_set({change}, '{{launch_journal,runner}}', "
-                    '\'{"process": "gone"}\') WHERE id = :id'
-                ),
+                # The sender is gone (``runner_may_still_run`` below); its recorded runner is never rewritten.
+                text(f"UPDATE compute_sessions SET provider_metadata = {change} WHERE id = :id"),
                 {"id": node_id},
             )
             await db.commit()
@@ -3205,3 +3205,308 @@ async def test_a_legacy_input_in_an_unversioned_s3_bucket_refuses_the_launch(
     ):
         await _launch_input_case(session, comp_bio_user, seed_environment, seed_project, "aws", f, s3)
     client.get_bucket_versioning.assert_called()
+
+
+# -- Round 15: one mandatory launch contract, enforced by every lifecycle operation ---------------------
+
+# Changes to a launch's recorded contract that no phase may adopt: its reservation, its sender's record, and a
+# modern record made to look like a legacy one (its target, or its journal version, removed).
+_CONTRACT_CHANGES = {
+    "reservation": "UPDATE compute_sessions SET provider_metadata = jsonb_set(provider_metadata, "
+    "'{launch_journal,reservation,route}', '\"elsewhere\"') WHERE id = :id",
+    "runner": "UPDATE compute_sessions SET provider_metadata = jsonb_set(provider_metadata, "
+    "'{launch_journal,runner}', '{\"process\": \"another\"}') WHERE id = :id",
+    "no_target": "UPDATE compute_sessions SET provider_metadata = provider_metadata #- '{launch_journal,target}' "
+    "WHERE id = :id",
+    "no_version": "UPDATE compute_sessions SET provider_metadata = provider_metadata #- '{launch_journal,version}' "
+    "WHERE id = :id",
+}
+
+
+async def _change_contract(node_id, which: str) -> None:
+    from app.database import async_session_factory
+
+    async with async_session_factory() as db:
+        await db.execute(text(_CONTRACT_CHANGES[which]), {"id": node_id})
+        await db.commit()
+
+
+def _vm_deletes(cloud, fake):
+    return [c for c in fake.calls if c[0] in ("terminate_instances", "delete")]
+
+
+async def _launched_vm(session, cloud, fake, user, env_version_id, project_id) -> int:
+    """A real launch whose VM was made and booted (readiness not started), inside an open ``_cloud``."""
+    with patch("app.services.work_node_lifecycle.start_readiness"):
+        node_id = await _launch(user, env_version_id, project_id)
+    if cloud == "aws":
+        (iid,) = fake.instances
+        fake.boot(iid, "34.0.0.7")
+    else:
+        ((zone, name),) = fake.instances
+        fake.boot(zone, name, "34.0.0.7")
+    await _seed(session, working_bucket_name="bioaf-working")
+    return node_id
+
+
+def _saved_then(change=None):
+    """The node's save, patched to succeed (after ``change`` runs, when given): the release then deletes."""
+    from app.services import work_node_stop
+
+    async def save(**kwargs):
+        if change is not None:
+            await change()
+        return work_node_stop.SaveResult(True)
+
+    return [
+        patch.object(work_node_stop, "save_with_recovery", AsyncMock(side_effect=save)),
+        patch.object(work_node_stop, "revalidate_save", AsyncMock(return_value=None)),
+        patch.object(work_node_stop, "DELETE_POLL_INTERVAL", 0),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("which", ["unchanged", *sorted(_CONTRACT_CHANGES)])
+@pytest.mark.parametrize("when", ["before_stop", "during_save"])
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+async def test_a_stop_never_releases_a_vm_whose_launch_contract_changed(
+    session,
+    comp_bio_user,
+    seed_environment,
+    seed_project,
+    seed_session_credentials,
+    seed_platform_config,
+    cloud,
+    when,
+    which,
+):
+    """Round 15 items 2 and 3: the reservation, the sender's record, the recorded target or the journal version
+    changes before the Stop, or while it saves. The Stop never terminates the VM, never records `stopped` and
+    keeps the sync key (the unchanged launch is released, so the path is real)."""
+    from app.services import work_node_lifecycle
+
+    fake: Any = FakeEc2() if cloud == "aws" else FakeGce()
+    async with _cloud(session, cloud, fake):
+        node_id = await _launched_vm(
+            session, cloud, fake, comp_bio_user, seed_environment["ready_version"].id, seed_project.id
+        )
+        change = None if which == "unchanged" else (lambda: _change_contract(node_id, which))
+        if change is not None and when == "before_stop":
+            await change()
+            change = None
+        with contextlib.ExitStack() as stack:
+            for p in [
+                *_saved_then(change),
+                patch.object(work_node_lifecycle, "runner_may_still_run", return_value=False),
+            ]:
+                stack.enter_context(p)
+            status = await _stop(comp_bio_user, node_id)
+    row = await _fresh(node_id)
+    if which == "unchanged":
+        assert (status, row.sync_private_key) == ("stopped", None)
+        assert _vm_deletes(cloud, fake)
+        return
+    assert not _vm_deletes(cloud, fake)
+    assert status != "stopped" and row.status != "stopped"
+    assert row.sync_private_key
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("which", sorted(_CONTRACT_CHANGES))
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+async def test_readiness_never_publishes_ssh_access_once_the_launch_contract_changed(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config, cloud, which
+):
+    """Round 15 items 2 and 3: the contract changes right after the VM was bound. Readiness (and the discovery
+    and binding around it) never makes the node `running` or publishes an SSH address."""
+    from app.database import async_session_factory
+    from app.services import work_node_lifecycle, work_node_records
+
+    fake: Any = FakeEc2() if cloud == "aws" else FakeGce()
+    async with _cloud(session, cloud, fake) as adapter:
+        real_bind = work_node_records.bind_instance
+
+        async def bind_then_change(*args, **kwargs):
+            doc = await real_bind(*args, **kwargs)
+            if doc:
+                await _change_contract(kwargs["node_id"], which)
+            return doc
+
+        with patch.object(work_node_records, "bind_instance", side_effect=bind_then_change):
+            node_id = await _launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+            if cloud == "aws":
+                (iid,) = fake.instances
+                fake.boot(iid, "34.0.0.7")
+            else:
+                ((zone, name),) = fake.instances
+                fake.boot(zone, name, "34.0.0.7")
+            with patch.object(work_node_lifecycle, "runner_may_still_run", return_value=False):
+                for _ in range(2):
+                    await work_node_lifecycle.advance_launches(adapter, async_session_factory)
+                    for task in await _readiness_tasks():
+                        await asyncio.wait_for(task, 10)
+    row = await _fresh(node_id)
+    assert row.status != "running", (row.status, row.access_url)
+    assert row.access_url is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("which", ["unchanged", "reservation", "runner", "no_target", "no_version"])
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+async def test_an_unbound_launch_with_a_conflicting_contract_never_settles_to_no_vm(
+    session,
+    comp_bio_user,
+    seed_environment,
+    seed_project,
+    seed_session_credentials,
+    seed_platform_config,
+    cloud,
+    which,
+):
+    """Round 15 item 4: a launch that never sent (nothing outstanding) settles to "no VM" only while its recorded
+    contract holds. With a conflicting reservation the Stop never records `stopped` or discards the sync key
+    (the unchanged launch does, so the path is real)."""
+    from app.services import work_node_lifecycle
+    from app.services.work_node_lifecycle import Placed
+
+    fake: Any = FakeEc2() if cloud == "aws" else FakeGce()
+    async with _cloud(session, cloud, fake):
+        with patch.object(work_node_lifecycle, "place", AsyncMock(return_value=Placed("uncertain"))):
+            node_id = await _launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+        if which != "unchanged":
+            await _change_contract(node_id, which)
+        with patch.object(work_node_lifecycle, "runner_may_still_run", return_value=False):
+            status = await _stop(comp_bio_user, node_id)
+    row = await _fresh(node_id)
+    if which == "unchanged":
+        assert (status, row.sync_private_key) == ("stopped", None)
+    else:
+        assert status != "stopped" and row.status != "stopped"
+        assert row.sync_private_key
+
+
+async def _replace_bound_vm(cloud, fake, node_id) -> str:
+    """Make a replacement VM carrying every fact of the bound one (labels, image, type, network, placement) and
+    record it on the row, its created request naming it too: consistent evidence, another VM."""
+    import copy
+
+    from app.database import async_session_factory
+
+    if cloud == "aws":
+        (original,) = fake.instances.values()
+        replacement = copy.deepcopy(original)
+        replacement["InstanceId"] = "i-0000000000000replace"
+        fake.instances[replacement["InstanceId"]] = replacement
+        iid = name = replacement["InstanceId"]
+    else:
+        from google.cloud import compute_v1
+
+        ((zone, original_name),) = fake.instances
+        original = fake.instances[(zone, original_name)]
+        replacement = compute_v1.Instance.deserialize(compute_v1.Instance.serialize(original))
+        replacement.name = name = "bioaf-worknode-replacement"
+        fake._make(zone, replacement)
+        fake.boot(zone, name, "34.0.0.9")
+        iid = str(fake.instances[(zone, name)].id)
+    async with async_session_factory() as db:
+        await db.execute(
+            text(
+                "UPDATE compute_sessions SET gce_instance_name = :name, provider_instance_id = CAST(:iid AS text), "
+                "provider_metadata = jsonb_set(provider_metadata, '{launch_journal,requests}', "
+                "(SELECT jsonb_agg(CASE WHEN r ? 'instance_id' THEN jsonb_set(r, '{instance_id}', "
+                "to_jsonb(CAST(:iid AS text))) ELSE r END) "
+                "FROM jsonb_array_elements(provider_metadata #> '{launch_journal,requests}') AS r)) WHERE id = :id"
+            ),
+            {"name": name, "iid": iid, "id": node_id},
+        )
+        await db.commit()
+    return iid
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+async def test_a_stop_claims_only_the_binding_it_selected(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config, cloud
+):
+    """Round 15 item 1: between the Stop's selection of the node and its claim write, the VM is replaced (its
+    request evidence with it). The claim requires the binding the Stop selected: it is not won, nothing is
+    saved to or terminated, and the key is kept."""
+    from app.exceptions import ConflictError
+    from app.services import work_node_lifecycle, work_node_stop
+    from app.services.work_node_service import WorkNodeService
+
+    fake: Any = FakeEc2() if cloud == "aws" else FakeGce()
+    async with _cloud(session, cloud, fake):
+        node_id = await _launched_vm(
+            session, cloud, fake, comp_bio_user, seed_environment["ready_version"].id, seed_project.id
+        )
+        real_claim = WorkNodeService._claim_stop
+        replaced: list = []
+
+        async def replace_then_claim(db, node):
+            replaced.append(await _replace_bound_vm(cloud, fake, node_id))
+            return await real_claim(db, node)
+
+        saver = AsyncMock(return_value=work_node_stop.SaveResult(True))
+        with (
+            patch.object(WorkNodeService, "_claim_stop", AsyncMock(side_effect=replace_then_claim)),
+            patch.object(work_node_stop, "save_with_recovery", saver),
+            patch.object(work_node_stop, "revalidate_save", AsyncMock(return_value=None)),
+            patch.object(work_node_lifecycle, "runner_may_still_run", return_value=False),
+        ):
+            with pytest.raises(ConflictError):
+                await _stop(comp_bio_user, node_id)
+    row = await _fresh(node_id)
+    assert replaced and row.provider_instance_id == replaced[0]
+    assert not _vm_deletes(cloud, fake) and not saver.await_args_list
+    assert row.sync_private_key and row.status != "stopped"
+
+
+@pytest.mark.asyncio
+async def test_background_retry_exhaustion_never_clears_a_successors_claim(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config
+):
+    """Round 15 item 5: a background Stop takes over an expired attempt, which is counted (the third), and
+    exhausts the retry bound; ownership passes to another worker before the exhaustion is recorded. The
+    displaced worker records nothing: the successor's claim stands."""
+    from datetime import datetime, timedelta, timezone
+
+    from app.database import async_session_factory
+    from app.services.work_node_service import STOP_CLAIM_TTL, WorkNodeService
+
+    fake = FakeEc2()
+    async with _cloud(session, "aws", fake):
+        node_id = await _launched_vm(
+            session, "aws", fake, comp_bio_user, seed_environment["ready_version"].id, seed_project.id
+        )
+    long_ago = datetime.now(timezone.utc) - timedelta(days=1)
+    async with async_session_factory() as db:
+        await db.execute(
+            text(
+                "UPDATE compute_sessions SET status = 'stopping', stop_claimed_at = :old, stop_attempts = 2, "
+                "provider_metadata = jsonb_set(provider_metadata, '{stop}', CAST(:stop AS jsonb), true) WHERE id = :id"
+            ),
+            {
+                "old": long_ago - STOP_CLAIM_TTL,
+                "stop": json.dumps({"attempt": {"id": "interrupted", "started_at": long_ago.isoformat()}}),
+                "id": node_id,
+            },
+        )
+        await db.commit()
+    real_settle = WorkNodeService._settle_expired_attempt
+    successor = datetime.now(timezone.utc) + timedelta(seconds=5)
+
+    async def counted_then_taken_over(db, node, **kwargs):
+        await real_settle(db, node, **kwargs)
+        async with async_session_factory() as other:
+            await other.execute(
+                text("UPDATE compute_sessions SET stop_claimed_at = :t WHERE id = :id"), {"t": successor, "id": node_id}
+            )
+            await other.commit()
+
+    with patch.object(WorkNodeService, "_settle_expired_attempt", AsyncMock(side_effect=counted_then_taken_over)):
+        await WorkNodeService._background_stop(node_id, comp_bio_user.organization_id, "stopping")
+    row = await _fresh(node_id)
+    assert row.stop_attempts == 3  # the interrupted attempt was counted
+    assert row.status == "stopping" and row.stop_claimed_at == successor  # the successor's claim stands
+    assert row.sync_private_key

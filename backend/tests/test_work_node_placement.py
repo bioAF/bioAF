@@ -13,7 +13,7 @@ from app.adapters.work_nodes.ec2 import Ec2WorkNodeProvider
 from app.adapters.work_nodes.gce import GCEWorkNodeProvider
 from app.settings_contract import ComputeMode
 from tests.support.mode_adapters import build_mode_adapter
-from tests.support.work_node_clouds import FakeEc2, FakeGce, client_error, patch_gce
+from tests.support.work_node_clouds import FakeEc2, FakeGce, client_error, patch_gce, reserve
 
 
 def _ec2_provider(subnets: list[tuple[str, str]] | None = None) -> Ec2WorkNodeProvider:
@@ -511,6 +511,7 @@ async def test_an_uncertain_answer_keeps_its_operation_reference_for_settlement(
         launch_attempt_id="attempt-1",
         provider_metadata={"launch_journal": {"version": 2, "requests": []}},
     )
+    reserve(node)
     session.add(node)
     await session.commit()
     entry = LaunchRequest(key="us-central1-b", state="requested", zone="us-central1-b")

@@ -345,6 +345,10 @@ async def _config_value(key: str) -> str | None:
     return value if value and value != "null" else None
 
 
+class _RetriesExhausted(Exception):
+    """A background Stop reached its retry bound under its claim: recorded only by the claim's holder."""
+
+
 def _resumable_attempt(node) -> bool:
     """Whether the node's recorded Stop attempt is unfinished and still inside its time: resuming it is not a new
     attempt, so the background bound (which limits new attempts) does not apply."""
@@ -948,9 +952,15 @@ class WorkNodeService:
     async def _claim_stop(session: AsyncSession, node: ComputeSession) -> bool:
         """Atomically mark the node 'stopping' unless another Stop holds a fresh claim. Commits.
 
-        ``node`` becomes the row exactly as this claim write left it (``RETURNING``, in the same statement): its
-        claim (``stop_claimed_at``) and binding are the ones this Stop won, never a later reader's view of a
-        successor's claim or a replaced VM."""
+        The claim write requires the complete binding ``node`` was selected with (``binding_guard``): a VM replaced
+        (or any launch evidence changed) between the selection and the claim is never claimed. ``node`` becomes
+        the row exactly as this claim write left it (``RETURNING``, in the same statement): its claim
+        (``stop_claimed_at``) and binding are the ones this Stop won, never a later reader's view of a successor's
+        claim or a replaced VM."""
+        from app.platform.work_node_inventory import binding_of
+        from app.services.work_node_records import binding_guard
+
+        selected = binding_guard(binding_of(node))
         now = datetime.now(timezone.utc)
         claim = await session.execute(
             update(ComputeSession)
@@ -964,6 +974,7 @@ class WorkNodeService:
                     ComputeSession.stop_claimed_at.is_(None),
                     ComputeSession.stop_claimed_at < now - STOP_CLAIM_TTL,
                 ),
+                selected,
             )
             .values(status="stopping", stop_claimed_at=now)
             .returning(ComputeSession)
@@ -1074,13 +1085,9 @@ class WorkNodeService:
                 and not _resumable_attempt(node)
             ):
                 # The bound is rechecked under the claim, after any expired attempt was counted: background work
-                # never starts another attempt past it. The node waits for its owner's Retry stop.
-                node.status = "stop_failed"
-                node.stop_failure = node.stop_failure or STOP_STATE_UNKNOWN
-                node.stop_claimed_at = None
-                await session.commit()
-                logger.warning("Work node %d: background Stop attempts exhausted; left for Retry stop", node.id)
-                return False
+                # never starts another attempt past it. The node waits for its owner's Retry stop, recorded like
+                # every other Stop outcome: only while this worker still holds the claim (``_still_claimed``).
+                raise _RetriesExhausted()
             attempt = await work_node_stop.begin_attempt(node, claim, resuming=old_status == "stopping")
             # The claim's binding changes only to the exact binding a settlement this Stop itself made recorded
             # (returned by its guarded write); any other binding found later ends the Stop without touching a VM.
@@ -1144,6 +1151,19 @@ class WorkNodeService:
                     logger.exception("Stopping work node %d raised; keeping it", node.id)
                     outcome = work_node_stop.StopResult(STOP_STATE_UNKNOWN)
 
+        except _RetriesExhausted:
+            # No VM is touched: only the claim itself must still be this worker's.
+            claim.binding = None
+            claim.vm = None
+            if not await WorkNodeService._still_claimed(session, node, claim):
+                logger.warning("Stop of work node %d was taken over; leaving it to its new owner", claim.node_id)
+                return False
+            node.status = "stop_failed"
+            node.stop_failure = node.stop_failure or STOP_STATE_UNKNOWN
+            node.stop_claimed_at = None
+            await session.commit()
+            logger.warning("Work node %d: background Stop attempts exhausted; left for Retry stop", claim.node_id)
+            return False
         except work_node_stop.ClaimLost:
             await session.rollback()
             # The full guard failed. Checked as a claim alone (its binding and VM cleared): still this worker's,

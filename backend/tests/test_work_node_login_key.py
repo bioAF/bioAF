@@ -644,3 +644,58 @@ async def test_a_request_answered_created_during_the_provider_check_refuses_the_
     assert response.status_code == 409
     await session.refresh(keyed_user)
     assert keyed_user.ssh_public_key == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("which", ["unchanged", "reservation", "runner", "no_target", "no_version"])
+async def test_an_unsent_launch_lets_the_key_change_only_while_its_contract_holds(
+    client, session, comp_bio_token, comp_bio_user, keyed_user, which
+):
+    """Round 15 item 4: a launch that never sent settles to "no VM", which lets the key change, only while its
+    recorded contract holds. A conflicting reservation, sender record, target or version is unresolved: 409,
+    and the key is kept (the unchanged launch is replaced, so the path is real)."""
+    node = _node(
+        comp_bio_user,
+        "failed",
+        launch_attempt_id="attempt-1",
+        sync_route="public",
+        provider_metadata={
+            "launch_journal": {
+                "version": 2,
+                "runner": {"process": "gone"},
+                "requests": [],
+                "target": {"provider": "ec2"},
+                "reserved_at": "2026-12-24T00:00:00+00:00",
+            }
+        },
+    )
+    session.add(node)
+    await session.commit()
+    change = {
+        "unchanged": None,
+        "reservation": "jsonb_set(provider_metadata, '{launch_journal,reservation,route}', '\"elsewhere\"')",
+        "runner": "jsonb_set(provider_metadata, '{launch_journal,runner}', '{\"process\": \"another\"}')",
+        "no_target": "provider_metadata #- '{launch_journal,target}'",
+        "no_version": "provider_metadata #- '{launch_journal,version}'",
+    }[which]
+    if change:
+        await session.execute(
+            text(f"UPDATE compute_sessions SET provider_metadata = {change} WHERE id = :id"), {"id": node.id}
+        )
+        await session.commit()
+    adapter = adapter_double()
+    adapter.inventory_instances = AsyncMock(return_value=[])
+    before = keyed_user.ssh_public_key
+    with (
+        patch("app.services.session_credential_service.get_work_node_adapter", return_value=adapter),
+        patch("app.services.work_node_service.get_work_node_adapter", return_value=adapter),
+        patch("app.services.work_node_lifecycle.runner_may_still_run", return_value=False),
+    ):
+        response = await client.post("/api/auth/me/ssh-key/generate", headers=_bearer(comp_bio_token))
+    await session.refresh(keyed_user)
+    if which == "unchanged":
+        assert response.status_code == 200, response.text
+        assert keyed_user.ssh_public_key != before
+    else:
+        assert response.status_code == 409, response.text
+        assert keyed_user.ssh_public_key == before

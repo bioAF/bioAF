@@ -157,7 +157,7 @@ async def open_request(
         if journal is None:
             await db.rollback()
             return False  # unreadable or missing launch evidence: nothing is ever sent on it
-        if journal.target is not None and journal.reservation != dict(row.launch_doc or {}):
+        if journal.version != 1 and journal.reservation != dict(row.launch_doc or {}):
             await db.rollback()
             logger.warning(
                 "Work node %s: the row no longer matches its reservation; request %s not sent", node_id, entry.key
@@ -370,24 +370,34 @@ async def transition(
 # while it still holds it, and every Stop write compares it, so a displaced or expired worker changes nothing.
 
 
-# The holder's own claim, for its own attempt and bound VM (each guard applies once it is known).
-# The complete recorded binding of a row as one document: the VM (name, zone, project, immutable ID) and its
-# launch's recorded target and requests. ``binding_doc`` builds the same document in Python; a write guarded by
-# it changes nothing once any of these changed since the caller read the binding.
+# The readiness bookkeeping a launch journal carries (when the readiness window ends, which process observes it):
+# records of who is watching, never evidence about the launch or its VM.
+_READINESS_BOOKKEEPING = ("readiness_deadline", "readiness_runner")
+# The launch journal's complete evidence: the whole recorded document (target, requests, version, sender,
+# reservation and its time, discovery), less only its readiness bookkeeping; a journal that is not a document
+# is compared exactly as stored.
+_JOURNAL_EVIDENCE = (
+    "(CASE WHEN jsonb_typeof(provider_metadata -> 'launch_journal') = 'object' THEN (provider_metadata -> 'launch_journal') "
+    + "".join(f"- '{k}' " for k in _READINESS_BOOKKEEPING)
+    + "ELSE provider_metadata -> 'launch_journal' END)"
+)
+# The complete recorded binding of a row as one document: the VM (name, zone, project, immutable ID), the launch
+# attempt, owner and route, and its journal's complete evidence (``_JOURNAL_EVIDENCE``). ``binding_doc`` builds the
+# same document in Python; a write guarded by it changes nothing once any of these changed since it was read.
 _BINDING_DOC = (
     "jsonb_build_object('name', gce_instance_name, 'zone', gce_zone, 'location', gce_project_id, "
     "'id', provider_instance_id, 'attempt', launch_attempt_id, 'user', user_id, 'route', sync_route, "
-    "'target', provider_metadata #> '{launch_journal,target}', "
-    "'requests', provider_metadata #> '{launch_journal,requests}', "
-    "'version', provider_metadata #> '{launch_journal,version}', "
-    "'discovery', provider_metadata #> '{launch_journal,discovery}')"
+    f"'journal', {_JOURNAL_EVIDENCE})"
 )
 _BINDING_HELD = f"(CAST(:binding AS jsonb) IS NULL OR {_BINDING_DOC} = CAST(:binding AS jsonb))"
-# The launch's complete recorded evidence a placement is decided on: attempt, owner, route, the whole recorded
-# target (deployment, image, storage) and the journal's version. Its requests change as the placement sends.
+# The launch's complete contract: attempt, owner, route, the whole recorded target (deployment, image, storage),
+# the journal's version, its sender and its reservation time: everything the reservation recorded that no later
+# phase changes (``work_node_journal.launch_doc``). Its requests change as the placement sends.
 _LAUNCH_DOC = (
     "jsonb_build_object('attempt', launch_attempt_id, 'user', user_id, 'route', sync_route, "
-    "'target', provider_metadata #> '{launch_journal,target}', 'version', provider_metadata #> '{launch_journal,version}')"
+    "'target', provider_metadata #> '{launch_journal,target}', 'version', provider_metadata #> '{launch_journal,version}', "
+    "'runner', provider_metadata #> '{launch_journal,runner}', "
+    "'reserved_at', provider_metadata #> '{launch_journal,reserved_at}')"
 )
 _LAUNCH_HELD = f"(CAST(:launch AS jsonb) IS NULL OR {_LAUNCH_DOC} = CAST(:launch AS jsonb))"
 # The created request a reply answered is still recorded exactly so (``request_doc``), in the zone bound when it
@@ -398,12 +408,21 @@ _REQUEST_HELD = (
     "WHERE jsonb_typeof(req) = 'object' AND req @> CAST(:request AS jsonb) "
     "AND (req ->> 'zone' IS NULL OR req ->> 'zone' = CAST(:zone AS text)))))"
 )
-# The row still matches the contract its reservation recorded (``launch_journal.reservation``): a journal that
-# records a target was written by a reservation that records its contract with it. One without a target is a
-# legacy (version 1) launch, which recorded no contract.
+# A genuine legacy launch: no journal, or one as the earlier release wrote it (version 1, or none recorded, and
+# none of the evidence only this release's reservation records: ``work_node_journal.LEGACY_ABSENT``).
+_LEGACY_JOURNAL = (
+    "(provider_metadata -> 'launch_journal' IS NULL OR provider_metadata -> 'launch_journal' = 'null'::jsonb "
+    "OR (jsonb_typeof(provider_metadata -> 'launch_journal') = 'object' "
+    "AND COALESCE(provider_metadata -> 'launch_journal' -> 'version', '1'::jsonb) = '1'::jsonb "
+    "AND NOT (provider_metadata -> 'launch_journal') ?| ARRAY['target', 'reservation', 'reserved_at']))"
+)
+# The row still matches the contract its reservation recorded (``launch_journal.reservation``): a genuine legacy
+# launch recorded none; every other journal is a version 2 one with its target and the reservation equal to the
+# row's contract now. The same decision as ``work_node_inventory._reservation_conflict``.
 _RESERVATION_HELD = (
-    "(jsonb_typeof(provider_metadata #> '{launch_journal,target}') IS NULL "
-    f"OR provider_metadata #> '{{launch_journal,reservation}}' = {_LAUNCH_DOC})"
+    f"({_LEGACY_JOURNAL} OR (provider_metadata -> 'launch_journal' -> 'version' = '2'::jsonb "
+    "AND jsonb_typeof(provider_metadata #> '{launch_journal,target}') = 'object' "
+    f"AND provider_metadata #> '{{launch_journal,reservation}}' = {_LAUNCH_DOC}))"
 )
 # A bound immutable ID never contradicts one a created request recorded.
 _NO_CONTRADICTING_ID = (
@@ -424,11 +443,15 @@ def binding_doc(binding: dict) -> dict:
         "attempt": binding.get("launch_attempt_id"),
         "user": binding.get("user_id"),
         "route": binding.get("sync_route"),
-        "target": binding.get("raw_target"),
-        "requests": binding.get("requests_doc"),
-        "version": binding.get("raw_version"),
-        "discovery": binding.get("raw_discovery"),
+        "journal": journal_evidence(binding.get("raw_journal")),
     }
+
+
+def journal_evidence(raw):
+    """``_JOURNAL_EVIDENCE`` from a stored launch journal: the document less its readiness bookkeeping."""
+    if isinstance(raw, dict):
+        return {k: v for k, v in raw.items() if k not in _READINESS_BOOKKEEPING}
+    return raw
 
 
 _REQUEST_FIELDS = ("key", "state", "zone", "subnet", "idempotency", "location", "region", "instance_id")

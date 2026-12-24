@@ -729,6 +729,8 @@ async def settled_outcome(adapter, node, *, timeout: float | None = None):
         return LaunchOutcome("unknown")
     if journal is None or sender_may_still_run(node, journal):
         return LaunchOutcome("unknown")
+    if _contract_conflict(node):
+        return LaunchOutcome("unknown")
     if not journal.outstanding:
         return LaunchOutcome("none")
     budget = SETTLE_READ_TIMEOUT if timeout is None else max(0.0, timeout)
@@ -839,10 +841,27 @@ async def settle_unbound(adapter, session_factory, node, *, timeout: float | Non
     return "unknown"
 
 
+def _contract_conflict(node) -> str | None:
+    """Why the row's recorded launch evidence cannot be decided on (the one binding owner's ``conflict``: its
+    reservation, project, Region or requests disagree): such a launch never settles to anything, "no VM"
+    included, so its key is never discarded and nothing is bound or failed on it as though it were settled."""
+    from app.platform.work_node_inventory import binding_of
+
+    conflict = binding_of(node).get("conflict")
+    if conflict:
+        logger.warning(
+            "Work node %s: its recorded launch evidence conflicts (%s); it stays unresolved", node.id, conflict
+        )
+    return conflict
+
+
 async def _advance_unbound(adapter, session_factory, node, journal) -> None:
     if sender_may_still_run(node, journal):
         return  # the sender may still be talking to the provider
-    if not journal.outstanding:
+    # Conflicting evidence is unresolved: nothing is settled, discovered or bound on it, and the launch fails
+    # only as unresolved once its readiness window ends (its key kept).
+    conflict = _contract_conflict(node)
+    if not conflict and not journal.outstanding:
         await _settle_without_vm(session_factory, node, journal)
         return
     now = _now()
@@ -856,7 +875,8 @@ async def _advance_unbound(adapter, session_factory, node, journal) -> None:
             UNRESOLVED_MESSAGE,
         )
         logger.warning("Work node %s: launch unresolved past its readiness window; possible charges", node.id)
-    await _discovery_round(adapter, session_factory, node, journal, now)
+    if not conflict:
+        await _discovery_round(adapter, session_factory, node, journal, now)
 
 
 async def bind_found(session_factory, node, instance, *, journal=None) -> dict | None:

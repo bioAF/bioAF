@@ -38,6 +38,8 @@ def _bearer(token):
 
 @pytest_asyncio.fixture
 async def failed_unresolved(session, comp_bio_user):
+    from tests.support.work_node_clouds import reserve
+
     node = ComputeSession(
         user_id=comp_bio_user.id,
         organization_id=comp_bio_user.organization_id,
@@ -55,6 +57,7 @@ async def failed_unresolved(session, comp_bio_user):
         # The process that ran the launch is this one, and it has finished (so its outcome can settle).
         provider_metadata={"launch_journal": {**UNRESOLVED["launch_journal"], "runner": launch_runner()}},
     )
+    reserve(node)
     session.add(node)
     await session.execute(
         text(

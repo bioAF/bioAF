@@ -820,6 +820,20 @@ async def test_a_full_state_write_keeps_the_range_pages_appended_since_it_was_re
     ]
 
 
+async def _store_reserved_journal(node_id, journal: dict) -> None:
+    """Record ``journal`` on the stored row as a reservation of this release records it (``reserve``)."""
+    from sqlalchemy import select
+
+    from app.database import async_session_factory
+    from app.models.notebook_session import ComputeSession
+
+    async with async_session_factory() as db:
+        row = (await db.execute(select(ComputeSession).where(ComputeSession.id == node_id))).scalar_one()
+        row.provider_metadata = {**(row.provider_metadata or {}), "launch_journal": journal}
+        reserve(row)
+        await db.commit()
+
+
 async def _fresh_row(node_id):
     from sqlalchemy import select
 
@@ -1217,17 +1231,15 @@ async def test_launch_evidence_changed_during_a_save_stops_the_release_before_de
 
     stop = {"attempt": {"id": "s1", "started_at": datetime.now(timezone.utc).isoformat()}}
     row, provider, ec2, patches = await _stored_ec2_node(session, comp_bio_user, stop=stop)
-    async with async_session_factory() as db:
-        await db.execute(
-            text(
-                "UPDATE compute_sessions SET provider_metadata = provider_metadata || jsonb_build_object("
-                "'launch_journal', jsonb_build_object('version', 2, 'requests', jsonb_build_array(jsonb_build_object("
-                "'key', 'subnet-a', 'state', 'created', 'zone', 'us-west-1a', 'instance_id', CAST(:iid AS text))))) "
-                "WHERE id = :id"
-            ),
-            {"iid": row.provider_instance_id, "id": row.id},
-        )
-        await db.commit()
+    await _store_reserved_journal(
+        row.id,
+        {
+            "version": 2,
+            "requests": [
+                {"key": "subnet-a", "state": "created", "zone": "us-west-1a", "instance_id": row.provider_instance_id}
+            ],
+        },
+    )
 
     async def save_while_rebound(**kwargs):
         async with async_session_factory() as db:
@@ -1338,15 +1350,7 @@ async def test_launch_evidence_made_unreadable_during_a_save_stops_the_release_b
 
     stop = {"attempt": {"id": "s1", "started_at": datetime.now(timezone.utc).isoformat()}}
     row, provider, ec2, patches = await _stored_ec2_node(session, comp_bio_user, stop=stop)
-    async with async_session_factory() as db:
-        await db.execute(
-            text(
-                "UPDATE compute_sessions SET provider_metadata = provider_metadata || "
-                '\'{"launch_journal": {"version": 2, "requests": []}}\'::jsonb WHERE id = :id'
-            ),
-            {"id": row.id},
-        )
-        await db.commit()
+    await _store_reserved_journal(row.id, {"version": 2, "requests": []})
 
     async def save_while_corrupted(**kwargs):
         async with async_session_factory() as db:

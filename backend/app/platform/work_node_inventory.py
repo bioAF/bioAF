@@ -270,9 +270,7 @@ def binding_of(node) -> dict:
         "requests_doc": raw_journal.get("requests") if isinstance(raw_journal, dict) else None,
         # The raw recorded documents the database fingerprint reads (``work_node_records._BINDING_DOC``),
         # exactly as stored, so both sides compare the same thing however malformed it is.
-        "raw_target": raw_journal.get("target") if isinstance(raw_journal, dict) else None,
-        "raw_version": raw_journal.get("version") if isinstance(raw_journal, dict) else None,
-        "raw_discovery": raw_journal.get("discovery") if isinstance(raw_journal, dict) else None,
+        "raw_journal": raw_journal,
         # The row and its launch's journal must describe the same deployment: a binding they disagree on (or
         # whose journal cannot be read) is never interpreted (no observation of it is evidence of anything).
         "conflict": unreadable
@@ -315,12 +313,13 @@ def _request_pairs(requests, placements: list[dict]) -> list[list]:
 
 
 def _reservation_conflict(node, journal) -> str | None:
-    """A launch that recorded a target recorded its complete contract with it (``reservation``): a row whose
-    attempt, owner, route, target or journal version no longer matches it is never read or acted on. A journal
-    without a target is a legacy (version 1) launch, which recorded no contract."""
+    """Every launch of this release recorded its complete contract with its reservation (``reservation``): a row
+    whose attempt, owner, route, target, version, sender or reservation time no longer matches it is never read or
+    acted on. Only a genuine legacy launch (no journal, or a version 1 one, which the reader accepts only without
+    any evidence a reservation of this release records) has none. The same decision as ``_RESERVATION_HELD``."""
     from app.platform.work_node_journal import launch_doc
 
-    if journal is None or journal.target is None:
+    if journal is None or journal.version == 1:
         return None
     if journal.reservation is None or journal.reservation != launch_doc(node):
         return "reservation"
