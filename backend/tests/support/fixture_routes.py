@@ -450,6 +450,7 @@ MIGRATED_RESET_PILOT: frozenset[str] = frozenset(
         "test_work_node_image_build.py",
         "test_work_node_launch_inputs.py",
         "test_work_node_lifecycle.py",
+        "test_work_node_recovery_regressions.py",
         "test_work_node_notebook_isolation.py",
         "test_work_node_placement.py",
         "test_work_node_release.py",

@@ -368,6 +368,10 @@ def candidate_key(attempt_id: str, index: int) -> str:
 # The reason a settlement records on the request it found made the VM (its reply was lost): such an answer
 # carries no reply's own correlation (operation, immutable ID), only the settlement's.
 SETTLED_CREATED = "settled"
+# Recorded on a still-outstanding request whose reply contradicted itself (a failed insert naming a VM that exists,
+# an operation that named one VM and then another): no settlement binds, fails over from or releases it until an
+# operator reconciles it.
+CONFLICTING_EVIDENCE = "conflicting_evidence"
 
 
 def _read_v1(doc: dict) -> LaunchJournal:

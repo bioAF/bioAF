@@ -84,10 +84,18 @@ async def write_file_work(db: AsyncSession, *, node_id: int, org_id: int, pass_i
 
 
 async def _locked_journal(
-    db: AsyncSession, *, node_id: int, org_id: int, attempt_id: str, expected: dict | None = None, unclaimed=False
+    db: AsyncSession,
+    *,
+    node_id: int,
+    org_id: int,
+    attempt_id: str,
+    expected: dict | None = None,
+    unclaimed=False,
+    starting=False,
 ):
     """The row's status, stop claim and journal, locked for a read-merge-write; None when not this attempt (or,
-    with ``expected``, when its complete binding is no longer exactly that one)."""
+    with ``expected``, when its complete binding is no longer exactly that one; with ``starting``, when the node
+    is no longer starting)."""
     row = (
         await db.execute(
             text(
@@ -95,6 +103,7 @@ async def _locked_journal(
                 "FROM compute_sessions "
                 f"WHERE {_GUARD} AND launch_attempt_id = :attempt AND {_BINDING_HELD}"
                 + (f" AND {_UNCLAIMED}" if unclaimed else "")
+                + (" AND status = 'starting'" if starting else "")
                 + " FOR UPDATE"
             ),
             {"id": node_id, "org": org_id, "attempt": attempt_id, "binding": _doc(expected)},
@@ -207,6 +216,7 @@ async def update_journal(
     change,
     expected: dict | None = None,
     unclaimed: bool = False,
+    starting: bool = False,
 ) -> LaunchJournal | None:
     """Apply ``change(journal) -> journal`` to the current row's journal under the row lock (with ``expected``,
     only while the row's complete binding is still exactly that one: a settlement's result is applied only to
@@ -216,7 +226,13 @@ async def update_journal(
     already taken, or no longer applies) and this returns None."""
     async with session_factory() as db:
         row = await _locked_journal(
-            db, node_id=node_id, org_id=org_id, attempt_id=attempt_id, expected=expected, unclaimed=unclaimed
+            db,
+            node_id=node_id,
+            org_id=org_id,
+            attempt_id=attempt_id,
+            expected=expected,
+            unclaimed=unclaimed,
+            starting=starting,
         )
         if row is None:
             await db.rollback()

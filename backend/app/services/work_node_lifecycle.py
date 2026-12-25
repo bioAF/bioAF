@@ -24,7 +24,14 @@ from datetime import datetime, timedelta, timezone
 from app.adapters.failure_classification import FAILURE_REASON_QUOTA_EXCEEDED, FAILURE_REASON_UNKNOWN
 from app.exceptions import ValidationError
 from app.platform.work_node_inventory import LaunchTarget, ManagedInstance, Placement, RequestOutcome, binding_of
-from app.platform.work_node_journal import REFUSAL_CAPACITY, REFUSAL_QUOTA, LaunchRequest, parse_time
+from app.platform.work_node_journal import (
+    CONFLICTING_EVIDENCE,
+    REFUSAL_CAPACITY,
+    REFUSAL_QUOTA,
+    SETTLED_CREATED,
+    LaunchRequest,
+    parse_time,
+)
 from app.services import work_node_records as records
 
 logger = logging.getLogger("bioaf.work_nodes.lifecycle")
@@ -207,12 +214,18 @@ async def _record_answer(
     answer, or None when it changed and nothing was written."""
     key = opened.key
     reported = (str(outcome.instance.provider_instance_id or "") or None) if outcome.instance else None
-    if outcome.kind == "uncertain" and not outcome.operation and not reported:
+    if outcome.kind == "uncertain" and not outcome.operation and not reported and not outcome.conflict:
         return opened  # nothing to record: it stays "requested", and nothing is decided from the reply
     if outcome.kind == "uncertain":
         # Still "requested", but everything its reply reported is kept (its own operation, any immutable ID it
         # named): settlement reads exactly that operation, and requires exactly that VM, later.
-        answer = LaunchRequest(key=key, state="requested", operation=outcome.operation, instance_id=reported)
+        answer = LaunchRequest(
+            key=key,
+            state="requested",
+            operation=outcome.operation,
+            instance_id=reported,
+            reason=CONFLICTING_EVIDENCE if outcome.conflict else None,
+        )
     else:
         answer = LaunchRequest(
             key=key,
@@ -360,7 +373,7 @@ async def _observe(
         logger.warning("Work node %s: its binding conflicts (%s); not made available", node_id, binding["conflict"])
         return await _fail(session_factory, node_id, org_id, attempt_id, *_MISMATCH, binding=binding, observer=mine)
     while True:
-        if mine is not None and not await _renew_observer(session_factory, node_id, org_id, attempt_id):
+        if mine is not None and not await _renew_observer(session_factory, node_id, org_id, attempt_id, binding):
             logger.warning("Work node %s: its readiness was taken over; this observer stops", node_id)
             return "superseded"
         observation = await adapter.observe_instance(binding)
@@ -482,20 +495,32 @@ def start_readiness(
 
 
 async def claim_readiness(
-    session_factory, *, node_id: int, org_id: int, attempt_id: str, created_at: datetime | None, seen
+    session_factory,
+    *,
+    node_id: int,
+    org_id: int,
+    attempt_id: str,
+    created_at: datetime | None,
+    seen,
+    expected: dict,
+    ended: str | None = None,
 ) -> tuple[datetime, dict] | None:
     """The one readiness claim, for every writer (the launcher after its bind, discovery after it binds, the
     heartbeat resuming or taking over): compare-and-set against the observer the caller read (``seen``: None when
     none was recorded), stamped as seen at the claim, with the launch's one deadline (one already committed is
     never moved; otherwise ``launch_readiness_deadline`` of the locked journal). Returns the committed deadline and
     the binding as committed after the claim (what the observer's writes are then guarded on), or None when
-    another claimant holds readiness or the row is no longer this launch's."""
+    another claimant holds readiness, the binding is no longer ``expected`` (the binding document the caller
+    decided on), the node is no longer starting or a Stop owns it. ``ended``: discovery's end stamp, written in
+    the same guarded write when discovery bound the VM.)"""
     from app.services.work_node_service import launch_runner
 
     def claim(journal):
         if journal.readiness_runner != seen:
             return None
         deadline = launch_readiness_deadline(journal, created_at)
+        if ended is not None:
+            journal = replace(journal, discovery=replace(journal.discovery, ended=journal.discovery.ended or ended))
         return replace(
             journal,
             readiness_deadline=deadline.isoformat(),
@@ -503,7 +528,15 @@ async def claim_readiness(
         )
 
     claimed = await records.update_journal(
-        session_factory, node_id=node_id, org_id=org_id, attempt_id=attempt_id, change=claim
+        session_factory,
+        node_id=node_id,
+        org_id=org_id,
+        attempt_id=attempt_id,
+        change=claim,
+        # Only on the binding the caller decided on, while the node is still starting and no Stop owns it.
+        expected=expected,
+        unclaimed=True,
+        starting=True,
     )
     if claimed is None:
         return None
@@ -532,7 +565,7 @@ def observer_stale(runner, now: datetime) -> bool:
     return seen is None or now - seen >= OBSERVER_STALE
 
 
-async def _renew_observer(session_factory, node_id, org_id, attempt_id) -> bool:
+async def _renew_observer(session_factory, node_id, org_id, attempt_id, binding: dict) -> bool:
     """Stamp this process's observation of the launch as alive (bookkeeping, never evidence), only while it is
     still the recorded observer."""
     from app.services.work_node_service import launch_runner
@@ -546,7 +579,15 @@ async def _renew_observer(session_factory, node_id, org_id, attempt_id) -> bool:
 
     try:
         renewed = await records.update_journal(
-            session_factory, node_id=node_id, org_id=org_id, attempt_id=attempt_id, change=renew
+            session_factory,
+            node_id=node_id,
+            org_id=org_id,
+            attempt_id=attempt_id,
+            change=renew,
+            # The claim's guard: never once the node left `starting`, a Stop owns it or its binding moved.
+            expected=records.binding_doc(binding),
+            unclaimed=True,
+            starting=True,
         )
     except Exception:
         # Unknown: the observer keeps observing; whatever it writes still requires it is the recorded observer.
@@ -612,10 +653,19 @@ def runner_may_still_run(runner: dict | None, *, active_here: bool) -> bool:
 
 
 def _request_start(journal, created_at) -> datetime | None:
-    """When the launch's readiness window starts: when the provider answered with its VM (the created request's
-    answer, from the reply or the settlement that found it), else when the request that may have made it was sent
-    (a candidate refused for capacity made nothing and never shortens the alternate's window)."""
-    answered = [t for t in (parse_time(r.answered_at) for r in journal.requests if r.state == "created") if t]
+    """When the launch's readiness window starts: the successful create (the time the provider's own reply answered
+    with its VM), else, for an interrupted launch with no success time, when the request that may have made it was
+    sent (a candidate refused for capacity made nothing and never shortens the alternate's window). A settlement's
+    or discovery's own time never starts or restarts it."""
+    answered = [
+        t
+        for t in (
+            parse_time(r.answered_at)
+            for r in journal.requests
+            if r.state == "created" and r.reason != SETTLED_CREATED  # a settlement's own time never starts it
+        )
+        if t
+    ]
     if answered:
         return min(answered)
     live = [r for r in journal.requests if r.state != "refused"]
@@ -828,6 +878,7 @@ async def _resume_readiness(adapter, session_factory, node, journal) -> None:
         attempt_id=node.launch_attempt_id,
         created_at=node.created_at,
         seen=journal.readiness_runner,
+        expected=records.binding_doc(binding_of(node)),
     )
     if claimed is None or node.id in _OBSERVING:
         return  # another claimant (or this process's own observer, registered right after its claim) has it
@@ -950,6 +1001,10 @@ async def settled_outcome(adapter, node, *, timeout: float | None = None):
     if journal is None or sender_may_still_run(node, journal):
         return LaunchOutcome("unknown")
     if _contract_conflict(node):
+        return LaunchOutcome("unknown")
+    if any(r.reason == CONFLICTING_EVIDENCE for r in journal.requests if r.state != "refused"):
+        # A reply that contradicted itself is never settled automatically, whatever the provider reads now.
+        logger.warning("Work node %s: a request's reply contradicted itself; unresolved", node.id)
         return LaunchOutcome("unknown")
     if not journal.outstanding:
         return LaunchOutcome("none")
@@ -1364,12 +1419,12 @@ async def _run_round(adapter, session_factory, node, journal, now: datetime, tok
     if not await _holds_round(session_factory, node, token):
         return  # its time passed: another round may have claimed and acted since; nothing is applied
     if outcome.state == "created" and outcome.instance is not None:
-        if not await bind_found(session_factory, node, outcome.instance, journal=journal, unclaimed=True):
+        bound = await bind_found(session_factory, node, outcome.instance, journal=journal, unclaimed=True)
+        if not bound:
             return  # another launch's VM, or the row was bound meanwhile: never bound here
-        await _end_discovery(session_factory, node, "created")
+        claimed = None
         if node.status == "starting":
-            from app.services.work_node_service import launch_runner
-
+            # Discovery's end and the readiness claim in one guarded write on the binding it just recorded.
             claimed = await claim_readiness(
                 session_factory,
                 node_id=node.id,
@@ -1377,25 +1432,29 @@ async def _run_round(adapter, session_factory, node, journal, now: datetime, tok
                 attempt_id=node.launch_attempt_id,
                 created_at=node.created_at,
                 seen=journal.readiness_runner,
+                expected=bound,
+                ended=f"{_now().isoformat()} created",
             )
-            if claimed is None:
-                return  # another claimant holds readiness: none is started here
-            deadline, binding = claimed
-            if now >= deadline:
-                return  # past the launch's one window: the heartbeat fails it as unresolved
-            start_readiness(
-                adapter,
-                session_factory,
-                node_id=node.id,
-                org_id=node.organization_id,
-                attempt_id=node.launch_attempt_id,
-                binding=binding,
-                deadline=deadline,
-                ssh_username=await _ssh_username(session_factory, node.user_id),
-                allocation=(node.provider_metadata or {}).get("allocation"),
-                expected_image=expected_image_of(journal),
-                observer=launch_runner(),  # the identity just committed
-            )
+        if claimed is None:
+            await _end_discovery(session_factory, node, "created")
+            return  # not starting, a Stop owns it, or another claimant holds readiness: none is started here
+        from app.services.work_node_service import launch_runner
+
+        deadline, binding = claimed
+        # The launch's original window: past it, the observer fails the launch at its first poll.
+        start_readiness(
+            adapter,
+            session_factory,
+            node_id=node.id,
+            org_id=node.organization_id,
+            attempt_id=node.launch_attempt_id,
+            binding=binding,
+            deadline=deadline,
+            ssh_username=await _ssh_username(session_factory, node.user_id),
+            allocation=(node.provider_metadata or {}).get("allocation"),
+            expected_image=expected_image_of(journal),
+            observer=launch_runner(),  # the identity just committed
+        )
         return
     if outcome.state == "none":
         # Applied as strictly as a binding: only while the row's complete evidence is still exactly what the

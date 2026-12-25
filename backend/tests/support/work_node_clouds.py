@@ -230,8 +230,12 @@ class FakeGceOperation:
 
     def __init__(self, gce: "FakeGce", zone: str, name: str, outcome: str):
         self._gce, self.zone, self.name, self.outcome = gce, zone, name, outcome
-        self.error_code = {"stockout": "ZONE_RESOURCE_POOL_EXHAUSTED", "quota": "QUOTA_EXCEEDED"}.get(outcome)
+        # As the SDK's ExtendedOperation reports a failure: ``error_code`` is the numeric HTTP status and
+        # ``error_message`` its text; GCE's own reason is only in the structured ``error.errors[].code``.
+        self.error_code = {"stockout": 503, "quota": 403}.get(outcome)
         self.error_message = {"stockout": "does not have enough resources", "quota": "Quota exceeded"}.get(outcome)
+        code = {"stockout": "ZONE_RESOURCE_POOL_EXHAUSTED", "quota": "QUOTA_EXCEEDED"}.get(outcome)
+        self.error = _OpError(code) if code else None
         self.name = f"operation-{zone}-{name}"
 
     @property

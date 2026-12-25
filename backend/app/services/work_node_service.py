@@ -174,7 +174,13 @@ async def _apply_placement(
         # The same guarded claim as every readiness writer: only while no observer was recorded since the bind (a
         # worker that claimed readiness while this launcher was delayed keeps it, with its deadline).
         claimed = await lifecycle.claim_readiness(
-            session_factory, node_id=node_id, org_id=org_id, attempt_id=attempt_id, created_at=None, seen=None
+            session_factory,
+            node_id=node_id,
+            org_id=org_id,
+            attempt_id=attempt_id,
+            created_at=None,
+            seen=None,
+            expected=bound,  # the binding this launcher recorded: never a binding, status or owner changed since
         )
         if claimed is None or not claimed[1].get("provider_instance_id"):
             # Claimed by another worker, or no immutable ID yet: the background pass completes the binding from

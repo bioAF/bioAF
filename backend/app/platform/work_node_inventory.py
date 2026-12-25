@@ -124,6 +124,9 @@ class RequestOutcome:
     instance: ManagedInstance | None = None
     operation: str | None = None
     detail: str | None = None
+    # ``uncertain`` only: the reply contradicted itself (the adapter's reading of its own evidence). The request is
+    # kept outstanding and marked so: nothing is ever settled from it automatically.
+    conflict: bool = False
 
 
 @dataclass(frozen=True)
