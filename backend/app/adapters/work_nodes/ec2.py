@@ -320,6 +320,7 @@ class Ec2VmInstance(VmInstance):
                 region,
                 (Placement(zone=None, subnet_id=subnet_id),),
                 deployment=self._snapshot(cfg, vm_spec),
+                answer_correlation="instance_id",  # a RunInstances reply names its instance
             )
         try:
             doc = json.loads(raw)
@@ -356,7 +357,13 @@ class Ec2VmInstance(VmInstance):
             zones.add(s["availability_zone"])
             placements.append(Placement(zone=s["availability_zone"], subnet_id=s["id"]))
         return LaunchTarget(
-            "ec2", account, region, tuple(placements), network=doc["vpc_id"], deployment=self._snapshot(cfg, vm_spec)
+            "ec2",
+            account,
+            region,
+            tuple(placements),
+            network=doc["vpc_id"],
+            deployment=self._snapshot(cfg, vm_spec),
+            answer_correlation="instance_id",  # a RunInstances reply names its instance
         )
 
     def _snapshot(self, cfg: dict, vm_spec: dict | None = None) -> tuple[tuple[str, str], ...]:

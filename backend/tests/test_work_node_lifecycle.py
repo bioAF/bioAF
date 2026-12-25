@@ -1911,12 +1911,12 @@ async def test_two_concurrent_placements_of_one_launch_send_one_request(
         node_id, placement = await _captured_placement(
             session, cloud, fake, comp_bio_user, seed_environment, seed_project
         )
-        # As if this launch had sent nothing yet: its requests cleared, the cloud emptied.
+        # As if this launch had sent nothing yet: its requests and their count cleared, the cloud emptied.
         async with async_session_factory() as db:
             await db.execute(
                 text(
-                    "UPDATE compute_sessions SET provider_metadata = jsonb_set(provider_metadata, "
-                    "'{launch_journal,requests}', '[]'::jsonb) WHERE id = :id"
+                    "UPDATE compute_sessions SET provider_metadata = jsonb_set(jsonb_set(provider_metadata, "
+                    "'{launch_journal,requests}', '[]'::jsonb), '{launch_journal,sent}', '0') WHERE id = :id"
                 ),
                 {"id": node_id},
             )
@@ -4182,8 +4182,10 @@ async def test_a_launch_left_by_a_replaced_container_is_recovered_within_its_win
         assert bool(row.gce_instance_name) == bound
         later = work_node_lifecycle._now() + timedelta(minutes=75)
         with patch.object(work_node_lifecycle, "_now", return_value=later):
-            await work_node_lifecycle.advance_launches(adapter, async_session_factory)
-            await work_node_lifecycle.advance_launches(adapter, async_session_factory)
+            for _ in range(2):
+                await work_node_lifecycle.advance_launches(adapter, async_session_factory)
+                for task in await _readiness_tasks():
+                    await asyncio.wait_for(task, 10)  # a taken-over observer, already past the window
     row = await _fresh(node_id)
     assert row.status == "failed", (row.status, row.failure_message)
     assert row.sync_private_key and row.access_url is None
@@ -4236,6 +4238,349 @@ async def test_a_request_whose_correlation_was_removed_or_replaced_never_authori
             else:
                 ((zone, name),) = fake.instances
                 fake.boot(zone, name, "34.0.0.7")
+            with patch.object(work_node_lifecycle, "runner_may_still_run", return_value=False):
+                for _ in range(2):
+                    await work_node_lifecycle.advance_launches(adapter, async_session_factory)
+                    for task in await _readiness_tasks():
+                        await asyncio.wait_for(task, 10)
+        row = await _fresh(node_id)
+        assert row.status != "running" and row.access_url is None
+        await _seed(session, working_bucket_name="bioaf-working")
+        with contextlib.ExitStack() as stack:
+            for p in [*_saved_then(), patch.object(work_node_lifecycle, "runner_may_still_run", return_value=False)]:
+                stack.enter_context(p)
+            status = await _stop(comp_bio_user, node_id)
+    row = await _fresh(node_id)
+    assert not _vm_deletes(cloud, fake)
+    assert status != "stopped" and row.sync_private_key
+
+
+# -- Round 19 -----------------------------------------------------------------------------------------------
+
+
+def _vm_of(cloud, fake):
+    if cloud == "aws":
+        (iid,) = fake.instances
+        return iid
+    ((zone, name),) = fake.instances
+    return zone, name
+
+
+def _boot(cloud, fake):
+    if cloud == "aws":
+        fake.boot(_vm_of(cloud, fake), "34.0.0.7")
+    else:
+        zone, name = _vm_of(cloud, fake)
+        fake.boot(zone, name, "34.0.0.7")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["refused_naming_the_vm", "emptied"])
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+async def test_lost_or_contradictory_request_history_never_reads_as_nothing_launched(
+    session,
+    comp_bio_user,
+    seed_environment,
+    seed_project,
+    seed_session_credentials,
+    seed_platform_config,
+    cloud,
+    change,
+):
+    """Round 19 item 1: the VM was made; before the bind, its request is recorded `refused` while still naming
+    the VM, or the request list is emptied. Discovery, key replacement and a Stop all read that as unresolved:
+    nothing reports the launch as never made, the key is not replaced, the Stop never records `stopped` or
+    discards the sync key, and the VM is never left behind as released."""
+    from app.database import async_session_factory
+    from app.exceptions import ConflictError
+    from app.services import work_node_lifecycle, work_node_records
+    from app.services.session_credential_service import SessionCredentialService
+
+    sql = {
+        "refused_naming_the_vm": "jsonb_set(provider_metadata, '{launch_journal,requests,0,state}', '\"refused\"')",
+        "emptied": "jsonb_set(provider_metadata, '{launch_journal,requests}', '[]')",
+    }[change]
+    fake: Any = FakeEc2() if cloud == "aws" else FakeGce()
+    async with _cloud(session, cloud, fake) as adapter:
+        real_bind = work_node_records.bind_instance
+
+        async def change_then_bind(*args, **kwargs):
+            if kwargs.get("request") is not None:
+                async with async_session_factory() as db:
+                    await db.execute(
+                        text(f"UPDATE compute_sessions SET provider_metadata = {sql} WHERE id = :id"),
+                        {"id": kwargs["node_id"]},
+                    )
+                    await db.commit()
+            return await real_bind(*args, **kwargs)
+
+        with (
+            patch.object(work_node_records, "bind_instance", side_effect=change_then_bind),
+            patch("app.services.work_node_lifecycle.start_readiness"),
+        ):
+            node_id = await _launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+        _boot(cloud, fake)
+        with patch.object(work_node_lifecycle, "runner_may_still_run", return_value=False):
+            await work_node_lifecycle.advance_launches(adapter, async_session_factory)
+        row = await _fresh(node_id)
+        assert row.failure_message != work_node_lifecycle.NOTHING_CREATED_MESSAGE
+        with (
+            patch("app.services.work_node_lifecycle.runner_may_still_run", return_value=False),
+            patch("app.services.session_credential_service.get_work_node_adapter", return_value=adapter),
+        ):
+            async with async_session_factory() as db:
+                with pytest.raises(ConflictError):
+                    await SessionCredentialService.assert_key_replaceable(
+                        db, comp_bio_user.id, comp_bio_user.organization_id
+                    )
+        await _seed(session, working_bucket_name="bioaf-working")
+        with contextlib.ExitStack() as stack:
+            for p in [*_saved_then(), patch.object(work_node_lifecycle, "runner_may_still_run", return_value=False)]:
+                stack.enter_context(p)
+            status = await _stop(comp_bio_user, node_id)
+    row = await _fresh(node_id)
+    assert status != "stopped" and row.status != "stopped"
+    assert row.sync_private_key
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("then", ["readiness", "stop"])
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+async def test_a_stale_discovery_round_never_invalidates_the_launch_that_bound_meanwhile(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config, cloud, then
+):
+    """Round 19 item 2, separate sessions and barriers: another process's heartbeat reads the launch while its
+    request is outstanding; the launch then completes and binds; the heartbeat resumes its discovery round on its
+    earlier read. Its claim is guarded by that evidence: nothing is written, readiness publishes access (or a
+    Stop releases normally)."""
+    from app.database import async_session_factory
+    from app.services import work_node_lifecycle
+
+    fake: Any = FakeEc2() if cloud == "aws" else FakeGce()
+    async with _cloud(session, cloud, fake) as adapter:
+        gate = asyncio.Event()
+        seen: dict = {}
+        real_send = adapter.send_request
+        real_claim = work_node_lifecycle._claim_discovery_round
+
+        async def gated_send(vm_spec, placement, **kw):
+            seen["node_id"] = int(vm_spec["session_id"])
+            await gate.wait()  # held until the heartbeat has read the outstanding request
+            outcome = await real_send(vm_spec, placement, **kw)
+            _boot(cloud, fake)
+            return outcome
+
+        async def bound(node_id) -> bool:
+            return bool((await _fresh(node_id)).provider_instance_id)
+
+        async def stale_claim(session_factory, node, journal, now):
+            assert journal.requests and journal.requests[0].state == "requested"
+            gate.set()
+            await _until(lambda: bound(node.id))
+            seen["claimed"] = await real_claim(session_factory, node, journal, now)
+            return seen["claimed"]
+
+        with patch.object(adapter, "send_request", side_effect=gated_send):
+            launch = asyncio.create_task(_launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id))
+            await _until(lambda: asyncio.sleep(0, result="node_id" in seen))
+            with (
+                patch.object(work_node_lifecycle, "sender_may_still_run", return_value=False),
+                patch.object(work_node_lifecycle, "_claim_discovery_round", side_effect=stale_claim),
+            ):
+                await work_node_lifecycle.advance_launches(adapter, async_session_factory)
+            await asyncio.wait_for(launch, 30)
+        node_id = seen["node_id"]
+        assert seen["claimed"] is None  # the stale round claimed nothing
+        if then == "readiness":
+            for task in await _readiness_tasks():
+                await asyncio.wait_for(task, 10)
+            row = await _fresh(node_id)
+            assert row.status == "running" and row.access_url
+            return
+        for task in await _readiness_tasks():
+            task.cancel()
+        await _seed(session, working_bucket_name="bioaf-working")
+        with contextlib.ExitStack() as stack:
+            for p in [*_saved_then(), patch.object(work_node_lifecycle, "runner_may_still_run", return_value=False)]:
+                stack.enter_context(p)
+            status = await _stop(comp_bio_user, node_id)
+    row = await _fresh(node_id)
+    assert (status, row.stop_failure) == ("stopped", None)
+    assert _vm_deletes(cloud, fake)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+async def test_a_failed_bind_handler_never_fails_a_launch_the_heartbeat_recovered(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config, cloud
+):
+    """Round 19 item 3: the launch's own bind raises; before its handler records the failure, the heartbeat
+    recovers the VM and binds it. The handler's failure is guarded: the recovered launch is not failed."""
+    from app.database import async_session_factory
+    from app.services import work_node_lifecycle, work_node_records
+
+    fake: Any = FakeEc2() if cloud == "aws" else FakeGce()
+    async with _cloud(session, cloud, fake) as adapter:
+        real_bind = work_node_records.bind_instance
+        calls: list = []
+
+        async def raise_after_recovery(*args, **kwargs):
+            calls.append(kwargs.get("request") is not None)
+            if len(calls) == 1:
+                with patch.object(work_node_lifecycle, "sender_may_still_run", return_value=False):
+                    await work_node_lifecycle.advance_launches(adapter, async_session_factory)
+                raise RuntimeError("connection reset during the bind")
+            return await real_bind(*args, **kwargs)
+
+        with (
+            patch.object(work_node_records, "bind_instance", side_effect=raise_after_recovery),
+            patch("app.services.work_node_lifecycle.start_readiness"),
+        ):
+            node_id = await _launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+    row = await _fresh(node_id)
+    assert len(calls) >= 2, "the heartbeat bound the VM"
+    assert row.gce_instance_name and row.status == "starting", (row.status, row.failure_message)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+async def test_a_simulated_launch_publishes_access_only_on_its_recorded_answer(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config, cloud
+):
+    """Round 19 item 3: a simulated (local mode) launch's recorded answer is removed right after its bind. Its
+    immediate publication is guarded like readiness: it never becomes `running`."""
+    from app.adapters.work_nodes.gce import GCEWorkNodeProvider
+    from app.database import async_session_factory
+    from app.services import work_node_records
+
+    cls = Ec2WorkNodeProvider if cloud == "aws" else GCEWorkNodeProvider
+    local = build_mode_adapter(cls, session_factory=async_session_factory, mode=ComputeMode.LOCAL)
+    fake: Any = FakeEc2() if cloud == "aws" else FakeGce()
+    async with _cloud(session, cloud, fake):
+        real_bind = work_node_records.bind_instance
+
+        async def bind_then_remove_answer(*args, **kwargs):
+            doc = await real_bind(*args, **kwargs)
+            if doc:
+                async with async_session_factory() as db:
+                    await db.execute(
+                        text(
+                            "UPDATE compute_sessions SET provider_metadata = provider_metadata "
+                            "#- '{launch_journal,answer}' WHERE id = :id"
+                        ),
+                        {"id": kwargs["node_id"]},
+                    )
+                    await db.commit()
+            return doc
+
+        with (
+            patch("app.services.work_node_service.get_work_node_adapter", return_value=local),
+            patch.object(work_node_records, "bind_instance", side_effect=bind_then_remove_answer),
+        ):
+            node_id = await _launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+    row = await _fresh(node_id)
+    assert row.gce_instance_name, "the simulated launch bound"
+    assert row.status != "running" and row.access_url is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bound", [True, False], ids=["bound", "unbound"])
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+async def test_a_replaced_containers_launch_is_taken_over_inside_its_original_window(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config, cloud, bound
+):
+    """Round 19 item 4: the launch's sender and observer ran in a container that was replaced. Inside the
+    launch's original window (two or three minutes on, not at its end) the heartbeat takes the stale observer
+    over (a bound launch becomes `running` on a healthy VM) or settles the unbound launch (its VM is bound)."""
+    from datetime import timedelta
+
+    from google.api_core.exceptions import DeadlineExceeded
+
+    from app.platform.work_node_inventory import RequestOutcome
+    from app.database import async_session_factory
+    from app.services import work_node_lifecycle
+
+    fake: Any = (
+        FakeEc2()
+        if cloud == "aws"
+        else FakeGce(zone_behaviors={} if bound else {"us-central1-b": ("made", DeadlineExceeded("no answer"))})
+    )
+    foreign = {"container_id": "replaced", "container_start": "boot:1", "pid": 7}
+    async with _cloud(session, cloud, fake) as adapter:
+        with (
+            patch("app.services.work_node_lifecycle.start_readiness"),
+            patch("app.services.work_node_service.launch_runner", return_value=foreign),
+        ):
+            if cloud == "aws" and not bound:
+                real_send = adapter.send_request
+
+                async def lost_reply(vm_spec, placement, **kw):
+                    await real_send(vm_spec, placement, **kw)
+                    return RequestOutcome("uncertain", detail="ReadTimeoutError")
+
+                with patch.object(adapter, "send_request", side_effect=lost_reply):
+                    node_id = await _launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+            else:
+                node_id = await _launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+        _boot(cloud, fake)
+        assert bool((await _fresh(node_id)).gce_instance_name) == bound
+        later = work_node_lifecycle._now() + timedelta(minutes=2 if bound else 3)
+        with patch.object(work_node_lifecycle, "_now", return_value=later):
+            for _ in range(2):
+                await work_node_lifecycle.advance_launches(adapter, async_session_factory)
+                for task in await _readiness_tasks():
+                    await asyncio.wait_for(task, 10)
+    row = await _fresh(node_id)
+    assert row.gce_instance_name, "the launch's VM is bound"
+    if bound:
+        assert row.status == "running" and row.access_url, (row.status, row.failure_message)
+    else:
+        assert row.status in ("starting", "running"), (row.status, row.failure_message)
+    assert row.sync_private_key
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer", ["empty", "without_correlation"])
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+async def test_an_incomplete_recorded_answer_never_authorizes_access_or_release(
+    session,
+    comp_bio_user,
+    seed_environment,
+    seed_project,
+    seed_session_credentials,
+    seed_platform_config,
+    cloud,
+    answer,
+):
+    """Round 19 item 5: right after the bind its recorded answer becomes `{}`, or loses its correlation field.
+    The answer must be exactly the created request: no access is published, nothing is deleted, the key is
+    kept."""
+    from app.database import async_session_factory
+    from app.services import work_node_lifecycle, work_node_records
+
+    field = "instance_id" if cloud == "aws" else "operation"
+    sql = {
+        "empty": "jsonb_set(provider_metadata, '{launch_journal,answer}', '{}')",
+        "without_correlation": f"provider_metadata #- '{{launch_journal,answer,{field}}}'",
+    }[answer]
+    fake: Any = FakeEc2() if cloud == "aws" else FakeGce()
+    async with _cloud(session, cloud, fake) as adapter:
+        real_bind = work_node_records.bind_instance
+
+        async def bind_then_change(*args, **kwargs):
+            doc = await real_bind(*args, **kwargs)
+            if doc:
+                async with async_session_factory() as db:
+                    await db.execute(
+                        text(f"UPDATE compute_sessions SET provider_metadata = {sql} WHERE id = :id"),
+                        {"id": kwargs["node_id"]},
+                    )
+                    await db.commit()
+            return doc
+
+        with patch.object(work_node_records, "bind_instance", side_effect=bind_then_change):
+            node_id = await _launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+            _boot(cloud, fake)
             with patch.object(work_node_lifecycle, "runner_may_still_run", return_value=False):
                 for _ in range(2):
                     await work_node_lifecycle.advance_launches(adapter, async_session_factory)

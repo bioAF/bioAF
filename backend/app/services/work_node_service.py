@@ -117,7 +117,7 @@ async def _apply_placement(
 
     if placed.kind == "created" and placed.instance is not None:
         instance = placed.instance
-        if not await records.bind_instance(
+        bound = await records.bind_instance(
             session_factory,
             node_id=node_id,
             org_id=org_id,
@@ -129,13 +129,20 @@ async def _apply_placement(
             expected_launch=expected_launch,  # the complete evidence the request that made it was sent on
             request=placed.request,  # the created request the reply answered, unchanged
             answer=placed.request,  # recorded with the binding: every later phase requires it unchanged
-        ):
+        )
+        if not bound:
             # Another binding is recorded (or the row moved on): this created VM is not the node's. Nothing
             # else is recorded for it here; discovery and Stop work from the recorded binding.
             logger.warning("Work node %s: its created VM conflicts with the recorded binding; not bound", node_id)
             return
         if placed.local:
-            # Synchronous (simulated) adapters have nothing to poll: their result is immediate.
+            # Synchronous (simulated) adapters have nothing to poll: their result is immediate, published only on
+            # exactly the binding this bind recorded, and only while the binding owner accepts it (its contract,
+            # its recorded answer and correlation).
+            decided_on = await lifecycle.current_binding(session_factory, node_id, org_id)
+            if decided_on is None or decided_on.get("conflict") or records.binding_doc(decided_on) != bound:
+                logger.warning("Work node %s: its binding changed or conflicts; not made available", node_id)
+                return
             await records.transition(
                 session_factory,
                 node_id=node_id,
@@ -144,6 +151,7 @@ async def _apply_placement(
                 from_statuses=("starting",),
                 to="running",
                 access_url="ssh://127.0.0.1:22",
+                binding=decided_on,
             )
             return
         allocation = machine.allocation()
@@ -885,17 +893,26 @@ class WorkNodeService:
                 from app.database import async_session_factory
                 from app.services import work_node_records as records
 
-                # After the reservation only a guarded write: a Stop that won keeps its state.
-                await records.transition(
-                    async_session_factory,
-                    node_id=compute_session.id,
-                    org_id=compute_session.organization_id,
-                    attempt_id=compute_session.launch_attempt_id,
-                    from_statuses=("starting",),
-                    to="failed",
-                    failure_reason=FAILURE_REASON_UNKNOWN,
-                    failure_message=message,
+                from app.services import work_node_lifecycle as _lifecycle
+
+                # After the reservation only a guarded write: a Stop that won keeps its state, and a launch the
+                # heartbeat recovered (bound) meanwhile is never failed by this handler. Decided on the row as it
+                # stands now, and written only while it still is exactly that, unbound.
+                decided_on = await _lifecycle.current_binding(
+                    async_session_factory, compute_session.id, compute_session.organization_id
                 )
+                if decided_on is not None and not decided_on.get("instance_name"):
+                    await records.transition(
+                        async_session_factory,
+                        node_id=compute_session.id,
+                        org_id=compute_session.organization_id,
+                        attempt_id=compute_session.launch_attempt_id,
+                        from_statuses=("starting",),
+                        to="failed",
+                        failure_reason=FAILURE_REASON_UNKNOWN,
+                        failure_message=message,
+                        binding=decided_on,
+                    )
         if reserved:
             await session.refresh(compute_session)
 

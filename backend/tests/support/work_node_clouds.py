@@ -706,6 +706,11 @@ def reserve(node):
 
     metadata = node.provider_metadata or {}
     journal = metadata.get("launch_journal") if isinstance(metadata, dict) else None
+    if isinstance(journal, dict) and journal.get("version") == 2 and "sent" not in journal:
+        # Every opened request is counted with it (``sent``): a fixture's list is everything it sent.
+        requests = journal.get("requests")
+        journal = {**journal, "sent": len(requests) if isinstance(requests, list) else 0}
+        node.provider_metadata = metadata = {**metadata, "launch_journal": journal}
     if isinstance(journal, dict) and journal.get("version") == 2 and "target" not in journal:
         # Every version 2 journal is a reservation's, which records its target: a fixture that names none gets
         # the one that constrains nothing beyond what the row already says (a local node is simulated).
@@ -733,7 +738,7 @@ def reserve(node):
         answer = {"key": key, "state": "created", "zone": getattr(node, "gce_zone", None)}
         if getattr(node, "provider_instance_id", None):
             answer["instance_id"] = str(node.provider_instance_id)
-        journal = {**journal, "requests": [{k: v for k, v in answer.items() if v is not None}]}
+        journal = {**journal, "requests": [{k: v for k, v in answer.items() if v is not None}], "sent": 1}
         node.provider_metadata = metadata = {**metadata, "launch_journal": journal}
     if isinstance(journal, dict) and journal.get("version") == 2 and "answer" not in journal:
         # The bind that recorded (or, for a fixture bound later, records) the VM records the created request it

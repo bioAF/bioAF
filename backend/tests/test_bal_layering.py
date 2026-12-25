@@ -839,3 +839,60 @@ def test_no_service_imports_a_provider_implementation():
         if found:
             leaks[str(path.relative_to(_BACKEND_APP))] = sorted(found)
     assert leaks == {}
+
+
+# -- Provider-independent Work Node policy (ADR-065; step 11 addendum) ------------------------------------------
+#
+# Shared Work Node policy (the platform layer and the lifecycle services) decides on normalized evidence the
+# adapters supply, never on which provider recorded it: no comparison against a provider's name.
+
+_PROVIDER_NAMES = frozenset({"gce", "ec2", "gcp", "aws"})
+_SHARED_WORK_NODE_POLICY = (
+    "app/platform/work_node_inventory.py",
+    "app/platform/work_node_journal.py",
+    "app/services/work_node_lifecycle.py",
+    "app/services/work_node_records.py",
+    "app/services/work_node_service.py",
+    "app/services/work_node_stop.py",
+    "app/services/session_credential_service.py",
+)
+
+
+def _provider_branches(source: str) -> list[int]:
+    """Lines where ``source`` compares a value with a provider name (``==``, ``!=``, ``in``, ``not in``)."""
+    import ast
+
+    lines = []
+    for node in ast.walk(ast.parse(source)):
+        if not isinstance(node, ast.Compare):
+            continue
+        operands = [node.left, *node.comparators]
+        for operand in operands:
+            constants = (
+                [operand]
+                if isinstance(operand, ast.Constant)
+                else list(operand.elts)
+                if isinstance(operand, (ast.Tuple, ast.List, ast.Set))
+                else []
+            )
+            if any(isinstance(c, ast.Constant) and c.value in _PROVIDER_NAMES for c in constants):
+                lines.append(node.lineno)
+                break
+    return lines
+
+
+def test_the_provider_branch_detector_finds_every_comparison_form():
+    assert _provider_branches('if provider == "gce":\n    pass\n') == [1]
+    assert _provider_branches('ok = "ec2" != backend\n') == [1]
+    assert _provider_branches('ok = provider in ("gce", "other")\n') == [1]
+    assert _provider_branches('ok = provider == field\nlabel = "gce"\n') == []
+
+
+def test_shared_work_node_policy_never_branches_on_a_provider():
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    found = {
+        path: lines for path in _SHARED_WORK_NODE_POLICY if (lines := _provider_branches((root / path).read_text()))
+    }
+    assert not found, f"shared Work Node policy branches on a provider name: {found}"

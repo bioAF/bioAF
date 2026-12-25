@@ -324,6 +324,7 @@ async def _observe(
         logger.warning("Work node %s: its binding conflicts (%s); not made available", node_id, binding["conflict"])
         return await _fail(session_factory, node_id, org_id, attempt_id, *_MISMATCH, binding=binding)
     while True:
+        await _renew_observer(session_factory, node_id, org_id, attempt_id)
         observation = await adapter.observe_instance(binding)
         if observation.state != "unknown":
             last_state = observation.state
@@ -431,12 +432,52 @@ def start_readiness(
 
 
 def journal_with_readiness(deadline: datetime, runner: dict):
-    """A journal change recording the readiness deadline and the process observing it."""
+    """A journal change recording the readiness deadline and the process observing it (stamped as seen now)."""
 
     def change(journal):
-        return replace(journal, readiness_deadline=deadline.isoformat(), readiness_runner=runner)
+        return replace(
+            journal, readiness_deadline=deadline.isoformat(), readiness_runner={**runner, "seen_at": _now().isoformat()}
+        )
 
     return change
+
+
+# An observer renews its stamp every poll (``READINESS_INTERVAL``); one not seen for this long has stopped,
+# whatever container it ran in, and is taken over inside the launch's original window.
+OBSERVER_STALE = timedelta(seconds=30)
+# A sender in a container this process cannot vouch for records every request before it sends it (and its answer
+# after): with no recorded activity for this long (longer than one provider call), it is no longer sending.
+SENDER_GRACE = timedelta(minutes=2)
+
+
+def _observer(runner) -> dict:
+    """An observer's identity, without its liveness stamp."""
+    return {k: v for k, v in (runner or {}).items() if k != "seen_at"}
+
+
+def observer_stale(runner, now: datetime) -> bool:
+    seen = parse_time((runner or {}).get("seen_at")) if isinstance(runner, dict) else None
+    return seen is None or now - seen >= OBSERVER_STALE
+
+
+async def _renew_observer(session_factory, node_id, org_id, attempt_id) -> None:
+    """Stamp this process's observation of the launch as alive (bookkeeping, never evidence), only while it is
+    still the recorded observer."""
+    from app.services.work_node_service import launch_runner
+
+    mine = launch_runner()
+
+    def renew(journal):
+        if _observer(journal.readiness_runner) != _observer(mine):
+            return None
+        return replace(journal, readiness_runner={**mine, "seen_at": _now().isoformat()})
+
+    try:
+        await records.update_journal(
+            session_factory, node_id=node_id, org_id=org_id, attempt_id=attempt_id, change=renew
+        )
+    except Exception:
+        logger.warning("Work node %s: could not renew its readiness observer", node_id)
 
 
 def readiness_deadline_of(journal) -> datetime | None:
@@ -679,10 +720,15 @@ async def _resume_readiness(adapter, session_factory, node, journal) -> None:
     # No recorded observer (a restart between the binding's commit and the readiness handoff) is no
     # observer at all: the launch is resumed, never left waiting on nobody.
     deadline = launch_readiness_deadline(journal, node.created_at)
-    if journal.readiness_runner is not None and runner_may_still_run(journal.readiness_runner, active_here=False):
-        # An observer this process cannot vouch for (another container) may still be running: no second one is
-        # started. Its uncertainty never outlasts the window: past it, the launch fails as unresolved, guarded
-        # by the evidence read, keeping its keys (a live observer that already finished it changes nothing).
+    if (
+        journal.readiness_runner is not None
+        and runner_may_still_run(journal.readiness_runner, active_here=False)
+        and not observer_stale(journal.readiness_runner, _now())
+    ):
+        # An observer that may still be running and renewed its stamp recently (another container's included) is
+        # left to it: no second one is started. One whose stamp went stale has stopped and is taken over below,
+        # with the launch's original deadline. Past the window the launch fails as unresolved, guarded by the
+        # evidence read, keeping its keys.
         if _now() >= deadline:
             await _fail(
                 session_factory,
@@ -749,7 +795,23 @@ def sender_may_still_run(node, journal) -> bool:
         return False
     if journal.runner is None:
         return True
-    return runner_may_still_run(journal.runner, active_here=False)
+    if not runner_may_still_run(journal.runner, active_here=False):
+        return False
+    from app.services.runner_identity import current_runner, same_container
+
+    if same_container(journal.runner, current_runner()):
+        return True  # this container's own live process
+    # A sender in a container this one cannot vouch for: it records every request before sending it and its
+    # answer after, so with no recorded activity for longer than one provider call it is no longer sending.
+    return _now() < _last_activity(node, journal) + SENDER_GRACE
+
+
+def _last_activity(node, journal) -> datetime:
+    times = [parse_time(journal.reserved_at)]
+    for request in journal.requests:
+        times += [parse_time(request.sent_at), parse_time(request.answered_at)]
+    known = [t for t in times if t is not None]
+    return max(known) if known else (node.created_at or _now())
 
 
 def sender_bound(node, journal) -> datetime:
@@ -1159,6 +1221,9 @@ async def _claim_discovery_round(session_factory, node, journal, now: datetime) 
         org_id=node.organization_id,
         attempt_id=node.launch_attempt_id,
         change=claim,
+        # Only on the evidence this round was decided on: a launch that bound (or whose evidence changed) since
+        # it was read is never given a round, so a stale heartbeat never works on it.
+        expected=_settled_on(node),
     )
     if claimed is None:
         await _release_round(session_factory, node, token)

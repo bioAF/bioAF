@@ -281,7 +281,14 @@ class GceVmInstance(VmInstance):
             raise ValidationError("GCP project or zone not configured")
         region = configured_zone.rsplit("-", 1)[0]
         zones = tuple(Placement(zone=f"{region}-{suffix}") for suffix in GCE_ZONE_SUFFIXES)
-        return LaunchTarget("gce", project, region, zones, network=vm_spec.get("network") or "default")
+        return LaunchTarget(
+            "gce",
+            project,
+            region,
+            zones,
+            network=vm_spec.get("network") or "default",
+            answer_correlation="operation",  # an insert reply names its operation
+        )
 
     async def inspect_image(self, reference: dict) -> list | None:
         """The GCE image a launch reference names, as neutral facts (see ``vm_image_policy``).

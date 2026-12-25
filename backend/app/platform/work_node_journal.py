@@ -113,6 +113,9 @@ class LaunchJournal:
     # The created request exactly as the bind that recorded the VM read it (``request_doc``): every later phase
     # requires the journal's created request to still carry it (``work_node_inventory.answer_conflict``).
     answer: dict | None = None
+    # How many requests this launch has opened, recorded with each one (``with_request``): a list shorter than
+    # it is lost request history, never a reservation that sent nothing.
+    sent: int = 0
 
     @property
     def sent_any(self) -> bool:
@@ -139,6 +142,7 @@ class LaunchJournal:
             merged.append(_merge_request(existing, entry))
         if not placed:
             merged.append(entry)
+            return replace(self, requests=tuple(merged), sent=self.sent + 1)
         return replace(self, requests=tuple(merged))
 
     def to_dict(self) -> dict:
@@ -147,6 +151,7 @@ class LaunchJournal:
         doc: dict[str, Any] = {"requests": [r.to_dict() for r in self.requests]}
         if self.version != 1:
             doc["version"] = JOURNAL_VERSION
+            doc["sent"] = self.sent
         if self.runner is not None:
             doc["runner"] = self.runner
         if self.target is not None:
@@ -301,6 +306,9 @@ _V2_FIELDS = frozenset(LaunchRequest.__dataclass_fields__)
 def _v2_request(raw: dict) -> LaunchRequest:
     if not isinstance(raw, dict) or not raw.get("key") or raw.get("state") not in REQUEST_STATES:
         raise JournalError("malformed launch request")
+    if raw.get("state") == "refused" and raw.get("instance_id"):
+        # A refusal proves nothing was made; one naming a VM contradicts itself and is never read as either.
+        raise JournalError("a refused launch request names a VM")
     _text_fields(raw, _V2_FIELDS)
     _timestamps(raw.get("sent_at"), raw.get("answered_at"))
     return LaunchRequest(**{k: v for k, v in raw.items() if k in _V2_FIELDS})
@@ -402,6 +410,11 @@ def _read_v2(doc: dict) -> LaunchJournal:
         # Every version 2 journal was written by a reservation that recorded its target: one without it is
         # incomplete evidence, never a legacy launch.
         raise JournalError("a version 2 launch journal has no recorded target")
+    sent = doc.get("sent")
+    if not isinstance(sent, int) or isinstance(sent, bool) or sent != len(requests):
+        # Every request opened is counted with it: a list that does not match the count is lost (or added)
+        # request history, never read as what was sent.
+        raise JournalError("the launch journal's requests do not match its send count")
     _timestamps(_field(doc, "reserved_at", str))
     return LaunchJournal(
         version=JOURNAL_VERSION,
@@ -410,5 +423,6 @@ def _read_v2(doc: dict) -> LaunchJournal:
         reserved_at=_field(doc, "reserved_at", str),
         reservation=_field(doc, "reservation", dict),
         answer=_field(doc, "answer", dict),
+        sent=sent,
         **_bookkeeping(doc),
     )

@@ -58,6 +58,10 @@ class Storage:
 
 
 def _node(cloud, instance, *, route="public", keys=True, metadata=None):
+    return reserve(_bare_node(cloud, instance, route=route, keys=keys, metadata=metadata))
+
+
+def _bare_node(cloud, instance, *, route="public", keys=True, metadata=None):
     return SimpleNamespace(
         id=7,
         organization_id=1,

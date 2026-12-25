@@ -355,6 +355,7 @@ async def test_a_changed_storage_generation_publishes_and_registers_nothing(sess
                 "target": {"storage": {"generation": "gen-1", "working_bucket": WORKING}},
             },
         }
+        reserve(node)  # as its reservation recorded the target
         await session.commit()
 
         assert not await _settle(comp_bio_user, node.id)

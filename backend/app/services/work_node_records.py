@@ -342,7 +342,7 @@ async def transition(
     access_url: str | None = None,
     failure_reason: str | None = None,
     failure_message: str | None = None,
-    binding: dict | None = None,
+    binding: dict,
 ) -> bool:
     """Move the node to ``to`` only from ``from_statuses``, for this attempt, with no Stop claimed, and (with
     ``binding``) only while the row still records exactly that VM: its name, zone and immutable ID.
@@ -360,14 +360,10 @@ async def transition(
         "from_statuses": list(from_statuses),
     }
     sets = "status = :to, access_url = :url"
-    bound = ""
-    if binding is not None:
-        # The binding the readiness observation was of: a VM bound since (or a replaced one) never gets this
-        # observation's access published.
-        # The whole recorded binding the observation was of (``_BINDING_DOC``): VM, project, recorded target
-        # and requests. A row rebound or re-evidenced since never gets this observation's result.
-        bound = f" AND {_BINDING_HELD}"
-        params.update(binding=_doc(binding_doc(binding)))
+    # Mandatory: the complete recorded binding the deciding phase read (``_BINDING_DOC``: VM, project, attempt,
+    # owner, route, journal evidence, allocation). A row rebound or re-evidenced since never gets the result.
+    bound = f" AND {_BINDING_HELD}"
+    params.update(binding=_doc(binding_doc(binding)))
     # Access is published only while the row still matches the contract its reservation recorded.
     reserved = f" AND {_RESERVATION_HELD}" if to == "running" else ""
     if failure_reason is not None or failure_message is not None:
@@ -392,8 +388,10 @@ async def transition(
 # while it still holds it, and every Stop write compares it, so a displaced or expired worker changes nothing.
 
 
-# The readiness bookkeeping a launch journal carries (when the readiness window ends, which process observes it):
-# records of who is watching, never evidence about the launch or its VM.
+# The readiness bookkeeping a launch journal carries (when the readiness window ends, which process observes it,
+# and its liveness stamp): records of who is watching, never evidence about the launch or its VM. Discovery stays
+# evidence (its rounds are what a settlement is decided on); a stale round never writes it (its claim is guarded
+# by the evidence it read).
 _READINESS_BOOKKEEPING = ("readiness_deadline", "readiness_runner")
 # The launch journal's complete evidence: the whole recorded document (target, requests, version, sender,
 # reservation and its time, discovery), less only its readiness bookkeeping; a journal that is not a document

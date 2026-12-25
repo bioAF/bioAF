@@ -77,6 +77,10 @@ class LaunchTarget:
     # Local (simulated) mode: no VM exists. Recorded so no real backend ever reads or acts on this binding,
     # and the simulated backend never acts on a real one.
     simulated: bool = False
+    # The request field a reply's "created" answer carries as that reply's own correlation, as the adapter
+    # supplies it (normalized evidence: a GCE insert operation, an EC2 immutable ID). Shared policy reads only
+    # this field's name, never which provider it is.
+    answer_correlation: str | None = None
 
     def to_dict(self) -> dict:
         doc = {
@@ -87,6 +91,8 @@ class LaunchTarget:
         }
         if self.simulated:
             doc["simulated"] = True
+        if self.answer_correlation:
+            doc["answer_correlation"] = self.answer_correlation
         if self.network:
             doc["network"] = self.network
         if self.deployment:
@@ -421,12 +427,15 @@ def request_correlated(request, *, attempt_id, target: dict | None) -> bool:
         if index is None or not attempt_id or request.idempotency != candidate_key(str(attempt_id), index):
             return False
     if request.state == "created" and request.reason != SETTLED_CREATED and not target.get("simulated"):
-        provider = target.get("provider")
-        if provider == "gce" and not request.operation:
-            return False
-        if provider == "ec2" and not request.instance_id:
+        # The reply's own correlation, named by the adapter that recorded the target (provider-independent).
+        field = target.get("answer_correlation")
+        if field and not (field in _CORRELATION_FIELDS and getattr(request, field, None)):
             return False
     return True
+
+
+# Request fields an adapter may name as a reply's own correlation.
+_CORRELATION_FIELDS = ("operation", "instance_id", "idempotency")
 
 
 def answer_conflict(node, journal) -> str | None:
@@ -441,8 +450,10 @@ def answer_conflict(node, journal) -> str | None:
     if len(created) != 1:
         return None  # judged by ``_binding_conflict`` (exactly one created answer)
     (request,) = created
-    recorded = request.to_dict()
-    if not isinstance(journal.answer, dict) or any(recorded.get(k) != v for k, v in journal.answer.items()):
+    # Exact: the journal's created request is the whole answer the bind recorded, field for field (an empty,
+    # partial or extended answer is not it). A partial binding (its ID recorded later) changes the row, never
+    # the answered request, so it keeps the same answer.
+    if not isinstance(journal.answer, dict) or journal.answer != request.to_dict():
         return "answer"
     if not request_correlated(request, attempt_id=getattr(node, "launch_attempt_id", None), target=journal.target):
         return "correlation"
@@ -477,6 +488,10 @@ def _tail(value) -> str:
 _OBSERVED_DEPLOYMENT = ("security_group_ids", "instance_profile")
 
 
+# An adapter that does not observe a VM's account passes nothing for it (``target_mismatch``).
+_UNREPORTED: object = object()
+
+
 def target_mismatch(
     binding: dict,
     *,
@@ -488,7 +503,7 @@ def target_mismatch(
     image_id=None,
     check_image: bool = False,
     provider: str | None = None,
-    account: str | None = None,
+    account: object = _UNREPORTED,
     installation: str | None = None,
     deployment_facts: dict | None = None,
     check_deployment: bool = False,
@@ -505,8 +520,10 @@ def target_mismatch(
         return "immutable_id"
     if binding.get("provider") and provider and binding["provider"] != provider:
         return "deployment"
-    if binding.get("account") and provider == "ec2" and str(account or "") != str(binding["account"]):
-        return "deployment"  # a recorded account needs the reservation owner's own evidence, and the same
+    if binding.get("account") and account is not _UNREPORTED and str(account or "") != str(binding["account"]):
+        # An adapter that observes the VM's account reports it (absent or other: a mismatch); one that does not
+        # observe accounts reports nothing. Shared policy never asks which provider it is.
+        return "deployment"
     if installation is not None and labels.get(installation_tag_key(provider)) != installation:
         return "deployment"
     if labels.get("bioaf-managed") != "true":
