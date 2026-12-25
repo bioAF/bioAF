@@ -147,8 +147,11 @@ matches it is never made available, observed, saved or deleted: a launch in prog
 and a Stop ends `stop_failed` with an unknown state. A record of this release that has lost its journal, its
 target or its version (or whose recorded times are not times, or whose launch attempt is gone) is damaged
 evidence, never treated as one from an earlier release: nothing is decided on it, its key is kept, and once the
-launch's window passes it fails with its evidence kept. A VM found by recovery answers a request only through
-that request's own ClientToken (EC2) or insert operation (GCE). A VM is made available or released only when exactly one request of its
+launch's window passes it fails with its evidence kept. A VM answers a request only when that request carries the
+token the launch derives for its placement and, for a reply's answer, that reply's own insert operation (GCE) or
+instance ID (EC2); the bind records the answer it read, and every later step requires it unchanged. A launch
+whose earlier worker ran in a container that was replaced is recovered once its own window ends: it fails as
+unresolved with its keys kept, and a Stop or discovery can then settle it. A VM is made available or released only when exactly one request of its
 launch is answered as having made it and every other was refused (a Stop or discovery that finds the VM records
 that answer when it binds it). A row that keeps a VM's immutable ID but neither its name nor its launch
 attempt keeps its key, and a Stop of it ends `stop_failed` with an unknown state.

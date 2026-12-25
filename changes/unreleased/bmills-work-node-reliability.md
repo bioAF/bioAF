@@ -257,3 +257,6 @@
 - A damaged modern record (missing journal, attempt or valid times) is never read as legacy and expires at its
   window; settlement correlates a VM with its own request; negative settlements and expired-attempt counts are
   guarded like bindings and live claims.
+- Every launch-driven failure is guarded by the evidence it read; a replaced container's in-flight work no
+  longer blocks recovery past the launch's window; one request-correlation decision covers bind, recovery and
+  authorization.
