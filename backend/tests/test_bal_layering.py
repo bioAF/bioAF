@@ -878,23 +878,25 @@ def _decision_owner_files() -> list:
     return sorted({path for pattern in _DECISION_OWNER_PATTERNS for path in root.glob(pattern)})
 
 
-# Decision owners that still name a provider, each with its reason. Monotonic: a stale entry or a new one fails.
-#   cluster_catalog: the step 06 cluster catalogs (per-provider shapes, disks, quota rules) are data keyed by cloud
-#   and depend on services (cluster quota, the machine catalog), so they cannot move behind the BAL (adapters never
-#   import services) until those dependencies do; machine choice reads them only as shape facts.
-DECISION_OWNER_PROVIDER_ALLOWLIST: dict[str, str] = {
-    "app/services/cluster_catalog.py": "step 06 cluster catalogs: provider-keyed data depending on services",
+# The only provider names a decision owner may carry: catalog data, never a selection. Each entry is a file, the
+# constructor call and its keyword whose constant value is the record's own provider tag; any other occurrence in
+# that file (a comparison, a mapping key, a default, an argument) fails like it would anywhere else.
+#   cluster_catalog: the step 06 cluster catalogs are records tagged with their cloud; which one applies is chosen
+#   from the tag and the policy's default, never by naming a provider.
+DECISION_OWNER_PROVIDER_DATA: dict[str, tuple[str, str]] = {
+    "app/services/cluster_catalog.py": ("ClusterCatalog", "provider"),
 }
 
 
-def _provider_names_in(source: str, names=None) -> list[int]:
+def _provider_names_in(source: str, names=None, *, data: tuple[str, str] | None = None) -> list[int]:
     """Lines where ``source`` names a provider in code, in any form: a comparison, a mapping key or value, an
-    argument, a constant. Docstrings are prose and do not count."""
+    argument, a constant. Docstrings are prose and do not count; with ``data`` (a constructor and keyword), neither
+    does a constant that is exactly that keyword's value in a call to that constructor."""
     import ast
 
     names = _provider_names() if names is None else names
     tree = ast.parse(source)
-    docstrings = {
+    skipped = {
         id(node.body[0].value)
         for node in ast.walk(tree)
         if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
@@ -902,11 +904,20 @@ def _provider_names_in(source: str, names=None) -> list[int]:
         and isinstance(node.body[0], ast.Expr)
         and isinstance(node.body[0].value, ast.Constant)
     }
+    if data is not None:
+        constructor, keyword = data
+        skipped |= {
+            id(kw.value)
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == constructor
+            for kw in node.keywords
+            if kw.arg == keyword and isinstance(kw.value, ast.Constant)
+        }
     return sorted(
         {
             node.lineno
             for node in ast.walk(tree)
-            if isinstance(node, ast.Constant) and node.value in names and id(node) not in docstrings
+            if isinstance(node, ast.Constant) and node.value in names and id(node) not in skipped
         }
     )
 
@@ -924,6 +935,14 @@ def test_the_provider_name_detector_is_independent_of_syntax():
     assert _provider_names_in('x = catalog_for("aws")\n') == [1]  # an argument
     assert _provider_names_in('KIND = "gce"\n') == [1]  # a constant
     assert _provider_names_in('def f():\n    """gce and ec2 differ."""\n    return field\n') == []
+    data = ("ClusterCatalog", "provider")
+    assert _provider_names_in('A = ClusterCatalog(provider="aws", x=1)\n', data=data) == []  # the record's own tag
+    # Anything else in an exempt file still counts: a selection by name, a default, a mapping key, another keyword.
+    assert _provider_names_in('A = ClusterCatalog(provider="aws")\nB = {"aws": A}\n', data=data) == [2]
+    assert _provider_names_in('def f(p):\n    return C.get(p or "gcp")\n', data=data) == [2]
+    assert _provider_names_in('if p == "aws":\n    pass\n', data=data) == [1]
+    assert _provider_names_in('A = ClusterCatalog(kind="aws")\n', data=data) == [1]
+    assert _provider_names_in('A = Other(provider="aws")\n', data=data) == [1]
 
 
 def test_the_decision_map_is_scanned_in_full():
@@ -946,17 +965,31 @@ def test_no_decision_owner_names_a_provider():
     found = {
         rel: lines
         for path in _decision_owner_files()
-        if (rel := str(path.relative_to(root))) not in DECISION_OWNER_PROVIDER_ALLOWLIST
-        and (lines := _provider_names_in(path.read_text()))
+        if (
+            lines := _provider_names_in(
+                path.read_text(), data=DECISION_OWNER_PROVIDER_DATA.get(rel := str(path.relative_to(root)))
+            )
+        )
     }
     assert not found, f"a decision owner names a provider (move the mechanics behind the BAL): {found}"
 
 
-def test_the_decision_owner_allowlist_has_no_stale_entries():
+def test_the_catalog_data_exemption_is_exactly_one_tag_per_cloud():
+    """The exemption carries data only: each cloud's record is tagged once, and the file is a decision owner."""
+    import ast
+
+    from app.platform.cloud_provider import POLICY
+
     root = __import__("pathlib").Path(__file__).resolve().parents[1]
-    stale = [rel for rel in DECISION_OWNER_PROVIDER_ALLOWLIST if not _provider_names_in((root / rel).read_text())]
-    assert not stale, f"no longer names a provider; remove it from the allowlist: {stale}"
-
-
-def test_the_decision_owner_allowlist_count_is_pinned():
-    assert len(DECISION_OWNER_PROVIDER_ALLOWLIST) == 1
+    assert set(DECISION_OWNER_PROVIDER_DATA) == {"app/services/cluster_catalog.py"}
+    owners = {str(p.relative_to(root)) for p in _decision_owner_files()}
+    for rel, (constructor, keyword) in DECISION_OWNER_PROVIDER_DATA.items():
+        assert rel in owners
+        tags = [
+            kw.value.value
+            for node in ast.walk(ast.parse((root / rel).read_text()))
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == constructor
+            for kw in node.keywords
+            if kw.arg == keyword and isinstance(kw.value, ast.Constant)
+        ]
+        assert sorted(tags) == sorted(POLICY), tags

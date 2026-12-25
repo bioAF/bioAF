@@ -18,6 +18,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from app.adapters.compute import ec2_quota
+from app.platform.cloud_provider import DEFAULT_CLOUD_PROVIDER
 from app.services.cluster_quota import PoolPlan, QuotaDemand, gce_demand
 from app.platform.node_capacity import (
     GKE_ALLOCATABLE_FALLBACK,
@@ -242,9 +243,11 @@ _AWS = ClusterCatalog(
     _quota_demand=_ec2_quota_demand,
 )
 
-_CATALOGS = {"gcp": _GCP, "aws": _AWS}
+# Each record carries its own cloud tag; which one applies is chosen from that tag and the policy's default.
+_CATALOGS = {catalog.provider: catalog for catalog in (_GCP, _AWS)}
 
 
 def catalog_for(provider: str | None) -> ClusterCatalog:
-    """The catalog for an installation's provider (unset means GCP, as for every legacy install)."""
-    return _CATALOGS.get(provider or "gcp", _GCP)
+    """The catalog for an installation's provider (unset means the policy's default, as for every legacy install)."""
+    default = _CATALOGS[DEFAULT_CLOUD_PROVIDER]
+    return _CATALOGS.get(provider or DEFAULT_CLOUD_PROVIDER, default)
