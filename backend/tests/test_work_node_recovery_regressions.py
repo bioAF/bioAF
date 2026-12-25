@@ -5,9 +5,12 @@ missing fields and refresh behavior are the SDK's. PostgreSQL, real adapters, si
 cases stub output saving, so the assertions concern authorization and release only.
 """
 
+import asyncio
 import contextlib
+import threading
 from datetime import datetime, timezone, timedelta
 from types import SimpleNamespace as NS
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -310,3 +313,256 @@ async def test_stop_excludes_readiness(
                 assert row.status == "stopped" and obs.call_count == 0 and prev == j.readiness_runner
                 if case == "before":
                     assert not ready.call_count
+
+
+# -- Round 24: the reviewer's follow-up cases (insert history across polls and cancellation, a transient name miss,
+# structured-only operation errors, discovery and heartbeat sharing a binding, retry after operator reconciliation).
+
+
+async def stop_node(session, user, node_id):
+    await lifecycle_tests._seed(session, working_bucket_name="bioaf-working")
+    with contextlib.ExitStack() as stack:
+        for p in lifecycle_tests._saved_then():
+            stack.enter_context(p)
+        return await lifecycle_tests._stop(user, node_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case",
+    [
+        "clean",
+        "stockout",
+        "visible",
+        "not_found_once",
+        "structured_only",
+        "intermediate_match",
+        "intermediate_change",
+        "cancel_match",
+        "cancel_change",
+    ],
+)
+async def test_insert_history(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config, case
+):
+    """Drive the SDK through multiple polls, a transient 404 and real cancellation at a worker barrier."""
+    from google.cloud import compute_v1 as compute
+    from google.auth.credentials import AnonymousCredentials
+    from google.api_core.exceptions import NotFound
+
+    sdk = compute.InstancesClient(credentials=AnonymousCredentials())
+    fake = lifecycle_tests.FakeGce(zone_behaviors={"us-central1-b": "stockout"} if case == "stockout" else {})
+    first_zone = "us-central1-b"
+    real_insert, real_get = fake.insert, fake.get
+    responses = []
+    history = []
+    hidden = []
+    polling = threading.Event()
+    resume = threading.Event()
+    finished = threading.Event()
+
+    def poll(request, *args, **kw):
+        try:
+            if case.startswith("cancel"):
+                polling.set()
+                assert resume.wait(20)
+            if case.startswith("intermediate") and len(history) == 1:
+                target = 9999 if case == "intermediate_change" else 4242
+                history.append(target)
+                return compute.Operation(
+                    name=request.operation, status=compute.Operation.Status.RUNNING, target_id=target
+                )
+            history.append(4242)
+            return compute.Operation(name=request.operation, status=compute.Operation.Status.DONE, target_id=4242)
+        finally:
+            finished.set()
+
+    sdk._transport = SimpleNamespace(
+        _zone_operations_client=SimpleNamespace(get=poll),
+        insert="insert",
+        _wrapped_methods={"insert": lambda *a, **k: responses[0]},
+        _credentials=AnonymousCredentials(),
+    )
+
+    def insert(**kw):
+        op = real_insert(**kw)
+        if kw["zone"] != first_zone:
+            return op
+        if case in ("stockout", "visible", "not_found_once", "structured_only"):
+            code = "ZONE_RESOURCE_POOL_EXHAUSTED"
+            fake.operations[-1]["error"] = code
+            http = (
+                {}
+                if case == "structured_only"
+                else {"http_error_status_code": 503, "http_error_message": "resource unavailable"}
+            )
+            response = compute.Operation(
+                name=op.name,
+                status=compute.Operation.Status.DONE,
+                error={"errors": [{"code": code, "message": "resource unavailable"}]},
+                target_id=op.target_id,
+                **http,
+            )
+        else:
+            target = 0 if case.startswith("intermediate") else 9999 if case == "cancel_change" else op.target_id
+            response = compute.Operation(name=op.name, status=compute.Operation.Status.RUNNING, target_id=target)
+        responses.append(response)
+        history.append(response.target_id)
+        return sdk.insert(**kw)
+
+    def get(*args, **kw):
+        if case == "not_found_once" and kw.get("instance") and kw.get("zone") == first_zone and not hidden:
+            hidden.append(kw["instance"])
+            raise NotFound("VM temporarily absent from the name lookup")
+        return real_get(*args, **kw)
+
+    async with lifecycle_tests._cloud(session, "gcp", fake) as adapter:
+        with (
+            patch.object(fake, "insert", side_effect=insert),
+            patch.object(fake, "get", side_effect=get),
+            patch.object(lifecycle, "start_readiness") as ready,
+        ):
+            launch = asyncio.create_task(
+                lifecycle_tests._launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+            )
+            if case.startswith("cancel"):
+                try:
+                    assert await asyncio.to_thread(polling.wait, 12)
+                    launch.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await launch
+                    nid = int(fake.inserts()[0]["instance"].labels["bioaf-session"])
+                finally:
+                    resume.set()
+                assert await asyncio.to_thread(finished.wait, 10)
+            else:
+                nid = await launch
+            for zone, name in fake.instances:
+                fake.boot(zone, name)
+            with patch.object(lifecycle, "runner_may_still_run", return_value=False):
+                if not ready.called:
+                    await lifecycle.advance_launches(adapter, database.async_session_factory)
+                if ready.called:
+                    await lifecycle.observe_readiness(*ready.call_args.args, **ready.call_args.kwargs)
+                bound = await lifecycle_tests._fresh(nid)
+                stopped = await stop_node(session, comp_bio_user, nid)
+            after = await lifecycle_tests._fresh(nid)
+            deletes = len(lifecycle_tests._vm_deletes("gcp", fake))
+            if case in ("clean", "stockout", "intermediate_match", "cancel_match"):
+                assert len(fake.inserts()) == (2 if case == "stockout" else 1)
+                assert bound.status == "running" and bound.access_url and stopped == "stopped" and deletes == 1
+            else:
+                if case == "not_found_once":
+                    assert hidden
+                assert len(fake.inserts()) == 1
+                assert not bound.access_url and not bound.provider_instance_id
+                assert not deletes and stopped == "stop_failed" and after.sync_private_key
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+@pytest.mark.parametrize("handoff", [False, True], ids=["discovery_alone", "heartbeat_claims_first"])
+async def test_discovery_and_heartbeat_share_binding(
+    session,
+    comp_bio_user,
+    seed_environment,
+    seed_project,
+    seed_session_credentials,
+    seed_platform_config,
+    cloud,
+    handoff,
+):
+    """Let another heartbeat claim after discovery binds, before discovery claims readiness."""
+    from botocore.exceptions import ReadTimeoutError
+    from google.api_core.exceptions import DeadlineExceeded
+    from app.services import work_node_service as service
+
+    fake = (
+        lifecycle_tests.FakeEc2(run_behaviors=[("lost", ReadTimeoutError(endpoint_url="https://ec2"))])
+        if cloud == "aws"
+        else lifecycle_tests.FakeGce(zone_behaviors={"us-central1-b": ("made", DeadlineExceeded("lost"))})
+    )
+    start = datetime.now(timezone.utc)
+    clock, controlled = lifecycle_tests._clock(start)
+    async with lifecycle_tests._cloud(session, cloud, fake) as adapter:
+        with (
+            controlled,
+            patch.object(lifecycle, "start_readiness") as ready,
+            patch.object(lifecycle, "runner_may_still_run", return_value=False),
+        ):
+            nid = await lifecycle_tests._launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+            lifecycle_tests._boot(cloud, fake)
+            assert not ready.called
+            clock[0] = start + timedelta(seconds=270)
+            original = lifecycle.claim_readiness
+
+            async def interleave(*args, **kwargs):
+                if handoff and kwargs.get("ended"):
+                    with patch.object(service, "_PROCESS_TOKEN", "second-worker"):
+                        await lifecycle.advance_launches(adapter, database.async_session_factory)
+                    assert ready.call_count == 1
+                return await original(*args, **kwargs)
+
+            with patch.object(lifecycle, "claim_readiness", side_effect=interleave):
+                await lifecycle.advance_launches(adapter, database.async_session_factory)
+            assert ready.call_count == 1
+            worker = "second-worker" if handoff else service._PROCESS_TOKEN
+            with patch.object(service, "_PROCESS_TOKEN", worker):
+                result = await lifecycle.observe_readiness(*ready.call_args.args, **ready.call_args.kwargs)
+            assert result == "running", result
+            first = await lifecycle_tests._fresh(nid)
+            clock[0] = start + timedelta(seconds=330)
+            ready.reset_mock()
+            await lifecycle.advance_launches(adapter, database.async_session_factory)
+            if ready.called:
+                await lifecycle.observe_readiness(*ready.call_args.args, **ready.call_args.kwargs)
+            final = await lifecycle_tests._fresh(nid)
+            assert first.status == "running" and final.status == "running" and final.access_url
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["bound_removed", "conflict_live", "conflict_removed"])
+async def test_retry_after_operator_reconciliation(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config, case
+):
+    """An operator has verified the only named ID and removed it. Retry must examine the new proof."""
+    from tests.support.work_node_clouds import FakeGceOperation
+
+    fake = lifecycle_tests.FakeGce()
+    real_insert = fake.insert
+
+    def insert(project, zone, instance_resource):
+        operation = real_insert(project=project, zone=zone, instance_resource=instance_resource)
+        if case == "bound_removed":
+            return operation
+        fake.operations[-1]["error"] = "QUOTA_EXCEEDED"
+        return FakeGceOperation(fake, zone, instance_resource.name, "quota")
+
+    async with lifecycle_tests._cloud(session, "gcp", fake) as adapter:
+        with patch.object(fake, "insert", side_effect=insert), patch.object(lifecycle, "start_readiness"):
+            nid = await lifecycle_tests._launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+        initial = await lifecycle_tests._fresh(nid)
+        (request,) = read_journal(initial.provider_metadata).requests
+        ((zone, name),) = fake.instances
+        assert request.instance_id == str(fake.instances[(zone, name)].id)
+        if case != "bound_removed":
+            assert await stop_node(session, comp_bio_user, nid) == "stop_failed"
+        if case.endswith("_removed"):
+            # The cloud now reports one successful insert and a successful external delete for that exact VM.
+            fake.operations[0]["error"] = None
+            fake.caller = "operator@example.invalid"
+            fake.delete(project=fake.project, zone=zone, instance=name)
+            assert not fake.instances
+            assert str(fake.operations[-1]["target_id"]) == request.instance_id
+        count = len(fake.calls)
+        with patch.object(adapter, "settle_launch", wraps=adapter.settle_launch) as settled:
+            result = await stop_node(session, comp_bio_user, nid)
+        final = await lifecycle_tests._fresh(nid)
+        calls = [name for name, _ in fake.calls[count:]]
+        assert "delete" not in calls
+        if case == "conflict_live":
+            assert result == "stop_failed" and final.sync_private_key
+        else:
+            if case == "conflict_removed":
+                assert settled.call_count, "the retry examined the provider's new evidence"
+            assert result == "stopped" and not final.sync_private_key

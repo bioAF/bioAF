@@ -2785,7 +2785,8 @@ async def test_a_reply_binds_only_while_its_correlated_request_is_unchanged(
     readiness.assert_not_called()
     (request,) = read_journal(row.provider_metadata).requests
     assert request.state != "created" or which == "refused"
-    assert request.instance_id is None
+    # GCE records the ID its insert operation named while it waited (evidence, kept), never a binding.
+    assert request.instance_id is None or (cloud == "gcp" and request.state != "created")
 
 
 async def _launch_input_case(session, user, seed_environment, seed_project, cloud, file, storage, between=None):

@@ -37,6 +37,9 @@ class LaunchOutcome:
 
     state: str
     instance: ManagedInstance | None = None
+    # Immutable IDs the provider's own evidence shows were made for this launch's requests and have since been
+    # deleted (a finished, successful delete of exactly that VM): the only way a reported ID settles to ``none``.
+    removed: frozenset[str] = frozenset()
 
 
 def journal_entry(key: str, state: str, **fields) -> dict:

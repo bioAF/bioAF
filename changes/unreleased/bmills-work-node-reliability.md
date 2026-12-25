@@ -279,3 +279,6 @@
 - GCE refusals are classified by structured operation error codes only; a self-contradicting insert reply is
   marked and never settled automatically; the VM an insert names is kept from before polling; operation polling
   runs off the event loop; readiness claims and renewals stop once the node leaves `starting` or a Stop owns it.
+- GCE insert evidence is recorded as each poll names it; a failed insert naming a VM never fails over; a
+  completion carrying only structured errors is a failure; a reported VM settles to none only from GCE's own
+  delete operation of exactly that VM; a discovery round that loses the readiness claim writes nothing.

@@ -157,8 +157,10 @@ rewritten). Every immutable ID a provider's reply reports is kept, even when the
 different VM found later is never made available or deleted until the two are reconciled. That includes the VM a GCE insert's operation names before its wait timed out, and an
 absence read later never settles a request whose reply named a VM: it stays unresolved with its key kept. A GCE
 reply that contradicts itself (a failed insert naming a VM that exists, or an operation that names one VM and then
-another) is marked `conflicting_evidence` on its request: nothing fails over from it, binds it or releases it until
-you reconcile it. GCE refusals are classified only by the operation's structured error codes (a confirmed zone
+another) is marked `conflicting_evidence` on its request: nothing fails over from it, binds it or releases it. Every
+ID the insert operation names is recorded as soon as it is seen (a cancelled launcher keeps it), and a failed insert
+that names a VM never moves to another zone. To reconcile, delete each named VM yourself: a later Retry stop reads
+GCE's own delete operation of exactly that VM and then records `stopped`. GCE refusals are classified only by the operation's structured error codes (a confirmed zone
 stockout moves to the next zone; a quota code stops placement), never by HTTP status or message wording. A VM is bound, at the first reply or in recovery alike, only when the provider itself ties it to the
 request (the ClientToken the EC2 instance reports, or a GCE insert operation that names exactly that VM). Only the
 launch's recorded readiness observer can make the node available, and readiness is claimed one way by every

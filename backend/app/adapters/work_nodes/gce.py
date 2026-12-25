@@ -30,6 +30,8 @@ logger = logging.getLogger("bioaf.adapters.work_nodes.gce")
 
 # How long one candidate request waits for GCE to finish its insert operation before it is uncertain.
 INSERT_WAIT_SECONDS = 120
+# Seconds between refreshes of an insert operation while it is waited on (each refresh's target is evidence).
+INSERT_POLL_INTERVAL = 2.0
 # The insert operation error codes that prove a zone had no capacity for the request.
 _STOCKOUT_CODES = {"ZONE_RESOURCE_POOL_EXHAUSTED", "ZONE_RESOURCE_POOL_EXHAUSTED_WITH_DETAILS"}
 
@@ -421,8 +423,12 @@ class GceVmInstance(VmInstance):
             instance.scheduling = scheduling
         return instance
 
-    async def send_request(self, vm_spec: dict, placement, *, idempotency: str | None):
+    async def send_request(self, vm_spec: dict, placement, *, idempotency: str | None, report=None):
         """Insert the VM into ``placement.zone`` and report what GCE's answer proves (RequestOutcome).
+
+        ``report``: an async callback the caller records evidence with as soon as it exists (the insert's own
+        operation and every immutable ID an observation names, as an ``uncertain`` RequestOutcome), so a
+        cancelled or interrupted wait never loses it.
 
         GCE inserts are asynchronous: only an insert operation GCE reports done with an error proves no VM
         was made (a zone stockout is the capacity refusal). A synchronous 4xx rejection made nothing. A
@@ -470,9 +476,6 @@ class GceVmInstance(VmInstance):
             return RequestOutcome("uncertain", detail=type(exc).__name__)
         # Missing evidence is None at this boundary (never ""): the shared verification reads None as not reported.
         operation_ref = str(getattr(operation, "name", None) or "") or None
-        # What the insert's reply named before any polling (attribute reads only, no refresh): the identity a later
-        # refresh must agree with.
-        initial_target = _target_of(operation)
 
         def reported(target: str | None) -> ManagedInstance | None:
             """The VM the insert's operation names, kept as the request's evidence on every exit (never verified
@@ -483,38 +486,76 @@ class GceVmInstance(VmInstance):
                 name=instance.name, session_id=str(vm_spec.get("session_id")), zone=zone, provider_instance_id=target
             )
 
-        def wait():
-            """The whole operation evaluation off the event loop (the SDK refreshes on ``done()`` and ``result()``):
-            (settled cleanly, finished with an error, its structured error codes, what was raised)."""
+        async def record(target: str | None, *, conflict: bool = False) -> None:
+            if report is None or not (operation_ref or target or conflict):
+                return
             try:
-                operation.result(timeout=INSERT_WAIT_SECONDS)
-                return True, False, frozenset(), ""
-            except Exception as exc:
-                failed = _finished_with_error(operation)
-                return False, failed, _error_codes(operation) if failed else frozenset(), type(exc).__name__
+                await report(
+                    RequestOutcome("uncertain", operation=operation_ref, instance=reported(target), conflict=conflict)
+                )
+            except Exception as exc:  # the final answer is recorded again; nothing is decided from this failure
+                logger.warning("Could not record insert evidence of %s: %s", instance.name, type(exc).__name__)
 
-        settled, failed, codes, raised = await asyncio.to_thread(wait)
-        target_now = _target_of(operation)
-        if initial_target and target_now and target_now != initial_target:
-            # The operation named one VM and now names another: conflicting evidence binds, fails over and deletes
-            # nothing. Both stay with the request (the first as its reported ID).
-            logger.warning("Insert of work node %s in %s named two VMs", instance.name, zone)
-            return RequestOutcome(
-                "uncertain",
-                operation=operation_ref,
-                detail="target_changed",
-                instance=reported(initial_target),
-                conflict=True,
-            )
-        target_id = initial_target or target_now
+        # Every immutable ID any observation of the operation names, in order (the reply's first, before any
+        # polling; then each refresh). Two different IDs are conflicting evidence, wherever they were seen.
+        seen: list[str] = []
+
+        async def observe(target: str | None) -> bool:
+            """Record a newly named ID at once; False when it contradicts one seen before."""
+            if not target or target in seen:
+                return True
+            seen.append(target)
+            conflict = len(seen) > 1
+            await record(seen[0], conflict=conflict)
+            return not conflict
+
+        await record(None)  # the operation reference, before any wait
+        await observe(_target_of(operation))
+
+        def poll():
+            """One refresh of the operation off the event loop (the SDK's ``done()`` reads GCE)."""
+            return bool(operation.done()), _target_of(operation)
+
+        settled = failed = False
+        raised = ""
+        codes: frozenset[str] = frozenset()
+        waited_until = asyncio.get_running_loop().time() + INSERT_WAIT_SECONDS
+        while True:
+            try:
+                done, target = await asyncio.to_thread(poll)
+            except Exception as exc:
+                raised = type(exc).__name__
+                break
+            if not await observe(target):
+                logger.warning("Insert of work node %s in %s named two VMs", instance.name, zone)
+                return RequestOutcome(
+                    "uncertain",
+                    operation=operation_ref,
+                    detail="target_changed",
+                    instance=reported(seen[0]),
+                    conflict=True,
+                )
+            if done:
+                # Finished: an error is any of GCE's error evidence, structured codes included (a completion
+                # carrying only ``error.errors`` is a failure even when no HTTP error fields came with it).
+                codes = _error_codes(operation)
+                failed = bool(codes) or _has_http_error(operation)
+                settled = not failed
+                break
+            if asyncio.get_running_loop().time() >= waited_until:
+                raised = "DeadlineExceeded"
+                break
+            await asyncio.sleep(INSERT_POLL_INTERVAL)
+        target_id = seen[0] if seen else None
         if not settled and not failed:
             logger.warning("Insert of work node %s in %s not settled: %s", instance.name, zone, raised)
             return RequestOutcome("uncertain", operation=operation_ref, detail=raised, instance=reported(target_id))
         if failed:
-            detail = ",".join(sorted(codes)) or raised
+            detail = ",".join(sorted(codes)) or "error"
             if target_id:
-                # A failed insert that names a VM: a refusal only when no VM exists under the name (the name read is
-                # the evidence); a VM there, or no read, contradicts the refusal and nothing moves on from it.
+                # A failed insert that names a VM is never a refusal by itself: the reported ID is kept and the
+                # request stays outstanding until settlement concludes (no failover). A VM under the name now
+                # contradicts the failure outright.
                 def exists():
                     from google.api_core.exceptions import NotFound
 
@@ -526,15 +567,15 @@ class GceVmInstance(VmInstance):
                         return None
                     return True
 
-                if await asyncio.to_thread(exists) is not False:
-                    logger.warning("Insert of work node %s in %s failed yet names a VM there", instance.name, zone)
-                    return RequestOutcome(
-                        "uncertain",
-                        operation=operation_ref,
-                        detail="contradictory",
-                        instance=reported(target_id),
-                        conflict=True,
-                    )
+                contradicted = await asyncio.to_thread(exists) is not False
+                logger.warning("Insert of work node %s in %s failed yet names a VM", instance.name, zone)
+                return RequestOutcome(
+                    "uncertain",
+                    operation=operation_ref,
+                    detail="contradictory" if contradicted else "failed_naming_vm",
+                    instance=reported(target_id),
+                    conflict=contradicted,
+                )
             # Only GCE's structured error codes classify a refusal (never the HTTP status or message wording).
             if codes and codes <= _STOCKOUT_CODES:
                 return RequestOutcome("refused", reason="capacity", operation=operation_ref, detail=detail)
@@ -1085,8 +1126,26 @@ class GceVmInstance(VmInstance):
             # Every recorded request is settled before anything is concluded: one VM is the answer only when
             # every other request is proven to have made none; two VMs, or any request still unproven, is
             # unknown. Absence needs each request's own dated (or recorded) insert finished with an error.
+            def deleted(project: str, zone: str, target: str, iid: str, since: str | None) -> bool:
+                """Whether GCE shows exactly VM ``iid`` deleted: a finished, successful delete operation of this
+                VM (its complete target and immutable ID) since the request was sent."""
+                query = f'(operationType = "delete") AND (targetLink = "{target}")'
+                ops = operations.list(
+                    request=compute_v1.ListZoneOperationsRequest(project=project, zone=zone, filter=query)
+                )
+                return any(
+                    str(getattr(op, "operation_type", "") or "") == "delete"
+                    and str(getattr(op, "target_link", "") or "") == target
+                    and str(getattr(op, "target_id", "") or "") == iid
+                    and _finished(op)
+                    and not op.error
+                    and _inserted_since(op, since)
+                    for op in ops
+                )
+
             unknown = False
             found: list = []
+            removed: set[str] = set()
             for req in coerce_requests(requests):
                 if req.state == "refused":
                     continue  # GCE finished this request's operation with an error
@@ -1105,6 +1164,16 @@ class GceVmInstance(VmInstance):
                     continue
                 target = f"https://www.googleapis.com/compute/v1/projects/{project}/zones/{zone}/instances/{name}"
                 query = f'(operationType = "insert") AND (targetLink = "{target}")'
+                if vm is None and req.instance_id:
+                    # The VM a reply named is not under the name: absent only when GCE shows exactly that VM
+                    # deleted (an operator's removal included); otherwise nothing is concluded from the lookup.
+                    try:
+                        gone = deleted(project, zone, target, str(req.instance_id), req.sent_at)
+                    except Exception:
+                        gone = False
+                    if gone:
+                        removed.add(str(req.instance_id))
+                        continue
                 if vm is not None:
                     # The VM is this request's only when this request's own insert operation names the same
                     # immutable ID, however much of the reply was recorded: its operation when recorded, else
@@ -1210,7 +1279,7 @@ class GceVmInstance(VmInstance):
                 return LaunchOutcome("unknown")
             if found:
                 return found[0] if not unknown else LaunchOutcome("unknown")
-            return LaunchOutcome("unknown") if unknown else LaunchOutcome("none")
+            return LaunchOutcome("unknown") if unknown else LaunchOutcome("none", removed=frozenset(removed))
 
         return await asyncio.to_thread(check)
 
@@ -1305,16 +1374,9 @@ def _error_codes(operation) -> frozenset[str]:
         return frozenset()
 
 
-def _finished_with_error(operation) -> bool:
-    """True only when GCE reports the insert operation done with an error."""
-    if operation is None:
-        return False
-    try:
-        return bool(operation.done()) and bool(
-            getattr(operation, "error_code", None) or getattr(operation, "error_message", None)
-        )
-    except Exception:
-        return False
+def _has_http_error(operation) -> bool:
+    """Whether the SDK's operation carries HTTP error fields (numeric status or message)."""
+    return bool(getattr(operation, "error_code", None) or getattr(operation, "error_message", None))
 
 
 # Machine families whose VMs boot only from images declaring these guest OS features.

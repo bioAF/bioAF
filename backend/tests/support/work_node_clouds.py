@@ -502,6 +502,9 @@ def patch_gce(gce: FakeGce, provider) -> list:
         patch.object(provider, "_get_gcp_credentials", return_value=MagicMock(service_account_email=gce.caller)),
         patch("google.cloud.compute_v1.MachineTypesClient", return_value=gce),
         patch("google.cloud.compute_v1.AcceleratorTypesClient", return_value=gce),
+        # An insert still running is waited on briefly (polled, as in production, just faster).
+        patch("app.adapters.work_nodes.gce.INSERT_WAIT_SECONDS", 0.3),
+        patch("app.adapters.work_nodes.gce.INSERT_POLL_INTERVAL", 0.01),
     ]
 
 
@@ -541,7 +544,7 @@ def adapter_double(name: str = "work node adapter"):
     adapter.observe_instance = AsyncMock(return_value=InstanceObservation(state="pending"))
     adapter.readiness_failure = AsyncMock(return_value=("unknown", "did not start"))
 
-    async def send_request(vm_spec, placement, *, idempotency=None):
+    async def send_request(vm_spec, placement, *, idempotency=None, report=None):
         info = await adapter.launch_vm(vm_spec)
         details = getattr(info, "provider_details", None) or {}
         return RequestOutcome(

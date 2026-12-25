@@ -159,8 +159,17 @@ async def place(
         ):
             return Placed("stopped", sent=sent)
         sent += 1
+        # The request as this sender last recorded it: evidence the adapter reports while it waits (its operation,
+        # each immutable ID an observation names) is recorded at once, so cancellation never loses it.
+        recorded = [entry]
+
+        async def report(evidence: RequestOutcome) -> None:
+            updated = await _record_answer(session_factory, node_id, org_id, attempt_id, recorded[0], evidence)
+            if updated is not None:
+                recorded[0] = updated
+
         try:
-            outcome = await adapter.send_request(vm_spec, placement, idempotency=idempotency)
+            outcome = await adapter.send_request(vm_spec, placement, idempotency=idempotency, report=report)
         except ValidationError as exc:
             # Refused before anything was sent (configuration, unverified image): nothing can exist.
             logger.warning("Work node %s request %s not sent: %s", node_id, key, exc)
@@ -182,7 +191,12 @@ async def place(
                 outcome = RequestOutcome(
                     "uncertain", operation=outcome.operation, detail="unverified_answer", instance=outcome.instance
                 )
-        answered = await _record_answer(session_factory, node_id, org_id, attempt_id, entry, outcome)
+        answered = await _record_answer(session_factory, node_id, org_id, attempt_id, recorded[0], outcome)
+        if answered is not None and answered.state == "requested" and outcome.kind != "uncertain":
+            # The recorded evidence contradicts the reply (another immutable ID seen while waiting, a conflict
+            # already recorded): the request stays outstanding and nothing is decided from the reply.
+            logger.warning("Work node %s request %s: its reply contradicts recorded evidence", node_id, key)
+            return Placed("uncertain", sent=sent)
         if answered is None:
             # The request this reply answers is no longer the one sent (its zone, token or state changed): the
             # reply is not recorded over it and nothing is decided from it; reconciliation reads the journal.
@@ -243,12 +257,39 @@ async def _record_answer(
         current = journal.request(key)
         if current is None or not _still_opened(current, opened):
             return None
-        return journal.with_request(answer)
+        return journal.with_request(_merged(current, answer))
 
     updated = await records.update_journal(
         session_factory, node_id=node_id, org_id=org_id, attempt_id=attempt_id, change=change
     )
     return updated.request(key) if updated is not None else None
+
+
+def _merged(current: LaunchRequest, answer: LaunchRequest) -> LaunchRequest:
+    """The answer as recorded over what this request already carries: evidence is never dropped. An operation or
+    immutable ID already recorded stays; a different one is conflicting evidence, as is any answer to a request
+    already marked so, and the request then stays outstanding with the first ID (no bind, refusal or failover)."""
+    operation = current.operation or answer.operation
+    iid = current.instance_id or answer.instance_id
+    conflict = (
+        current.reason == CONFLICTING_EVIDENCE
+        or answer.reason == CONFLICTING_EVIDENCE
+        or bool(current.operation and answer.operation and current.operation != answer.operation)
+        or bool(current.instance_id and answer.instance_id and current.instance_id != answer.instance_id)
+    )
+    if conflict:
+        return replace(
+            answer,
+            state="requested",
+            operation=operation,
+            instance_id=iid,
+            reason=CONFLICTING_EVIDENCE,
+            answered_at=None,
+        )
+    if answer.state == "refused" and iid:
+        # A refusal of a request a reply already named a VM for proves nothing: it stays outstanding with that ID.
+        return replace(answer, state="requested", operation=operation, instance_id=iid, reason=None, answered_at=None)
+    return replace(answer, operation=operation, instance_id=iid)
 
 
 def _still_opened(current: LaunchRequest, opened: LaunchRequest) -> bool:
@@ -1002,10 +1043,9 @@ async def settled_outcome(adapter, node, *, timeout: float | None = None):
         return LaunchOutcome("unknown")
     if _contract_conflict(node):
         return LaunchOutcome("unknown")
-    if any(r.reason == CONFLICTING_EVIDENCE for r in journal.requests if r.state != "refused"):
-        # A reply that contradicted itself is never settled automatically, whatever the provider reads now.
-        logger.warning("Work node %s: a request's reply contradicted itself; unresolved", node.id)
-        return LaunchOutcome("unknown")
+    # A reply that contradicted itself never settles to a VM (no bind, access or release of one); only the
+    # provider's proof that every VM it named was deleted settles it, to none (an operator's reconciliation).
+    conflicted = any(r.reason == CONFLICTING_EVIDENCE for r in journal.requests if r.state != "refused")
     if not journal.outstanding:
         return LaunchOutcome("none")
     budget = SETTLE_READ_TIMEOUT if timeout is None else max(0.0, timeout)
@@ -1017,10 +1057,13 @@ async def settled_outcome(adapter, node, *, timeout: float | None = None):
                 attempt_id=node.launch_attempt_id,
                 deployment=journal.target,
             )
-            if outcome.state == "none" and _reported_ids(journal):
-                # Absence contradicts evidence: a request whose reply named a VM it made is never settled to "none"
-                # by any later reading (whatever the provider's lookups say now), on any cloud.
+            if outcome.state == "none" and not _reported_ids(journal) <= set(outcome.removed):
+                # Absence contradicts evidence: a request whose reply named a VM it made settles to "none" only when
+                # the provider shows exactly that VM deleted, never from a lookup that finds nothing (any cloud).
                 logger.warning("Work node %s: absence contradicts a reported VM; unresolved", node.id)
+                return LaunchOutcome("unknown")
+            if conflicted and outcome.state != "none":
+                logger.warning("Work node %s: a request's reply contradicted itself; unresolved", node.id)
                 return LaunchOutcome("unknown")
             if outcome.state != "created" or outcome.instance is None:
                 return outcome
@@ -1436,8 +1479,11 @@ async def _run_round(adapter, session_factory, node, journal, now: datetime, tok
                 ended=f"{_now().isoformat()} created",
             )
         if claimed is None:
-            await _end_discovery(session_factory, node, "created")
-            return  # not starting, a Stop owns it, or another claimant holds readiness: none is started here
+            if node.status != "starting":
+                await _end_discovery(session_factory, node, "created")
+            # A starting node whose claim was lost belongs to the claimant that won it: nothing more is written here
+            # (any journal write would change the binding the winner's observer is guarded on).
+            return
         from app.services.work_node_service import launch_runner
 
         deadline, binding = claimed

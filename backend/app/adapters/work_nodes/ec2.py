@@ -572,7 +572,8 @@ class Ec2VmInstance(VmInstance):
             run_kwargs["ClientToken"] = idempotency
         return run_kwargs
 
-    async def send_request(self, vm_spec: dict, placement, *, idempotency: str | None):
+    async def send_request(self, vm_spec: dict, placement, *, idempotency: str | None, report=None):
+        # ``report`` (intermediate evidence): RunInstances answers in one reply, so there is none to record early.
         """Send one RunInstances request for ``placement`` and report what its reply proves (RequestOutcome).
 
         Never raises for a provider answer: a documented refusal is ``refused`` with its reason, anything
