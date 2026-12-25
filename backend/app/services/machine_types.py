@@ -145,12 +145,6 @@ def machine_type_capacity(name: str) -> tuple[int, int] | None:
 
 from dataclasses import dataclass  # noqa: E402
 
-# Native EC2 shapes outside the standard m/r ladder that the cluster catalog parses (GiB, GPU model, count).
-_EC2_ACCELERATED: dict[str, tuple[int, int, str, int]] = {
-    "g4dn.2xlarge": (8, 32, "NVIDIA Tesla T4", 1),
-    "p3.2xlarge": (8, 61, "NVIDIA Tesla V100", 1),
-}
-
 
 @dataclass(frozen=True)
 class MachineResolution:
@@ -187,15 +181,6 @@ class MachineResolution:
         return record
 
 
-def _ec2_native_shape(native: str) -> tuple[int, int, str | None, int] | None:
-    if native in _EC2_ACCELERATED:
-        return _EC2_ACCELERATED[native]
-    from app.services.cluster_catalog import _ec2_shape
-
-    shape = _ec2_shape(native)
-    return (shape[0], shape[1], None, 0) if shape else None
-
-
 def resolve_machine(name: str, provider: str) -> MachineResolution | None:
     """The catalog choice ``name`` on ``provider`` ("gcp" or "aws"); None when it is not in the catalog.
 
@@ -204,28 +189,34 @@ def resolve_machine(name: str, provider: str) -> MachineResolution | None:
     native shape is unavailable: it is never shrunk or replaced. GPU drivers are not part of this
     decision (the images install none on either cloud; see the operator documentation).
     """
+    from app.adapters.work_nodes.machine_catalog import native_catalog
+
     mt = get_machine_type(name)
     if mt is None:
         return None
+    catalog = native_catalog(provider)  # the provider's own resolution facts, from the Work Node BAL
     gpu = mt.get("gpu")
     count = int(mt.get("accelerator_count", 1)) if gpu else 0
-    if provider != "aws":
+    native = mt.get(catalog.native_field) or (name if catalog.name_is_native else "")
+    if catalog.native_shape is None:
+        # The catalog's advertised shape is the native machine's own.
         return MachineResolution(
             name=name,
-            provider="gcp",
+            provider=catalog.provider,
             available=True,
-            native_type=mt.get("gce_machine_type", name),
+            native_type=native,
             native_cpu=mt["cpu"],
             native_memory=mt["memory_gb"],
-            memory_unit="GB",
+            memory_unit=catalog.memory_unit,
             gpu_model=gpu,
             gpu_count=count,
-            accelerator_type=mt.get("accelerator_type"),
+            accelerator_type=mt.get("accelerator_type") if catalog.accelerators_attach else None,
         )
-    native = mt.get("ec2_instance_type") or ""
-    shape = _ec2_native_shape(native)
+    shape = catalog.native_shape(native)
     if shape is None:
-        return MachineResolution(name, "aws", False, native, 0, 0, "GiB", gpu, count, None, "no_native_shape")
+        return MachineResolution(
+            name, catalog.provider, False, native, 0, 0, catalog.memory_unit, gpu, count, None, "no_native_shape"
+        )
     cpu, memory, native_gpu, native_count = shape
     reason = None
     if cpu < mt["cpu"]:
@@ -236,12 +227,12 @@ def resolve_machine(name: str, provider: str) -> MachineResolution | None:
         reason = "different_gpu"
     return MachineResolution(
         name=name,
-        provider="aws",
+        provider=catalog.provider,
         available=reason is None,
         native_type=native,
         native_cpu=cpu,
         native_memory=memory,
-        memory_unit="GiB",
+        memory_unit=catalog.memory_unit,
         gpu_model=native_gpu,
         gpu_count=native_count,
         unavailable_reason=reason,
@@ -251,13 +242,16 @@ def resolve_machine(name: str, provider: str) -> MachineResolution | None:
 def offered_machines(provider: str) -> list[MachineResolution]:
     """The catalog as offered on ``provider``, in catalog order. On AWS, choices that resolve to the same
     native machine are shown once (the first); the others are still accepted by a launch."""
+    from app.adapters.work_nodes.machine_catalog import native_catalog
+
+    collapses = native_catalog(provider).collapses_equivalent
     shown: list[MachineResolution] = []
     seen: set[str] = set()
     for mt in MACHINE_TYPES:
         resolved = resolve_machine(mt["name"], provider)
         if resolved is None:
             continue
-        if provider == "aws" and resolved.available:
+        if collapses and resolved.available:
             if resolved.native_type in seen:
                 continue
             seen.add(resolved.native_type)
@@ -267,9 +261,10 @@ def offered_machines(provider: str) -> list[MachineResolution]:
 
 def work_node_provider() -> str:
     """The provider the installation's Work Nodes run on ("aws" or "gcp")."""
+    from app.adapters.work_nodes.machine_catalog import catalog_provider_of
     from app.platform.cloud_provider import backend_for
 
-    return "aws" if backend_for("work_node") == "ec2" else "gcp"
+    return catalog_provider_of(backend_for("work_node"))
 
 
 # -- Availability on the deployment (one decision for listing and launch) ------------------------------------

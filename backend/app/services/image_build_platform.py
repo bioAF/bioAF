@@ -4,8 +4,8 @@ The image services (``notebook_image_service`` / ``cellxgene_image_service``)
 orchestrate the ImageRegistry + ImageBuild seams, which need a small bundle of
 cloud-specific facts: the provider ``config`` dict (project/account + region,
 plus the CodeBuild project on AWS), the credentials to authenticate with, and
-the identity the build runs as. This module is the *single* place that branches
-on ``cloud_provider`` to assemble that bundle, so the rest of both services stay
+the identity the build runs as. This module is the *single* place that resolves
+that bundle (from each cloud's facts, ``_SPECS``), so the rest of both services stay
 cloud-blind (they consume an ``ImagePlatform`` and never read ``gcp_*`` / ``aws_*``
 keys directly).
 
@@ -34,6 +34,49 @@ def _clean(value: str | None) -> str:
     return value
 
 
+@dataclass(frozen=True)
+class _PlatformSpec:
+    """One cloud's image-platform facts, as data (no code here asks which cloud it is)."""
+
+    # platform_config key -> config key the providers read.
+    keys: tuple[tuple[str, str], ...]
+    # The registry target: (config key, the message when it is missing), in order.
+    target: tuple[tuple[str, str], ...]
+    # The config key a provisioned build service needs (None: serverless, nothing to provision).
+    build_service_key: str | None
+    # The platform_config key naming the identity a build runs as (None: the build service's own role).
+    build_sa_key: str | None
+    # True: the providers authenticate ambiently (no credentials object is loaded).
+    ambient_credentials: bool
+
+
+_SPECS: dict[str, _PlatformSpec] = {
+    "aws": _PlatformSpec(
+        keys=(
+            ("aws_account_id", "account_id"),
+            ("aws_region", "region"),
+            ("aws_codebuild_project", "codebuild_project"),
+        ),
+        target=(("account_id", "AWS account not configured"), ("region", "AWS region not configured")),
+        build_service_key="codebuild_project",
+        build_sa_key=None,
+        ambient_credentials=True,
+    ),
+    # GCP (default; byte-identical to pre-6e).
+    "gcp": _PlatformSpec(
+        keys=(("gcp_project_id", "project_id"), ("gcp_region", "region")),
+        target=(("project_id", "GCP project not configured"), ("region", "GCP region not configured")),
+        build_service_key=None,
+        build_sa_key="gcp_service_account_email",
+        ambient_credentials=False,
+    ),
+}
+
+
+def _spec(cloud: str | None) -> _PlatformSpec:
+    return _SPECS.get(str(cloud or ""), _SPECS["gcp"])
+
+
 @dataclass
 class ImagePlatform:
     """The cloud-resolved inputs the ImageRegistry/ImageBuild providers consume.
@@ -60,16 +103,9 @@ class ImagePlatform:
 
         Preserves the GCP error messages the image services raised pre-6e.
         """
-        if self.cloud_provider == "aws":
-            if not self.config.get("account_id"):
-                raise ValidationError("AWS account not configured")
-            if not self.config.get("region"):
-                raise ValidationError("AWS region not configured")
-        else:
-            if not self.config.get("project_id"):
-                raise ValidationError("GCP project not configured")
-            if not self.config.get("region"):
-                raise ValidationError("GCP region not configured")
+        for key, message in _spec(self.cloud_provider).target:
+            if not self.config.get(key):
+                raise ValidationError(message)
 
     def require_build_service(self) -> None:
         """Raise if the build service needs provisioning that has not run.
@@ -77,39 +113,26 @@ class ImagePlatform:
         Cloud Build is serverless (nothing to provision); CodeBuild needs a
         project from the ``image_build`` Terraform module.
         """
-        if self.cloud_provider == "aws" and not self.config.get("codebuild_project"):
+        key = _spec(self.cloud_provider).build_service_key
+        if key and not self.config.get(key):
             raise ValidationError("Image build is not deployed yet. Deploy the image build infrastructure first.")
 
     @property
     def has_target(self) -> bool:
         """True when the registry target is configured (used by pollers to no-op)."""
-        if self.cloud_provider == "aws":
-            return bool(self.config.get("account_id") and self.config.get("region"))
-        return bool(self.config.get("project_id") and self.config.get("region"))
+        return all(self.config.get(key) for key, _ in _spec(self.cloud_provider).target)
 
 
 async def resolve_image_platform(session: AsyncSession) -> ImagePlatform:
-    """Resolve the cloud-neutral image platform for this install.
-
-    The single ``cloud_provider`` branch for the image services. The GCP branch
-    reproduces the pre-6e reads exactly (byte-identical on a GCP install).
-    """
+    """Resolve the cloud-neutral image platform for this install, from the cloud's platform facts (``_SPECS``).
+    The GCP row reproduces the pre-6e reads exactly (byte-identical on a GCP install)."""
     cloud = await get_cloud_provider(session)
-
-    if cloud == "aws":
-        cfg = await PlatformConfigService.get_many(session, ["aws_account_id", "aws_region", "aws_codebuild_project"])
-        config = {
-            "account_id": _clean(cfg.get("aws_account_id")),
-            "region": _clean(cfg.get("aws_region")),
-            "codebuild_project": _clean(cfg.get("aws_codebuild_project")),
-        }
-        # AWS: the build runs as the CodeBuild project's own service role.
-        return ImagePlatform("aws", config, build_sa=None)
-
-    # GCP (default; byte-identical to pre-6e).
-    cfg = await PlatformConfigService.get_many(session, ["gcp_project_id", "gcp_region", "gcp_service_account_email"])
-    config = {"project_id": _clean(cfg.get("gcp_project_id")), "region": _clean(cfg.get("gcp_region"))}
-    return ImagePlatform("gcp", config, build_sa=_clean(cfg.get("gcp_service_account_email")) or None)
+    spec = _spec(cloud)
+    reads = [key for key, _ in spec.keys] + ([spec.build_sa_key] if spec.build_sa_key else [])
+    cfg = await PlatformConfigService.get_many(session, reads)
+    config = {target: _clean(cfg.get(source)) for source, target in spec.keys}
+    build_sa = (_clean(cfg.get(spec.build_sa_key)) or None) if spec.build_sa_key else None
+    return ImagePlatform(cloud if cloud in _SPECS else "gcp", config, build_sa=build_sa)
 
 
 async def resolve_image_credentials(session: AsyncSession, platform: ImagePlatform) -> Any:
@@ -120,7 +143,7 @@ async def resolve_image_credentials(session: AsyncSession, platform: ImagePlatfo
     credentials the pre-6e image services did (honoring bootstrap-SA
     impersonation via ``credential_injector.load_gcp_credentials``).
     """
-    if platform.cloud_provider == "aws":
+    if _spec(platform.cloud_provider).ambient_credentials:
         return None
     from app.services.notebook_image_service import _get_credentials
 

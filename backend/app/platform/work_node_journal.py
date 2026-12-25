@@ -309,6 +309,10 @@ def _v2_request(raw: dict) -> LaunchRequest:
     if raw.get("state") == "refused" and raw.get("instance_id"):
         # A refusal proves nothing was made; one naming a VM contradicts itself and is never read as either.
         raise JournalError("a refused launch request names a VM")
+    if raw.get("state") == "refused" and not (raw.get("reason") and raw.get("answered_at")):
+        # A refusal is affirmative evidence: the provider's (or a settlement's) reason, recorded when it answered.
+        # A state alone proves nothing was made by nothing.
+        raise JournalError("a refused launch request records no refusal")
     _text_fields(raw, _V2_FIELDS)
     _timestamps(raw.get("sent_at"), raw.get("answered_at"))
     return LaunchRequest(**{k: v for k, v in raw.items() if k in _V2_FIELDS})
@@ -350,7 +354,7 @@ def _requests(doc: dict) -> list:
 # Evidence only a reservation of this release records with its launch. A genuine legacy (version 1) journal, as
 # the earlier release wrote it, has none of it; a journal that has any of it is a modern record, and one with any
 # of it removed (its target, or its version) is incomplete evidence, never read as legacy.
-LEGACY_ABSENT = ("target", "reservation", "reserved_at", "answer")
+LEGACY_ABSENT = ("target", "reservation", "reserved_at", "answer", "sent")
 
 
 def candidate_key(attempt_id: str, index: int) -> str:
@@ -390,7 +394,14 @@ def _bookkeeping(doc: dict) -> dict:
     """The fields either version carries: its sender, readiness and discovery records."""
     discovery_raw = _field(doc, "discovery", dict) or {}
     _text_fields(discovery_raw, ("cutoff", "next_check", "ended"))
-    _timestamps(_field(doc, "readiness_deadline", str), discovery_raw.get("cutoff"), discovery_raw.get("next_check"))
+    readiness_runner = _field(doc, "readiness_runner", dict) or {}
+    _text_fields(readiness_runner, ("seen_at",))
+    _timestamps(
+        _field(doc, "readiness_deadline", str),
+        discovery_raw.get("cutoff"),
+        discovery_raw.get("next_check"),
+        readiness_runner.get("seen_at"),
+    )
     return {
         "runner": _field(doc, "runner", dict),
         "readiness_deadline": _field(doc, "readiness_deadline", str),

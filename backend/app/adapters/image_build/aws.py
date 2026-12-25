@@ -132,6 +132,168 @@ def _timeout_minutes(timeout: str) -> int:
     return max(1, (seconds + 59) // 60)
 
 
+# Packer template for building EC2 AMIs with conda environments (AWS analog of
+# PACKER_VM_TEMPLATE; the work-node VM image on AWS, cleanup item 8b). Differences
+# from the GCE template that are faithful per-cloud mechanics, not regressions:
+#   - amazon-ebs source (vs googlecompute); region var (vs project/zone).
+#   - The builder launches in the account's default VPC (no compute dependency).
+#   - environment.yml is shipped to the builder via a Packer ``file`` provisioner
+#     (from the CodeBuild workspace), so the builder needs NO S3/IAM access.
+#   - awscli + S3 output sync replace the GCS staging tooling (the runtime sync
+#     runs from the work-node startup script in the EC2 launch provider, 8b-launch).
+#   - Each submission names its own AMI, so the template never deregisters or deletes an image.
+# Packer reads its inputs from PKR_VAR_* env vars the CodeBuild build sets.
+PACKER_VM_TEMPLATE_AWS = """\
+packer {
+  required_plugins {
+    amazon = {
+      version = "= 1.8.4"
+      source  = "github.com/hashicorp/amazon"
+    }
+  }
+}
+
+variable "region" {
+  type = string
+}
+
+variable "image_name" {
+  type = string
+}
+
+variable "conda_env_name" {
+  type    = string
+  default = "bioaf"
+}
+
+# This installation's ownership tag value (plan 04B): the build role may change and clean up only
+# the builder instances and volumes that carry it (applied at launch).
+variable "installation_id" {
+  type = string
+}
+
+source "amazon-ebs" "work_node" {
+  region        = var.region
+  instance_type = "t3.large"
+
+  source_ami_filter {
+    filters = {
+      # Canonical's Ubuntu 26.04 AMIs (OpenSSH 10.x, hybrid ML-KEM key exchange by default); the installer
+      # resolves the same release for application hosts (installer/host_os_policy.sh).
+      name                = "ubuntu/images/hvm-ssd-gp3/ubuntu-resolute-26.04-amd64-server-*"
+      root-device-type    = "ebs"
+      virtualization-type = "hvm"
+    }
+    owners      = ["099720109477"]
+    most_recent = true
+  }
+
+  ssh_username    = "ubuntu"
+  ami_name        = var.image_name
+
+  # Every submission names its own AMI (step 11), so no build deregisters or deletes an existing
+  # image or snapshot: earlier ready builds and running nodes keep theirs.
+
+  # The pre-created builder group (image_build module), so Packer creates no security group.
+  security_group_filter {
+    filters = {
+      "tag:bioaf:installation" = var.installation_id
+      "group-name"             = "bioaf-packer-builder"
+    }
+  }
+
+  run_tags = {
+    "bioaf:installation" = var.installation_id
+    bioaf-managed        = "true"
+    # The builder instance names its role, so Work Node inventory excludes exactly it (nothing else).
+    bioaf-role = "image-builder"
+  }
+  run_volume_tags = {
+    "bioaf:installation" = var.installation_id
+    bioaf-managed        = "true"
+  }
+  # The AMI and its snapshots are tagged after creation, so they never carry the ownership tag:
+  # the build role may not add it to an existing image (plan 04B review).
+  snapshot_tags = {
+    bioaf-managed = "true"
+  }
+  # No ami_description: amazon-ebs writes it with ModifyImageAttribute, which the build role is
+  # denied because the same call shares images. The description is a tag instead.
+
+  # The build instance is transient (Packer creates it, provisions, destroys it).
+  launch_block_device_mappings {
+    device_name           = "/dev/sda1"
+    volume_size           = 50
+    volume_type           = "gp3"
+    delete_on_termination = true
+  }
+
+  tags = {
+    bioaf-managed = "true"
+    Description   = "bioAF work node environment"
+    "bioaf:base-os" = "ubuntu-26.04"
+  }
+}
+
+build {
+  sources = ["source.amazon-ebs.work_node"]
+
+  # System packages
+  provisioner "shell" {
+    inline = [
+      "sudo add-apt-repository -y universe",
+      "sudo apt-get update",
+      "sudo DEBIAN_FRONTEND=noninteractive apt-get install -y openssh-server git tmux htop curl unzip fail2ban awscli",
+      "sudo systemctl enable ssh",
+      # Password login is not set here: each launch installs an account-scoped policy (plan 03B).
+    ]
+  }
+
+  # Install miniforge (conda-forge only, no Anaconda TOS)
+  provisioner "shell" {
+    inline = [
+      "wget -q https://github.com/conda-forge/miniforge/releases/latest/download/Miniforge3-Linux-x86_64.sh -O /tmp/miniforge.sh",
+      "sudo bash /tmp/miniforge.sh -b -p /opt/conda",
+      "sudo chmod -R a+rx /opt/conda",
+      "rm /tmp/miniforge.sh",
+      "echo 'export PATH=/opt/conda/bin:$PATH' | sudo tee /etc/profile.d/conda.sh",
+    ]
+  }
+
+  # Ship environment.yml from the build workspace (no S3 access on the builder),
+  # then create the conda env.
+  provisioner "file" {
+    source      = "environment.yml"
+    destination = "/tmp/environment.yml"
+  }
+
+  provisioner "shell" {
+    inline = [
+      "export PATH=/opt/conda/bin:$PATH",
+      "conda env create -f /tmp/environment.yml",
+      "conda clean -afy",
+      "rm /tmp/environment.yml",
+    ]
+  }
+
+  # bioaf directories
+  provisioner "shell" {
+    inline = [
+      "sudo mkdir -p /etc/bioaf /outputs /scratch",
+    ]
+  }
+
+  # Cleanup
+  provisioner "shell" {
+    inline = [
+      "sudo apt-get clean",
+      "sudo rm -rf /var/lib/apt/lists/*",
+    ]
+  }
+}
+"""
+
+
 class CodeBuildImageBuildProvider(ImageBuildProvider):
     """AWS CodeBuild: StartBuild a NO_SOURCE project, poll, stop."""
 
@@ -316,3 +478,25 @@ class CodeBuildImageBuildProvider(ImageBuildProvider):
             self._client(config["region"]).stop_build(id=build_id)
         except Exception as e:
             logger.warning("CodeBuild stop returned error (may already be done): %s", e)
+
+    # -- Work Node VM image builds: this provider's own mechanics (the build service stays provider-blind) ----
+
+    def vm_build_inputs(self, config: dict, *, image_name: str, conda_env_name: str) -> tuple[str, dict, str]:
+        """(Packer template, build variables, the image's recorded URI: the AMI name) for one Work Node build."""
+        from app.platform.aws_installation import installation_id
+
+        variables = {
+            "conda_env_name": conda_env_name,
+            "region": config["region"],
+            "image_name": image_name,
+            "installation_id": installation_id(config.get("account_id"), config["region"]) or "",
+        }
+        return PACKER_VM_TEMPLATE_AWS, variables, image_name
+
+    def build_identity(self, build_sa: str | None, credentials: Any) -> str | None:
+        """CodeBuild runs as its project's own Terraform-provisioned role: no identity is passed."""
+        return None
+
+    def build_console_url(self, config: dict, build_id: str) -> str:
+        region = config.get("region", "")
+        return f"https://{region}.console.aws.amazon.com/codesuite/codebuild/builds/{build_id}?region={region}"

@@ -84,7 +84,7 @@ async def write_file_work(db: AsyncSession, *, node_id: int, org_id: int, pass_i
 
 
 async def _locked_journal(
-    db: AsyncSession, *, node_id: int, org_id: int, attempt_id: str, expected: dict | None = None
+    db: AsyncSession, *, node_id: int, org_id: int, attempt_id: str, expected: dict | None = None, unclaimed=False
 ):
     """The row's status, stop claim and journal, locked for a read-merge-write; None when not this attempt (or,
     with ``expected``, when its complete binding is no longer exactly that one)."""
@@ -93,7 +93,9 @@ async def _locked_journal(
             text(
                 f"SELECT status, stop_claimed_at, gce_instance_name, provider_metadata, {_LAUNCH_DOC} AS launch_doc "
                 "FROM compute_sessions "
-                f"WHERE {_GUARD} AND launch_attempt_id = :attempt AND {_BINDING_HELD} FOR UPDATE"
+                f"WHERE {_GUARD} AND launch_attempt_id = :attempt AND {_BINDING_HELD}"
+                + (f" AND {_UNCLAIMED}" if unclaimed else "")
+                + " FOR UPDATE"
             ),
             {"id": node_id, "org": org_id, "attempt": attempt_id, "binding": _doc(expected)},
         )
@@ -197,7 +199,14 @@ def may_send(journal: LaunchJournal, entry: LaunchRequest) -> bool:
 
 
 async def update_journal(
-    session_factory, *, node_id: int, org_id: int, attempt_id: str, change, expected: dict | None = None
+    session_factory,
+    *,
+    node_id: int,
+    org_id: int,
+    attempt_id: str,
+    change,
+    expected: dict | None = None,
+    unclaimed: bool = False,
 ) -> LaunchJournal | None:
     """Apply ``change(journal) -> journal`` to the current row's journal under the row lock (with ``expected``,
     only while the row's complete binding is still exactly that one: a settlement's result is applied only to
@@ -206,7 +215,9 @@ async def update_journal(
     ``change`` decides against the locked journal: returning None writes nothing (the claim it guards was
     already taken, or no longer applies) and this returns None."""
     async with session_factory() as db:
-        row = await _locked_journal(db, node_id=node_id, org_id=org_id, attempt_id=attempt_id, expected=expected)
+        row = await _locked_journal(
+            db, node_id=node_id, org_id=org_id, attempt_id=attempt_id, expected=expected, unclaimed=unclaimed
+        )
         if row is None:
             await db.rollback()
             return None
@@ -242,6 +253,7 @@ async def bind_instance(
     request: dict | None = None,
     settled_requests: list | None = None,
     answer: dict | None = None,
+    unclaimed: bool = False,
 ) -> dict | None:
     """Fill the row's missing VM binding from a correlated create, only while the row's binding is still
     ``expected`` (``binding_doc``) when given: the evidence the settlement read was decided on. Never overwrites a recorded binding:
@@ -274,7 +286,7 @@ async def bind_instance(
                 f"WHERE {_GUARD} AND launch_attempt_id = :attempt AND gce_instance_name IS NULL "
                 "AND (provider_instance_id IS NULL OR provider_instance_id = CAST(:iid AS text)) "
                 f"AND {_BINDING_HELD} AND {_LAUNCH_HELD} AND {_RESERVATION_HELD} AND {_NO_CONTRADICTING_ID} "
-                f"AND {_REQUEST_HELD} RETURNING {_BINDING_DOC} AS doc"
+                f"AND {_REQUEST_HELD}{' AND ' + _UNCLAIMED if unclaimed else ''} RETURNING {_BINDING_DOC} AS doc"
             ),
             {
                 "binding": _doc(expected),
@@ -305,6 +317,7 @@ async def complete_binding(
     instance_name: str,
     provider_instance_id: str,
     expected: dict | None = None,
+    unclaimed: bool = False,
 ) -> dict | None:
     """Fill the immutable ID of a binding recorded without one (its name was recorded, its ID could not be
     read), only for the same launch attempt and the same name, and only while no ID is recorded. Returns the
@@ -315,7 +328,8 @@ async def complete_binding(
                 "UPDATE compute_sessions SET provider_instance_id = :iid "
                 f"WHERE {_GUARD} AND launch_attempt_id = :attempt AND gce_instance_name = :name "
                 f"AND provider_instance_id IS NULL AND {_BINDING_HELD} AND {_RESERVATION_HELD} "
-                f"RETURNING {_BINDING_DOC} AS doc"
+                + (f"AND {_UNCLAIMED} " if unclaimed else "")
+                + f"RETURNING {_BINDING_DOC} AS doc"
             ),
             {
                 "iid": provider_instance_id,
@@ -343,6 +357,7 @@ async def transition(
     failure_reason: str | None = None,
     failure_message: str | None = None,
     binding: dict,
+    observer: dict | None = None,
 ) -> bool:
     """Move the node to ``to`` only from ``from_statuses``, for this attempt, with no Stop claimed, and (with
     ``binding``) only while the row still records exactly that VM: its name, zone and immutable ID.
@@ -364,6 +379,14 @@ async def transition(
     # owner, route, journal evidence, allocation). A row rebound or re-evidenced since never gets the result.
     bound = f" AND {_BINDING_HELD}"
     params.update(binding=_doc(binding_doc(binding)))
+    if observer is not None:
+        # A readiness result is written only by the launch's recorded observer: one displaced since (taken over
+        # after its stamp went stale) changes nothing, whatever it observed.
+        bound += (
+            " AND jsonb_typeof(provider_metadata #> '{launch_journal,readiness_runner}') = 'object' "
+            "AND (provider_metadata #> '{launch_journal,readiness_runner}') - 'seen_at' = CAST(:observer AS jsonb)"
+        )
+        params.update(observer=json.dumps({k: v for k, v in observer.items() if k != "seen_at"}))
     # Access is published only while the row still matches the contract its reservation recorded.
     reserved = f" AND {_RESERVATION_HELD}" if to == "running" else ""
     if failure_reason is not None or failure_message is not None:
@@ -411,6 +434,8 @@ _BINDING_DOC = (
     f"'journal', {_JOURNAL_EVIDENCE}, 'allocation', provider_metadata -> 'allocation')"
 )
 _BINDING_HELD = f"(CAST(:binding AS jsonb) IS NULL OR {_BINDING_DOC} = CAST(:binding AS jsonb))"
+# No Stop owns the row: background discovery (and every write it makes) never works on a node a Stop claimed.
+_UNCLAIMED = "(stop_claimed_at IS NULL AND status <> 'stopping')"
 # The launch's complete contract: attempt, owner, route, the whole recorded target (deployment, image, storage),
 # the journal's version, its sender and its reservation time, and the machine allocation it requested: everything
 # the reservation recorded that no later phase changes (``work_node_journal.launch_doc``). Its requests change as
@@ -440,7 +465,7 @@ _LEGACY_JOURNAL = (
     "(provider_metadata -> 'launch_journal' IS NULL OR provider_metadata -> 'launch_journal' = 'null'::jsonb "
     "OR (jsonb_typeof(provider_metadata -> 'launch_journal') = 'object' "
     "AND COALESCE(provider_metadata -> 'launch_journal' -> 'version', '1'::jsonb) = '1'::jsonb "
-    "AND NOT (provider_metadata -> 'launch_journal') ?| ARRAY['target', 'reservation', 'reserved_at', 'answer'])))"
+    "AND NOT (provider_metadata -> 'launch_journal') ?| ARRAY['target', 'reservation', 'reserved_at', 'answer', 'sent'])))"
 )
 # The row still matches the contract its reservation recorded (``launch_journal.reservation``): a genuine legacy
 # launch recorded none; every other journal is a version 2 one with its target and the reservation equal to the

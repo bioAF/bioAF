@@ -98,6 +98,145 @@ def _parse_gs_uri(uri: str) -> tuple[str, str]:
     return bucket, obj
 
 
+# The GCE work-node template requires the googlecompute plugin release recorded in docker/image-inputs.json; the
+# GCP image-build adapter (app/adapters/image_build/gcp.py) runs the pinned Packer image and checks the plugin.
+
+# Packer template for building GCE VM images with conda environments (ADR-043).
+# Stored as a string constant; written to the build context at build time.
+PACKER_VM_TEMPLATE = """\
+packer {
+  required_plugins {
+    googlecompute = {
+      version = "= 1.2.9"
+      source  = "github.com/hashicorp/googlecompute"
+    }
+  }
+}
+
+variable "project_id" {
+  type = string
+}
+
+variable "zone" {
+  type = string
+}
+
+variable "image_name" {
+  type = string
+}
+
+variable "conda_env_name" {
+  type    = string
+  default = "bioaf"
+}
+
+source "googlecompute" "work_node" {
+  project_id   = var.project_id
+  zone         = var.zone
+  machine_type = "e2-standard-4"
+  # The builder VM names its role, so Work Node inventory excludes exactly it (nothing else).
+  labels = {
+    bioaf-managed = "true"
+    bioaf-role    = "image-builder"
+  }
+
+  # Ubuntu 26.04 (OpenSSH 10.x, hybrid ML-KEM key exchange by default), the same family the installer resolves
+  # for application hosts (installer/host_os_policy.sh). Older images and running nodes are unchanged.
+  source_image_family = "ubuntu-2604-lts-amd64"
+  source_image_project_id = ["ubuntu-os-cloud"]
+
+  image_name        = var.image_name
+  image_description = "bioAF work node environment"
+  image_family      = "bioaf-worknode"
+  image_labels = {
+    bioaf-managed  = "true"
+    bioaf-base-os  = "ubuntu-2604"
+  }
+
+  # The build VM is transient (Packer creates it, runs the provisioner,
+  # destroys it). Use pd-standard so the 50 GB does not consume the
+  # regional SSD_TOTAL_GB quota -- which is already under pressure from
+  # the GKE pool nodes' pd-balanced boot disks (those count toward
+  # SSD_TOTAL_GB too). The image artifact uploaded to GCE Image Service
+  # is unaffected and still works for pd-ssd work-node boot disks at
+  # launch time. See documentation/to-resolve.md for the quota story.
+  disk_size = 50
+  disk_type = "pd-standard"
+
+  ssh_username = "packer"
+}
+
+build {
+  sources = ["source.googlecompute.work_node"]
+
+  # System packages
+  provisioner "shell" {
+    inline = [
+      "sudo add-apt-repository -y universe",
+      "sudo apt-get update",
+      "sudo DEBIAN_FRONTEND=noninteractive apt-get install -y openssh-server git tmux htop curl fail2ban",
+      "sudo systemctl enable ssh",
+      # Password login is not set here: each launch installs an account-scoped policy (plan 03B).
+    ]
+  }
+
+  # Install gcsfuse
+  provisioner "shell" {
+    inline = [
+      # apt-key is gone from Ubuntu 26.04: the repository is trusted only through its own keyring.
+      "export GCSFUSE_REPO=gcsfuse-$(lsb_release -c -s)",
+      "sudo curl -fsSL https://packages.cloud.google.com/apt/doc/apt-key.gpg -o /usr/share/keyrings/cloud.google.asc",
+      "echo \\"deb [signed-by=/usr/share/keyrings/cloud.google.asc] https://packages.cloud.google.com/apt $GCSFUSE_REPO main\\" | sudo tee /etc/apt/sources.list.d/gcsfuse.list",
+      "sudo apt-get update && sudo apt-get install -y gcsfuse",
+    ]
+  }
+
+  # Install miniforge (conda-forge only, no Anaconda TOS)
+  provisioner "shell" {
+    inline = [
+      "wget -q https://github.com/conda-forge/miniforge/releases/latest/download/Miniforge3-Linux-x86_64.sh -O /tmp/miniforge.sh",
+      "sudo bash /tmp/miniforge.sh -b -p /opt/conda",
+      "sudo chmod -R a+rx /opt/conda",
+      "rm /tmp/miniforge.sh",
+      "echo 'export PATH=/opt/conda/bin:$PATH' | sudo tee /etc/profile.d/conda.sh",
+    ]
+  }
+
+  # Ship environment.yml from this attempt's own build archive (step 11): the builder reads no
+  # object another submission could replace, then create the conda env.
+  provisioner "file" {
+    source      = "environment.yml"
+    destination = "/tmp/environment.yml"
+  }
+
+  provisioner "shell" {
+    inline = [
+      "export PATH=/opt/conda/bin:$PATH",
+      "conda env create -f /tmp/environment.yml",
+      "conda clean -afy",
+      "rm /tmp/environment.yml",
+    ]
+  }
+
+  # Install bioaf heartbeat agent
+  provisioner "shell" {
+    inline = [
+      "sudo mkdir -p /etc/bioaf",
+      "sudo mkdir -p /outputs /scratch",
+    ]
+  }
+
+  # Cleanup
+  provisioner "shell" {
+    inline = [
+      "sudo apt-get clean",
+      "sudo rm -rf /var/lib/apt/lists/*",
+    ]
+  }
+}
+"""
+
+
 class GcpCloudBuildProvider(ImageBuildProvider):
     """Cloud Build: submit a docker build, poll status, cancel."""
 
@@ -299,3 +438,21 @@ class GcpCloudBuildProvider(ImageBuildProvider):
             authorized_request(credentials, "POST", url, {})
         except Exception as e:
             logger.warning("Cloud Build cancel API returned error (may already be done): %s", e)
+
+    # -- Work Node VM image builds: this provider's own mechanics (the build service stays provider-blind) ----
+
+    def vm_build_inputs(self, config: dict, *, image_name: str, conda_env_name: str) -> tuple[str, dict, str]:
+        """(Packer template, build variables, the image's recorded URI) for one Work Node image build."""
+        return PACKER_VM_TEMPLATE, {"conda_env_name": conda_env_name}, gce_image_uri(config["project_id"], image_name)
+
+    def build_identity(self, build_sa: str | None, credentials: Any) -> str | None:
+        """The identity a build runs as: the configured build service account, else the credentials' own."""
+        return build_sa or getattr(credentials, "service_account_email", None)
+
+    def build_console_url(self, config: dict, build_id: str) -> str:
+        return f"https://console.cloud.google.com/cloud-build/builds/{build_id}?project={config.get('project_id', '')}"
+
+
+def gce_image_uri(project_id: str, image_name: str) -> str:
+    """The GCE image's project-relative URI (the representation ``image_uri`` readers expect)."""
+    return f"projects/{project_id}/global/images/{image_name}"

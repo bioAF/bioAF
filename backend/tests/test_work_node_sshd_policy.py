@@ -141,9 +141,11 @@ def test_startup_scripts_use_the_account_policy_not_a_global_password_override(b
 @pytest.mark.parametrize("template", ["PACKER_VM_TEMPLATE", "PACKER_VM_TEMPLATE_AWS"])
 def test_new_work_node_images_carry_no_global_password_override(template):
     """The launch-time account policy owns password login; images keep the provider's own defaults."""
-    from app.services import environment_build_service
+    from app.adapters.image_build import aws as aws_image_build
+    from app.adapters.image_build import gcp as gcp_image_build
 
-    text = getattr(environment_build_service, template)
+    # Each provider's own template, owned by its Image Build adapter.
+    text = getattr(aws_image_build if template.endswith("_AWS") else gcp_image_build, template)
     assert "PasswordAuthentication" not in text
     assert "99-bioaf-password-auth.conf" not in text
     assert "openssh-server" in text

@@ -16,6 +16,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from app.adapters.image_build import aws as aws_image_build
+from app.adapters.image_build import gcp as gcp_image_build
 from app.services import environment_build_service as ebs
 from tests.test_environment_build_aws import _make_draft_conda_worknode_env, _seed_config
 
@@ -39,7 +40,7 @@ def _plugin_pin(template: str, plugin: str) -> str:
 
 @pytest.mark.parametrize(
     ("template", "plugin"),
-    [(ebs.PACKER_VM_TEMPLATE, "googlecompute"), (ebs.PACKER_VM_TEMPLATE_AWS, "amazon")],
+    [(gcp_image_build.PACKER_VM_TEMPLATE, "googlecompute"), (aws_image_build.PACKER_VM_TEMPLATE_AWS, "amazon")],
     ids=["gcp", "aws"],
 )
 def test_each_template_requires_exactly_the_recorded_plugin_release(template, plugin):

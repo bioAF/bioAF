@@ -162,6 +162,16 @@ async def place(
             # A failure the adapter did not classify is no proof either way: the request stays outstanding.
             logger.warning("Work node %s request %s raised %s; kept unresolved", node_id, key, type(exc).__name__)
             outcome = RequestOutcome("uncertain", detail=type(exc).__name__)
+        if outcome.kind == "created" and outcome.instance is not None:
+            from app.platform.work_node_inventory import answer_verified
+
+            answered = replace(entry, operation=outcome.operation or entry.operation)
+            if not answer_verified(outcome.instance, answered, target.to_dict()):
+                # The same verification recovery applies: a reply whose VM the provider does not tie to this
+                # request (another ClientToken, an operation naming another VM) binds nothing; the request stays
+                # outstanding (its operation kept) for settlement to judge by the same rule.
+                logger.warning("Work node %s request %s: the provider does not tie the VM to it", node_id, key)
+                outcome = RequestOutcome("uncertain", operation=outcome.operation, detail="unverified_answer")
         answered = await _record_answer(session_factory, node_id, org_id, attempt_id, entry, outcome)
         if answered is None:
             # The request this reply answers is no longer the one sent (its zone, token or state changed): the
@@ -202,7 +212,8 @@ async def _record_answer(
         answer = LaunchRequest(
             key=key,
             state="created" if outcome.kind == "created" else "refused",
-            reason=outcome.reason,
+            # A refusal always records why (the reader requires it): an unclassified one is a rejection.
+            reason=outcome.reason or ("rejected" if outcome.kind == "refused" else None),
             operation=outcome.operation,
             # Only the provider's own immutable ID: a name never stands in for it (a missing ID stays missing
             # and is recovered from correlated evidence later).
@@ -317,24 +328,36 @@ async def observe_readiness(
 async def _observe(
     adapter, session_factory, node_id, org_id, attempt_id, binding, deadline, ssh_username, allocation, expected_image
 ):
+    from app.services.work_node_service import launch_runner
+
     last_state: str | None = None
+    # This process, when the launch records an observer (every launch of this release does before readiness
+    # starts): every result it writes then requires it is still the recorded observer, and it stops once
+    # displaced. A row that records none has no observer to displace.
+    raw_journal = binding.get("raw_journal")
+    observed = isinstance(raw_journal, dict) and raw_journal.get("readiness_runner") is not None
+    mine = launch_runner() if observed else None
     if binding.get("conflict"):
         # The row no longer matches what its launch recorded (its reservation, journal or project evidence):
         # nothing is observed or published; the launch fails with its keys kept, possible charges said.
         logger.warning("Work node %s: its binding conflicts (%s); not made available", node_id, binding["conflict"])
-        return await _fail(session_factory, node_id, org_id, attempt_id, *_MISMATCH, binding=binding)
+        return await _fail(session_factory, node_id, org_id, attempt_id, *_MISMATCH, binding=binding, observer=mine)
     while True:
-        await _renew_observer(session_factory, node_id, org_id, attempt_id)
+        if mine is not None and not await _renew_observer(session_factory, node_id, org_id, attempt_id):
+            logger.warning("Work node %s: its readiness was taken over; this observer stops", node_id)
+            return "superseded"
         observation = await adapter.observe_instance(binding)
         if observation.state != "unknown":
             last_state = observation.state
         if observation.state not in ("unknown", "absent") and not observation.identity_matches:
             logger.warning("Work node %s: the instance under its binding is not this launch's", node_id)
-            return await _fail(session_factory, node_id, org_id, attempt_id, *_MISMATCH, binding=binding)
+            return await _fail(session_factory, node_id, org_id, attempt_id, *_MISMATCH, binding=binding, observer=mine)
         if _now() >= deadline:
             # The deadline is checked before any success: a VM first seen ready after it is not made available.
             reason, message = await adapter.readiness_failure(binding, last_state)
-            return await _fail(session_factory, node_id, org_id, attempt_id, reason, message, binding=binding)
+            return await _fail(
+                session_factory, node_id, org_id, attempt_id, reason, message, binding=binding, observer=mine
+            )
         if (
             observation.state == "running"
             and observation.external_address
@@ -344,7 +367,9 @@ async def _observe(
                 expected_image and observation.image_id != expected_image
             ):
                 logger.warning("Work node %s: the VM's machine differs from the requested one", node_id)
-                return await _fail(session_factory, node_id, org_id, attempt_id, *_MISMATCH, binding=binding)
+                return await _fail(
+                    session_factory, node_id, org_id, attempt_id, *_MISMATCH, binding=binding, observer=mine
+                )
             user = f"{ssh_username}@" if ssh_username else ""
             changed = await records.transition(
                 session_factory,
@@ -355,11 +380,14 @@ async def _observe(
                 to="running",
                 access_url=f"ssh://{user}{observation.external_address}:22",
                 binding=binding,
+                observer=mine,
             )
             return "running" if changed else "superseded"
         if observation.state in ("stopped", "terminated"):
             reason, message = await adapter.readiness_failure(binding, last_state)
-            return await _fail(session_factory, node_id, org_id, attempt_id, reason, message, binding=binding)
+            return await _fail(
+                session_factory, node_id, org_id, attempt_id, reason, message, binding=binding, observer=mine
+            )
         await asyncio.sleep(READINESS_INTERVAL)
 
 
@@ -378,7 +406,9 @@ _MISMATCH = (
 )
 
 
-async def _fail(session_factory, node_id, org_id, attempt_id, reason, message, *, binding: dict) -> str:
+async def _fail(
+    session_factory, node_id, org_id, attempt_id, reason, message, *, binding: dict, observer: dict | None = None
+) -> str:
     """The one launch-driven failure: only from ``starting``, for this attempt, with no Stop claimed, and only while
     the row's complete binding is still ``binding`` (the evidence the failing decision read; ``binding_of``)."""
     changed = await records.transition(
@@ -391,6 +421,7 @@ async def _fail(session_factory, node_id, org_id, attempt_id, reason, message, *
         failure_reason=reason,
         failure_message=message,
         binding=binding,  # a readiness result applies only to the binding it observed
+        observer=observer,  # and only from the launch's recorded observer, when an observer decided it
     )
     return "failed" if changed else "superseded"
 
@@ -460,7 +491,7 @@ def observer_stale(runner, now: datetime) -> bool:
     return seen is None or now - seen >= OBSERVER_STALE
 
 
-async def _renew_observer(session_factory, node_id, org_id, attempt_id) -> None:
+async def _renew_observer(session_factory, node_id, org_id, attempt_id) -> bool:
     """Stamp this process's observation of the launch as alive (bookkeeping, never evidence), only while it is
     still the recorded observer."""
     from app.services.work_node_service import launch_runner
@@ -473,11 +504,14 @@ async def _renew_observer(session_factory, node_id, org_id, attempt_id) -> None:
         return replace(journal, readiness_runner={**mine, "seen_at": _now().isoformat()})
 
     try:
-        await records.update_journal(
+        renewed = await records.update_journal(
             session_factory, node_id=node_id, org_id=org_id, attempt_id=attempt_id, change=renew
         )
     except Exception:
+        # Unknown: the observer keeps observing; whatever it writes still requires it is the recorded observer.
         logger.warning("Work node %s: could not renew its readiness observer", node_id)
+        return True
+    return renewed is not None
 
 
 def readiness_deadline_of(journal) -> datetime | None:
@@ -608,7 +642,7 @@ async def advance_launches(adapter, session_factory) -> None:
                 if token is not None:
                     try:
                         node = await _claimed_row(session_factory, node)
-                        if await complete_partial_binding(adapter, session_factory, node):
+                        if await complete_partial_binding(adapter, session_factory, node, unclaimed=True):
                             await _end_discovery(session_factory, node, "completed")
                     finally:
                         await _release_round(session_factory, node, token)
@@ -690,7 +724,7 @@ async def _resume_readiness(adapter, session_factory, node, journal) -> None:
         if token is not None:
             try:
                 node = await _claimed_row(session_factory, node)
-                completed = await complete_partial_binding(adapter, session_factory, node)
+                completed = await complete_partial_binding(adapter, session_factory, node, unclaimed=True)
             finally:
                 await _release_round(session_factory, node, token)
         if not completed:
@@ -952,7 +986,9 @@ async def _verified_settlement(adapter, node, instance) -> bool:
     return bool(observation.identity_matches) and observation.state not in ("unknown", "absent")
 
 
-async def complete_partial_binding(adapter, session_factory, node, *, timeout: float | None = None) -> dict | None:
+async def complete_partial_binding(
+    adapter, session_factory, node, *, timeout: float | None = None, unclaimed: bool = False
+) -> dict | None:
     """Complete a binding recorded without its immutable ID from this launch's correlated settlement (the
     same name, this attempt's labels): the complete binding this settlement recorded, or None (nothing is
     acted on before that). Callers hold the launch's in-flight read (a discovery round, or
@@ -978,6 +1014,7 @@ async def complete_partial_binding(adapter, session_factory, node, *, timeout: f
         instance_name=instance.name,
         provider_instance_id=str(instance.provider_instance_id),
         expected=_settled_on(node),
+        unclaimed=unclaimed,  # background discovery: never on a node a Stop owns
     )
 
 
@@ -1035,7 +1072,7 @@ async def _advance_unbound(adapter, session_factory, node, journal) -> None:
         await _discovery_round(adapter, session_factory, node, journal, now)
 
 
-async def bind_found(session_factory, node, instance, *, journal=None) -> dict | None:
+async def bind_found(session_factory, node, instance, *, journal=None, unclaimed: bool = False) -> dict | None:
     """Bind ``instance`` (a ManagedInstance the provider correlated with this launch) to the row: the one
     binding owner for discovery and for a Stop that finds an unrecorded launch's VM.
 
@@ -1067,6 +1104,7 @@ async def bind_found(session_factory, node, instance, *, journal=None) -> dict |
         expected=_settled_on(node),
         settled_requests=answers,
         answer=answer,
+        unclaimed=unclaimed,  # from background discovery: never on a node a Stop owns
     )
 
 
@@ -1079,7 +1117,7 @@ def settled_answers(node, instance) -> tuple[list, dict | None] | None:
     later authorization makes) or it recorded another immutable ID."""
     from dataclasses import replace
 
-    from app.platform.work_node_inventory import request_correlated
+    from app.platform.work_node_inventory import answer_verified, request_correlated
     from app.platform.work_node_journal import SETTLED_CREATED, JournalError, read_journal
 
     try:
@@ -1100,11 +1138,16 @@ def settled_answers(node, instance) -> tuple[list, dict | None] | None:
     (answer,) = chosen
     if answer.instance_id and iid and answer.instance_id != iid:
         return None
+    if journal.version != 1 and not answer_verified(instance, answer, journal.target):
+        return None  # the provider does not tie this VM to the request: the same rule as the initial reply
+    field = (journal.target or {}).get("answered_by_field") if journal.version != 1 else None
     now = _now().isoformat()
     settled = []
     recorded_answer = None
     for request in journal.requests:
         if request is answer:
+            if field and getattr(request, field, None) is None and getattr(instance, "answered_by", None):
+                request = replace(request, **{field: instance.answered_by})  # the provider's own answer for it
             request = replace(
                 request,
                 state="created",
@@ -1222,8 +1265,9 @@ async def _claim_discovery_round(session_factory, node, journal, now: datetime) 
         attempt_id=node.launch_attempt_id,
         change=claim,
         # Only on the evidence this round was decided on: a launch that bound (or whose evidence changed) since
-        # it was read is never given a round, so a stale heartbeat never works on it.
+        # it was read is never given a round, so a stale heartbeat never works on it; never while a Stop owns it.
         expected=_settled_on(node),
+        unclaimed=True,
     )
     if claimed is None:
         await _release_round(session_factory, node, token)
@@ -1267,7 +1311,7 @@ async def _run_round(adapter, session_factory, node, journal, now: datetime, tok
     if not await _holds_round(session_factory, node, token):
         return  # its time passed: another round may have claimed and acted since; nothing is applied
     if outcome.state == "created" and outcome.instance is not None:
-        if not await bind_found(session_factory, node, outcome.instance, journal=journal):
+        if not await bind_found(session_factory, node, outcome.instance, journal=journal, unclaimed=True):
             return  # another launch's VM, or the row was bound meanwhile: never bound here
         await _end_discovery(session_factory, node, "created")
         deadline = launch_readiness_deadline(journal, node.created_at)
@@ -1327,6 +1371,7 @@ async def _end_discovery(session_factory, node, why: str, *, expected: dict | No
         attempt_id=node.launch_attempt_id,
         change=lambda j: replace(j, discovery=replace(j.discovery, ended=j.discovery.ended or stamp)),
         expected=expected,
+        unclaimed=True,  # discovery's bookkeeping never changes a node a Stop owns
     )
 
 

@@ -22,6 +22,9 @@ class ManagedInstance:
     native_type: str | None = None
     image_id: str | None = None
     state: str | None = None
+    # The request-side value the provider itself ties to this VM (normalized evidence, the adapter's to read: the
+    # ClientToken the instance reports, the insert operation that names exactly this VM). None: unverified.
+    answered_by: str | None = None
 
 
 @dataclass(frozen=True)
@@ -81,6 +84,9 @@ class LaunchTarget:
     # supplies it (normalized evidence: a GCE insert operation, an EC2 immutable ID). Shared policy reads only
     # this field's name, never which provider it is.
     answer_correlation: str | None = None
+    # The request field whose recorded value the provider must report for the VM (``ManagedInstance.answered_by``)
+    # before any bind, initial or recovered: the one verification both paths share (``answer_verified``).
+    answered_by_field: str | None = None
 
     def to_dict(self) -> dict:
         doc = {
@@ -93,6 +99,8 @@ class LaunchTarget:
             doc["simulated"] = True
         if self.answer_correlation:
             doc["answer_correlation"] = self.answer_correlation
+        if self.answered_by_field:
+            doc["answered_by_field"] = self.answered_by_field
         if self.network:
             doc["network"] = self.network
         if self.deployment:
@@ -436,6 +444,30 @@ def request_correlated(request, *, attempt_id, target: dict | None) -> bool:
 
 # Request fields an adapter may name as a reply's own correlation.
 _CORRELATION_FIELDS = ("operation", "instance_id", "idempotency")
+
+
+def answer_verified(instance, request, target: dict | None) -> bool:
+    """The one verification of a provider's answer before any bind (the initial reply and every recovery alike):
+    the provider itself reports, for this VM, the request-side value the launch's target names
+    (``answered_by_field``), and it is the one the request recorded (a request that recorded none takes it).
+    Simulated launches and targets that name no such field (legacy) are not verified this way."""
+    target = target if isinstance(target, dict) else {}
+    field = target.get("answered_by_field")
+    if not field or target.get("simulated"):
+        return True
+    reported = getattr(instance, "answered_by", None)
+    if field not in _CORRELATION_FIELDS or not reported:
+        return False
+    recorded = getattr(request, field, None)
+    if recorded is None:
+        # Only an answer-time field may be missing, and only on a request whose answer was lost: a field every
+        # request records when it is opened (its token) is never missing from an intact one.
+        return field not in _OPEN_TIME_FIELDS and request.state == "requested"
+    return str(recorded) == str(reported)
+
+
+# Request fields recorded when the request is opened (before anything is sent), never by its answer.
+_OPEN_TIME_FIELDS = ("idempotency",)
 
 
 def answer_conflict(node, journal) -> str | None:

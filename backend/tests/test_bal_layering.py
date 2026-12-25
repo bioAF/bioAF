@@ -841,33 +841,53 @@ def test_no_service_imports_a_provider_implementation():
     assert leaks == {}
 
 
-# -- Provider-independent Work Node policy (ADR-065; step 11 addendum) ------------------------------------------
+# -- Provider-independent decision owners (ADR-065; step 11 addendum) -----------------------------------------
 #
-# Shared Work Node policy (the platform layer and the lifecycle services) decides on normalized evidence the
-# adapters supply, never on which provider recorded it: no comparison against a provider's name.
+# Every owner in the step 11 decision map (build, machine choice, deployment and VM, launch lifecycle, contact,
+# session state, outputs) decides on normalized evidence the adapters supply, never on which provider recorded
+# it: no comparison against a cloud or backend name. The names are the policy's own (every cloud and every
+# backend ``cloud_provider.POLICY`` knows, so a new provider is covered the day it is added), and the owners are
+# matched by pattern (a new owner module is covered the day it is added).
 
-_PROVIDER_NAMES = frozenset({"gce", "ec2", "gcp", "aws"})
-_SHARED_WORK_NODE_POLICY = (
-    "app/platform/work_node_inventory.py",
-    "app/platform/work_node_journal.py",
-    "app/services/work_node_lifecycle.py",
-    "app/services/work_node_records.py",
-    "app/services/work_node_service.py",
-    "app/services/work_node_stop.py",
+_DECISION_OWNER_PATTERNS = (
+    "app/platform/work_node_*.py",
+    "app/services/work_node_*.py",
     "app/services/session_credential_service.py",
+    "app/services/session_output_service.py",
+    "app/services/backend_sync_route.py",
+    "app/services/machine_types.py",
+    "app/services/cluster_catalog.py",
+    "app/services/environment_build_service.py",
+    "app/services/environment_service.py",
+    "app/services/image_build_platform.py",
+    "app/api/work_nodes.py",
+    "app/api/environments.py",
 )
 
 
-def _provider_branches(source: str) -> list[int]:
+def _provider_names() -> frozenset[str]:
+    from app.platform.cloud_provider import POLICY
+
+    return frozenset(POLICY) | frozenset(backend for seams in POLICY.values() for backend in seams.values())
+
+
+def _decision_owner_files() -> list:
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    return sorted({path for pattern in _DECISION_OWNER_PATTERNS for path in root.glob(pattern)})
+
+
+def _provider_branches(source: str, names=None) -> list[int]:
     """Lines where ``source`` compares a value with a provider name (``==``, ``!=``, ``in``, ``not in``)."""
     import ast
 
+    names = _provider_names() if names is None else names
     lines = []
     for node in ast.walk(ast.parse(source)):
         if not isinstance(node, ast.Compare):
             continue
-        operands = [node.left, *node.comparators]
-        for operand in operands:
+        for operand in [node.left, *node.comparators]:
             constants = (
                 [operand]
                 if isinstance(operand, ast.Constant)
@@ -875,24 +895,37 @@ def _provider_branches(source: str) -> list[int]:
                 if isinstance(operand, (ast.Tuple, ast.List, ast.Set))
                 else []
             )
-            if any(isinstance(c, ast.Constant) and c.value in _PROVIDER_NAMES for c in constants):
+            if any(isinstance(c, ast.Constant) and c.value in names for c in constants):
                 lines.append(node.lineno)
                 break
     return lines
 
 
+def test_the_provider_names_are_the_policys_own():
+    names = _provider_names()
+    assert {"gcp", "aws", "gce", "ec2", "gcs", "s3", "cloud_build", "codebuild"} <= names
+
+
 def test_the_provider_branch_detector_finds_every_comparison_form():
     assert _provider_branches('if provider == "gce":\n    pass\n') == [1]
     assert _provider_branches('ok = "ec2" != backend\n') == [1]
-    assert _provider_branches('ok = provider in ("gce", "other")\n') == [1]
+    assert _provider_branches('ok = provider in ("codebuild", "other")\n') == [1]
     assert _provider_branches('ok = provider == field\nlabel = "gce"\n') == []
 
 
-def test_shared_work_node_policy_never_branches_on_a_provider():
-    from pathlib import Path
+def test_the_decision_map_is_scanned_in_full():
+    names = {path.name for path in _decision_owner_files()}
+    for owner in (
+        "work_node_inventory.py",
+        "work_node_lifecycle.py",
+        "work_node_service.py",
+        "machine_types.py",
+        "environment_build_service.py",
+        "backend_sync_route.py",
+    ):
+        assert owner in names
 
-    root = Path(__file__).resolve().parents[1]
-    found = {
-        path: lines for path in _SHARED_WORK_NODE_POLICY if (lines := _provider_branches((root / path).read_text()))
-    }
-    assert not found, f"shared Work Node policy branches on a provider name: {found}"
+
+def test_no_decision_owner_branches_on_a_provider():
+    found = {str(path): lines for path in _decision_owner_files() if (lines := _provider_branches(path.read_text()))}
+    assert not found, f"a decision owner branches on a provider name: {found}"

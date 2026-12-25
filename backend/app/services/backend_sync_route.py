@@ -72,13 +72,23 @@ async def ensure_backend_sync_route(session) -> dict:
         identity = await current_host_identity(session)
     except RecoveryError:
         raise ValidationError(ROUTE_FAILED) from None
-    if identity.provider == "aws":
-        from app.platform.platform_config_service import PlatformConfigService
+    # Each provider prepares its own private route (its mechanics); the policy around it is shared.
+    prepare = _ROUTE_PREPARERS.get(str(identity.provider or ""), _gcp_route)
+    return await prepare(session, identity)
 
-        group = (await PlatformConfigService.get(session, "aws_backend_sync_security_group_id") or "").strip()
-        if group and group != "null":
-            return {"route": PRIVATE_ROUTE, "security_group": group}
-        return {"route": PUBLIC_ROUTE}
+
+async def _aws_route(session, identity) -> dict:
+    """AWS: the private route is the Terraform-made backend sync security group, when it exists."""
+    from app.platform.platform_config_service import PlatformConfigService
+
+    group = (await PlatformConfigService.get(session, "aws_backend_sync_security_group_id") or "").strip()
+    if group and group != "null":
+        return {"route": PRIVATE_ROUTE, "security_group": group}
+    return {"route": PUBLIC_ROUTE}
+
+
+async def _gcp_route(session, identity) -> dict:
+    """GCP: the private route is a firewall rule bioAF reconciles for the backend host."""
     try:
         from app.adapters.host_network.sync_route import reconcile_gcp_sync_rule
 
@@ -89,3 +99,7 @@ async def ensure_backend_sync_route(session) -> dict:
         logger.warning("Private backend sync route could not be prepared: %s", type(exc).__name__)
         raise ValidationError(ROUTE_FAILED) from None
     return {"route": PRIVATE_ROUTE, "network": identity.network or "default", "tag": SYNC_TAG}
+
+
+# The host identity's provider -> how it prepares the private route (GCP for any other, as before).
+_ROUTE_PREPARERS = {"aws": _aws_route, "gcp": _gcp_route}

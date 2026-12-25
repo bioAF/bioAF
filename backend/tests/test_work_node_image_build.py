@@ -380,7 +380,7 @@ async def test_a_rebuild_targets_a_new_image_and_the_earlier_ready_build_keeps_i
 
 
 def test_the_aws_template_never_deregisters_or_deletes_an_existing_image():
-    from app.services.environment_build_service import PACKER_VM_TEMPLATE_AWS
+    from app.adapters.image_build.aws import PACKER_VM_TEMPLATE_AWS
 
     assert "force_deregister" not in PACKER_VM_TEMPLATE_AWS
     assert "force_delete_snapshot" not in PACKER_VM_TEMPLATE_AWS

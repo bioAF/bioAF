@@ -14,7 +14,6 @@ explicitly. GPU and ARM shapes are not cluster pool choices on either cloud.
 from __future__ import annotations
 
 import math
-import re
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -177,19 +176,8 @@ _AWS_INTERACTIVE = (
     _ec2("r5.8xlarge", 32, 256, "Extreme memory workloads"),
 )
 
-# GiB of memory per vCPU in the EC2 families whose size names follow the standard ladder.
-_EC2_MEMORY_PER_VCPU = {"m": 4, "r": 8, "c": 2}
-# <family><generation><attributes>.<size>: attribute "g" is Graviton (ARM), so it is excluded.
-_EC2_NAME = re.compile(r"^(?P<family>[mrc])(?P<gen>\d+)(?P<attrs>[abdeinz]*)\.(?P<size>large|xlarge|\d+xlarge)$")
-
-
-def _ec2_shape(name: str) -> tuple[int, int] | None:
-    match = _EC2_NAME.match(name)
-    if not match:
-        return None
-    size = match["size"]
-    vcpu = 2 if size == "large" else 4 * (int(size[: -len("xlarge")]) if size != "xlarge" else 1)
-    return vcpu, vcpu * _EC2_MEMORY_PER_VCPU[match["family"]]
+# The EC2 size ladder is provider mechanics, owned by the Work Node BAL (one definition for both catalogs).
+from app.adapters.work_nodes.machine_catalog import ec2_ladder_shape as _ec2_shape  # noqa: E402
 
 
 def _cluster_aliases() -> dict[str, str]:

@@ -359,7 +359,7 @@ def _hcl_inline_commands(template: str) -> list[str]:
 def test_environment_build_reads_its_definition_from_its_own_archive_never_from_storage():
     """Step 11: the GCE template no longer downloads environment.yml by a storage command (the old
     quoting concern is gone with the command); the definition ships in the attempt's own archive."""
-    from app.services.environment_build_service import PACKER_VM_TEMPLATE
+    from app.adapters.image_build.gcp import PACKER_VM_TEMPLATE
 
     lines = _hcl_inline_commands(PACKER_VM_TEMPLATE)
     assert not [line for line in lines if "environment.yml" in line and ("cp" in line or "gs://" in line)]

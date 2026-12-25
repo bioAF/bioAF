@@ -1511,7 +1511,12 @@ async def test_a_legacy_journal_project_contradicting_the_row_is_never_observed_
 @pytest.mark.parametrize(
     "journal",
     [
-        {"version": 2, "requests": [{"key": "a", "state": "refused", "reason": "capacity"}]},
+        {
+            "version": 2,
+            "requests": [
+                {"key": "a", "state": "refused", "reason": "capacity", "answered_at": "2026-12-24T00:00:00+00:00"}
+            ],
+        },
         {"version": 2, "requests": [], "target": {"image": {"id": 12345}}},
         {"version": 2, "requests": [{"key": "a", "state": "created", "location": 7}]},
         # Round 13 item 3: a present field of the wrong type is unreadable, never read as empty or absent.
@@ -1556,7 +1561,14 @@ async def test_contradictory_or_malformed_request_evidence_never_permits_termina
         ],
         [
             {"key": "a", "zone": "us-central1-b", "state": "created", "location": "proj"},
-            {"key": "b", "zone": "us-central1-c", "state": "refused", "location": "project-b"},
+            {
+                "key": "b",
+                "zone": "us-central1-c",
+                "state": "refused",
+                "location": "project-b",
+                "reason": "capacity",
+                "answered_at": "2026-12-24T00:00:00+00:00",
+            },
         ],
     ],
     ids=["outstanding_in_another_project", "refused_in_another_project"],

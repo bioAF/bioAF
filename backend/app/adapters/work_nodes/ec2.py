@@ -321,6 +321,7 @@ class Ec2VmInstance(VmInstance):
                 (Placement(zone=None, subnet_id=subnet_id),),
                 deployment=self._snapshot(cfg, vm_spec),
                 answer_correlation="instance_id",  # a RunInstances reply names its instance
+                answered_by_field="idempotency",  # the instance reports the ClientToken it was launched with
             )
         try:
             doc = json.loads(raw)
@@ -364,6 +365,7 @@ class Ec2VmInstance(VmInstance):
             network=doc["vpc_id"],
             deployment=self._snapshot(cfg, vm_spec),
             answer_correlation="instance_id",  # a RunInstances reply names its instance
+            answered_by_field="idempotency",  # the instance reports the ClientToken it was launched with
         )
 
     def _snapshot(self, cfg: dict, vm_spec: dict | None = None) -> tuple[tuple[str, str], ...]:
@@ -621,6 +623,7 @@ class Ec2VmInstance(VmInstance):
                 native_type=instance.get("InstanceType") or run_kwargs["InstanceType"],
                 image_id=instance.get("ImageId") or run_kwargs["ImageId"],
                 state=(instance.get("State") or {}).get("Name"),
+                answered_by=instance.get("ClientToken") or None,  # the token the instance itself reports
             ),
             detail=str(result.get("OwnerId") or ""),
         )
@@ -890,6 +893,7 @@ class Ec2VmInstance(VmInstance):
                     native_type=inst.get("InstanceType"),
                     image_id=inst.get("ImageId"),
                     state=inst.get("State", {}).get("Name"),
+                    answered_by=token or None,  # the token the instance itself reports
                 ),
             )
         # Nothing listed: proof only if every live request was answered and none named or made an instance.

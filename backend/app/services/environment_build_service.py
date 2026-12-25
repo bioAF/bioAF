@@ -23,7 +23,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.adapters.image_build import get_image_build_provider
 from app.adapters.image_registry import get_image_registry_provider
 from app.exceptions import NotFoundError, StateError, ValidationError
-from app.platform.aws_installation import installation_id
 from app.models.environment import Environment
 from app.models.environment_version import EnvironmentVersion
 from app.services.audit_service import log_action
@@ -38,305 +37,9 @@ from app.services.work_node_images import vm_image_submission
 
 logger = logging.getLogger("bioaf.environment_build")
 
-# The GCE work-node template requires the googlecompute plugin release recorded in docker/image-inputs.json; the
-# GCP image-build adapter (app/adapters/image_build/gcp.py) runs the pinned Packer image and checks the plugin.
 
-# Packer template for building GCE VM images with conda environments (ADR-043).
-# Stored as a string constant; written to the build context at build time.
-PACKER_VM_TEMPLATE = """\
-packer {
-  required_plugins {
-    googlecompute = {
-      version = "= 1.2.9"
-      source  = "github.com/hashicorp/googlecompute"
-    }
-  }
-}
-
-variable "project_id" {
-  type = string
-}
-
-variable "zone" {
-  type = string
-}
-
-variable "image_name" {
-  type = string
-}
-
-variable "conda_env_name" {
-  type    = string
-  default = "bioaf"
-}
-
-source "googlecompute" "work_node" {
-  project_id   = var.project_id
-  zone         = var.zone
-  machine_type = "e2-standard-4"
-  # The builder VM names its role, so Work Node inventory excludes exactly it (nothing else).
-  labels = {
-    bioaf-managed = "true"
-    bioaf-role    = "image-builder"
-  }
-
-  # Ubuntu 26.04 (OpenSSH 10.x, hybrid ML-KEM key exchange by default), the same family the installer resolves
-  # for application hosts (installer/host_os_policy.sh). Older images and running nodes are unchanged.
-  source_image_family = "ubuntu-2604-lts-amd64"
-  source_image_project_id = ["ubuntu-os-cloud"]
-
-  image_name        = var.image_name
-  image_description = "bioAF work node environment"
-  image_family      = "bioaf-worknode"
-  image_labels = {
-    bioaf-managed  = "true"
-    bioaf-base-os  = "ubuntu-2604"
-  }
-
-  # The build VM is transient (Packer creates it, runs the provisioner,
-  # destroys it). Use pd-standard so the 50 GB does not consume the
-  # regional SSD_TOTAL_GB quota -- which is already under pressure from
-  # the GKE pool nodes' pd-balanced boot disks (those count toward
-  # SSD_TOTAL_GB too). The image artifact uploaded to GCE Image Service
-  # is unaffected and still works for pd-ssd work-node boot disks at
-  # launch time. See documentation/to-resolve.md for the quota story.
-  disk_size = 50
-  disk_type = "pd-standard"
-
-  ssh_username = "packer"
-}
-
-build {
-  sources = ["source.googlecompute.work_node"]
-
-  # System packages
-  provisioner "shell" {
-    inline = [
-      "sudo add-apt-repository -y universe",
-      "sudo apt-get update",
-      "sudo DEBIAN_FRONTEND=noninteractive apt-get install -y openssh-server git tmux htop curl fail2ban",
-      "sudo systemctl enable ssh",
-      # Password login is not set here: each launch installs an account-scoped policy (plan 03B).
-    ]
-  }
-
-  # Install gcsfuse
-  provisioner "shell" {
-    inline = [
-      # apt-key is gone from Ubuntu 26.04: the repository is trusted only through its own keyring.
-      "export GCSFUSE_REPO=gcsfuse-$(lsb_release -c -s)",
-      "sudo curl -fsSL https://packages.cloud.google.com/apt/doc/apt-key.gpg -o /usr/share/keyrings/cloud.google.asc",
-      "echo \\"deb [signed-by=/usr/share/keyrings/cloud.google.asc] https://packages.cloud.google.com/apt $GCSFUSE_REPO main\\" | sudo tee /etc/apt/sources.list.d/gcsfuse.list",
-      "sudo apt-get update && sudo apt-get install -y gcsfuse",
-    ]
-  }
-
-  # Install miniforge (conda-forge only, no Anaconda TOS)
-  provisioner "shell" {
-    inline = [
-      "wget -q https://github.com/conda-forge/miniforge/releases/latest/download/Miniforge3-Linux-x86_64.sh -O /tmp/miniforge.sh",
-      "sudo bash /tmp/miniforge.sh -b -p /opt/conda",
-      "sudo chmod -R a+rx /opt/conda",
-      "rm /tmp/miniforge.sh",
-      "echo 'export PATH=/opt/conda/bin:$PATH' | sudo tee /etc/profile.d/conda.sh",
-    ]
-  }
-
-  # Ship environment.yml from this attempt's own build archive (step 11): the builder reads no
-  # object another submission could replace, then create the conda env.
-  provisioner "file" {
-    source      = "environment.yml"
-    destination = "/tmp/environment.yml"
-  }
-
-  provisioner "shell" {
-    inline = [
-      "export PATH=/opt/conda/bin:$PATH",
-      "conda env create -f /tmp/environment.yml",
-      "conda clean -afy",
-      "rm /tmp/environment.yml",
-    ]
-  }
-
-  # Install bioaf heartbeat agent
-  provisioner "shell" {
-    inline = [
-      "sudo mkdir -p /etc/bioaf",
-      "sudo mkdir -p /outputs /scratch",
-    ]
-  }
-
-  # Cleanup
-  provisioner "shell" {
-    inline = [
-      "sudo apt-get clean",
-      "sudo rm -rf /var/lib/apt/lists/*",
-    ]
-  }
-}
-"""
-
-
-# Packer template for building EC2 AMIs with conda environments (AWS analog of
-# PACKER_VM_TEMPLATE; the work-node VM image on AWS, cleanup item 8b). Differences
-# from the GCE template that are faithful per-cloud mechanics, not regressions:
-#   - amazon-ebs source (vs googlecompute); region var (vs project/zone).
-#   - The builder launches in the account's default VPC (no compute dependency).
-#   - environment.yml is shipped to the builder via a Packer ``file`` provisioner
-#     (from the CodeBuild workspace), so the builder needs NO S3/IAM access.
-#   - awscli + S3 output sync replace the GCS staging tooling (the runtime sync
-#     runs from the work-node startup script in the EC2 launch provider, 8b-launch).
-#   - Each submission names its own AMI, so the template never deregisters or deletes an image.
-# Packer reads its inputs from PKR_VAR_* env vars the CodeBuild build sets.
-PACKER_VM_TEMPLATE_AWS = """\
-packer {
-  required_plugins {
-    amazon = {
-      version = "= 1.8.4"
-      source  = "github.com/hashicorp/amazon"
-    }
-  }
-}
-
-variable "region" {
-  type = string
-}
-
-variable "image_name" {
-  type = string
-}
-
-variable "conda_env_name" {
-  type    = string
-  default = "bioaf"
-}
-
-# This installation's ownership tag value (plan 04B): the build role may change and clean up only
-# the builder instances and volumes that carry it (applied at launch).
-variable "installation_id" {
-  type = string
-}
-
-source "amazon-ebs" "work_node" {
-  region        = var.region
-  instance_type = "t3.large"
-
-  source_ami_filter {
-    filters = {
-      # Canonical's Ubuntu 26.04 AMIs (OpenSSH 10.x, hybrid ML-KEM key exchange by default); the installer
-      # resolves the same release for application hosts (installer/host_os_policy.sh).
-      name                = "ubuntu/images/hvm-ssd-gp3/ubuntu-resolute-26.04-amd64-server-*"
-      root-device-type    = "ebs"
-      virtualization-type = "hvm"
-    }
-    owners      = ["099720109477"]
-    most_recent = true
-  }
-
-  ssh_username    = "ubuntu"
-  ami_name        = var.image_name
-
-  # Every submission names its own AMI (step 11), so no build deregisters or deletes an existing
-  # image or snapshot: earlier ready builds and running nodes keep theirs.
-
-  # The pre-created builder group (image_build module), so Packer creates no security group.
-  security_group_filter {
-    filters = {
-      "tag:bioaf:installation" = var.installation_id
-      "group-name"             = "bioaf-packer-builder"
-    }
-  }
-
-  run_tags = {
-    "bioaf:installation" = var.installation_id
-    bioaf-managed        = "true"
-    # The builder instance names its role, so Work Node inventory excludes exactly it (nothing else).
-    bioaf-role = "image-builder"
-  }
-  run_volume_tags = {
-    "bioaf:installation" = var.installation_id
-    bioaf-managed        = "true"
-  }
-  # The AMI and its snapshots are tagged after creation, so they never carry the ownership tag:
-  # the build role may not add it to an existing image (plan 04B review).
-  snapshot_tags = {
-    bioaf-managed = "true"
-  }
-  # No ami_description: amazon-ebs writes it with ModifyImageAttribute, which the build role is
-  # denied because the same call shares images. The description is a tag instead.
-
-  # The build instance is transient (Packer creates it, provisions, destroys it).
-  launch_block_device_mappings {
-    device_name           = "/dev/sda1"
-    volume_size           = 50
-    volume_type           = "gp3"
-    delete_on_termination = true
-  }
-
-  tags = {
-    bioaf-managed = "true"
-    Description   = "bioAF work node environment"
-    "bioaf:base-os" = "ubuntu-26.04"
-  }
-}
-
-build {
-  sources = ["source.amazon-ebs.work_node"]
-
-  # System packages
-  provisioner "shell" {
-    inline = [
-      "sudo add-apt-repository -y universe",
-      "sudo apt-get update",
-      "sudo DEBIAN_FRONTEND=noninteractive apt-get install -y openssh-server git tmux htop curl unzip fail2ban awscli",
-      "sudo systemctl enable ssh",
-      # Password login is not set here: each launch installs an account-scoped policy (plan 03B).
-    ]
-  }
-
-  # Install miniforge (conda-forge only, no Anaconda TOS)
-  provisioner "shell" {
-    inline = [
-      "wget -q https://github.com/conda-forge/miniforge/releases/latest/download/Miniforge3-Linux-x86_64.sh -O /tmp/miniforge.sh",
-      "sudo bash /tmp/miniforge.sh -b -p /opt/conda",
-      "sudo chmod -R a+rx /opt/conda",
-      "rm /tmp/miniforge.sh",
-      "echo 'export PATH=/opt/conda/bin:$PATH' | sudo tee /etc/profile.d/conda.sh",
-    ]
-  }
-
-  # Ship environment.yml from the build workspace (no S3 access on the builder),
-  # then create the conda env.
-  provisioner "file" {
-    source      = "environment.yml"
-    destination = "/tmp/environment.yml"
-  }
-
-  provisioner "shell" {
-    inline = [
-      "export PATH=/opt/conda/bin:$PATH",
-      "conda env create -f /tmp/environment.yml",
-      "conda clean -afy",
-      "rm /tmp/environment.yml",
-    ]
-  }
-
-  # bioaf directories
-  provisioner "shell" {
-    inline = [
-      "sudo mkdir -p /etc/bioaf /outputs /scratch",
-    ]
-  }
-
-  # Cleanup
-  provisioner "shell" {
-    inline = [
-      "sudo apt-get clean",
-      "sudo rm -rf /var/lib/apt/lists/*",
-    ]
-  }
-}
-"""
+# The Work Node Packer templates are provider mechanics: each Image Build adapter owns its own, with the variables
+# and image identity it builds with (``vm_build_inputs``).
 
 
 # GCE image names: lowercase letter first, then up to 62 of [-a-z0-9], not ending in a hyphen. AMI names
@@ -362,11 +65,6 @@ def vm_image_name(env_name: str, version_number: int, build_number: int, attempt
     room = _VM_IMAGE_NAME_MAX - len(head) - len(tail)
     readable = readable[:room].rstrip("-") or "env"
     return f"{head}{readable}{tail}"
-
-
-def _gce_image_uri(project_id: str, image_name: str) -> str:
-    """The GCE image's project-relative URI (the representation ``image_uri`` readers expect)."""
-    return f"projects/{project_id}/global/images/{image_name}"
 
 
 # Template for wrapping a conda environment.yml in a Dockerfile (pipeline Environments).
@@ -1103,9 +801,7 @@ class EnvironmentBuildService:
         # On GCP, fall back to the credentials' own SA when no explicit build SA is
         # configured (matches the pre-seam behavior). AWS has no build SA (the
         # CodeBuild project runs as its own Terraform-provisioned role).
-        build_sa = platform.build_sa
-        if platform.cloud_provider != "aws" and not build_sa:
-            build_sa = getattr(credentials, "service_account_email", None)
+        build_sa = get_image_build_provider().build_identity(platform.build_sa, credentials)
 
         # Logged before submitting: if the provider's reply is lost, or this request's commit fails,
         # the build may still run, and this line is how an operator finds it in the provider's history.
@@ -1175,14 +871,8 @@ class EnvironmentBuildService:
             raise ValidationError("Work node environments only support conda definition format")
 
         platform = await resolve_image_platform(session)
-        if platform.cloud_provider == "aws":
-            platform.require_target()
-            platform.require_build_service()
-        else:
-            if not platform.config.get("project_id"):
-                raise ValidationError("GCP project not configured")
-            if not platform.config.get("region"):
-                raise ValidationError("GCP region not configured")
+        platform.require_target()  # each platform's own target and build-service requirements
+        platform.require_build_service()
 
         working_bucket = await _read_config(session, "working_bucket_name")
         if not working_bucket or working_bucket == "null":
@@ -1201,17 +891,10 @@ class EnvironmentBuildService:
 
         from app.adapters.registry import get_storage_adapter
 
-        template = PACKER_VM_TEMPLATE_AWS if platform.cloud_provider == "aws" else PACKER_VM_TEMPLATE
-        build_vars = {"conda_env_name": conda_env_name}
-        if platform.cloud_provider == "aws":
-            build_vars.update(
-                region=platform.config["region"],
-                image_name=image_name,
-                installation_id=installation_id(platform.config.get("account_id"), platform.config["region"]) or "",
-            )
-            image_uri = image_name  # the AMI name, as readers have always seen it
-        else:
-            image_uri = _gce_image_uri(platform.config["project_id"], image_name)
+        # The provider's own mechanics (template, variables, image identity), behind the Image Build BAL.
+        template, build_vars, image_uri = get_image_build_provider().vm_build_inputs(
+            platform.config, image_name=image_name, conda_env_name=conda_env_name
+        )
 
         # The attempt is recorded and committed before the build is sent: if the reply is lost the build may
         # still run, and the poller reconciles it from the image its attempt alone can produce (its name).
@@ -1254,11 +937,7 @@ class EnvironmentBuildService:
                 version.vm_image = images.rejected_record(reserved, "credentials_unavailable")
             await session.commit()
             raise
-        build_sa = (
-            None
-            if platform.cloud_provider == "aws"
-            else platform.build_sa or getattr(credentials, "service_account_email", None)
-        )
+        build_sa = get_image_build_provider().build_identity(platform.build_sa, credentials)
         # Re-proved immediately before dispatch: a newer attempt that replaced this one while it uploaded is
         # never joined by a second build.
         if not await _still_current(session, version, None, attempt_id=attempt.attempt_id):
@@ -1484,8 +1163,4 @@ class EnvironmentBuildService:
         if not build_id:
             return None
         platform = await resolve_image_platform(session)
-        if platform.cloud_provider == "aws":
-            region = platform.config.get("region", "")
-            return f"https://{region}.console.aws.amazon.com/codesuite/codebuild/builds/{build_id}?region={region}"
-        project_id = platform.config.get("project_id", "")
-        return f"https://console.cloud.google.com/cloud-build/builds/{build_id}?project={project_id}"
+        return get_image_build_provider().build_console_url(platform.config, build_id)

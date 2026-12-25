@@ -367,7 +367,7 @@ def test_aws_packer_template_is_amazon_ebs_and_never_removes_an_existing_image()
     """The AWS work-node Packer template builds an amazon-ebs AMI under its submission's own name and
     never deregisters or deletes another image (step 11; the rebuild coverage is in
     test_work_node_image_build.py)."""
-    from app.services.environment_build_service import PACKER_VM_TEMPLATE_AWS
+    from app.adapters.image_build.aws import PACKER_VM_TEMPLATE_AWS
 
     assert 'source "amazon-ebs"' in PACKER_VM_TEMPLATE_AWS
     assert "force_deregister" not in PACKER_VM_TEMPLATE_AWS
@@ -447,7 +447,7 @@ async def test_a_work_node_image_build_carries_the_installation_identity(session
 def test_the_packer_template_tags_its_builder_but_never_claims_images():
     import re
 
-    from app.services.environment_build_service import PACKER_VM_TEMPLATE_AWS as template
+    from app.adapters.image_build.aws import PACKER_VM_TEMPLATE_AWS as template
 
     assert 'variable "installation_id"' in template
     # Builder instance and volumes are tagged at launch, so they carry the ownership tag ...
@@ -473,7 +473,7 @@ def test_the_packer_template_sets_no_attribute_packer_writes_with_modify_image_a
     travels as a tag instead."""
     import re
 
-    from app.services.environment_build_service import PACKER_VM_TEMPLATE_AWS as template
+    from app.adapters.image_build.aws import PACKER_VM_TEMPLATE_AWS as template
 
     for setting in ("ami_description", "ami_product_codes", "ami_users", "ami_groups", "ami_org_arns", "ami_ou_arns"):
         assert not re.search(rf"^\s*{setting}\s*=", template, re.M), setting

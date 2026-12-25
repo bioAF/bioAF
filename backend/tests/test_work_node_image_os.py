@@ -13,7 +13,13 @@ from pathlib import Path
 
 import pytest
 
-from app.services import environment_build_service as ebs
+from types import SimpleNamespace
+
+from app.adapters.image_build.aws import PACKER_VM_TEMPLATE_AWS
+from app.adapters.image_build.gcp import PACKER_VM_TEMPLATE
+
+# Each provider's own template, owned by its Image Build adapter.
+ebs = SimpleNamespace(PACKER_VM_TEMPLATE=PACKER_VM_TEMPLATE, PACKER_VM_TEMPLATE_AWS=PACKER_VM_TEMPLATE_AWS)
 
 REPO = Path(__file__).resolve().parents[2]
 HOST_POLICY = (REPO / "installer" / "host_os_policy.sh").read_text()

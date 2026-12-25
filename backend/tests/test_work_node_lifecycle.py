@@ -1019,7 +1019,18 @@ async def _starting_row(session, user, journal: dict, *, attempt: str = "attempt
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "requests",
-    [[], [{"key": "r1", "state": "refused", "zone": "us-west-1a", "reason": "capacity"}]],
+    [
+        [],
+        [
+            {
+                "key": "r1",
+                "state": "refused",
+                "zone": "us-west-1a",
+                "reason": "capacity",
+                "answered_at": "2026-12-24T00:00:00+00:00",
+            }
+        ],
+    ],
     ids=["reserved_never_sent", "finally_refused"],
 )
 async def test_an_interrupted_launch_with_nothing_outstanding_is_settled_not_left_starting(
@@ -2072,6 +2083,7 @@ async def test_a_capacity_refusal_before_failover_never_shortens_the_alternates_
                     "reason": "capacity",
                     "zone": "us-central1-a",
                     "sent_at": (now - timedelta(seconds=310)).isoformat(),
+                    "answered_at": (now - timedelta(seconds=300)).isoformat(),
                 },
                 {
                     "key": "us-central1-b",
@@ -4596,3 +4608,308 @@ async def test_an_incomplete_recorded_answer_never_authorizes_access_or_release(
     row = await _fresh(node_id)
     assert not _vm_deletes(cloud, fake)
     assert status != "stopped" and row.sync_private_key
+
+
+# -- Round 20 -----------------------------------------------------------------------------------------------
+
+
+def _contradict_the_reply(cloud, fake):
+    """The provider's own evidence names another request or VM: the EC2 instance reports another ClientToken,
+    the GCE insert operation names another VM (the VM under the name not readable at once)."""
+    if cloud == "aws":
+        real_make = fake._make
+
+        def make(kwargs, token, subnet):
+            inst = real_make(kwargs, token, subnet)
+            inst["ClientToken"] = "someone-elses-token"
+            return inst
+
+        return [patch.object(fake, "_make", side_effect=make)]
+    real_insert = fake.insert
+
+    def insert(project, zone, instance_resource):
+        operation = real_insert(project, zone, instance_resource)
+        fake.operations[-1]["target_id"] = 9999  # another VM's immutable ID
+        return operation
+
+    fake.get_failures = 1
+    return [patch.object(fake, "insert", side_effect=insert)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+async def test_the_initial_launch_and_recovery_require_the_same_provider_evidence(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config, cloud
+):
+    """Round 20 item 1: the provider's evidence contradicts the request (another ClientToken; an insert operation
+    naming another VM). The initial reply applies the same verification recovery does: nothing is bound, no
+    access is published, discovery binds nothing either, a Stop deletes nothing and the key is kept."""
+    from app.database import async_session_factory
+    from app.services import work_node_lifecycle
+
+    fake: Any = FakeEc2() if cloud == "aws" else FakeGce()
+    async with _cloud(session, cloud, fake) as adapter:
+        with contextlib.ExitStack() as stack:
+            for p in _contradict_the_reply(cloud, fake):
+                stack.enter_context(p)
+            node_id = await _launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+        assert (await _fresh(node_id)).gce_instance_name is None, "the contradicted reply bound nothing"
+        _boot(cloud, fake)
+        with patch.object(work_node_lifecycle, "runner_may_still_run", return_value=False):
+            for _ in range(2):
+                await work_node_lifecycle.advance_launches(adapter, async_session_factory)
+                for task in await _readiness_tasks():
+                    await asyncio.wait_for(task, 10)
+        row = await _fresh(node_id)
+        assert row.gce_instance_name is None and row.status != "running" and row.access_url is None
+        await _seed(session, working_bucket_name="bioaf-working")
+        with contextlib.ExitStack() as stack:
+            for p in [*_saved_then(), patch.object(work_node_lifecycle, "runner_may_still_run", return_value=False)]:
+                stack.enter_context(p)
+            status = await _stop(comp_bio_user, node_id)
+    row = await _fresh(node_id)
+    assert not _vm_deletes(cloud, fake)
+    assert status != "stopped" and row.sync_private_key
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+async def test_a_request_marked_refused_without_any_refusal_evidence_never_releases_the_key(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config, cloud
+):
+    """Round 20 item 2: the provider made the VM and its reply was lost; only the request's state is changed to
+    `refused` (no reason, no answer time, no ID). A refusal needs affirmative evidence: key replacement is
+    refused, a Stop never records `stopped` or discards the key."""
+    from app.database import async_session_factory
+    from app.exceptions import ConflictError
+    from app.platform.work_node_inventory import RequestOutcome
+    from app.services import work_node_lifecycle
+    from app.services.session_credential_service import SessionCredentialService
+
+    fake: Any = FakeEc2() if cloud == "aws" else FakeGce()
+    async with _cloud(session, cloud, fake) as adapter:
+        real_send = adapter.send_request
+
+        async def lost_reply(vm_spec, placement, **kw):
+            await real_send(vm_spec, placement, **kw)
+            return RequestOutcome("uncertain", detail="ReadTimeoutError")
+
+        with (
+            patch.object(adapter, "send_request", side_effect=lost_reply),
+            patch("app.services.work_node_lifecycle.start_readiness"),
+        ):
+            node_id = await _launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+        async with async_session_factory() as db:
+            await db.execute(
+                text(
+                    "UPDATE compute_sessions SET provider_metadata = jsonb_set(provider_metadata, "
+                    "'{launch_journal,requests,0,state}', '\"refused\"') WHERE id = :id"
+                ),
+                {"id": node_id},
+            )
+            await db.commit()
+        with (
+            patch("app.services.work_node_lifecycle.runner_may_still_run", return_value=False),
+            patch("app.services.session_credential_service.get_work_node_adapter", return_value=adapter),
+        ):
+            async with async_session_factory() as db:
+                with pytest.raises(ConflictError):
+                    await SessionCredentialService.assert_key_replaceable(
+                        db, comp_bio_user.id, comp_bio_user.organization_id
+                    )
+        with patch.object(work_node_lifecycle, "runner_may_still_run", return_value=False):
+            status = await _stop(comp_bio_user, node_id)
+    row = await _fresh(node_id)
+    assert status != "stopped" and row.sync_private_key
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("which", ["sent_kept_list_emptied", "bad_seen_at"])
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+async def test_damaged_bookkeeping_is_unresolved_evidence_everywhere(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config, cloud, which
+):
+    """Round 20 items 2 and 3: a modern journal keeps its send count with its list emptied (and its version
+    removed, so only the count marks it modern), or records an observer stamp that is not a time. Both are read
+    the same way by every consumer: never legacy, never "nothing sent"; the launch fails unresolved at its
+    window (it never stays `starting`) and keeps its key."""
+    from datetime import timedelta
+
+    from app.database import async_session_factory
+    from app.services import work_node_lifecycle
+
+    sql = {
+        "sent_kept_list_emptied": "jsonb_set(provider_metadata #- '{launch_journal,version}' #- '{launch_journal,target}' "
+        "#- '{launch_journal,reservation}' #- '{launch_journal,reserved_at}' #- '{launch_journal,answer}' #- '{allocation}', "
+        "'{launch_journal,requests}', '[]')",
+        "bad_seen_at": "jsonb_set(provider_metadata, '{launch_journal,readiness_runner}', "
+        '\'{"process": "other", "seen_at": "not a time"}\')',
+    }[which]
+    fake: Any = FakeEc2() if cloud == "aws" else FakeGce()
+    async with _cloud(session, cloud, fake) as adapter:
+        with patch("app.services.work_node_lifecycle.start_readiness"):
+            node_id = await _launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+        async with async_session_factory() as db:
+            await db.execute(
+                text(f"UPDATE compute_sessions SET provider_metadata = {sql} WHERE id = :id"), {"id": node_id}
+            )
+            await db.commit()
+        later = work_node_lifecycle._now() + timedelta(minutes=75)
+        with patch.object(work_node_lifecycle, "_now", return_value=later):
+            await work_node_lifecycle.advance_launches(adapter, async_session_factory)
+    row = await _fresh(node_id)
+    assert row.status == "failed", (row.status, row.failure_message)
+    assert row.sync_private_key
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+async def test_a_displaced_readiness_observer_never_publishes_access(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config, cloud
+):
+    """Round 20 item 3: the original observer is paused; after its stamp went stale another observer takes it
+    over; the original resumes. Its result is written only while it is the recorded observer: it publishes
+    nothing."""
+    from app.database import async_session_factory
+    from app.services import work_node_lifecycle, work_node_records
+
+    fake: Any = FakeEc2() if cloud == "aws" else FakeGce()
+    async with _cloud(session, cloud, fake) as adapter:
+        with patch("app.services.work_node_lifecycle.start_readiness"):
+            node_id = await _launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+        _boot(cloud, fake)
+        binding = await work_node_lifecycle.recorded_binding(
+            async_session_factory, node_id, comp_bio_user.organization_id
+        )
+        real_observe = adapter.observe_instance
+        taken: list = []
+
+        async def observe_then_displaced(b):
+            observation = await real_observe(b)
+            if not taken:
+                taken.append(True)
+                # Another process took the stale observer over meanwhile (its own identity recorded).
+                async with async_session_factory() as db:
+                    await db.execute(
+                        text(
+                            "UPDATE compute_sessions SET provider_metadata = jsonb_set(provider_metadata, "
+                            "'{launch_journal,readiness_runner}', '{\"process\": \"successor\"}') WHERE id = :id"
+                        ),
+                        {"id": node_id},
+                    )
+                    await db.commit()
+            return observation
+
+        real_renew = work_node_lifecycle._renew_observer
+        renewals: list = []
+
+        async def renew_once(*args, **kwargs):
+            renewals.append(True)
+            return True if len(renewals) == 1 else await real_renew(*args, **kwargs)
+
+        with (
+            patch.object(adapter, "observe_instance", side_effect=observe_then_displaced),
+            patch.object(work_node_lifecycle, "_renew_observer", side_effect=renew_once),
+        ):
+            result = await work_node_lifecycle.observe_readiness(
+                adapter,
+                async_session_factory,
+                node_id=node_id,
+                org_id=comp_bio_user.organization_id,
+                attempt_id=(await _fresh(node_id)).launch_attempt_id,
+                binding=binding,
+                deadline=work_node_lifecycle._now() + __import__("datetime").timedelta(minutes=5),
+                ssh_username="u",
+                allocation=None,
+            )
+    row = await _fresh(node_id)
+    assert taken and result != "running"
+    assert row.status != "running" and row.access_url is None
+    assert work_node_records is not None
+
+
+async def _stop_with_discovery_during(cloud, fake, adapter, user, node_id, during):
+    """A Stop whose save runs ``during`` (another worker's discovery write) before it returns."""
+    from app.services import work_node_lifecycle
+
+    with contextlib.ExitStack() as stack:
+        for p in [*_saved_then(during), patch.object(work_node_lifecycle, "runner_may_still_run", return_value=False)]:
+            stack.enter_context(p)
+        return await _stop(user, node_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("race", ["exhausted_during_save", "created_during_save"])
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+async def test_discovery_never_writes_to_a_node_a_stop_owns(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config, cloud, race
+):
+    """Round 20 item 4: while a Stop saves, a stale discovery pass ends its discovery (`exhausted`) or records a
+    completed round. Every discovery write requires that no Stop owns the node: the Stop's evidence is unchanged
+    and it releases normally (deletes the VM, records `stopped`)."""
+    from app.database import async_session_factory
+    from app.services import work_node_lifecycle
+
+    fake: Any = FakeEc2() if cloud == "aws" else FakeGce()
+    async with _cloud(session, cloud, fake) as adapter:
+        node_id = await _launched_vm(
+            session, cloud, fake, comp_bio_user, seed_environment["ready_version"].id, seed_project.id
+        )
+        stale = await _fresh(node_id)
+
+        async def discovery_writes():
+            why = "exhausted" if race == "exhausted_during_save" else "created"
+            await work_node_lifecycle._end_discovery(async_session_factory, stale, why)
+
+        status = await _stop_with_discovery_during(cloud, fake, adapter, comp_bio_user, node_id, discovery_writes)
+    row = await _fresh(node_id)
+    assert (status, row.stop_failure) == ("stopped", None)
+    assert _vm_deletes(cloud, fake)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+async def test_discovery_never_binds_a_vm_after_a_stop_claimed_the_node(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config, cloud
+):
+    """Round 20 item 4: a stale discovery pass settles an unbound launch's VM after a Stop claimed the node. Its
+    bind requires that no Stop owns the node: nothing is bound behind the Stop's back."""
+    from app.database import async_session_factory
+    from app.platform.work_node_inventory import RequestOutcome
+    from app.services import work_node_lifecycle
+
+    fake: Any = FakeEc2() if cloud == "aws" else FakeGce()
+    async with _cloud(session, cloud, fake) as adapter:
+        real_send = adapter.send_request
+        made: list = []
+
+        async def lost_reply(vm_spec, placement, **kw):
+            outcome = await real_send(vm_spec, placement, **kw)
+            made.append(outcome.instance)
+            return RequestOutcome("uncertain", operation=outcome.operation, detail="ReadTimeoutError")
+
+        with (
+            patch.object(adapter, "send_request", side_effect=lost_reply),
+            patch("app.services.work_node_lifecycle.start_readiness"),
+        ):
+            node_id = await _launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+        from app.platform.work_node_journal import read_journal
+
+        stale = await _fresh(node_id)
+        journal = read_journal(stale.provider_metadata)
+        now = work_node_lifecycle._now()
+        # Another process's discovery round, claimed while the node was still unclaimed...
+        with patch.object(work_node_lifecycle, "sender_may_still_run", return_value=False):
+            token = await work_node_lifecycle._claim_discovery_round(async_session_factory, stale, journal, now)
+        assert token is not None
+        # ...then a Stop claims the node, and the round runs on its earlier read.
+        async with async_session_factory() as db:
+            await db.execute(
+                text("UPDATE compute_sessions SET status = 'stopping', stop_claimed_at = now() WHERE id = :id"),
+                {"id": node_id},
+            )
+            await db.commit()
+        with patch.object(work_node_lifecycle, "runner_may_still_run", return_value=False):
+            await work_node_lifecycle._run_round(adapter, async_session_factory, stale, journal, now, token)
+    row = await _fresh(node_id)
+    assert made and row.gce_instance_name is None  # nothing bound behind the Stop's back

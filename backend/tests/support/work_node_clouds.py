@@ -234,6 +234,14 @@ class FakeGceOperation:
         self.error_message = {"stockout": "does not have enough resources", "quota": "Quota exceeded"}.get(outcome)
         self.name = f"operation-{zone}-{name}"
 
+    @property
+    def target_id(self):
+        """As the SDK's ExtendedOperation reports it: the immutable ID of the VM the insert made (0 before)."""
+        for op in reversed(self._gce.operations):
+            if op["zone"] == self.zone and (op.get("op_name") or f"operation-{op['zone']}-{op['name']}") == self.name:
+                return op.get("target_id") or 0
+        return 0
+
     def done(self) -> bool:
         return self.outcome != "running"
 
@@ -463,6 +471,8 @@ class _OpRow:
         self.insert_time = op.get("insert_time", "")
         self.user = op.get("user", "")
         self.operation_type = op.get("type", "insert")
+        # As the SDK's Operation reports it: its own name (the reference a request records).
+        self.name = op.get("op_name") or f"operation-{op['zone']}-{op['name']}"
         where = op.get("project", project)
         self.target_link = (
             f"https://www.googleapis.com/compute/v1/projects/{where}/zones/{op['zone']}/instances/{op['name']}"

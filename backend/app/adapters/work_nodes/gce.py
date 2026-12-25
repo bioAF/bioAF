@@ -288,6 +288,7 @@ class GceVmInstance(VmInstance):
             zones,
             network=vm_spec.get("network") or "default",
             answer_correlation="operation",  # an insert reply names its operation
+            answered_by_field="operation",  # verified: the insert operation names exactly the VM
         )
 
     async def inspect_image(self, reference: dict) -> list | None:
@@ -498,6 +499,10 @@ class GceVmInstance(VmInstance):
             logger.warning("Work node %s: the VM under its name is not this insert's target", instance.name)
             return RequestOutcome("uncertain", operation=operation_ref, detail="target_mismatch")
         logger.info("Created GCE instance %s in %s/%s", instance.name, project, zone)
+        # The insert operation answers for the VM only when it names it: its target ID is the immutable ID of the
+        # VM read under the name. A VM not readable yet is not vouched for: the request stays outstanding with its
+        # operation, and recovery verifies the same thing before anything is bound.
+        verified = bool(target_id) and found is not None and str(found.id) == target_id
         return RequestOutcome(
             "created",
             instance=ManagedInstance(
@@ -508,6 +513,7 @@ class GceVmInstance(VmInstance):
                 launch_attempt_id=vm_spec.get("launch_attempt_id"),
                 native_type=str(getattr(found, "machine_type", "") or instance.machine_type).rsplit("/", 1)[-1],
                 state=str(getattr(found, "status", "") or "") or None,
+                answered_by=operation_ref if verified else None,
             ),
             operation=operation_ref,
         )
@@ -1066,6 +1072,7 @@ class GceVmInstance(VmInstance):
                             )
                             unknown = True
                             continue
+                        vm = _answered_by(vm, ops)
                     found.append(vm)
                     continue
                 try:
@@ -1119,7 +1126,7 @@ class GceVmInstance(VmInstance):
                         unknown = True
                         continue
                     if vm is not None:
-                        found.append(vm)
+                        found.append(_answered_by(vm, found_ops))
                     else:
                         unknown = True  # created and not readable now: never proof that nothing exists
                     continue
@@ -1316,3 +1323,21 @@ class GCEWorkNodeProvider(GceVmInstance, WorkNodeProvider):
 
     async def list_vms(self, filters: dict | None = None) -> list[VmStatus]:
         return await self.list_instances(filters)
+
+
+def _answered_by(outcome, operations):
+    """``outcome`` with the insert operation that names its VM (finished without an error, its target ID that VM's
+    immutable ID) reported as the provider's own answer for it (``ManagedInstance.answered_by``)."""
+    from dataclasses import replace
+
+    instance = outcome.instance
+    vm_id = str(getattr(instance, "provider_instance_id", "") or "")
+    names = [
+        str(getattr(op, "name", "") or "")
+        for op in operations
+        if not op.error and vm_id and str(getattr(op, "target_id", "") or "") == vm_id
+    ]
+    names = [n for n in names if n]
+    if instance is None or len(set(names)) != 1:
+        return outcome
+    return replace(outcome, instance=replace(instance, answered_by=names[0]))

@@ -138,6 +138,18 @@ class ImageBuildProvider(ABC):
         raise NotImplementedError("This image-build backend cannot inspect VM images")
 
     @abstractmethod
+    def vm_build_inputs(self, config: dict, *, image_name: str, conda_env_name: str) -> tuple[str, dict, str]:
+        """This provider's Work Node image build: (Packer template, build variables, the image's recorded URI)."""
+
+    @abstractmethod
+    def build_identity(self, build_sa: str | None, credentials: Any) -> str | None:
+        """The identity a build runs as (``build_sa`` is the configured one, possibly None)."""
+
+    @abstractmethod
+    def build_console_url(self, config: dict, build_id: str) -> str:
+        """Where an operator follows build ``build_id`` in the provider's console."""
+
+    @abstractmethod
     def check_build_status(self, credentials: Any, config: dict, build_id: str) -> str:
         """Return the neutral status for ``build_id`` (``UNKNOWN`` if unreadable)."""
 
