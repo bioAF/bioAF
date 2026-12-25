@@ -195,8 +195,11 @@ async def test_the_work_node_writer_writes_status_and_url_and_only_given_failure
     import app.database as database
     from app.services.work_node_records import transition
 
+    from app.platform.work_node_inventory import binding_of
+
     ours, _ = await _work_node_rows(session, sessions)
-    common = dict(node_id=ours.id, org_id=ours.organization_id, attempt_id="attempt-1")
+    # Every transition is guarded by the binding it was decided on (status is not part of it).
+    common = dict(node_id=ours.id, org_id=ours.organization_id, attempt_id="attempt-1", binding=binding_of(ours))
     factory = database.async_session_factory
     assert await transition(factory, **common, from_statuses=("starting",), to="running", access_url="ssh://x")
     row = await _reload(session, ours)
@@ -214,6 +217,8 @@ async def test_a_work_node_write_naming_another_organizations_session_changes_no
     import app.database as database
     from app.services.work_node_records import transition
 
+    from app.platform.work_node_inventory import binding_of
+
     ours, theirs = await _work_node_rows(session, sessions)
     changed = await transition(
         database.async_session_factory,
@@ -223,6 +228,7 @@ async def test_a_work_node_write_naming_another_organizations_session_changes_no
         from_statuses=("starting",),
         to="running",
         access_url="ssh://evil",
+        binding=binding_of(theirs),  # its own binding: only the Organization differs
     )
     assert not changed
     row = await _reload(session, theirs)
