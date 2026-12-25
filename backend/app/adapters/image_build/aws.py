@@ -30,6 +30,7 @@ import logging
 from typing import Any
 
 from app.adapters.image_build.base import (
+    PlatformSpec,
     VmImageFacts,
     CAPABILITY_FILE,
     MAX_EVIDENCE_BYTES,
@@ -296,6 +297,18 @@ build {
 
 class CodeBuildImageBuildProvider(ImageBuildProvider):
     """AWS CodeBuild: StartBuild a NO_SOURCE project, poll, stop."""
+
+    platform = PlatformSpec(
+        keys=(
+            ("aws_account_id", "account_id"),
+            ("aws_region", "region"),
+            ("aws_codebuild_project", "codebuild_project"),
+        ),
+        target=(("account_id", "AWS account not configured"), ("region", "AWS region not configured")),
+        build_service_key="codebuild_project",  # CodeBuild needs its project from the image_build Terraform module
+        build_sa_key=None,  # the build runs as the CodeBuild project's own service role
+        ambient_credentials=True,  # boto3 authenticates through the instance profile
+    )
 
     def _client(self, region: str):
         """Construct the boto3 CodeBuild client (lazy import; ambient creds)."""

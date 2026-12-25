@@ -878,27 +878,37 @@ def _decision_owner_files() -> list:
     return sorted({path for pattern in _DECISION_OWNER_PATTERNS for path in root.glob(pattern)})
 
 
-def _provider_branches(source: str, names=None) -> list[int]:
-    """Lines where ``source`` compares a value with a provider name (``==``, ``!=``, ``in``, ``not in``)."""
+# Decision owners that still name a provider, each with its reason. Monotonic: a stale entry or a new one fails.
+#   cluster_catalog: the step 06 cluster catalogs (per-provider shapes, disks, quota rules) are data keyed by cloud
+#   and depend on services (cluster quota, the machine catalog), so they cannot move behind the BAL (adapters never
+#   import services) until those dependencies do; machine choice reads them only as shape facts.
+DECISION_OWNER_PROVIDER_ALLOWLIST: dict[str, str] = {
+    "app/services/cluster_catalog.py": "step 06 cluster catalogs: provider-keyed data depending on services",
+}
+
+
+def _provider_names_in(source: str, names=None) -> list[int]:
+    """Lines where ``source`` names a provider in code, in any form: a comparison, a mapping key or value, an
+    argument, a constant. Docstrings are prose and do not count."""
     import ast
 
     names = _provider_names() if names is None else names
-    lines = []
-    for node in ast.walk(ast.parse(source)):
-        if not isinstance(node, ast.Compare):
-            continue
-        for operand in [node.left, *node.comparators]:
-            constants = (
-                [operand]
-                if isinstance(operand, ast.Constant)
-                else list(operand.elts)
-                if isinstance(operand, (ast.Tuple, ast.List, ast.Set))
-                else []
-            )
-            if any(isinstance(c, ast.Constant) and c.value in names for c in constants):
-                lines.append(node.lineno)
-                break
-    return lines
+    tree = ast.parse(source)
+    docstrings = {
+        id(node.body[0].value)
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
+        and node.body
+        and isinstance(node.body[0], ast.Expr)
+        and isinstance(node.body[0].value, ast.Constant)
+    }
+    return sorted(
+        {
+            node.lineno
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Constant) and node.value in names and id(node) not in docstrings
+        }
+    )
 
 
 def test_the_provider_names_are_the_policys_own():
@@ -906,11 +916,14 @@ def test_the_provider_names_are_the_policys_own():
     assert {"gcp", "aws", "gce", "ec2", "gcs", "s3", "cloud_build", "codebuild"} <= names
 
 
-def test_the_provider_branch_detector_finds_every_comparison_form():
-    assert _provider_branches('if provider == "gce":\n    pass\n') == [1]
-    assert _provider_branches('ok = "ec2" != backend\n') == [1]
-    assert _provider_branches('ok = provider in ("codebuild", "other")\n') == [1]
-    assert _provider_branches('ok = provider == field\nlabel = "gce"\n') == []
+def test_the_provider_name_detector_is_independent_of_syntax():
+    assert _provider_names_in('if provider == "gce":\n    pass\n') == [1]
+    assert _provider_names_in('ok = "ec2" != backend\n') == [1]
+    assert _provider_names_in('ok = provider in ("codebuild", "other")\n') == [1]
+    assert _provider_names_in('ROUTES = {"aws": a, "gcp": b}\n') == [1]  # dispatch through a mapping
+    assert _provider_names_in('x = catalog_for("aws")\n') == [1]  # an argument
+    assert _provider_names_in('KIND = "gce"\n') == [1]  # a constant
+    assert _provider_names_in('def f():\n    """gce and ec2 differ."""\n    return field\n') == []
 
 
 def test_the_decision_map_is_scanned_in_full():
@@ -922,10 +935,28 @@ def test_the_decision_map_is_scanned_in_full():
         "machine_types.py",
         "environment_build_service.py",
         "backend_sync_route.py",
+        "image_build_platform.py",
+        "work_node_images.py",
     ):
         assert owner in names
 
 
-def test_no_decision_owner_branches_on_a_provider():
-    found = {str(path): lines for path in _decision_owner_files() if (lines := _provider_branches(path.read_text()))}
-    assert not found, f"a decision owner branches on a provider name: {found}"
+def test_no_decision_owner_names_a_provider():
+    root = __import__("pathlib").Path(__file__).resolve().parents[1]
+    found = {
+        rel: lines
+        for path in _decision_owner_files()
+        if (rel := str(path.relative_to(root))) not in DECISION_OWNER_PROVIDER_ALLOWLIST
+        and (lines := _provider_names_in(path.read_text()))
+    }
+    assert not found, f"a decision owner names a provider (move the mechanics behind the BAL): {found}"
+
+
+def test_the_decision_owner_allowlist_has_no_stale_entries():
+    root = __import__("pathlib").Path(__file__).resolve().parents[1]
+    stale = [rel for rel in DECISION_OWNER_PROVIDER_ALLOWLIST if not _provider_names_in((root / rel).read_text())]
+    assert not stale, f"no longer names a provider; remove it from the allowlist: {stale}"
+
+
+def test_the_decision_owner_allowlist_count_is_pinned():
+    assert len(DECISION_OWNER_PROVIDER_ALLOWLIST) == 1

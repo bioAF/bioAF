@@ -73,6 +73,24 @@ def decode_evidence(raw: str | None) -> dict | None:
     return value if isinstance(value, dict) else None
 
 
+@dataclass(frozen=True)
+class PlatformSpec:
+    """This build provider's platform facts, as data the provider-blind image services read: which
+    platform_config keys hold its configuration, what its registry target requires, what its build service
+    needs provisioned, which key names the identity a build runs as, and how it authenticates."""
+
+    # platform_config key -> config key the provider reads.
+    keys: tuple[tuple[str, str], ...]
+    # The registry target: (config key, the message when it is missing), in order.
+    target: tuple[tuple[str, str], ...]
+    # The config key a provisioned build service needs (None: serverless, nothing to provision).
+    build_service_key: str | None
+    # The platform_config key naming the identity a build runs as (None: the build service's own role).
+    build_sa_key: str | None
+    # True: the provider authenticates ambiently (no credentials object is loaded).
+    ambient_credentials: bool
+
+
 class ImageBuildProvider(ABC):
     """Cloud-specific container-image build lifecycle (submit / status / cancel)."""
 

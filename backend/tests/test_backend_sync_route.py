@@ -53,7 +53,7 @@ async def test_gcp_private_route_allows_only_the_app_internal_address_to_the_syn
     with (
         patch("app.services.backend_sync_route._simulated", return_value=False),
         patch("app.services.ssh_recovery.current_host_identity", AsyncMock(return_value=GCP)),
-        patch("app.services.backend_sync_route._gcp_firewalls", AsyncMock(return_value=fw)),
+        patch("app.adapters.host_network.sync_route.gcp_firewalls", AsyncMock(return_value=fw)),
     ):
         route = await ensure_backend_sync_route(session)
     assert route == {"route": "private-v1", "network": "default", "tag": SYNC_TAG}
@@ -74,7 +74,7 @@ async def test_a_replacement_app_vm_moves_the_rule_to_its_new_address(session):
     fw = Firewalls()
     with (
         patch("app.services.backend_sync_route._simulated", return_value=False),
-        patch("app.services.backend_sync_route._gcp_firewalls", AsyncMock(return_value=fw)),
+        patch("app.adapters.host_network.sync_route.gcp_firewalls", AsyncMock(return_value=fw)),
     ):
         with patch("app.services.ssh_recovery.current_host_identity", AsyncMock(return_value=GCP)):
             await ensure_backend_sync_route(session)
@@ -96,7 +96,7 @@ async def test_a_failed_private_route_stops_the_launch_instead_of_using_public_s
     with (
         patch("app.services.backend_sync_route._simulated", return_value=False),
         patch("app.services.ssh_recovery.current_host_identity", AsyncMock(return_value=GCP)),
-        patch("app.services.backend_sync_route._gcp_firewalls", AsyncMock(return_value=broken)),
+        patch("app.adapters.host_network.sync_route.gcp_firewalls", AsyncMock(return_value=broken)),
         pytest.raises(ValidationError, match="private connection"),
     ):
         await ensure_backend_sync_route(session)
@@ -257,7 +257,7 @@ async def test_the_gcp_route_waits_for_the_provider_off_the_event_loop(session):
     with (
         patch("app.services.backend_sync_route._simulated", return_value=False),
         patch("app.services.ssh_recovery.current_host_identity", AsyncMock(return_value=GCP)),
-        patch("app.services.backend_sync_route._gcp_firewalls", AsyncMock(return_value=fw)),
+        patch("app.adapters.host_network.sync_route.gcp_firewalls", AsyncMock(return_value=fw)),
     ):
         await ensure_backend_sync_route(session)
     assert seen == [False]

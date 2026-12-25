@@ -823,7 +823,8 @@ class Ec2VmInstance(VmInstance):
         if self.is_local:
             return LaunchOutcome("unknown")
         tokens = [r.idempotency for r in live if r.idempotency]
-        answered_ids = [r.instance_id for r in live if r.state == "created" and r.instance_id]
+        # Every immutable ID a request's reply reported, answered "created" or kept as unverified evidence.
+        answered_ids = [r.instance_id for r in live if r.instance_id]
         # A request answered "created" without the instance's ID (an older journal) proves a VM was made:
         # nothing about it can settle to "none".
         created_unnamed = any(r.state == "created" and not r.instance_id for r in live)

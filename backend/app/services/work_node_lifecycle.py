@@ -171,7 +171,10 @@ async def place(
                 # request (another ClientToken, an operation naming another VM) binds nothing; the request stays
                 # outstanding (its operation kept) for settlement to judge by the same rule.
                 logger.warning("Work node %s request %s: the provider does not tie the VM to it", node_id, key)
-                outcome = RequestOutcome("uncertain", operation=outcome.operation, detail="unverified_answer")
+                # Its reported immutable ID is kept as evidence: recovery then requires exactly that VM.
+                outcome = RequestOutcome(
+                    "uncertain", operation=outcome.operation, detail="unverified_answer", instance=outcome.instance
+                )
         answered = await _record_answer(session_factory, node_id, org_id, attempt_id, entry, outcome)
         if answered is None:
             # The request this reply answers is no longer the one sent (its zone, token or state changed): the
@@ -203,11 +206,13 @@ async def _record_answer(
     exactly that one, unanswered (state, zone, subnet, token, deployment): the request as recorded with the
     answer, or None when it changed and nothing was written."""
     key = opened.key
-    if outcome.kind == "uncertain" and not outcome.operation:
+    reported = (str(outcome.instance.provider_instance_id or "") or None) if outcome.instance else None
+    if outcome.kind == "uncertain" and not outcome.operation and not reported:
         return opened  # nothing to record: it stays "requested", and nothing is decided from the reply
     if outcome.kind == "uncertain":
-        # Still "requested", but its own operation is kept: settlement reads exactly that one later.
-        answer = LaunchRequest(key=key, state="requested", operation=outcome.operation)
+        # Still "requested", but everything its reply reported is kept (its own operation, any immutable ID it
+        # named): settlement reads exactly that operation, and requires exactly that VM, later.
+        answer = LaunchRequest(key=key, state="requested", operation=outcome.operation, instance_id=reported)
     else:
         answer = LaunchRequest(
             key=key,
@@ -300,8 +305,13 @@ async def observe_readiness(
     ssh_username: str,
     allocation: dict | None,
     expected_image: str | None = None,
+    observer: dict | None,
 ) -> str:
     """Poll the bound instance until it is ready, fails or the deadline passes; record the result once.
+
+    ``observer``: the observer identity the caller committed for this launch (``readiness_runner``), passed
+    explicitly by every readiness path; every result is then written only while it is still the recorded one.
+    None only for a launch that records no observer at all.
 
     Returns the status it recorded (or ``"superseded"`` when the node had already moved on). Only the
     running plus external-address criterion publishes ``running`` and the SSH URL. An expired poll or a
@@ -320,23 +330,30 @@ async def observe_readiness(
             ssh_username,
             allocation,
             expected_image,
+            observer,
         )
     finally:
         _OBSERVING.discard(node_id)
 
 
 async def _observe(
-    adapter, session_factory, node_id, org_id, attempt_id, binding, deadline, ssh_username, allocation, expected_image
+    adapter,
+    session_factory,
+    node_id,
+    org_id,
+    attempt_id,
+    binding,
+    deadline,
+    ssh_username,
+    allocation,
+    expected_image,
+    observer,
 ):
-    from app.services.work_node_service import launch_runner
-
     last_state: str | None = None
-    # This process, when the launch records an observer (every launch of this release does before readiness
-    # starts): every result it writes then requires it is still the recorded observer, and it stops once
-    # displaced. A row that records none has no observer to displace.
-    raw_journal = binding.get("raw_journal")
-    observed = isinstance(raw_journal, dict) and raw_journal.get("readiness_runner") is not None
-    mine = launch_runner() if observed else None
+    # The observer identity the caller committed (never inferred from a snapshot read before it was recorded):
+    # every result is written only while it is still the recorded observer, and this observer stops once
+    # displaced.
+    mine = observer
     if binding.get("conflict"):
         # The row no longer matches what its launch recorded (its reservation, journal or project evidence):
         # nothing is observed or published; the launch fails with its keys kept, possible charges said.
@@ -438,6 +455,7 @@ def start_readiness(
     ssh_username: str,
     allocation: dict | None,
     expected_image: str | None = None,
+    observer: dict | None,
 ):
     """Run ``observe_readiness`` as owned background work (the request returns at once). The observer is
     registered here, before the task runs, so no other pass in this process starts a second one meanwhile."""
@@ -457,6 +475,7 @@ def start_readiness(
             ssh_username=ssh_username,
             allocation=allocation,
             expected_image=expected_image,
+            observer=observer,
         ),
         role="work-node-readiness",
     )
@@ -781,7 +800,9 @@ async def _resume_readiness(adapter, session_factory, node, journal) -> None:
     def claim(j):
         # Compare-and-set: only the observer read above is replaced; a competing claimant that got there
         # first keeps it.
-        return replace(j, readiness_runner=launch_runner()) if j.readiness_runner == seen else None
+        # Stamped as seen at the claim, so its liveness is recorded from the first instant it owns readiness.
+        mine = {**launch_runner(), "seen_at": _now().isoformat()}
+        return replace(j, readiness_runner=mine) if j.readiness_runner == seen else None
 
     claimed = await records.update_journal(
         session_factory,
@@ -810,6 +831,7 @@ async def _resume_readiness(adapter, session_factory, node, journal) -> None:
         ssh_username=username,
         allocation=(node.provider_metadata or {}).get("allocation"),
         expected_image=expected_image_of(journal),
+        observer=launch_runner(),  # the identity this claim committed
     )
 
 
@@ -1138,6 +1160,8 @@ def settled_answers(node, instance) -> tuple[list, dict | None] | None:
     (answer,) = chosen
     if answer.instance_id and iid and answer.instance_id != iid:
         return None
+    if any(r is not answer and r.instance_id for r in outstanding):
+        return None  # another request reported its own VM: never settled away as having made none
     if journal.version != 1 and not answer_verified(instance, answer, journal.target):
         return None  # the provider does not tie this VM to the request: the same rule as the initial reply
     field = (journal.target or {}).get("answered_by_field") if journal.version != 1 else None
@@ -1318,7 +1342,7 @@ async def _run_round(adapter, session_factory, node, journal, now: datetime, tok
         if node.status == "starting" and now < deadline:
             from app.services.work_node_service import launch_runner
 
-            await records.update_journal(
+            recorded = await records.update_journal(
                 session_factory,
                 node_id=node.id,
                 org_id=node.organization_id,
@@ -1326,8 +1350,8 @@ async def _run_round(adapter, session_factory, node, journal, now: datetime, tok
                 change=journal_with_readiness(deadline, launch_runner()),
             )
             binding = await recorded_binding(session_factory, node.id, node.organization_id)
-            if binding is None:
-                return
+            if binding is None or recorded is None:
+                return  # no observer was committed: none is started
             start_readiness(
                 adapter,
                 session_factory,
@@ -1339,6 +1363,7 @@ async def _run_round(adapter, session_factory, node, journal, now: datetime, tok
                 ssh_username=await _ssh_username(session_factory, node.user_id),
                 allocation=(node.provider_metadata or {}).get("allocation"),
                 expected_image=expected_image_of(journal),
+                observer=launch_runner(),  # the identity just committed
             )
         return
     if outcome.state == "none":

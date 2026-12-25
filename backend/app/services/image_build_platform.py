@@ -5,7 +5,7 @@ orchestrate the ImageRegistry + ImageBuild seams, which need a small bundle of
 cloud-specific facts: the provider ``config`` dict (project/account + region,
 plus the CodeBuild project on AWS), the credentials to authenticate with, and
 the identity the build runs as. This module is the *single* place that resolves
-that bundle (from each cloud's facts, ``_SPECS``), so the rest of both services stay
+that bundle (from the build provider's own facts, ``PlatformSpec``), so the rest of both services stay
 cloud-blind (they consume an ``ImagePlatform`` and never read ``gcp_*`` / ``aws_*``
 keys directly).
 
@@ -34,47 +34,13 @@ def _clean(value: str | None) -> str:
     return value
 
 
-@dataclass(frozen=True)
-class _PlatformSpec:
-    """One cloud's image-platform facts, as data (no code here asks which cloud it is)."""
+def _spec(cloud: str | None):
+    """The platform facts of ``cloud``'s image build provider (its own adapter's ``platform``), selected through
+    the one policy (``cloud_provider.POLICY``: the cloud's ``image_build`` backend)."""
+    from app.adapters.image_build import create_image_build_provider
+    from app.platform.cloud_provider import seam_backend
 
-    # platform_config key -> config key the providers read.
-    keys: tuple[tuple[str, str], ...]
-    # The registry target: (config key, the message when it is missing), in order.
-    target: tuple[tuple[str, str], ...]
-    # The config key a provisioned build service needs (None: serverless, nothing to provision).
-    build_service_key: str | None
-    # The platform_config key naming the identity a build runs as (None: the build service's own role).
-    build_sa_key: str | None
-    # True: the providers authenticate ambiently (no credentials object is loaded).
-    ambient_credentials: bool
-
-
-_SPECS: dict[str, _PlatformSpec] = {
-    "aws": _PlatformSpec(
-        keys=(
-            ("aws_account_id", "account_id"),
-            ("aws_region", "region"),
-            ("aws_codebuild_project", "codebuild_project"),
-        ),
-        target=(("account_id", "AWS account not configured"), ("region", "AWS region not configured")),
-        build_service_key="codebuild_project",
-        build_sa_key=None,
-        ambient_credentials=True,
-    ),
-    # GCP (default; byte-identical to pre-6e).
-    "gcp": _PlatformSpec(
-        keys=(("gcp_project_id", "project_id"), ("gcp_region", "region")),
-        target=(("project_id", "GCP project not configured"), ("region", "GCP region not configured")),
-        build_service_key=None,
-        build_sa_key="gcp_service_account_email",
-        ambient_credentials=False,
-    ),
-}
-
-
-def _spec(cloud: str | None) -> _PlatformSpec:
-    return _SPECS.get(str(cloud or ""), _SPECS["gcp"])
+    return create_image_build_provider(seam_backend(cloud, "image_build")).platform
 
 
 @dataclass
@@ -124,7 +90,7 @@ class ImagePlatform:
 
 
 async def resolve_image_platform(session: AsyncSession) -> ImagePlatform:
-    """Resolve the cloud-neutral image platform for this install, from the cloud's platform facts (``_SPECS``).
+    """Resolve the cloud-neutral image platform for this install, from its build provider's platform facts.
     The GCP row reproduces the pre-6e reads exactly (byte-identical on a GCP install)."""
     cloud = await get_cloud_provider(session)
     spec = _spec(cloud)
@@ -132,7 +98,7 @@ async def resolve_image_platform(session: AsyncSession) -> ImagePlatform:
     cfg = await PlatformConfigService.get_many(session, reads)
     config = {target: _clean(cfg.get(source)) for source, target in spec.keys}
     build_sa = (_clean(cfg.get(spec.build_sa_key)) or None) if spec.build_sa_key else None
-    return ImagePlatform(cloud if cloud in _SPECS else "gcp", config, build_sa=build_sa)
+    return ImagePlatform(cloud, config, build_sa=build_sa)
 
 
 async def resolve_image_credentials(session: AsyncSession, platform: ImagePlatform) -> Any:

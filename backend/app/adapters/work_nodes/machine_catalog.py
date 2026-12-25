@@ -61,8 +61,6 @@ _CATALOGS = {
     "gcp": NativeCatalog("gcp", "gce_machine_type", True, "GB", None, False, True),
     "aws": NativeCatalog("aws", "ec2_instance_type", False, "GiB", _ec2_native_shape, True, False),
 }
-# The Work Node backend each catalog provider runs on.
-_PROVIDER_OF_BACKEND = {"gce": "gcp", "ec2": "aws"}
 
 
 def native_catalog(provider: str | None) -> NativeCatalog:
@@ -71,5 +69,7 @@ def native_catalog(provider: str | None) -> NativeCatalog:
 
 
 def catalog_provider_of(backend: str | None) -> str:
-    """The catalog provider of a Work Node backend."""
-    return _PROVIDER_OF_BACKEND.get(str(backend or ""), "gcp")
+    """The catalog provider (cloud) of a Work Node backend, from the one policy (``cloud_provider.POLICY``)."""
+    from app.platform.cloud_provider import cloud_of
+
+    return cloud_of("work_node", backend)

@@ -303,15 +303,16 @@ def _v1_request(raw: dict) -> LaunchRequest:
 _V2_FIELDS = frozenset(LaunchRequest.__dataclass_fields__)
 
 
-def _v2_request(raw: dict) -> LaunchRequest:
+def _v2_request(raw: dict, *, modern: bool = True) -> LaunchRequest:
     if not isinstance(raw, dict) or not raw.get("key") or raw.get("state") not in REQUEST_STATES:
         raise JournalError("malformed launch request")
     if raw.get("state") == "refused" and raw.get("instance_id"):
         # A refusal proves nothing was made; one naming a VM contradicts itself and is never read as either.
         raise JournalError("a refused launch request names a VM")
-    if raw.get("state") == "refused" and not (raw.get("reason") and raw.get("answered_at")):
-        # A refusal is affirmative evidence: the provider's (or a settlement's) reason, recorded when it answered.
-        # A state alone proves nothing was made by nothing.
+    if modern and raw.get("state") == "refused" and not (raw.get("reason") and raw.get("answered_at")):
+        # A refusal of this release is affirmative evidence: the provider's (or a settlement's) reason, recorded
+        # when it answered. A state alone proves nothing. (A legacy journal's refusals, recorded by the earlier
+        # release as "failed" with neither, keep the legacy reading however often they are rewritten.)
         raise JournalError("a refused launch request records no refusal")
     _text_fields(raw, _V2_FIELDS)
     _timestamps(raw.get("sent_at"), raw.get("answered_at"))
@@ -374,7 +375,7 @@ def _read_v1(doc: dict) -> LaunchJournal:
     if present:
         raise JournalError(f"a legacy launch journal never records {', '.join(present)}")
     # Its requests as the earlier release recorded them, or as this release rewrote them (``to_dict``).
-    requests = [_v1_request(raw) if _v1_shaped(raw) else _v2_request(raw) for raw in _requests(doc)]
+    requests = [_v1_request(raw) if _v1_shaped(raw) else _v2_request(raw, modern=False) for raw in _requests(doc)]
     return LaunchJournal(version=1, requests=tuple(requests), **_bookkeeping(doc))
 
 

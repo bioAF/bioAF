@@ -495,9 +495,21 @@ class GceVmInstance(VmInstance):
             logger.warning("Could not read the instance id of %s: %s", instance.name, type(exc).__name__)
         target_id = str(getattr(operation, "target_id", "") or "")
         if found is not None and target_id and str(found.id) != target_id:
-            # The VM under the name is not the one this insert made: another attempt's, or a replacement.
+            # The VM under the name is not the one this insert made: another attempt's, or a replacement. The
+            # insert's own report of what it made is kept as evidence (never discarded): recovery then requires
+            # exactly that VM.
             logger.warning("Work node %s: the VM under its name is not this insert's target", instance.name)
-            return RequestOutcome("uncertain", operation=operation_ref, detail="target_mismatch")
+            return RequestOutcome(
+                "uncertain",
+                operation=operation_ref,
+                detail="target_mismatch",
+                instance=ManagedInstance(
+                    name=instance.name,
+                    session_id=str(vm_spec.get("session_id")),
+                    zone=zone,
+                    provider_instance_id=target_id,
+                ),
+            )
         logger.info("Created GCE instance %s in %s/%s", instance.name, project, zone)
         # The insert operation answers for the VM only when it names it: its target ID is the immutable ID of the
         # VM read under the name. A VM not readable yet is not vouched for: the request stays outstanding with its
@@ -509,7 +521,9 @@ class GceVmInstance(VmInstance):
                 name=instance.name,
                 session_id=str(vm_spec.get("session_id")),
                 zone=zone,
-                provider_instance_id=str(found.id) if found is not None and getattr(found, "id", None) else None,
+                # Every immutable ID the reply reported: the VM read under the name, else the one its insert names.
+                provider_instance_id=(str(found.id) if found is not None and getattr(found, "id", None) else None)
+                or (target_id if target_id and target_id != "0" else None),
                 launch_attempt_id=vm_spec.get("launch_attempt_id"),
                 native_type=str(getattr(found, "machine_type", "") or instance.machine_type).rsplit("/", 1)[-1],
                 state=str(getattr(found, "status", "") or "") or None,

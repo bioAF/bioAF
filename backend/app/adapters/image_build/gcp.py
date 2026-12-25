@@ -15,6 +15,7 @@ import shlex
 from typing import Any
 
 from app.adapters.image_build.base import (
+    PlatformSpec,
     VmImageFacts,
     CAPABILITY_FILE,
     MAX_EVIDENCE_BYTES,
@@ -239,6 +240,14 @@ build {
 
 class GcpCloudBuildProvider(ImageBuildProvider):
     """Cloud Build: submit a docker build, poll status, cancel."""
+
+    platform = PlatformSpec(
+        keys=(("gcp_project_id", "project_id"), ("gcp_region", "region")),
+        target=(("project_id", "GCP project not configured"), ("region", "GCP region not configured")),
+        build_service_key=None,  # Cloud Build is serverless
+        build_sa_key="gcp_service_account_email",
+        ambient_credentials=False,
+    )
 
     def submit_build(
         self,

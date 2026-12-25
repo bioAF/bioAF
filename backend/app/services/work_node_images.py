@@ -23,7 +23,13 @@ REJECTED = "rejected"
 # How many unreadable inspections of a successful build are tolerated before it is failed.
 MAX_INSPECTIONS = 10
 
-PROVIDERS = {"aws": "ec2", "gcp": "gce"}
+
+def _work_node_backend(cloud: str | None) -> str:
+    """The Work Node backend of ``cloud``, from the one policy (``cloud_provider.POLICY``)."""
+    from app.platform.cloud_provider import seam_backend
+
+    return seam_backend(cloud, "work_node")
+
 
 __all__ = [
     "Verdict",
@@ -48,7 +54,7 @@ def vm_image_submission(
     """The ``vm_image`` record of a build: ``submitting`` until its ID is known, then ``submitted``."""
     return {
         "version": EVIDENCE_VERSION,
-        "provider": PROVIDERS.get(cloud, cloud),
+        "provider": _work_node_backend(cloud),
         "state": SUBMITTED if build_id else SUBMITTING,
         "attempt_id": attempt_id,
         "image_name": image_name,
@@ -93,7 +99,7 @@ class LaunchImage:
 def deployment_scope(platform) -> dict:
     """The deployment an image build or launch runs in: provider, project or account, and region."""
     return {
-        "provider": PROVIDERS.get(platform.cloud_provider, platform.cloud_provider),
+        "provider": _work_node_backend(platform.cloud_provider),
         "location": platform.config.get("project_id") or platform.config.get("account_id") or "",
         "region": platform.config.get("region") or "",
     }

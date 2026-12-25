@@ -479,7 +479,7 @@ _RESERVATION_HELD = (
 _NO_CONTRADICTING_ID = (
     "(CAST(:iid AS text) IS NULL OR jsonb_typeof(provider_metadata #> '{launch_journal,requests}') IS DISTINCT FROM 'array' "
     "OR NOT EXISTS (SELECT 1 FROM jsonb_array_elements(provider_metadata #> '{launch_journal,requests}') AS r(req) "
-    "WHERE jsonb_typeof(req) = 'object' AND req ->> 'state' = 'created' AND req ? 'instance_id' "
+    "WHERE jsonb_typeof(req) = 'object' AND req ->> 'state' <> 'refused' AND req ? 'instance_id' "
     "AND req ->> 'instance_id' <> CAST(:iid AS text)))"
 )
 

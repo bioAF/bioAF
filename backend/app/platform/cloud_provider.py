@@ -136,6 +136,18 @@ def resolve(cloud_provider: str, seam: str, override: str | None = None) -> str:
     return POLICY[cloud_provider][seam]
 
 
+def cloud_of(seam: str, backend: str | None) -> str:
+    """The cloud whose ``seam`` defaults to ``backend`` (the policy read in reverse); the default cloud for a
+    backend no cloud names. The one mapping from a backend to its cloud: nothing keeps a second copy."""
+    _require_seam(seam)
+    return next((cloud for cloud, seams in POLICY.items() if seams[seam] == backend), DEFAULT_CLOUD_PROVIDER)
+
+
+def seam_backend(cloud_provider: str | None, seam: str) -> str:
+    """The policy's backend for ``seam`` on ``cloud_provider`` (the default cloud's for an unknown or unset one)."""
+    return resolve(cloud_provider if cloud_provider in POLICY else DEFAULT_CLOUD_PROVIDER, seam)
+
+
 async def get_cloud_provider(session: AsyncSession) -> str:
     """Read the install's cloud_provider from platform_config (default gcp)."""
     value = await PlatformConfigService.get(session, CLOUD_PROVIDER_KEY)

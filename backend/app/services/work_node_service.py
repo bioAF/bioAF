@@ -172,7 +172,7 @@ async def _apply_placement(
             )
             return
         deadline = lifecycle.readiness_deadline_from(datetime.now(timezone.utc))
-        await records.update_journal(
+        observing = await records.update_journal(
             session_factory,
             node_id=node_id,
             org_id=org_id,
@@ -180,7 +180,7 @@ async def _apply_placement(
             change=lifecycle.journal_with_readiness(deadline, launch_runner()),
         )
         binding = await lifecycle.recorded_binding(session_factory, node_id, org_id)
-        if binding is None or not binding.get("provider_instance_id"):
+        if observing is None or binding is None or not binding.get("provider_instance_id"):
             # No immutable ID yet: the background pass completes the binding from settlement, then resumes
             # readiness (nothing is observed or contacted on a name alone).
             return
@@ -195,6 +195,7 @@ async def _apply_placement(
             ssh_username=ssh_username,
             allocation=allocation,
             expected_image=image_id,
+            observer=launch_runner(),  # the identity just committed with the readiness deadline
         )
         return
     failure = lifecycle.failure_for(placed, machine_type=machine.name, region=target.region)
