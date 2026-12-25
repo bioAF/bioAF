@@ -719,11 +719,48 @@ def reserve(node):
         and getattr(node, "gce_instance_name", None)
     ):
         # A bound VM's launch recorded the answer that made it: a fixture bound with no request gets that one.
-        answer = {"key": "answer", "state": "created", "zone": getattr(node, "gce_zone", None)}
+        target = journal.get("target") if isinstance(journal.get("target"), dict) else {}
+        first = next(
+            (
+                p
+                for p in (target.get("placements") if isinstance(target.get("placements"), list) else [])
+                if isinstance(p, dict)
+            ),
+            None,
+        )
+        # Sent to the launch's first placement, under that placement's own key.
+        key = str((first or {}).get("subnet_id") or (first or {}).get("zone") or "answer") if first else "answer"
+        answer = {"key": key, "state": "created", "zone": getattr(node, "gce_zone", None)}
         if getattr(node, "provider_instance_id", None):
             answer["instance_id"] = str(node.provider_instance_id)
         journal = {**journal, "requests": [{k: v for k, v in answer.items() if v is not None}]}
         node.provider_metadata = metadata = {**metadata, "launch_journal": journal}
+    if isinstance(journal, dict) and journal.get("version") == 2 and "answer" not in journal:
+        # The bind that recorded (or, for a fixture bound later, records) the VM records the created request it
+        # read (``answer``), carrying the correlation a real reply records: the token the launch derives for its
+        # placement, the GCE insert operation, the EC2 immutable ID (only fields the fixture left out).
+        from app.platform.work_node_journal import candidate_key
+
+        requests = [dict(r) if isinstance(r, dict) else r for r in journal.get("requests") or []]
+        created = [r for r in requests if isinstance(r, dict) and r.get("state") == "created"]
+        if len(created) == 1:
+            (answer,) = created
+            target = journal.get("target") if isinstance(journal.get("target"), dict) else {}
+            placements = [
+                p
+                for p in (target.get("placements") if isinstance(target.get("placements"), list) else [])
+                if isinstance(p, dict)
+            ]
+            keys = [str(p.get("subnet_id") or p.get("zone") or i) for i, p in enumerate(placements)]
+            attempt = getattr(node, "launch_attempt_id", None)
+            if "idempotency" not in answer and attempt and str(answer.get("key")) in keys:
+                answer["idempotency"] = candidate_key(str(attempt), keys.index(str(answer.get("key"))))
+            if target.get("provider") == "gce" and not answer.get("operation"):
+                answer["operation"] = f"operation-{answer.get('zone')}-fixture"
+            if target.get("provider") == "ec2" and not answer.get("instance_id") and node.provider_instance_id:
+                answer["instance_id"] = str(node.provider_instance_id)
+            journal = {**journal, "requests": requests, "answer": dict(answer)}
+            node.provider_metadata = metadata = {**metadata, "launch_journal": journal}
     if isinstance(journal, dict) and isinstance(journal.get("target"), dict) and "reservation" not in journal:
         node.provider_metadata = {**metadata, "launch_journal": {**journal, "reservation": launch_doc(node)}}
     return node

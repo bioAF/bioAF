@@ -110,6 +110,9 @@ class LaunchJournal:
     # The launch's complete contract as its reservation committed it (``launch_doc``: attempt, owner, route,
     # recorded target, journal version): every later phase requires the row to still match it.
     reservation: dict | None = None
+    # The created request exactly as the bind that recorded the VM read it (``request_doc``): every later phase
+    # requires the journal's created request to still carry it (``work_node_inventory.answer_conflict``).
+    answer: dict | None = None
 
     @property
     def sent_any(self) -> bool:
@@ -150,6 +153,8 @@ class LaunchJournal:
             doc["target"] = self.target
         if self.reservation is not None:
             doc["reservation"] = self.reservation
+        if self.answer is not None:
+            doc["answer"] = self.answer
         if self.reserved_at:
             doc["reserved_at"] = self.reserved_at
         if self.readiness_deadline:
@@ -337,7 +342,19 @@ def _requests(doc: dict) -> list:
 # Evidence only a reservation of this release records with its launch. A genuine legacy (version 1) journal, as
 # the earlier release wrote it, has none of it; a journal that has any of it is a modern record, and one with any
 # of it removed (its target, or its version) is incomplete evidence, never read as legacy.
-LEGACY_ABSENT = ("target", "reservation", "reserved_at")
+LEGACY_ABSENT = ("target", "reservation", "reserved_at", "answer")
+
+
+def candidate_key(attempt_id: str, index: int) -> str:
+    """The idempotency identity of one candidate request (EC2 ClientToken: at most 64 characters): derived from
+    the launch's immutable contract (its attempt and the placement's index in its recorded target), so any phase
+    can tell whether a recorded request is the one this launch sent there."""
+    return f"{attempt_id}-{index}"
+
+
+# The reason a settlement records on the request it found made the VM (its reply was lost): such an answer
+# carries no reply's own correlation (operation, immutable ID), only the settlement's.
+SETTLED_CREATED = "settled"
 
 
 def _read_v1(doc: dict) -> LaunchJournal:
@@ -392,5 +409,6 @@ def _read_v2(doc: dict) -> LaunchJournal:
         target=_target(doc.get("target")),
         reserved_at=_field(doc, "reserved_at", str),
         reservation=_field(doc, "reservation", dict),
+        answer=_field(doc, "answer", dict),
         **_bookkeeping(doc),
     )

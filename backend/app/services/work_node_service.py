@@ -128,6 +128,7 @@ async def _apply_placement(
             provider_instance_id=instance.provider_instance_id,
             expected_launch=expected_launch,  # the complete evidence the request that made it was sent on
             request=placed.request,  # the created request the reply answered, unchanged
+            answer=placed.request,  # recorded with the binding: every later phase requires it unchanged
         ):
             # Another binding is recorded (or the row moved on): this created VM is not the node's. Nothing
             # else is recorded for it here; discovery and Stop work from the recorded binding.
@@ -147,6 +148,9 @@ async def _apply_placement(
             return
         allocation = machine.allocation()
         if lifecycle.mismatch(instance.native_type, allocation):
+            decided_on = await lifecycle.current_binding(session_factory, node_id, org_id)
+            if decided_on is None or decided_on.get("instance_name") != instance.name:
+                return
             await records.transition(
                 session_factory,
                 node_id=node_id,
@@ -156,6 +160,7 @@ async def _apply_placement(
                 to="failed",
                 failure_reason=lifecycle.FAILURE_REASON_UNKNOWN,
                 failure_message=lifecycle._MISMATCH[1],
+                binding=decided_on,
             )
             return
         deadline = lifecycle.readiness_deadline_from(datetime.now(timezone.utc))
@@ -187,6 +192,10 @@ async def _apply_placement(
     failure = lifecycle.failure_for(placed, machine_type=machine.name, region=target.region)
     if failure is not None:
         reason, message = failure
+        # Only on the evidence the placement left: a VM another worker bound meanwhile is never failed as unmade.
+        decided_on = await lifecycle.current_binding(session_factory, node_id, org_id)
+        if decided_on is None or decided_on.get("instance_name"):
+            return
         await records.transition(
             session_factory,
             node_id=node_id,
@@ -196,6 +205,7 @@ async def _apply_placement(
             to="failed",
             failure_reason=reason,
             failure_message=message,
+            binding=decided_on,
         )
     # "uncertain": the request stays outstanding and is reconciled; "stopped": the Stop owns the node.
 

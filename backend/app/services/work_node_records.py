@@ -241,6 +241,7 @@ async def bind_instance(
     expected_launch: dict | None = None,
     request: dict | None = None,
     settled_requests: list | None = None,
+    answer: dict | None = None,
 ) -> dict | None:
     """Fill the row's missing VM binding from a correlated create, only while the row's binding is still
     ``expected`` (``binding_doc``) when given: the evidence the settlement read was decided on. Never overwrites a recorded binding:
@@ -257,11 +258,13 @@ async def bind_instance(
     """
     if settled_requests is not None and expected is None:
         raise ValueError("a settlement's requests are recorded only over the exact binding it read")
-    answers = (
-        ", provider_metadata = jsonb_set(provider_metadata, '{launch_journal,requests}', CAST(:answers AS jsonb))"
-        if settled_requests is not None
-        else ""
-    )
+    journal_sql = "provider_metadata"
+    if settled_requests is not None:
+        journal_sql = f"jsonb_set({journal_sql}, '{{launch_journal,requests}}', CAST(:answers AS jsonb))"
+    if answer is not None:
+        # The created request as this bind read it: every later phase requires the journal to still carry it.
+        journal_sql = f"jsonb_set({journal_sql}, '{{launch_journal,answer}}', CAST(:answer AS jsonb), true)"
+    answers = f", provider_metadata = {journal_sql}" if journal_sql != "provider_metadata" else ""
     async with session_factory() as db:
         result = await db.execute(
             text(
@@ -278,6 +281,7 @@ async def bind_instance(
                 "launch": _doc(expected_launch),
                 "request": _doc(request),
                 "answers": json.dumps(settled_requests) if settled_requests is not None else None,
+                "answer": json.dumps(answer) if answer is not None else None,
                 "name": instance_name,
                 "zone": zone,
                 "location": location,
@@ -438,7 +442,7 @@ _LEGACY_JOURNAL = (
     "(provider_metadata -> 'launch_journal' IS NULL OR provider_metadata -> 'launch_journal' = 'null'::jsonb "
     "OR (jsonb_typeof(provider_metadata -> 'launch_journal') = 'object' "
     "AND COALESCE(provider_metadata -> 'launch_journal' -> 'version', '1'::jsonb) = '1'::jsonb "
-    "AND NOT (provider_metadata -> 'launch_journal') ?| ARRAY['target', 'reservation', 'reserved_at'])))"
+    "AND NOT (provider_metadata -> 'launch_journal') ?| ARRAY['target', 'reservation', 'reserved_at', 'answer'])))"
 )
 # The row still matches the contract its reservation recorded (``launch_journal.reservation``): a genuine legacy
 # launch recorded none; every other journal is a version 2 one with its target and the reservation equal to the

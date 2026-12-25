@@ -4067,3 +4067,187 @@ async def test_an_expired_claim_never_counts_an_attempt(
     earlier = ((row.provider_metadata or {}).get("stop") or {}).get("attempt") or {}
     assert row.stop_attempts == 0
     assert not (earlier.get("id") == "earlier" and earlier.get("finished"))
+
+
+async def _until(check, timeout: float = 15.0) -> None:
+    async def poll():
+        while not await check():
+            await asyncio.sleep(0.05)
+
+    await asyncio.wait_for(poll(), timeout)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+async def test_a_heartbeat_decision_on_a_stale_reservation_never_fails_a_launch_that_bound_since(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config, cloud
+):
+    """Round 18 item 1, with separate PostgreSQL sessions and barriers: another process's heartbeat reads the
+    reservation before its first request (nothing outstanding); the launch then sends and binds its VM; the
+    heartbeat resumes on its earlier read. Its failure is guarded by the evidence it read: the bound launch is
+    never failed as having made nothing."""
+    from app.database import async_session_factory
+    from app.services import work_node_lifecycle
+
+    fake: Any = FakeEc2() if cloud == "aws" else FakeGce()
+    async with _cloud(session, cloud, fake) as adapter:
+        gate = asyncio.Event()
+        seen: dict = {}
+        real_place = work_node_lifecycle.place
+        real_settle_without = work_node_lifecycle._settle_without_vm
+
+        async def gated_place(adapter_, session_factory, **kw):
+            seen["node_id"] = kw["node_id"]
+            await gate.wait()  # held until the heartbeat has read the reservation
+            return await real_place(adapter_, session_factory, **kw)
+
+        async def bound(node_id) -> bool:
+            return bool((await _fresh(node_id)).gce_instance_name)
+
+        async def stale_settle(session_factory, node, journal):
+            assert not journal.requests  # the heartbeat's read: nothing sent yet
+            gate.set()
+            await _until(lambda: bound(node.id))  # the launch sent and bound meanwhile
+            return await real_settle_without(session_factory, node, journal)
+
+        with (
+            patch.object(work_node_lifecycle, "place", side_effect=gated_place),
+            patch("app.services.work_node_lifecycle.start_readiness"),
+        ):
+            launch = asyncio.create_task(_launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id))
+            await _until(lambda: asyncio.sleep(0, result="node_id" in seen))
+            # Another process's heartbeat: it cannot see this one's in-flight launch.
+            with (
+                patch.object(work_node_lifecycle, "sender_may_still_run", return_value=False),
+                patch.object(work_node_lifecycle, "_settle_without_vm", side_effect=stale_settle),
+            ):
+                await work_node_lifecycle.advance_launches(adapter, async_session_factory)
+            await asyncio.wait_for(launch, 30)
+    row = await _fresh(seen["node_id"])
+    assert row.gce_instance_name and row.status == "starting", (row.status, row.failure_message)
+    assert row.sync_private_key
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bound", [True, False], ids=["bound", "unbound"])
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+async def test_a_launch_left_by_a_replaced_container_is_recovered_within_its_window(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config, cloud, bound
+):
+    """Round 18 item 2: the launch's sender (and its readiness observer) ran in a container that was replaced;
+    nothing proves that process ended. That uncertainty never outlasts the launch's own bounds: 75 minutes on,
+    the heartbeat releases admission through the existing failure state, keeping the keys, never deleting."""
+    from datetime import timedelta
+
+    from google.api_core.exceptions import DeadlineExceeded
+
+    from app.database import async_session_factory
+    from app.services import work_node_lifecycle
+
+    if cloud == "aws":
+        fake: Any = FakeEc2()
+    else:
+        fake = FakeGce(zone_behaviors={} if bound else {"us-central1-b": ("made", DeadlineExceeded("no answer"))})
+    # The launch ran in the replaced container: it recorded that container as its sender and observer.
+    foreign = {"container_id": "replaced", "container_start": "boot:1", "pid": 7}
+    async with _cloud(session, cloud, fake) as adapter:
+        with (
+            patch("app.services.work_node_lifecycle.start_readiness"),
+            patch("app.services.work_node_service.launch_runner", return_value=foreign),
+        ):
+            if cloud == "aws" and not bound:
+                real_send = adapter.send_request
+
+                async def lost_reply(vm_spec, placement, **kw):
+                    await real_send(vm_spec, placement, **kw)  # made, its answer lost
+                    from app.platform.work_node_inventory import RequestOutcome
+
+                    return RequestOutcome("uncertain", detail="ReadTimeoutError")
+
+                with patch.object(adapter, "send_request", side_effect=lost_reply):
+                    node_id = await _launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+            else:
+                node_id = await _launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+        if bound:
+            async with async_session_factory() as db:
+                await db.execute(
+                    text(
+                        "UPDATE compute_sessions SET provider_metadata = jsonb_set(provider_metadata, "
+                        "'{launch_journal,readiness_runner}', CAST(:r AS jsonb)) WHERE id = :id"
+                    ),
+                    {"r": json.dumps(foreign), "id": node_id},
+                )
+                await db.commit()
+        row = await _fresh(node_id)
+        assert bool(row.gce_instance_name) == bound
+        later = work_node_lifecycle._now() + timedelta(minutes=75)
+        with patch.object(work_node_lifecycle, "_now", return_value=later):
+            await work_node_lifecycle.advance_launches(adapter, async_session_factory)
+            await work_node_lifecycle.advance_launches(adapter, async_session_factory)
+    row = await _fresh(node_id)
+    assert row.status == "failed", (row.status, row.failure_message)
+    assert row.sync_private_key and row.access_url is None
+    assert not _vm_deletes(cloud, fake)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("when", ["removed_before_bind", "replaced_after_bind"])
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+async def test_a_request_whose_correlation_was_removed_or_replaced_never_authorizes_access_or_release(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config, cloud, when
+):
+    """Round 18 item 3: the answered request's ClientToken (EC2) or insert operation (GCE) is removed before the
+    bind, or replaced right after it. One correlation decision covers the bind, recovery and every later
+    authorization: no access is published, nothing is deleted and the key is kept."""
+    from app.database import async_session_factory
+    from app.services import work_node_lifecycle, work_node_records
+
+    field = "idempotency" if cloud == "aws" else "operation"
+    fake: Any = FakeEc2() if cloud == "aws" else FakeGce()
+    change = (
+        f"provider_metadata #- '{{launch_journal,requests,0,{field}}}'"
+        if when == "removed_before_bind"
+        else f"jsonb_set(provider_metadata, '{{launch_journal,requests,0,{field}}}', '\"someone-else\"')"
+    )
+
+    async def apply(node_id):
+        async with async_session_factory() as db:
+            await db.execute(
+                text(f"UPDATE compute_sessions SET provider_metadata = {change} WHERE id = :id"), {"id": node_id}
+            )
+            await db.commit()
+
+    async with _cloud(session, cloud, fake) as adapter:
+        real_bind = work_node_records.bind_instance
+
+        async def around_bind(*args, **kwargs):
+            if kwargs.get("request") is not None and when == "removed_before_bind":
+                await apply(kwargs["node_id"])
+            doc = await real_bind(*args, **kwargs)
+            if doc and when == "replaced_after_bind":
+                await apply(kwargs["node_id"])
+            return doc
+
+        with patch.object(work_node_records, "bind_instance", side_effect=around_bind):
+            node_id = await _launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+            if cloud == "aws":
+                (iid,) = fake.instances
+                fake.boot(iid, "34.0.0.7")
+            else:
+                ((zone, name),) = fake.instances
+                fake.boot(zone, name, "34.0.0.7")
+            with patch.object(work_node_lifecycle, "runner_may_still_run", return_value=False):
+                for _ in range(2):
+                    await work_node_lifecycle.advance_launches(adapter, async_session_factory)
+                    for task in await _readiness_tasks():
+                        await asyncio.wait_for(task, 10)
+        row = await _fresh(node_id)
+        assert row.status != "running" and row.access_url is None
+        await _seed(session, working_bucket_name="bioaf-working")
+        with contextlib.ExitStack() as stack:
+            for p in [*_saved_then(), patch.object(work_node_lifecycle, "runner_may_still_run", return_value=False)]:
+                stack.enter_context(p)
+            status = await _stop(comp_bio_user, node_id)
+    row = await _fresh(node_id)
+    assert not _vm_deletes(cloud, fake)
+    assert status != "stopped" and row.sync_private_key

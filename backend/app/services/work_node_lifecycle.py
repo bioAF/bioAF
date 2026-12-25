@@ -80,9 +80,7 @@ class Placed:
     request: dict | None = None
 
 
-def candidate_key(attempt_id: str, index: int) -> str:
-    """The idempotency identity of one candidate request (EC2 ClientToken: at most 64 characters)."""
-    return f"{attempt_id}-{index}"
+from app.platform.work_node_journal import candidate_key  # noqa: E402  (the one derivation)
 
 
 async def place(
@@ -379,7 +377,9 @@ _MISMATCH = (
 )
 
 
-async def _fail(session_factory, node_id, org_id, attempt_id, reason, message, *, binding: dict | None = None) -> str:
+async def _fail(session_factory, node_id, org_id, attempt_id, reason, message, *, binding: dict) -> str:
+    """The one launch-driven failure: only from ``starting``, for this attempt, with no Stop claimed, and only while
+    the row's complete binding is still ``binding`` (the evidence the failing decision read; ``binding_of``)."""
     changed = await records.transition(
         session_factory,
         node_id=node_id,
@@ -588,10 +588,29 @@ async def _expire_unreadable(session_factory, node) -> None:
             node.launch_attempt_id,
             FAILURE_REASON_UNKNOWN,
             UNRESOLVED_MESSAGE,
+            binding=binding_of(node),  # only on the evidence this decision read
         )
         logger.warning("Work node %s: launch evidence unreadable past its readiness window; failed unresolved", node.id)
     except Exception:
         logger.exception("Expiring the unreadable launch of work node %s raised; next pass retries", node.id)
+
+
+async def current_binding(session_factory, node_id: int, org_id: int) -> dict | None:
+    """The row's complete recorded binding now (``binding_of``), bound or not: what a failure decided now rests on,
+    and requires unchanged when it is written. None when the row is gone."""
+    from sqlalchemy import select
+
+    from app.models.notebook_session import ComputeSession
+
+    async with session_factory() as db:
+        row = (
+            await db.execute(
+                select(ComputeSession)
+                .where(ComputeSession.id == node_id, ComputeSession.organization_id == org_id)
+                .execution_options(populate_existing=True)
+            )
+        ).scalar_one_or_none()
+        return binding_of(row) if row is not None else None
 
 
 async def recorded_binding(session_factory, node_id: int, org_id: int) -> dict | None:
@@ -638,6 +657,11 @@ async def _resume_readiness(adapter, session_factory, node, journal) -> None:
             # keys and evidence kept, possible charges said) instead of waiting forever.
             deadline = launch_readiness_deadline(journal, node.created_at)
             if _now() >= deadline:
+                # Decided on the row as it stands once its round was released (that release is a journal write),
+                # and only while it is still bound by name alone: a binding completed meanwhile is not failed here.
+                decided_on = await current_binding(session_factory, node.id, node.organization_id)
+                if decided_on is None or decided_on.get("provider_instance_id"):
+                    return
                 await _fail(
                     session_factory,
                     node.id,
@@ -645,6 +669,7 @@ async def _resume_readiness(adapter, session_factory, node, journal) -> None:
                     node.launch_attempt_id,
                     FAILURE_REASON_UNKNOWN,
                     UNRESOLVED_MESSAGE,
+                    binding=decided_on,
                 )
             return
         refreshed = await recorded_binding(session_factory, node.id, node.organization_id)
@@ -653,9 +678,22 @@ async def _resume_readiness(adapter, session_factory, node, journal) -> None:
         node.provider_instance_id = refreshed["provider_instance_id"]
     # No recorded observer (a restart between the binding's commit and the readiness handoff) is no
     # observer at all: the launch is resumed, never left waiting on nobody.
-    if journal.readiness_runner is not None and runner_may_still_run(journal.readiness_runner, active_here=False):
-        return
     deadline = launch_readiness_deadline(journal, node.created_at)
+    if journal.readiness_runner is not None and runner_may_still_run(journal.readiness_runner, active_here=False):
+        # An observer this process cannot vouch for (another container) may still be running: no second one is
+        # started. Its uncertainty never outlasts the window: past it, the launch fails as unresolved, guarded
+        # by the evidence read, keeping its keys (a live observer that already finished it changes nothing).
+        if _now() >= deadline:
+            await _fail(
+                session_factory,
+                node.id,
+                node.organization_id,
+                node.launch_attempt_id,
+                FAILURE_REASON_UNKNOWN,
+                UNRESOLVED_MESSAGE,
+                binding=binding_of(node),
+            )
+        return
     from app.services.work_node_service import launch_runner
 
     seen = journal.readiness_runner
@@ -705,10 +743,20 @@ def sender_may_still_run(node, journal) -> bool:
 
     if node.id in _LAUNCHING:
         return True
+    if _now() >= sender_bound(node, journal):
+        # Past every send's own time: whatever the earlier worker was (another container this one cannot vouch
+        # for included), it is no longer sending. Recovery is read-only and every write it makes is guarded.
+        return False
     if journal.runner is None:
-        reserved = parse_time(journal.reserved_at) or node.created_at
-        return reserved is None or _now() < readiness_deadline_from(reserved)
+        return True
     return runner_may_still_run(journal.runner, active_here=False)
+
+
+def sender_bound(node, journal) -> datetime:
+    """When a launch's sender can no longer be sending: its placement's own deadline from its reservation, with
+    the readiness window after it (and never before the launch's own readiness window ends)."""
+    reserved = parse_time(journal.reserved_at) or node.created_at or _now()
+    return max(reserved + PLACEMENT_DEADLINE + READINESS_BUDGET, launch_readiness_deadline(journal, node.created_at))
 
 
 def _placed_without_vm(journal) -> Placed:
@@ -730,7 +778,19 @@ async def _settle_without_vm(session_factory, node, journal) -> None:
         machine_type=node.machine_type or "",
         region=str((journal.target or {}).get("location") or "the region"),
     ) or (FAILURE_REASON_UNKNOWN, NOTHING_CREATED_MESSAGE)
-    if await _fail(session_factory, node.id, node.organization_id, node.launch_attempt_id, reason, message) == "failed":
+    # Only on the evidence this decision read: a launch that sent and bound meanwhile is never failed as empty.
+    if (
+        await _fail(
+            session_factory,
+            node.id,
+            node.organization_id,
+            node.launch_attempt_id,
+            reason,
+            message,
+            binding=binding_of(node),
+        )
+        == "failed"
+    ):
         logger.warning("Work node %s: interrupted launch settled with nothing outstanding (%s)", node.id, reason)
 
 
@@ -789,10 +849,14 @@ def settlement_binding(node, instance) -> dict:
 
     from app.platform.work_node_inventory import binding_of
 
-    answers = settled_answers(node, instance)
+    settled = settled_answers(node, instance)
+    answers = settled[0] if settled is not None else None
     metadata = node.provider_metadata
-    if answers is not None and isinstance(metadata, dict) and isinstance(metadata.get("launch_journal"), dict):
-        metadata = {**metadata, "launch_journal": {**metadata["launch_journal"], "requests": answers}}
+    if settled is not None and isinstance(metadata, dict) and isinstance(metadata.get("launch_journal"), dict):
+        preview = {**metadata["launch_journal"], "requests": settled[0]}
+        if settled[1] is not None:
+            preview["answer"] = settled[1]
+        metadata = {**metadata, "launch_journal": preview}
     row = SimpleNamespace(
         id=node.id,
         user_id=getattr(node, "user_id", None),
@@ -902,6 +966,7 @@ async def _advance_unbound(adapter, session_factory, node, journal) -> None:
             node.launch_attempt_id,
             FAILURE_REASON_UNKNOWN,
             UNRESOLVED_MESSAGE,
+            binding=binding_of(node),  # only on the evidence this decision read
         )
         logger.warning("Work node %s: launch unresolved past its readiness window; possible charges", node.id)
     if not conflict:
@@ -923,10 +988,11 @@ async def bind_found(session_factory, node, instance, *, journal=None) -> dict |
     if instance.session_id not in (None, str(node.id)):
         return None
     location = node.gce_project_id or _recorded_location(node)  # one owner, both journal versions
-    answers = settled_answers(node, instance)
-    if answers is None:
-        logger.warning("Work node %s: the settled VM matches no one recorded request; not bound", node.id)
+    settled = settled_answers(node, instance)
+    if settled is None:
+        logger.warning("Work node %s: the settled VM matches no one correlated request; not bound", node.id)
         return None
+    answers, answer = settled
     return await records.bind_instance(
         session_factory,
         node_id=node.id,
@@ -938,17 +1004,21 @@ async def bind_found(session_factory, node, instance, *, journal=None) -> dict |
         provider_instance_id=instance.provider_instance_id,
         expected=_settled_on(node),
         settled_requests=answers,
+        answer=answer,
     )
 
 
-def settled_answers(node, instance) -> list | None:
+def settled_answers(node, instance) -> tuple[list, dict | None] | None:
     """The request list a settlement concluded, recorded with its binding: the one request the settled VM answers
     (the only one outstanding, else the only outstanding one in the VM's zone) becomes ``created`` with the VM's
     immutable ID, and every other outstanding request, which the provider's settlement proved made nothing,
-    ``refused``. None when no single request is correlated (or it recorded another immutable ID)."""
+    ``refused``. Returns (the request list, the answer the bind records: None for a legacy journal), or None
+    when no single request is correlated with this launch (``request_correlated``, the same decision every
+    later authorization makes) or it recorded another immutable ID."""
     from dataclasses import replace
 
-    from app.platform.work_node_journal import JournalError, read_journal
+    from app.platform.work_node_inventory import request_correlated
+    from app.platform.work_node_journal import SETTLED_CREATED, JournalError, read_journal
 
     try:
         journal = read_journal(node.provider_metadata)
@@ -970,15 +1040,26 @@ def settled_answers(node, instance) -> list | None:
         return None
     now = _now().isoformat()
     settled = []
+    recorded_answer = None
     for request in journal.requests:
         if request is answer:
             request = replace(
-                request, state="created", instance_id=request.instance_id or iid, answered_at=request.answered_at or now
+                request,
+                state="created",
+                instance_id=request.instance_id or iid,
+                answered_at=request.answered_at or now,
+                # Created by this settlement (its reply was lost): marked so, never mistaken for a reply's answer.
+                reason=request.reason if request.state == "created" else SETTLED_CREATED,
             )
+            if journal.version != 1 and not request_correlated(
+                request, attempt_id=node.launch_attempt_id, target=journal.target
+            ):
+                return None
+            recorded_answer = request.to_dict() if journal.version != 1 else None
         elif request.state != "refused":
             request = replace(request, state="refused", reason=SETTLED_NONE, answered_at=now)
         settled.append(request.to_dict())
-    return settled
+    return settled, recorded_answer
 
 
 # The reason recorded on a request the provider's settlement proved made no VM (another request made it).

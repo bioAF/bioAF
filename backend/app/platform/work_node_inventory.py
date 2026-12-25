@@ -300,7 +300,8 @@ def binding_of(node) -> dict:
         # whose journal cannot be read) is never interpreted (no observation of it is evidence of anything).
         "conflict": unreadable
         or _reservation_conflict(node, journal)
-        or _binding_conflict(node, target, placements, requests, modern=journal is not None and journal.version != 1),
+        or _binding_conflict(node, target, placements, requests, modern=journal is not None and journal.version != 1)
+        or answer_conflict(node, journal),
     }
 
 
@@ -396,6 +397,55 @@ def _binding_conflict(node, target: dict, placements: list[dict], requests, *, m
     recorded = {str(r.instance_id) for r in live if r.instance_id}
     if recorded and node.provider_instance_id and str(node.provider_instance_id) not in recorded:
         return "instance"
+    return None
+
+
+def request_correlated(request, *, attempt_id, target: dict | None) -> bool:
+    """The one request-correlation decision (initial bind, recovery and every later authorization use it): a
+    request is this launch's only when its idempotency token is the one the launch derives for that placement
+    from its immutable contract (``candidate_key``: the attempt and the placement's index in the recorded
+    target), and, when its reply answered "created", it carries that reply's own correlation (the GCE insert
+    operation; the EC2 immutable ID). A settlement's answer (``SETTLED_CREATED``) carries only the settlement's.
+    Simulated launches, and targets that recorded no placements, are judged on the token alone when it exists."""
+    from app.platform.work_node_journal import SETTLED_CREATED, candidate_key
+
+    target = target if isinstance(target, dict) else {}
+    placements = [p for p in target.get("placements") or [] if isinstance(p, dict)]
+    if placements:
+        index = next(
+            # The placement's own key (``Placement.key``: its subnet, else its zone; the index when it has none),
+            # exactly as the placement that sent it derived it.
+            (i for i, p in enumerate(placements) if str(p.get("subnet_id") or p.get("zone") or i) == str(request.key)),
+            None,
+        )
+        if index is None or not attempt_id or request.idempotency != candidate_key(str(attempt_id), index):
+            return False
+    if request.state == "created" and request.reason != SETTLED_CREATED and not target.get("simulated"):
+        provider = target.get("provider")
+        if provider == "gce" and not request.operation:
+            return False
+        if provider == "ec2" and not request.instance_id:
+            return False
+    return True
+
+
+def answer_conflict(node, journal) -> str | None:
+    """A VM bound by a launch of this release is authorized only through the created request its bind recorded
+    (``answer``), still carried unchanged by the journal's created request, and correlated with this launch
+    (``request_correlated``). Removed, replaced or uncorrelated answer evidence is never acted on."""
+    if journal is None or journal.version == 1:
+        return None
+    if not (getattr(node, "gce_instance_name", None) or getattr(node, "provider_instance_id", None)):
+        return None
+    created = [r for r in journal.requests if r.state == "created"]
+    if len(created) != 1:
+        return None  # judged by ``_binding_conflict`` (exactly one created answer)
+    (request,) = created
+    recorded = request.to_dict()
+    if not isinstance(journal.answer, dict) or any(recorded.get(k) != v for k, v in journal.answer.items()):
+        return "answer"
+    if not request_correlated(request, attempt_id=getattr(node, "launch_attempt_id", None), target=journal.target):
+        return "correlation"
     return None
 
 
