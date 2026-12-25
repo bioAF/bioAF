@@ -469,12 +469,27 @@ class GceVmInstance(VmInstance):
             logger.warning("Insert of work node %s in %s unanswered: %s", instance.name, zone, type(exc).__name__)
             return RequestOutcome("uncertain", detail=type(exc).__name__)
         operation_ref = str(getattr(operation, "name", "") or "")
+
+        def reported(target: str) -> ManagedInstance | None:
+            """The VM the insert's operation names, kept as the request's evidence on every exit (never verified
+            by itself: recovery then requires exactly that VM)."""
+            if not target or target == "0":
+                return None
+            return ManagedInstance(
+                name=instance.name, session_id=str(vm_spec.get("session_id")), zone=zone, provider_instance_id=target
+            )
+
         try:
             await asyncio.to_thread(operation.result, timeout=INSERT_WAIT_SECONDS)
         except Exception as exc:
             if not _finished_with_error(operation):
                 logger.warning("Insert of work node %s in %s not settled: %s", instance.name, zone, type(exc).__name__)
-                return RequestOutcome("uncertain", operation=operation_ref, detail=type(exc).__name__)
+                return RequestOutcome(
+                    "uncertain",
+                    operation=operation_ref,
+                    detail=type(exc).__name__,
+                    instance=reported(str(getattr(operation, "target_id", "") or "")),
+                )
             code = str(getattr(operation, "error_code", "") or "")
             message = str(getattr(operation, "error_message", "") or "")
             if _STOCKOUT_CODES & {code} or "does not have enough resources" in message:
@@ -503,12 +518,7 @@ class GceVmInstance(VmInstance):
                 "uncertain",
                 operation=operation_ref,
                 detail="target_mismatch",
-                instance=ManagedInstance(
-                    name=instance.name,
-                    session_id=str(vm_spec.get("session_id")),
-                    zone=zone,
-                    provider_instance_id=target_id,
-                ),
+                instance=reported(target_id),
             )
         logger.info("Created GCE instance %s in %s/%s", instance.name, project, zone)
         # The insert operation answers for the VM only when it names it: its target ID is the immutable ID of the
@@ -1052,41 +1062,40 @@ class GceVmInstance(VmInstance):
                 target = f"https://www.googleapis.com/compute/v1/projects/{project}/zones/{zone}/instances/{name}"
                 query = f'(operationType = "insert") AND (targetLink = "{target}")'
                 if vm is not None:
-                    if not req.instance_id or req.operation:
-                        # The VM is this request's only when this request's own insert operation names the same
-                        # immutable ID: whenever an operation is recorded (even with an answered ID), and when no
-                        # recorded answer names it.
-                        try:
-                            ops = (
-                                [operations.get(project=project, zone=zone, operation=req.operation)]
-                                if req.operation
-                                else [
-                                    op
-                                    for op in operations.list(
-                                        request=compute_v1.ListZoneOperationsRequest(
-                                            project=project, zone=zone, filter=query
-                                        )
+                    # The VM is this request's only when this request's own insert operation names the same
+                    # immutable ID, however much of the reply was recorded: its operation when recorded, else
+                    # the inserts of exactly this VM since it was sent (an answered ID alone never correlates).
+                    try:
+                        ops = (
+                            [operations.get(project=project, zone=zone, operation=req.operation)]
+                            if req.operation
+                            else [
+                                op
+                                for op in operations.list(
+                                    request=compute_v1.ListZoneOperationsRequest(
+                                        project=project, zone=zone, filter=query
                                     )
-                                    if _inserted_since(op, req.sent_at)
-                                ]
-                            )
-                        except Exception:
-                            unknown = True
-                            continue
-                        ops = [op for op in ops if _is_insert_of(op, target)]
-                        # Positive correlation only: one finished, successful insert of this request names exactly
-                        # this VM. A pending insert, a failed one, or one that names no VM proves nothing.
-                        if any(not _finished(op) for op in ops):
-                            unknown = True
-                            continue
-                        targets = {str(getattr(op, "target_id", "") or "") for op in ops if not op.error} - {"", "0"}
-                        if targets != {str(vm.instance.provider_instance_id)}:
-                            logger.warning(
-                                "Work node %s: no insert of this request names the VM under its name", session_id
-                            )
-                            unknown = True
-                            continue
-                        vm = _answered_by(vm, ops)
+                                )
+                                if _inserted_since(op, req.sent_at)
+                            ]
+                        )
+                    except Exception:
+                        unknown = True
+                        continue
+                    ops = [op for op in ops if _is_insert_of(op, target)]
+                    # Positive correlation only: one finished, successful insert of this request names exactly
+                    # this VM. A pending insert, a failed one, or one that names no VM proves nothing.
+                    if any(not _finished(op) for op in ops):
+                        unknown = True
+                        continue
+                    targets = {str(getattr(op, "target_id", "") or "") for op in ops if not op.error} - {"", "0"}
+                    if targets != {str(vm.instance.provider_instance_id)}:
+                        logger.warning(
+                            "Work node %s: no insert of this request names the VM under its name", session_id
+                        )
+                        unknown = True
+                        continue
+                    vm = _answered_by(vm, ops)
                     found.append(vm)
                     continue
                 try:
@@ -1146,6 +1155,10 @@ class GceVmInstance(VmInstance):
                     continue
                 if not own:
                     unknown = True  # a failure not recorded as this request's own may be another's: never "none"
+                    continue
+                if req.instance_id:
+                    # The reply named a VM this request made: its insert's later failure never proves there is none.
+                    unknown = True
                     continue
                 # Every insert for it finished with an error: no VM from this request.
             if len(found) > 1:

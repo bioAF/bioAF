@@ -171,19 +171,16 @@ async def _apply_placement(
                 binding=decided_on,
             )
             return
-        deadline = lifecycle.readiness_deadline_from(datetime.now(timezone.utc))
-        observing = await records.update_journal(
-            session_factory,
-            node_id=node_id,
-            org_id=org_id,
-            attempt_id=attempt_id,
-            change=lifecycle.journal_with_readiness(deadline, launch_runner()),
+        # The same guarded claim as every readiness writer: only while no observer was recorded since the bind (a
+        # worker that claimed readiness while this launcher was delayed keeps it, with its deadline).
+        claimed = await lifecycle.claim_readiness(
+            session_factory, node_id=node_id, org_id=org_id, attempt_id=attempt_id, created_at=None, seen=None
         )
-        binding = await lifecycle.recorded_binding(session_factory, node_id, org_id)
-        if observing is None or binding is None or not binding.get("provider_instance_id"):
-            # No immutable ID yet: the background pass completes the binding from settlement, then resumes
-            # readiness (nothing is observed or contacted on a name alone).
+        if claimed is None or not claimed[1].get("provider_instance_id"):
+            # Claimed by another worker, or no immutable ID yet: the background pass completes the binding from
+            # settlement, then resumes readiness (nothing is observed or contacted on a name alone).
             return
+        deadline, binding = claimed
         lifecycle.start_readiness(
             adapter,
             session_factory,
