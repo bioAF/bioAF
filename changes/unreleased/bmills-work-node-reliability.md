@@ -264,3 +264,7 @@
   status change are guarded by the evidence read; stale observers are taken over inside the launch window; the
   recorded answer must match exactly; adapters supply correlation and account evidence (no provider branches in
   shared Work Node policy, enforced by a BAL guardrail).
+- The provider's own answer is verified the same way at the first reply and in recovery; refusals need a reason
+  and answer time; readiness results come only from the recorded observer; discovery never writes to a node a
+  Stop owns; image build and machine catalog mechanics live behind the BAL, and every decision owner is checked
+  for provider branches.

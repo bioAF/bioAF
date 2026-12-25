@@ -151,7 +151,11 @@ launch's window passes it fails with its evidence kept. A VM answers a request o
 token the launch derives for its placement and, for a reply's answer, that reply's own insert operation (GCE) or
 instance ID (EC2); the bind records the answer it read, and every later step requires it unchanged. Every opened request is counted with it, so a request list
 that lost entries (or a refusal that names a VM) is unresolved evidence: the launch is never reported as never
-made, the key is kept and a Stop keeps the node. A launch whose sender or readiness observer ran in a container
+made, the key is kept and a Stop keeps the node. A refusal counts only with its reason and the time it was
+answered. A VM is bound, at the first reply or in recovery alike, only when the provider itself ties it to the
+request (the ClientToken the EC2 instance reports, or a GCE insert operation that names exactly that VM). Only the
+launch's recorded readiness observer can make the node available, and background discovery never writes to a
+node a Stop owns. A launch whose sender or readiness observer ran in a container
 that was replaced is taken over inside its original window: an observer not seen for 30 seconds is replaced, and
 a sender with no recorded activity for 2 minutes is treated as gone; past the window the launch fails as
 unresolved with its keys kept. A VM is made available or released only when exactly one request of its
