@@ -268,3 +268,6 @@
   and answer time; readiness results come only from the recorded observer; discovery never writes to a node a
   Stop owns; image build and machine catalog mechanics live behind the BAL, and every decision owner is checked
   for provider branches.
+- Reported immutable IDs are kept as evidence; earlier-release journals keep their reading across rewrites; the
+  readiness observer's identity is passed explicitly and stamped when claimed; route and image platform mechanics
+  live behind the BAL, and no decision owner names a provider in any form (one pinned exception).
