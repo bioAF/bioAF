@@ -149,9 +149,12 @@ target or its version (or whose recorded times are not times, or whose launch at
 evidence, never treated as one from an earlier release: nothing is decided on it, its key is kept, and once the
 launch's window passes it fails with its evidence kept. A VM answers a request only when that request carries the
 token the launch derives for its placement and, for a reply's answer, that reply's own insert operation (GCE) or
-instance ID (EC2); the bind records the answer it read, and every later step requires it unchanged. A launch
-whose earlier worker ran in a container that was replaced is recovered once its own window ends: it fails as
-unresolved with its keys kept, and a Stop or discovery can then settle it. A VM is made available or released only when exactly one request of its
+instance ID (EC2); the bind records the answer it read, and every later step requires it unchanged. Every opened request is counted with it, so a request list
+that lost entries (or a refusal that names a VM) is unresolved evidence: the launch is never reported as never
+made, the key is kept and a Stop keeps the node. A launch whose sender or readiness observer ran in a container
+that was replaced is taken over inside its original window: an observer not seen for 30 seconds is replaced, and
+a sender with no recorded activity for 2 minutes is treated as gone; past the window the launch fails as
+unresolved with its keys kept. A VM is made available or released only when exactly one request of its
 launch is answered as having made it and every other was refused (a Stop or discovery that finds the VM records
 that answer when it binds it). A row that keeps a VM's immutable ID but neither its name nor its launch
 attempt keeps its key, and a Stop of it ends `stop_failed` with an unknown state.

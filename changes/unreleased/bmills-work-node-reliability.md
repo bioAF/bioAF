@@ -260,3 +260,7 @@
 - Every launch-driven failure is guarded by the evidence it read; a replaced container's in-flight work no
   longer blocks recovery past the launch's window; one request-correlation decision covers bind, recovery and
   authorization.
+- Requests are counted as they are opened and contradictory refusals are unreadable; discovery claims and every
+  status change are guarded by the evidence read; stale observers are taken over inside the launch window; the
+  recorded answer must match exactly; adapters supply correlation and account evidence (no provider branches in
+  shared Work Node policy, enforced by a BAL guardrail).
