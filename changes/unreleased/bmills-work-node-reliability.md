@@ -217,8 +217,8 @@
 - Read launch evidence only through the versioned reader; a malformed journal is never acted on and never
   stops other launches from advancing.
 - Settle GCE launches in their recorded project from this VM's own insert or delete operation only.
-- Run each readiness window from the provider's answer with the VM (else the live request's send); one guarded
-  claim commits it and it is never moved.
+- Run each readiness window from the successful create (else the live request's send); discovery and takeover
+  never restart it, and one guarded claim commits it.
 - Stage Work Node inputs only as their recorded version, refusing a File whose stored copy changed.
 - Keep the provider digest recorded at registration, so a copy a move could not prove is shown again when
   its digest matches; download unchanged S3 objects written before versioning as their pinned null version.
@@ -276,3 +276,6 @@
 - A GCE insert's reported VM is kept when its wait times out; an absence never settles a request whose reply named
   a VM; a found VM is correlated through its insert however much of the reply was recorded; every readiness
   writer uses one guarded claim and the binding committed after it.
+- GCE refusals are classified by structured operation error codes only; a self-contradicting insert reply is
+  marked and never settled automatically; the VM an insert names is kept from before polling; operation polling
+  runs off the event loop; readiness claims and renewals stop once the node leaves `starting` or a Stop owns it.

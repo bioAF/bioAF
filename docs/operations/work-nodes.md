@@ -155,11 +155,16 @@ made, the key is kept and a Stop keeps the node. A refusal of this release count
 time it was answered (journals written by the earlier release keep their own reading, however often they are
 rewritten). Every immutable ID a provider's reply reports is kept, even when the reply is not yet verified: a
 different VM found later is never made available or deleted until the two are reconciled. That includes the VM a GCE insert's operation names before its wait timed out, and an
-absence read later never settles a request whose reply named a VM: it stays unresolved with its key kept. A VM is bound, at the first reply or in recovery alike, only when the provider itself ties it to the
+absence read later never settles a request whose reply named a VM: it stays unresolved with its key kept. A GCE
+reply that contradicts itself (a failed insert naming a VM that exists, or an operation that names one VM and then
+another) is marked `conflicting_evidence` on its request: nothing fails over from it, binds it or releases it until
+you reconcile it. GCE refusals are classified only by the operation's structured error codes (a confirmed zone
+stockout moves to the next zone; a quota code stops placement), never by HTTP status or message wording. A VM is bound, at the first reply or in recovery alike, only when the provider itself ties it to the
 request (the ClientToken the EC2 instance reports, or a GCE insert operation that names exactly that VM). Only the
 launch's recorded readiness observer can make the node available, and readiness is claimed one way by every
 worker (the launcher, discovery and the heartbeat): only while no other observer claimed it, with the launch's one
-deadline, which runs from the provider's answer with the VM and is never moved once committed, and background discovery never writes to a
+deadline (five minutes from the successful create, or from the request's send for an interrupted launch;
+never restarted by discovery or a takeover), and never once the node left `starting` or a Stop owns it, and background discovery never writes to a
 node a Stop owns. A launch whose sender or readiness observer ran in a container
 that was replaced is taken over inside its original window: an observer not seen for 30 seconds is replaced, and
 a sender with no recorded activity for 2 minutes is treated as gone; past the window the launch fails as
