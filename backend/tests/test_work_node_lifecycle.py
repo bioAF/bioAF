@@ -5359,3 +5359,32 @@ async def test_an_earlier_releases_bound_gce_launch_becomes_available_when_its_v
                 await asyncio.wait_for(task, 10)
     row = await _fresh(node_id)
     assert row.status == "running" and row.access_url, (row.status, row.failure_message)
+
+
+def test_only_the_readiness_claim_and_its_renewal_write_the_readiness_bookkeeping():
+    """Round 22 item 4: one guarded claim owns readiness. No other function in the application assigns the
+    observer or the deadline (a launcher, discovery or resumption writing its own would displace a successor)."""
+    import ast
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1] / "app"
+    writers = set()
+    for path in root.rglob("*.py"):
+        tree = ast.parse(path.read_text())
+        owners = [n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+        owners += [
+            m
+            for c in tree.body
+            if isinstance(c, ast.ClassDef)
+            for m in c.body
+            if isinstance(m, ast.FunctionDef | ast.AsyncFunctionDef)
+        ]
+        for fn in owners:
+            for node in ast.walk(fn):
+                if isinstance(node, ast.Call) and any(
+                    kw.arg in ("readiness_runner", "readiness_deadline") for kw in node.keywords
+                ):
+                    writers.add((path.name, fn.name))
+    assert writers == {("work_node_lifecycle.py", "claim_readiness"), ("work_node_lifecycle.py", "_renew_observer")}, (
+        writers
+    )

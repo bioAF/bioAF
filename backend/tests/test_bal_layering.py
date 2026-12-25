@@ -992,4 +992,4 @@ def test_the_catalog_data_exemption_is_exactly_one_tag_per_cloud():
             for kw in node.keywords
             if kw.arg == keyword and isinstance(kw.value, ast.Constant)
         ]
-        assert sorted(tags) == sorted(POLICY), tags
+        assert sorted(str(t) for t in tags) == sorted(POLICY), tags

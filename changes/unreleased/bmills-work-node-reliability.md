@@ -217,7 +217,8 @@
 - Read launch evidence only through the versioned reader; a malformed journal is never acted on and never
   stops other launches from advancing.
 - Settle GCE launches in their recorded project from this VM's own insert or delete operation only.
-- Run each readiness window from the live request's send.
+- Run each readiness window from the provider's answer with the VM (else the live request's send); one guarded
+  claim commits it and it is never moved.
 - Stage Work Node inputs only as their recorded version, refusing a File whose stored copy changed.
 - Keep the provider digest recorded at registration, so a copy a move could not prove is shown again when
   its digest matches; download unchanged S3 objects written before versioning as their pinned null version.
@@ -270,4 +271,8 @@
   for provider branches.
 - Reported immutable IDs are kept as evidence; earlier-release journals keep their reading across rewrites; the
   readiness observer's identity is passed explicitly and stamped when claimed; route and image platform mechanics
-  live behind the BAL, and no decision owner names a provider in any form (one pinned exception).
+  live behind the BAL, and no decision owner names a provider in any form (only the cluster catalogs' own cloud
+  tags are exempt).
+- A GCE insert's reported VM is kept when its wait times out; an absence never settles a request whose reply named
+  a VM; a found VM is correlated through its insert however much of the reply was recorded; every readiness
+  writer uses one guarded claim and the binding committed after it.
