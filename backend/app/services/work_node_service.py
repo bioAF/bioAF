@@ -422,15 +422,17 @@ def _request_from_adapter(entry: dict):
 
 
 def _names_other_identities(node) -> bool:
-    """Whether the launch's evidence names an immutable ID besides the one the row is bound to."""
-    from app.platform.work_node_evidence import identities
+    """Whether a proof about the bound VM alone cannot speak for the launch (the evidence owner's ``covers_bound``:
+    another immutable ID named, or a read open on it): the whole launch is then settled together. Key replacement
+    applies the same rule."""
+    from app.platform.work_node_evidence import covers_bound
     from app.platform.work_node_journal import JournalError, read_journal
 
     try:
         journal = read_journal(node.provider_metadata)
     except JournalError:
         return True
-    return bool(identities(journal) - {str(node.provider_instance_id or "")})
+    return not covers_bound(journal, str(node.provider_instance_id or ""))
 
 
 class WorkNodeService:
@@ -1075,7 +1077,9 @@ class WorkNodeService:
         credentials.
         """
         from app.database import async_session_factory
-        from app.services.work_node_lifecycle import coordinated_settlement, settle_unbound
+        from app.services.work_node_lifecycle import NothingMade, coordinated_settlement, settle_unbound
+        from app.platform.work_node_inventory import binding_of
+        from app.services.work_node_records import binding_doc
 
         adapter = get_work_node_adapter()
         settled = await coordinated_settlement(
@@ -1089,7 +1093,14 @@ class WorkNodeService:
             return None, settled
         if settled == "removed":
             return None, {"removed": True}  # accounted for by the caller, never as "nothing was made"
-        if settled == "none":
+        if isinstance(settled, NothingMade):
+            if binding_doc(binding_of(node)) != settled.evidence:
+                # Evidence arrived after the verdict was reached (a late reply, another read): that verdict no longer
+                # stands, and the launch is reconciled again before anything is released.
+                logger.warning(
+                    "Work node %d: its launch evidence changed after it settled to nothing; keeping it", node.id
+                )
+                return STOP_STATE_UNKNOWN, None
             return None, None
         logger.info("Work node %d: its launch has no settled outcome yet; keeping it", node.id)
         return STOP_STATE_UNKNOWN, None

@@ -254,6 +254,52 @@ async def update_journal(
         return updated
 
 
+async def set_open_read(
+    session_factory,
+    *,
+    node_id: int,
+    org_id: int,
+    attempt_id: str,
+    held: str | None,
+    token: str | None,
+    expected: dict | None = None,
+) -> LaunchJournal | None:
+    """Record (``token``) or clear (``token`` None) a launch read's marker, only while the journal's marker is exactly
+    ``held`` (and, with ``expected``, while the row's complete binding is exactly that one). Written in place: the
+    rest of the stored journal document is never rewritten by it, so a marker opened and cleared leaves the evidence
+    exactly as it was stored. The journal as it now stands, or None."""
+    async with session_factory() as db:
+        row = await _locked_journal(db, node_id=node_id, org_id=org_id, attempt_id=attempt_id, expected=expected)
+        if row is None or not isinstance((row.provider_metadata or {}).get(JOURNAL_KEY), dict):
+            await db.rollback()
+            return None
+        doc = dict(row.provider_metadata[JOURNAL_KEY])
+        if doc.get("open_read") != held:
+            await db.rollback()
+            return None
+        if token is None:
+            doc.pop("open_read", None)
+        else:
+            doc["open_read"] = token
+        try:
+            journal = read_journal({JOURNAL_KEY: doc})
+        except JournalError:
+            journal = None
+        if journal is None:
+            await db.rollback()
+            return None
+        await db.execute(
+            text(
+                "UPDATE compute_sessions SET provider_metadata = "
+                "provider_metadata || jsonb_build_object(CAST(:key AS text), CAST(:doc AS jsonb)) "
+                f"WHERE {_GUARD}"
+            ),
+            {"key": JOURNAL_KEY, "doc": json.dumps(doc), "id": node_id, "org": org_id},
+        )
+        await db.commit()
+        return journal
+
+
 async def bind_instance(
     session_factory,
     *,
@@ -435,7 +481,7 @@ async def transition(
 # and its liveness stamp): records of who is watching, never evidence about the launch or its VM. Discovery stays
 # evidence (its rounds are what a settlement is decided on); a stale round never writes it (its claim is guarded
 # by the evidence it read).
-_READINESS_BOOKKEEPING = ("readiness_deadline", "readiness_runner", "open_read")
+_READINESS_BOOKKEEPING = ("readiness_deadline", "readiness_runner")
 # The launch journal's complete evidence: the whole recorded document (target, requests, version, sender,
 # reservation and its time, discovery), less only its readiness bookkeeping; a journal that is not a document
 # is compared exactly as stored.

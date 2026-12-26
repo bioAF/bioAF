@@ -235,14 +235,20 @@ async def _check(ctx, step: str, *, interrupted: bool) -> None:
         assert ctx["ledger"].snapshot <= named, (step, ctx["ledger"].snapshot - named)
     assert ctx["seen"] <= named, (step, ctx["seen"], named)  # monotonic
     ctx["seen"] |= named
-    live = _live_ids(ctx["cloud"], ctx["fake"]) & named
+    # Safety is judged against the independent ledger (every ID the cloud returned to a persisting worker), never
+    # against what the application managed to persist: losing evidence must not also remove a VM from this check.
+    cloud_live = _live_ids(ctx["cloud"], ctx["fake"])
+    live = cloud_live & ctx["ledger"].ids
     if journal.removal is not None:
         assert not row.provider_instance_id and not row.access_url, step  # I3
     if row.access_url and ctx.get("published") is None:
-        # I2 at the moment access is published: exactly one identity, live, no removal (an operator deleting the VM
-        # later does not retract what was valid then).
+        # I2 at the moment access is published: exactly one identity, live, no removal, and no other VM the cloud
+        # ever reported for this launch still live (an operator deleting the VM later does not retract what was
+        # valid then).
         ctx["published"] = step
-        assert len(named) == 1 and journal.removal is None and named <= _live_ids(ctx["cloud"], ctx["fake"]), step
+        bound = str(row.provider_instance_id or "")
+        assert len(named) == 1 and journal.removal is None and named <= cloud_live, step
+        assert live <= {bound}, (step, live, bound)
     bioaf_deletes = len(nodes._vm_deletes(ctx["cloud"], ctx["fake"])) - ctx["operator_deletes"]
     if bioaf_deletes:
         assert row.provider_instance_id or row.status == "stopped", step
@@ -257,17 +263,38 @@ async def _check(ctx, step: str, *, interrupted: bool) -> None:
         ctx["ledger"].recording = True
 
 
-async def _heartbeat(ctx, *, interrupt: bool, interrupt_read: bool = False, fail_write: bool = False) -> bool:
+_EVIDENCE_WRITES = ("_keep_reported", "record_observation", "_hold_evidence")
+
+
+async def _heartbeat(
+    ctx,
+    *,
+    interrupt: bool,
+    interrupt_read: bool = False,
+    fail_write: bool = False,
+    fail_both: bool = False,
+    concurrent: bool = False,
+) -> bool:
     """One heartbeat pass with real readiness; ``interrupt`` cancels it right after its first journal write commits
-    (a persistence boundary). Returns whether it was interrupted."""
+    (a persistence boundary); ``fail_write`` fails one guarded evidence write; ``fail_both`` fails every evidence
+    write, guarded and independent, for the whole pass (the database unavailable mid-read); ``concurrent`` has
+    another worker persist the same evidence just before this worker's first guarded evidence write (a concurrent
+    update its guard must notice). Returns whether it was interrupted or lost evidence."""
     ctx["clock"][0] += timedelta(seconds=65)
     real = records.update_journal
     hit = []
 
     async def write_then_cancel(*a, **kw):
-        if fail_write and not hit and "_keep_reported" in kw["change"].__qualname__:
+        name = kw["change"].__qualname__
+        if fail_write and not hit and "_keep_reported" in name:
             hit.append(True)
             raise RuntimeError("one evidence write unavailable")
+        if fail_both and any(n in name for n in _EVIDENCE_WRITES):
+            hit.append(True)
+            raise RuntimeError("evidence writes unavailable")
+        if concurrent and not hit and kw.get("expected") is not None and any(n in name for n in _EVIDENCE_WRITES):
+            hit.append(True)
+            await real(*a, **{**kw, "expected": None})  # another worker, first
         result = await real(*a, **kw)
         if interrupt and not hit:
             hit.append(True)
@@ -296,12 +323,14 @@ async def _run(ctx, sequence, actions) -> None:
     await _check(ctx, "launch", interrupted=False)
     for step in sequence:
         interrupted = False
-        if step in ("heartbeat", "interrupt_write", "interrupt_read", "write_fails"):
+        if step in ("heartbeat", "interrupt_write", "interrupt_read", "write_fails", "both_fail", "concurrent"):
             interrupted = await _heartbeat(
                 ctx,
                 interrupt=step == "interrupt_write",
                 interrupt_read=step == "interrupt_read",
                 fail_write=step == "write_fails",
+                fail_both=step == "both_fail",
+                concurrent=step == "concurrent",
             )
         elif step == "stop":
             await stop_node(ctx["session"], ctx["user"], ctx["node_id"])
@@ -409,7 +438,7 @@ async def test_ec2_launch_evidence_invariants_hold_after_every_step(
         await _run(ctx, sequence, actions)
 
 
-_HANDOFF_EVENTS = ("heartbeat", "write_fails", "interrupt_read", "swap", "stop")
+_HANDOFF_EVENTS = ("heartbeat", "write_fails", "both_fail", "concurrent", "second", "swap", "hide", "stop")
 
 
 @pytest.mark.asyncio
@@ -426,8 +455,11 @@ async def test_handoffs_across_attempts_keep_the_invariants(
     sequence,
 ):
     """A launch whose reply was lost entirely, then any three of: a heartbeat pass, one whose evidence write fails
-    once, one interrupted at the provider call after an ID was returned, the cloud swapping in a different VM for the
-    same request, a Stop. Evidence a failed or interrupted attempt saw is never lost to the next one."""
+    once, one whose every evidence write fails, one racing another worker's write of the same evidence, a second
+    VM made for the same request alongside the first, the cloud swapping in a different VM for the same
+    request, every VM disappearing from later reads while still live, a Stop. Evidence a failed or interrupted
+    attempt saw is never lost to the next one, and nothing is authorized or released while any VM the cloud reported
+    is live."""
     fake = lost_cloud(cloud)
     ledger = _Ledger()
     async with nodes._cloud(session, cloud, fake) as adapter, contextlib.AsyncExitStack() as stack:
@@ -457,6 +489,35 @@ async def test_handoffs_across_attempts_keep_the_invariants(
         def actions(step):
             if step == "swap" and not ctx["swapped"]:
                 ctx["swapped"] = True
-                swap_candidate(fake, cloud, key, vm)
+                if cloud == "gcp" and not fake.operations:
+                    vm.id = 9999  # its history already gone: the cloud reports the new identity nowhere else
+                else:
+                    swap_candidate(fake, cloud, key, vm)
+            elif step == "second" and not ctx.get("second"):
+                # Another VM made for the same request, alongside the first: one read reports both.
+                import copy
+
+                ctx["second"] = True
+                if cloud == "aws":
+                    other = "i-00000000000000777"
+                    fake.instances[other] = {**copy.deepcopy(vm), "InstanceId": other}
+                else:
+                    twin = copy.deepcopy(vm)
+                    twin.id = 7777
+                    twin.name = key[1] + "-second"
+                    fake.instances[(key[0], twin.name)] = twin
+                    if fake.operations:
+                        fake.operations.append({**fake.operations[0], "op_name": "second-insert", "target_id": 7777})
+            elif step == "hide":
+                # Every VM the cloud shows stays live but disappears from later reads (EC2: not listed; GCE: renamed
+                # with its operation history gone), so only what was persisted can still name it.
+                if cloud == "aws":
+                    fake.hidden.update(_live_ids("aws", fake))
+                else:
+                    for (z, n), inst in list(fake.instances.items()):
+                        fake.instances.pop((z, n))
+                        inst.name = n + "-hidden"
+                        fake.instances[(z, inst.name)] = inst
+                    fake.operations.clear()
 
         await _run(ctx, sequence, actions)

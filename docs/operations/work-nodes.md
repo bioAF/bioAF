@@ -208,3 +208,12 @@ removed, whether its keys may be released) is made in one place from the facts t
 A bound VM that GCE shows deleted, being deleted, or whose deletion history cannot be read is never made available,
 contacted or deleted again. If you delete a VM and a second one later appears for the same launch, delete that one
 too: the next Retry stop extends the recorded removal to cover both and then records `stopped`.
+
+Every read the app makes of a launch's VMs (settling a launch, readiness, contact, Stop's checks, confirming a
+deletion) first records that a read is open on the launch, keeps everything the cloud reports as it reports it, and
+clears the record only once all of it is saved. While a read is open, nothing about that launch is made available,
+deleted or released, and login-key replacement waits. If the database stops accepting writes in the middle of a
+read, the record stays: the launch keeps its keys and Stop ends `stop_failed` with an unknown state, even if every VM
+you can see is gone, because the app cannot know what that read saw. Escalate to bioAF support with the node ID;
+never edit the node's record or its launch journal. Login-key replacement and Stop apply the same rule to a node
+whose launch named more than one VM: the key is kept until every one of them is proven deleted.

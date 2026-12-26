@@ -133,11 +133,64 @@ def identities(journal) -> frozenset[str]:
     return frozenset(named | deleted | set(removal.ids if removal is not None else ()))
 
 
+def evidence_complete(journal) -> bool:
+    """Whether the launch's recorded evidence can be decided on at all: readable, and no read is open on it (a read
+    still running, or one whose observations may never have been persisted: either may hold an identity the journal
+    lacks, so nothing that relies on the journal naming every identity holds while one is open)."""
+    return journal is not None and not getattr(journal, "open_read", None)
+
+
 def proof_covers(proof_ids, journal) -> bool:
     """A release proof is valid only when it covers every identity the launch has named so far (a later identity
-    voids it)."""
+    voids it) and the launch's evidence is complete (an open read may name one the proof does not)."""
     known = identities(journal)
-    return bool(known) and known <= set(proof_ids or ())
+    return evidence_complete(journal) and bool(known) and known <= set(proof_ids or ())
+
+
+def covers_bound(journal, bound: str) -> bool:
+    """Whether a proof about the one bound VM ``bound`` speaks for the whole launch: its evidence is complete and it
+    names no identity but that one. A row with no launch journal (an earlier release's) has nothing more to say."""
+    if journal is None:
+        return True
+    return evidence_complete(journal) and identities(journal) <= {bound}
+
+
+def _bound_journal(binding: dict):
+    """The launch journal a binding carries (``raw_journal``): ``(True, journal)``; ``(True, None)`` for a launch that
+    recorded none (an earlier release's); ``(False, None)`` when it is unreadable."""
+    raw = binding.get("raw_journal")
+    if raw is None:
+        return True, None
+    if not isinstance(raw, dict):
+        return False, None
+    from app.platform.work_node_journal import JournalError, read_journal
+
+    try:
+        journal = read_journal({"launch_journal": raw})
+    except JournalError:
+        return False, None
+    return journal is not None, journal
+
+
+def observation_releases(binding: dict, observation) -> bool:
+    """The release decision for a bound VM (Stop's confirmation, key replacement): the provider proves exactly this
+    VM gone (``proves_released``) and that proof speaks for the whole launch (``covers_bound``). Every caller that
+    lets go of a bound row's keys on an observation consumes this, so they never disagree."""
+    from app.platform.work_node_inventory import proves_released
+
+    if not proves_released(observation):
+        return False
+    bound = str(binding.get("provider_instance_id") or "")
+    readable, journal = _bound_journal(binding)
+    if not readable:
+        return False
+    if not bound:
+        # Bound by name alone: the proof is about that name, so it speaks for the launch only when the launch names
+        # no immutable ID at all and no read is open on it.
+        return bool(binding.get("instance_name")) and (
+            journal is None or (evidence_complete(journal) and not identities(journal))
+        )
+    return covers_bound(journal, bound)
 
 
 def launch_verdict(journal, facts: LaunchFacts | None = None, *, proof_ids=None) -> Verdict:
@@ -145,6 +198,10 @@ def launch_verdict(journal, facts: LaunchFacts | None = None, *, proof_ids=None)
     read (None: decide from recorded evidence alone). ``proof_ids``: the IDs a durable release proof covers."""
     if journal is None:
         return Verdict("unresolved", reason="unreadable launch evidence")
+    if not evidence_complete(journal):
+        # Before anything else, release proof and removal included: an open read may hold an identity the journal
+        # lacks, and no proof about the identities it does name can speak for one it does not.
+        return Verdict("unresolved", reason="a read's evidence may be lost")
     known = identities(journal) | (facts.ids() if facts is not None else frozenset())
     if proof_ids is not None and known and known <= set(proof_ids):
         return Verdict("released", ids=frozenset(known))
@@ -166,15 +223,12 @@ def launch_verdict(journal, facts: LaunchFacts | None = None, *, proof_ids=None)
         return Verdict("unresolved", reason="a refusal contradicted by an instance its request named")
     by_id = {i.id: i for i in facts.instances}
     visible = [i for i in facts.instances if i.visible]
-    lost = bool(getattr(journal, "open_read", None))  # an earlier read's observations may never have been persisted
     if known:
         # Removed: every identity ever named has its own proof of deletion and none is visible.
         if not visible and all(by_id.get(i) is not None and by_id[i].deletion == DELETION_DELETED for i in known):
             return Verdict("removed", ids=frozenset(known))
         if removal is not None:
             return Verdict("unresolved", reason="contradicts the recorded removal")
-        if lost:
-            return Verdict("unresolved", reason="an earlier read's evidence may be lost")
         if conflicting or len(known) != 1:
             return Verdict("unresolved", reason="more than one identity")
         (only,) = known
@@ -195,7 +249,6 @@ def launch_verdict(journal, facts: LaunchFacts | None = None, *, proof_ids=None)
         return Verdict("unresolved", reason="the identity is not proven usable")
     if (
         removal is None
-        and not lost
         and not conflicting
         and not facts.instances
         and all(s == REQUEST_REFUSED for s in facts.requests.values())
@@ -213,20 +266,12 @@ def observation_authorizes(binding: dict, observation) -> bool:
     if getattr(observation, "deletion", DELETION_NONE) != DELETION_NONE or binding.get("removal"):
         return False
     bound = str(binding.get("provider_instance_id") or "")
-    raw = binding.get("raw_journal")
-    if not bound or not isinstance(raw, dict):
-        return bool(bound) and raw is None  # a launch with no journal (an earlier release's) has nothing more to say
-    from app.platform.work_node_journal import JournalError, read_journal
-
-    try:
-        journal = read_journal({"launch_journal": raw})
-    except JournalError:
+    readable, journal = _bound_journal(binding)
+    if not bound or not readable:
         return False
-    if journal is None:
+    if journal is not None and (bound in set(journal.deletions) or journal.removal is not None):
         return False
-    if bound in set(journal.deletions) or journal.removal is not None or journal.open_read:
-        return False
-    return identities(journal) <= {bound}
+    return covers_bound(journal, bound)
 
 
 def outcome_of(verdict: Verdict, facts: LaunchFacts | None):

@@ -319,7 +319,7 @@ class SessionCredentialService:
             return
         # Not listed is not proof (a listing lags, and one page can be empty): each recorded instance is read
         # by itself, and only the provider's own answer that it is terminated or proven absent lets go.
-        from app.platform.work_node_inventory import binding_of, proves_released, released_record
+        from app.platform.work_node_inventory import binding_of, released_record
 
         adapter = get_work_node_adapter()
         recorded = (
@@ -331,14 +331,23 @@ class SessionCredentialService:
             .scalars()
             .all()
         )
+        from app.platform.work_node_evidence import observation_releases
+        from app.services.work_node_service import WorkNodeService, _names_other_identities
+
         for node in recorded:
             # The same judgment a Stop releases on, and the proof it recorded: they never disagree.
             if released_record(node) is not None:
                 continue
+            if _names_other_identities(node):
+                # The launch names another VM than the bound one, or a read on it is open: exactly as Stop does, the
+                # whole launch is settled together (read-only), and only every identity proven deleted lets go.
+                if (await WorkNodeService.launch_outcome(node)).state != "removed":
+                    raise ConflictError(KEY_REPLACEMENT_REFUSAL)
+                continue
             from app.services.work_node_lifecycle import observe_bound
 
             observation = await observe_bound(adapter, binding_of(node), persist=False)  # a read-only check
-            if not proves_released(observation):
+            if not observation_releases(binding_of(node), observation):
                 logger.info(
                     "Work node %s may still exist (%s); keeping the current SSH key", node.id, observation.state
                 )

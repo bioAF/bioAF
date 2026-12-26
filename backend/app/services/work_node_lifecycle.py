@@ -1146,64 +1146,31 @@ async def settled_outcome(adapter, node, *, timeout: float | None = None, persis
         return LaunchOutcome("unknown")
     if _contract_conflict(node):
         return LaunchOutcome("unknown")
+    from app.platform.work_node_evidence import evidence_complete
+
+    if not evidence_complete(journal):
+        return LaunchOutcome("unknown")  # a read is open on it: whatever it saw may be missing from the journal
     if not journal.outstanding:
         return LaunchOutcome("none")
     from app.platform.work_node_evidence import EvidenceNotPersisted, launch_verdict, outcome_of
 
     budget = SETTLE_READ_TIMEOUT if timeout is None else max(0.0, timeout)
-    current: dict = {"journal": journal, "failed": False, "lost": False, "marker": None}
+    read = _DurableRead.of_row(node, journal) if persist else None
+    if read is not None:
+        read.raw = dict(((node.provider_metadata or {}).get("launch_journal")) or {})
+    if read is not None and not await read.open():
+        # Its marker could not be recorded first (another read holds one, or the write failed): nothing is read.
+        return LaunchOutcome("unknown")
 
-    async def keep(pairs, deletions=frozenset()) -> None:
-        # I1: each identity (or deletion) a read observes is persisted before the read goes on, so a later page,
-        # timeout or cancellation loses nothing. When that write fails or is cancelled, the same evidence goes through
-        # an independent write (shielded from cancellation); this read then decides nothing. Only if both fail is the
-        # observation lost, and the read's open marker stays in the database to say so (no process memory is used).
-        if (not pairs and not deletions) or current["failed"]:
-            return
-        try:
-            current["journal"] = await _keep_reported(node, current["journal"], pairs, deletions=deletions)
-            return
-        except BaseException as exc:
-            current["failed"] = True
-            try:
-                from app.runtime import shielded
+    def decided_on():
+        return read.decision_journal() if read is not None else journal
 
-                current["journal"] = await shielded(
-                    _hold_evidence(node, current["journal"], pairs, deletions), role="work-node-evidence"
-                )
-            except BaseException:
-                current["lost"] = True
-                logger.warning("Work node %s: an observation could not be persisted; its read stays open", node.id)
-            if isinstance(exc, asyncio.CancelledError):
-                raise
-
-    async def keep_deletions(ids) -> None:
-        await keep(frozenset(), deletions=frozenset(ids))
-
-    async def close_read() -> None:
-        # The read's marker is cleared once nothing it observed can have been lost (never when an observation failed
-        # both writes): shielded, so a cancelled or timed-out read still closes.
-        token, current["marker"] = current["marker"], None
-        if token is None or current["lost"]:
-            return
-        try:
-            from app.runtime import shielded
-
-            closed = await shielded(_set_open_read(node, token, None), role="work-node-evidence")
-        except BaseException:
-            return
-        if closed is not None:
-            current["journal"] = closed
-
-    if persist:
-        if journal.open_read is None:
-            # Recorded before anything is read: if this read's observations cannot all be persisted, the database says
-            # so to every later worker (fresh or not).
-            token = uuid.uuid4().hex
-            opened = await _set_open_read(node, None, token)
-            if opened is None:
-                return LaunchOutcome("unknown")
-            current["journal"], current["marker"] = opened, token
+    def _decided_binding(binding):
+        # The binding as this read decides on it: its own marker set aside (any other read's keeps it incomplete).
+        raw = binding.get("raw_journal")
+        if read is not None and isinstance(raw, dict) and read.token and raw.get("open_read") == read.token:
+            return {**binding, "raw_journal": {k: v for k, v in raw.items() if k != "open_read"}}
+        return binding
 
     try:
         async with asyncio.timeout(budget):
@@ -1216,56 +1183,56 @@ async def settled_outcome(adapter, node, *, timeout: float | None = None, persis
                 session_id=node.id,
                 attempt_id=node.launch_attempt_id,
                 deployment=journal.target,
-                report=keep if persist else None,
+                report=read.keep_pairs if read is not None else None,
             )
-            if persist:
-                await keep(facts.reported())
-                # A VM still visible while deleted or being deleted, or any VM being deleted (an unreadable history is not
-                # evidence of deletion: it only blocks the read that met it).
-                await keep_deletions(
+            if read is not None:
+                # A VM still visible while deleted or being deleted, or any VM being deleted (an unreadable history is
+                # not evidence of deletion: it only blocks the read that met it).
+                await read.keep(
+                    facts.reported(),
                     {
                         i.id
                         for i in facts.instances
                         if i.deletion == "deleting" or (i.deletion == "deleted" and i.visible)
-                    }
+                    },
                 )
-            if current["failed"]:
-                raise EvidenceNotPersisted("an observed identity was not persisted")
-            await close_read()
+                read.require_decidable()
             # The one decision (``launch_verdict``) on the launch's complete evidence and this read's facts.
-            verdict = launch_verdict(current["journal"], facts)
+            verdict = launch_verdict(decided_on(), facts)
             outcome = outcome_of(verdict, facts)
-            if verdict.state == "removed" and not await _removal_proven(adapter, node, facts, verdict.ids):
-                logger.warning("Work node %s: a removed VM is not proven this launch's and gone; unresolved", node.id)
-                return LaunchOutcome("unknown", reported=outcome.reported)
+            if verdict.state == "removed":
+                proven = await _removal_proven(adapter, node, facts, verdict.ids, read)
+                if read is not None:
+                    read.require_decidable()
+                if not proven or not launch_verdict(decided_on(), facts).state == "removed":
+                    logger.warning(
+                        "Work node %s: a removed VM is not proven this launch's and gone; unresolved", node.id
+                    )
+                    return LaunchOutcome("unknown", reported=outcome.reported)
+                return outcome
             if verdict.state != "authorized" or outcome.instance is None:
                 if verdict.state == "unresolved":
                     logger.warning("Work node %s: launch unresolved (%s)", node.id, verdict.reason)
                 return outcome
             # The provider ties the VM to the request; the identity judgment (``target_mismatch``, through an
-            # observation of exactly that VM) must also accept it against the binding this launch recorded.
+            # observation of exactly that VM) must also accept it against the binding this launch recorded. The
+            # verification read is part of this read: what it reports is persisted under the same protection.
             observation = await _verification(adapter, node, outcome.instance)
-            seen = str(getattr(observation, "instance_id", "") or "") if observation is not None else ""
-            if (
-                persist
-                and observation is not None
-                and getattr(observation, "deletion", "none") in ("deleted", "deleting")
-            ):
-                # The verification read saw the VM deleted or being deleted: kept as evidence (I1, I2).
-                await keep_deletions({str(outcome.instance.provider_instance_id)})
-            if persist and seen and seen != str(outcome.instance.provider_instance_id):
-                # The verification read reported another VM: that identity is evidence too (persisted, I1).
+            expected = str(outcome.instance.provider_instance_id)
+            if read is not None and observation is not None:
                 key = verdict.vm.request_key if verdict.vm is not None else None
-                if key:
-                    await keep({(key, seen)})
+                await read.keep_observation(observation, expected=expected, request_key=key)
+                read.require_decidable()
+            seen = str(getattr(observation, "instance_id", "") or "") if observation is not None else ""
             from app.platform.work_node_evidence import observation_authorizes
 
             if (
                 observation is None
                 or not observation.identity_matches
                 or observation.state in ("unknown", "absent")
-                or (seen and seen != str(outcome.instance.provider_instance_id))
-                or not observation_authorizes(settlement_binding(node, outcome.instance), observation)
+                or (seen and seen != expected)
+                or launch_verdict(decided_on(), facts).state != "authorized"
+                or not observation_authorizes(_decided_binding(settlement_binding(node, outcome.instance)), observation)
             ):
                 logger.warning("Work node %s: the settled VM is not proven this launch's; unresolved", node.id)
                 return LaunchOutcome("unknown", reported=outcome.reported)
@@ -1280,60 +1247,217 @@ async def settled_outcome(adapter, node, *, timeout: float | None = None, persis
         logger.exception("Settling the launch of work node %s raised", node.id)
         return LaunchOutcome("unknown")
     finally:
-        await close_read()
+        if read is not None:
+            await read.close()
 
 
-async def _set_open_read(node, expected_token, token):
-    """Open (``expected_token`` None) or close (``token`` None) a settlement read's marker on the journal, only while it
-    still holds ``expected_token``. The journal as written, or None. The caller's row is refreshed in place."""
-    from sqlalchemy.orm.attributes import set_committed_value
+class _DurableRead:
+    """The one protection every persisting read of a launch runs under (I1), whoever reads: settlement (with its
+    verification and removal-proof reads) and every observation of a bound VM (readiness, contact, Stop's checks and
+    deletion confirmation).
 
-    from app.database import async_session_factory
-    from app.platform.work_node_journal import JOURNAL_KEY
+    - Before anything is read, the read's marker (``open_read``) is recorded, guarded by the evidence the reader read.
+      While it is recorded, the launch's evidence is incomplete (``evidence_complete``): no verdict, authorization or
+      release proof holds, and every guarded write of another worker fails (it is part of the evidence fingerprint).
+    - Every observation is persisted as soon as it is seen: through the reader's guarded write, or, when that fails
+      or is cancelled, through an independent write (shielded). Every later observation is still persisted the same
+      way: a fallback never ends the read's duty to keep what it sees.
+    - The marker is cleared (shielded, by its own token) only when every observation was persisted. When any failed
+      both writes it stays, and the launch stays unresolved for every later worker (fresh or not) until an operator
+      resolves it: nothing in the database can say what that observation was.
+    - A read whose guarded write failed even once decides nothing (``require_decidable``); the next read decides
+      from what is now persisted.
+    """
 
-    def change(journal):
-        if journal.open_read != expected_token:
+    def __init__(self, *, journal, primary, independent, refreshed):
+        self.journal = journal  # the journal as this reader last wrote or read it
+        self.raw: dict | None = None  # the stored journal document as this reader last wrote or read it
+        self._primary = primary  # (journal, pairs, deletions) -> journal | None, guarded by what the reader read
+        self._independent = independent  # same evidence, unguarded (session, organization, attempt only)
+        self._refreshed = refreshed  # called with each journal this read writes
+        self.token: str | None = None
+        self.degraded = False  # a guarded write failed: decide nothing
+        self.lost = False  # an observation failed both writes: the marker stays
+        self.wrote_evidence = False  # an observation added evidence through this read's guarded write
+
+    @classmethod
+    def of_row(cls, node, journal):
+        from sqlalchemy.orm.attributes import set_committed_value
+
+        from app.platform.work_node_journal import JOURNAL_KEY
+
+        def refreshed(doc):
+            # The caller's row now reads as this read wrote it (without marking it changed): every later guarded write
+            # of this worker requires exactly the evidence it persisted, and nothing anyone else wrote.
+            set_committed_value(node, "provider_metadata", {**(node.provider_metadata or {}), JOURNAL_KEY: doc})
+
+        def target(change, guarded):
+            from app.database import async_session_factory
+
+            return records.update_journal(
+                async_session_factory,
+                node_id=node.id,
+                org_id=node.organization_id,
+                attempt_id=node.launch_attempt_id,
+                change=change,
+                expected=_settled_on(node) if guarded else None,
+            )
+
+        def marker(held, token, guarded):
+            from app.database import async_session_factory
+
+            return records.set_open_read(
+                async_session_factory,
+                node_id=node.id,
+                org_id=node.organization_id,
+                attempt_id=node.launch_attempt_id,
+                held=held,
+                token=token,
+                expected=_settled_on(node) if guarded else None,
+            )
+
+        return cls(
+            journal=journal,
+            primary=lambda j, pairs, gone: _keep_reported(target, pairs, gone),
+            independent=lambda j, pairs, gone: _hold_evidence(target, pairs, gone),
+            refreshed=refreshed,
+        )._with_target(target, marker)
+
+    @classmethod
+    def of_binding(cls, binding: dict, journal, session_factory):
+        state = {"binding": binding}
+
+        def refreshed(doc):
+            state["binding"] = {**state["binding"], "raw_journal": doc}
+
+        def target(change, guarded):
+            current = state["binding"]
+            return records.update_journal(
+                session_factory,
+                node_id=current["session_id"],
+                org_id=_org_of(current),
+                attempt_id=current.get("launch_attempt_id"),
+                change=change,
+                expected=records.binding_doc(current) if guarded else None,
+            )
+
+        def marker(held, token, guarded):
+            current = state["binding"]
+            return records.set_open_read(
+                session_factory,
+                node_id=current["session_id"],
+                org_id=_org_of(current),
+                attempt_id=current.get("launch_attempt_id"),
+                held=held,
+                token=token,
+                expected=records.binding_doc(current) if guarded else None,
+            )
+
+        return cls(
+            journal=journal,
+            primary=lambda j, pairs, gone: record_observation(target, pairs, gone),
+            independent=lambda j, pairs, gone: _hold_evidence(target, pairs, gone),
+            refreshed=refreshed,
+        )._with_target(target, marker)
+
+    def _with_target(self, target, marker):
+        self._target, self._marker = target, marker
+        return self
+
+    def _wrote(self, written, doc: dict | None = None) -> None:
+        """Record what this read wrote: the journal, and the stored document exactly as this read's own write left
+        it (an evidence write stores the journal's document; a marker write changes only the marker)."""
+        self.journal = written
+        self.raw = doc if doc is not None else written.to_dict()
+        self._refreshed(self.raw)
+
+    async def open(self) -> bool:
+        token = uuid.uuid4().hex
+        try:
+            written = await self._marker(None, token, True)
+        except Exception:
+            logger.warning("A launch read could not record its marker; nothing is read")
+            return False
+        if written is None:
+            return False
+        self.token = token
+        self._wrote(written, {**(self.raw or {}), "open_read": token})
+        return True
+
+    def decision_journal(self):
+        """The journal a verdict of this read is made on: as persisted, with only this read's own marker set aside
+        (any other read's marker keeps it incomplete)."""
+        if self.journal is not None and self.journal.open_read == self.token:
+            return replace(self.journal, open_read=None)
+        return self.journal
+
+    def adopted_journal(self) -> dict | None:
+        """The journal document as this read's own guarded writes left it, its marker cleared: what its caller's
+        later guarded writes adopt. None when it added no evidence or could not decide."""
+        if not self.wrote_evidence or self.degraded or self.lost or self.journal is None:
             return None
-        return replace(journal, open_read=token)
+        return {k: v for k, v in (self.raw or {}).items() if k != "open_read"}
 
-    written = await records.update_journal(
-        async_session_factory,
-        node_id=node.id,
-        org_id=node.organization_id,
-        attempt_id=node.launch_attempt_id,
-        change=change,
-        expected=_settled_on(node),  # only on the evidence the reader read
-    )
-    if written is not None:
-        set_committed_value(
-            node, "provider_metadata", {**(node.provider_metadata or {}), JOURNAL_KEY: written.to_dict()}
-        )
-    return written
+    def require_decidable(self) -> None:
+        from app.platform.work_node_evidence import EvidenceNotPersisted
 
+        if self.degraded or self.lost:
+            raise EvidenceNotPersisted("an observation was not persisted by this read's own write")
 
-async def _hold_evidence(node, journal, reported, deletions=frozenset()):
-    """The independent evidence write: the same observations ``_keep_reported`` records, through a separate write,
-    used when that one fails or is cancelled. Raises when this one cannot write either."""
-    from sqlalchemy.orm.attributes import set_committed_value
+    async def keep(self, pairs, deletions=frozenset()) -> None:
+        pairs, deletions = frozenset(pairs), frozenset(deletions)
+        if _with_evidence(self.journal, pairs, deletions) == self.journal:
+            return  # nothing this read has not already persisted
+        try:
+            written = await self._primary(self.journal, pairs, deletions)
+            self._wrote(written)
+            self.wrote_evidence = True
+            return
+        except BaseException as exc:
+            self.degraded = True
+            try:
+                from app.runtime import shielded
 
-    from app.database import async_session_factory
-    from app.platform.work_node_evidence import EvidenceNotPersisted
-    from app.platform.work_node_journal import JOURNAL_KEY
+                self._wrote(
+                    await shielded(self._independent(self.journal, pairs, deletions), role="work-node-evidence")
+                )
+            except BaseException:
+                self.lost = True
+                logger.warning("A launch observation could not be persisted; its read stays open")
+            if isinstance(exc, asyncio.CancelledError):
+                raise
 
-    def hold(j):
-        return _with_evidence(j, reported, deletions)
+    async def keep_pairs(self, pairs) -> None:
+        await self.keep(pairs)
 
-    written = await records.update_journal(
-        async_session_factory,
-        node_id=node.id,
-        org_id=node.organization_id,
-        attempt_id=node.launch_attempt_id,
-        change=hold,
-    )
-    if written is None:
-        raise EvidenceNotPersisted("the independent evidence write did not apply")
-    set_committed_value(node, "provider_metadata", {**(node.provider_metadata or {}), JOURNAL_KEY: written.to_dict()})
-    return written
+    async def keep_observation(self, observation, *, expected: str, request_key: str | None) -> None:
+        """What an observation of the VM ``expected`` adds: another immutable ID it reported (kept on the request that
+        named ``expected``, never replacing its answer) and deletion evidence for a VM still visible."""
+        seen = str(getattr(observation, "instance_id", "") or "")
+        if request_key is None and self.journal is not None:
+            owner = next((r for r in self.journal.requests if expected in r.named_ids), None)
+            request_key = owner.key if owner is not None else None
+        pairs = {(request_key, seen)} if request_key and seen and seen != expected else set()
+        deleting = getattr(observation, "deletion", "none") in ("deleted", "deleting")
+        await self.keep(pairs, {expected} if deleting else set())
+
+    async def close(self) -> None:
+        token, self.token = self.token, None
+        if token is None or self.lost:
+            return
+
+        try:
+            from app.runtime import shielded
+
+            written = await shielded(self._marker(token, None, False), role="work-node-evidence")
+        except BaseException:
+            logger.warning("A launch read's marker could not be cleared; the launch stays unresolved")
+            return
+        if written is not None:
+            # Only this read's own marker is set aside: whatever else the row now holds (another worker's write) is
+            # never adopted, so this worker's later guarded writes still fail on it.
+            doc = {k: v for k, v in (self.raw or {}).items() if k != "open_read"}
+            self._wrote(replace(self.journal, open_read=None), doc)
 
 
 def _with_evidence(journal, reported, deletions=frozenset()):
@@ -1349,113 +1473,114 @@ def _with_evidence(journal, reported, deletions=frozenset()):
     return updated
 
 
-async def _keep_reported(node, journal, reported, deletions=frozenset()):
-    """Persist identities a read observed (``(request key, ID)`` pairs) onto the requests whose own evidence named
-    them, created ones included: evidence is kept as soon as it is seen (I1). Only while the row's evidence is still
-    what the reader read. Returns the journal as it now stands; raises ``EvidenceNotPersisted`` when it cannot write
-    (the read then stops and nothing is decided)."""
-    from app.database import async_session_factory
+async def _write_evidence(target, reported, deletions, *, guarded: bool, change_of):
     from app.platform.work_node_evidence import EvidenceNotPersisted
 
-    new: dict[str, list[str]] = {}
-    for key, iid in reported:
-        request = journal.request(key)
-        if request is not None and request.state != "refused" and iid not in request.named_ids:
-            new.setdefault(key, []).append(iid)
-    gone = tuple(sorted(set(deletions) - set(journal.deletions)))
-    if not new and not gone:
-        return journal
-
-    def change(j):
-        updated = replace(j, deletions=tuple(dict.fromkeys([*j.deletions, *gone]))) if gone else j
-        for key, ids in new.items():
-            current = updated.request(key)
-            if current is None or current.state == "refused":
-                continue
-            merged = _merged(current, replace(current, instance_id=None, reported_ids=tuple(ids)))
-            updated = updated.with_request(merged)
-        return updated
-
     try:
-        written = await records.update_journal(
-            async_session_factory,
-            node_id=node.id,
-            org_id=node.organization_id,
-            attempt_id=node.launch_attempt_id,
-            change=change,
-            expected=_settled_on(node),
-        )
+        written = await target(change_of(lambda j: _with_evidence(j, reported, deletions)), guarded)
     except Exception as exc:
         raise EvidenceNotPersisted(type(exc).__name__) from exc
     if written is None:
         raise EvidenceNotPersisted("the row's evidence changed")
-    # The caller's row now reads as written (without marking it changed), so every later guarded write of this
-    # worker requires exactly the evidence it persisted.
-    from sqlalchemy.orm.attributes import set_committed_value
-
-    from app.platform.work_node_journal import JOURNAL_KEY
-
-    set_committed_value(node, "provider_metadata", {**(node.provider_metadata or {}), JOURNAL_KEY: written.to_dict()})
     return written
+
+
+async def _keep_reported(target, reported, deletions=frozenset()):
+    """A settlement read's guarded evidence write: identities it observed (``(request key, ID)`` pairs) onto the
+    requests whose own evidence named them, and deletion evidence, only while the row's evidence is still what the
+    reader read. Raises ``EvidenceNotPersisted`` when it cannot write."""
+
+    def change_of(apply):
+        def change(journal):
+            return apply(journal)
+
+        return change
+
+    return await _write_evidence(target, reported, deletions, guarded=True, change_of=change_of)
+
+
+async def record_observation(target, reported, deletions=frozenset()):
+    """A bound-VM observation's guarded evidence write (another immutable ID it reported, deletion evidence for the
+    bound VM), only while the row's binding is still the one observed. Raises ``EvidenceNotPersisted``."""
+
+    def change_of(apply):
+        def change(journal):
+            return apply(journal)
+
+        return change
+
+    return await _write_evidence(target, reported, deletions, guarded=True, change_of=change_of)
+
+
+async def _hold_evidence(target, reported, deletions=frozenset()):
+    """The independent evidence write: the same observations, through a separate unguarded write (session,
+    organization and attempt only), used when the guarded one fails or is cancelled. Raises when it cannot write."""
+
+    def change_of(apply):
+        def change(journal):
+            return apply(journal)
+
+        return change
+
+    return await _write_evidence(target, reported, deletions, guarded=False, change_of=change_of)
 
 
 async def observe_bound(
     adapter, binding: dict, *, persist: bool = True, session_factory=None, own_deletion: bool = False
 ):
     """The one way a bound VM is observed (readiness, contact, Stop's checks and confirmation): the provider's
-    observation, with every fact it reports that the launch's evidence lacks persisted at once (another immutable ID,
-    deletion evidence) before anyone decides from it. ``persist`` False only for read-only checks."""
-    observation = await adapter.observe_instance(binding)
-    if persist:
-        from app.database import async_session_factory
+    observation under the durable read (``_DurableRead``), every fact it reports that the launch's evidence lacks
+    persisted before anyone decides from it. When the read cannot be protected or an observation was not persisted
+    by its own write, the observation is ``unknown``: nothing is decided on it. ``persist`` False only for read-only
+    checks. ``own_deletion``: a Stop confirming its own deletion (the expected deletion of its target is not new
+    evidence)."""
+    from app.platform.work_node_inventory import InstanceObservation
 
-        await record_observation(
-            session_factory or async_session_factory, binding, observation, own_deletion=own_deletion
-        )
-    return observation
+    if not persist:
+        return await adapter.observe_instance(binding)
+    readable, journal = _journal_of_binding(binding)
+    if not readable:
+        return InstanceObservation(state="unknown")
+    if journal is None or binding.get("conflict") or not binding.get("session_id"):
+        # A row with no launch journal (an earlier release's) has no evidence to keep; a conflicting binding is
+        # never decided on by its callers.
+        return await adapter.observe_instance(binding)
+    from app.database import async_session_factory
 
-
-async def record_observation(session_factory, binding: dict, observation, *, own_deletion: bool = False) -> None:
-    """Persist what an observation of a bound VM adds to the launch's evidence: another immutable ID it reported (kept
-    on the bound request as evidence, never replacing its answer) and deletion evidence for the bound VM. Only while
-    the row's binding is still the one observed."""
-    seen = str(getattr(observation, "instance_id", "") or "")
-    bound = str(binding.get("provider_instance_id") or "")
-    # Deletion evidence for a VM still visible (being deleted, or deleted yet shown): a VM proven gone is release
-    # evidence its Stop records itself, and a Stop confirming its own deletion (``own_deletion``) expects it.
-    deleting = (
-        not own_deletion
-        and getattr(observation, "deletion", "none") in ("deleted", "deleting")
-        and getattr(observation, "state", "") not in ("terminated", "absent")
-    )
-    if not bound or binding.get("conflict") or not binding.get("session_id"):
-        return
-    other = seen if seen and seen != bound else None
-    if other is None and not deleting:
-        return
-
-    def change(journal):
-        owner = next((r for r in journal.requests if bound in r.named_ids), None)
-        pairs = {(owner.key, other)} if owner is not None and other is not None else set()
-        updated = _with_evidence(journal, pairs, {bound} if deleting else set())
-        return updated if updated != journal else None
-
+    read = _DurableRead.of_binding(binding, journal, session_factory or async_session_factory)
+    read.raw = dict(binding.get("raw_journal") or {})
+    if not await read.open():
+        return InstanceObservation(state="unknown")
     try:
-        await records.update_journal(
-            session_factory,
-            node_id=binding["session_id"],
-            org_id=_org_of(binding),
-            attempt_id=binding.get("launch_attempt_id"),
-            change=change,
-            expected=records.binding_doc(binding),
-        )
-    except Exception:
-        logger.warning("Work node %s: could not record what its observation reported", binding.get("session_id"))
+        observation = await adapter.observe_instance(binding)
+        expected = str(binding.get("provider_instance_id") or "")
+        if expected:
+            if own_deletion:
+                seen = str(getattr(observation, "instance_id", "") or "")
+                owner = next((r for r in journal.requests if expected in r.named_ids), None)
+                if owner is not None and seen and seen != expected:
+                    await read.keep({(owner.key, seen)})
+            else:
+                await read.keep_observation(observation, expected=expected, request_key=None)
+        if read.degraded or read.lost:
+            return InstanceObservation(state="unknown")
+        adopted = read.adopted_journal()
+        return replace(observation, evidence_journal=adopted) if adopted is not None else observation
+    finally:
+        await read.close()
 
 
-async def keep_observation(session_factory, binding: dict, observation) -> None:
-    """Compatibility name for ``record_observation``."""
-    await record_observation(session_factory, binding, observation)
+def adopt_observed(binding: dict, observation) -> dict:
+    """``binding`` with the evidence its own observation persisted (``evidence_journal``): the binding its caller's
+    later guarded writes require. Unchanged when the observation wrote nothing."""
+    adopted = getattr(observation, "evidence_journal", None)
+    return {**binding, "raw_journal": adopted} if adopted is not None else binding
+
+
+def _journal_of_binding(binding: dict):
+    from app.platform.work_node_evidence import _bound_journal
+
+    return _bound_journal(binding)
 
 
 def _org_of(binding: dict):
@@ -1526,7 +1651,7 @@ def _recorded_location(node) -> str | None:
     return binding_of(node).get("recorded_location") or None
 
 
-async def _removal_proven(adapter, node, facts, ids) -> bool:
+async def _removal_proven(adapter, node, facts, ids, read=None) -> bool:
     """Every VM a removal names is proven gone and this launch's by the same judgment a bound VM's release uses
     (``proves_released`` on an observation through the binding it would have had: identity, account, owner and
     deployment where the provider can still read it, authoritative absence where it cannot)."""
@@ -1541,6 +1666,9 @@ async def _removal_proven(adapter, node, facts, ids) -> bool:
             name=fact.name or iid, session_id=fact.session_id, zone=fact.zone, provider_instance_id=iid
         )
         observation = await adapter.observe_instance(_removal_binding(node, instance))
+        if read is not None:
+            # Part of the settlement read: another identity it reports is persisted under the same protection.
+            await read.keep_observation(observation, expected=iid, request_key=fact.request_key)
         if not proves_released(observation):
             return False
     return True
@@ -1598,15 +1726,28 @@ async def complete_partial_binding(
     )
 
 
-async def settle_unbound(adapter, session_factory, node, *, timeout: float | None = None) -> str | dict:
-    """Settle an unbound launch for a Stop: ``"none"``, the complete binding this settlement recorded (the
-    settled VM, through ``bind_found``; a removed VM is bound the same way, so the release records its proof and
-    the save it leaves owed), or ``"unknown"`` (including a settled VM that conflicts with the row)."""
+class NothingMade(str):
+    """A settlement's ``"none"`` (the launch made nothing), carrying the exact evidence (``binding_doc``) it was decided
+    on: valid only while the row still records exactly that (a later identity voids it)."""
+
+    evidence: dict
+
+    def __new__(cls, evidence: dict) -> "NothingMade":
+        verdict = super().__new__(cls, "none")
+        verdict.evidence = evidence
+        return verdict
+
+
+async def settle_unbound(adapter, session_factory, node, *, timeout: float | None = None) -> str | dict | NothingMade:
+    """Settle an unbound launch for a Stop: ``NothingMade`` (with the evidence it was decided on), the complete binding
+    this settlement recorded (the settled VM, through ``bind_found``; a removed VM is bound the same way, so the
+    release records its proof and the save it leaves owed), ``"removed"``, or ``"unknown"`` (including a settled VM
+    that conflicts with the row)."""
     from app.platform.work_node_journal import read_journal
 
     outcome = await settled_outcome(adapter, node, timeout=timeout, persist=True)
     if outcome.state == "none":
-        return "none"
+        return NothingMade(_settled_on(node))  # the row as this settlement read and wrote it
     if outcome.state == "removed" and outcome.instance is not None:
         # Recorded as a removal (never a binding): the Stop records its release accounting, nothing is deleted.
         if await bind_found(session_factory, node, outcome.instance, removed=outcome.removed):
@@ -1644,7 +1785,9 @@ async def _advance_unbound(adapter, session_factory, node, journal) -> None:
     # Conflicting evidence is unresolved: nothing is settled, discovered or bound on it, and the launch fails
     # only as unresolved once its readiness window ends (its key kept).
     conflict = _contract_conflict(node)
-    if not conflict and not journal.outstanding:
+    from app.platform.work_node_evidence import evidence_complete
+
+    if not conflict and not journal.outstanding and evidence_complete(journal):
         await _settle_without_vm(session_factory, node, journal)
         return
     now = _now()

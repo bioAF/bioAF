@@ -298,3 +298,8 @@
 - Launch evidence is decided from the database alone: a settlement read records an open marker first, every bound
   VM observation persists the identities and deletion evidence it sees, and the recorded answer stays immutable while
   evidence accumulates.
+- Every launch read (settlement with its verification, readiness, contact, Stop's checks and deletion confirmation)
+  runs under one durable read: its marker is recorded first, every observation is kept even after a failed write,
+  and an unsaved observation keeps the launch unresolved; no verdict, removal or release proof holds while a read is
+  open. Stop and login-key replacement share one release rule covering every identity, and a Stop's "nothing made"
+  stands only while the evidence it read is unchanged.

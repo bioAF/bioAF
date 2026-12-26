@@ -177,6 +177,10 @@ class InstanceObservation:
     # The provider's deletion facts for exactly this VM (``work_node_evidence.DELETION_*``): anything but "none" means
     # the VM may not be used, contacted or deleted again (``work_node_evidence.observation_authorizes``).
     deletion: str = "none"
+    # The launch journal document exactly as this observation's own guarded evidence write left it (its read marker
+    # cleared), when it wrote any: what its caller's later guarded writes adopt, so evidence it persisted itself never
+    # fails them while evidence anyone else wrote still does. None when it wrote nothing.
+    evidence_journal: dict | None = None
 
 
 def proves_released(observation) -> bool:
@@ -208,10 +212,12 @@ def release_proof(binding: dict, observation, *, at: str, evidence_gap: str | No
     """The durable proof that the bound VM is gone, from an observation the one judgment accepts
     (``proves_released``), or None. Every Stop path records exactly this; every reader checks it with
     ``released_record``."""
-    if binding.get("conflict") or binding.get("simulated") or not proves_released(observation):
-        return None
+    from app.platform.work_node_evidence import observation_releases
+
+    if binding.get("conflict") or binding.get("simulated") or not observation_releases(binding, observation):
+        return None  # the one release rule: this VM proven gone, and that proof speaking for the whole launch
     if not binding.get("provider_instance_id"):
-        return None
+        return None  # a durable proof names the immutable ID it is about
     return {
         **_proof_facts(binding),
         "state": observation.state,
@@ -271,15 +277,15 @@ def released_record(node) -> dict | None:
         return gone if state == "simulated" and gone.get("simulated") is True else None
     if not facts["instance_id"]:
         return None
-    from app.platform.work_node_evidence import identities
+    from app.platform.work_node_evidence import covers_bound
     from app.platform.work_node_journal import JournalError, read_journal
 
     try:
-        named = identities(read_journal(getattr(node, "provider_metadata", None)))
+        journal = read_journal(getattr(node, "provider_metadata", None))
     except JournalError:
         return None
-    if not named <= {str(facts["instance_id"])}:
-        return None  # the launch has named another VM since: this proof does not cover it (I4)
+    if not covers_bound(journal, str(facts["instance_id"])):
+        return None  # the launch has named another VM since, or a read on it is open: not covered (I4)
     if state == "terminated" and gone.get("identity_matches") is True:
         return gone
     if state == "absent" and gone.get("absence_proven") is True:

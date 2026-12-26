@@ -140,6 +140,40 @@ def _deletes(cloud, fake):
     return [c for c in fake.calls if c[0] in ("terminate_instances", "delete")]
 
 
+def _journal_store(node):
+    """The row's launch journal held on the in-memory node (these cases have no database row): every bound
+    observation records its read marker and evidence through it, as it does through the row in production."""
+    from app.platform.work_node_journal import read_journal
+    from app.services import work_node_records as records
+
+    async def update(session_factory, *, node_id, org_id, attempt_id, change, expected=None, **_):
+        journal = read_journal(node.provider_metadata)
+        if journal is None:
+            return None
+        updated = change(journal)
+        if updated is None:
+            return None
+        node.provider_metadata = {**node.provider_metadata, "launch_journal": updated.to_dict()}
+        return updated
+
+    async def marker(session_factory, *, node_id, org_id, attempt_id, held, token, expected=None):
+        journal = read_journal(node.provider_metadata)
+        if journal is None or journal.open_read != held:
+            return None
+        doc = {k: v for k, v in node.provider_metadata["launch_journal"].items() if k != "open_read"}
+        if token is not None:
+            doc["open_read"] = token
+        node.provider_metadata = {**node.provider_metadata, "launch_journal": doc}
+        return read_journal(node.provider_metadata)
+
+    import contextlib
+
+    stack = contextlib.ExitStack()
+    stack.enter_context(patch.object(records, "update_journal", side_effect=update))
+    stack.enter_context(patch.object(records, "set_open_read", side_effect=marker))
+    return stack
+
+
 async def _release(provider, patches, node, *, save=None, claim=None, changed=None):
     save = save or work_node_stop.SaveResult(True)
     saver = AsyncMock(return_value=save)
@@ -149,6 +183,7 @@ async def _release(provider, patches, node, *, save=None, claim=None, changed=No
     with contextlib.ExitStack() as stack:
         for p in [
             *patches,
+            _journal_store(node),
             patch.object(work_node_stop, "save_with_recovery", saver),
             patch.object(work_node_stop, "revalidate_save", AsyncMock(return_value=changed)),
             patch.object(work_node_stop, "DELETE_POLL_INTERVAL", 0),

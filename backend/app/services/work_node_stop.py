@@ -943,6 +943,14 @@ async def _release(node, *, adapter, storage, working_bucket: str, claim: StopCl
     # Every observation below passes the one release judgment: identity first, then proof of absence.
     seen = await asyncio.wait_for(contact(adapter, binding), timeout=_bounded(120))
     observation = seen.observation
+    from app.services.work_node_lifecycle import adopt_observed
+    from app.services.work_node_records import binding_doc
+
+    if observation.evidence_journal is not None:
+        # Evidence this Stop's own observation persisted (guarded by the binding it held) is part of the binding its
+        # later writes require; anything another worker wrote still fails them.
+        binding = adopt_observed(binding, observation)
+        claim.binding = binding_doc(binding)
     # (``contact`` observed through the one observation owner: anything new it saw is already persisted.)
     if observation.state == "unknown" or (observation.state not in ("absent",) and not observation.identity_matches):
         return StopResult(STOP_STATE_UNKNOWN, prefix=prefix)
