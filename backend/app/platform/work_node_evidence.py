@@ -129,7 +129,8 @@ def identities(journal) -> frozenset[str]:
         return frozenset()
     named = {i for r in journal.requests if r.state != "refused" for i in r.named_ids}
     removal = getattr(journal, "removal", None)
-    return frozenset(named | set(removal.ids if removal is not None else ()))
+    deleted = set(getattr(journal, "deletions", ()) or ())
+    return frozenset(named | deleted | set(removal.ids if removal is not None else ()))
 
 
 def proof_covers(proof_ids, journal) -> bool:
@@ -153,6 +154,16 @@ def launch_verdict(journal, facts: LaunchFacts | None = None, *, proof_ids=None)
         return Verdict("unresolved", reason="no provider read")
     if not facts.complete or any(s in (REQUEST_PENDING, REQUEST_UNKNOWN) for s in facts.requests.values()):
         return Verdict("unresolved", reason="incomplete provider facts")
+    # Complete correspondence: the facts answer exactly the launch's recorded live requests (none omitted, none
+    # unknown to the launch), every instance names its ID and a recorded request (or none), and no request reported
+    # refused has an instance its own evidence names. Anything else is missing or contradictory evidence.
+    live = {r.key for r in journal.requests if r.state != "refused"}
+    if set(facts.requests) != live:
+        return Verdict("unresolved", reason="the facts do not answer exactly the recorded requests")
+    if any(not i.id or (i.request_key is not None and i.request_key not in live) for i in facts.instances):
+        return Verdict("unresolved", reason="an instance fact without an identity or a recorded request")
+    if any(facts.requests.get(i.request_key) == REQUEST_REFUSED for i in facts.instances if i.request_key):
+        return Verdict("unresolved", reason="a refusal contradicted by an instance its request named")
     by_id = {i.id: i for i in facts.instances}
     visible = [i for i in facts.instances if i.visible]
     if known:
@@ -170,6 +181,7 @@ def launch_verdict(journal, facts: LaunchFacts | None = None, *, proof_ids=None)
         )
         if (
             fact is not None
+            and only not in set(getattr(journal, "deletions", ()) or ())  # a deletion ever seen: never authorized
             and fact.tied
             and fact.visible
             and fact.deletion == DELETION_NONE
@@ -181,8 +193,10 @@ def launch_verdict(journal, facts: LaunchFacts | None = None, *, proof_ids=None)
     if (
         removal is None
         and not conflicting
-        and all(s == REQUEST_REFUSED for s in facts.requests.values())  # no live request: nothing could be made
+        and not facts.instances
+        and all(s == REQUEST_REFUSED for s in facts.requests.values())
     ):
+        # Every recorded live request (exactly those, by the check above) proven to have made nothing.
         return Verdict("nothing_made")
     return Verdict("unresolved", reason="no identity and not every request refused")
 

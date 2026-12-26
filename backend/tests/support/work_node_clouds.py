@@ -589,7 +589,9 @@ def adapter_double(name: str = "work node adapter"):
                 session_id=str(vm_spec.get("session_id")),
                 # A provider creates the VM in the zone it was asked for (``launch_vm``'s zone is a placeholder).
                 zone=placement.zone,
-                provider_instance_id=details.get("provider_instance_id"),
+                # As the production adapters' local mode reports it: a simulated VM's name is its identity.
+                provider_instance_id=details.get("provider_instance_id")
+                or (info.instance_name if info.status == ServiceState.RUNNING else None),
                 launch_attempt_id=vm_spec.get("launch_attempt_id"),
             ),
             detail="local" if info.status == ServiceState.RUNNING else None,

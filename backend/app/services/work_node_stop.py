@@ -937,6 +937,16 @@ async def _release(node, *, adapter, storage, working_bucket: str, claim: StopCl
     # Every observation below passes the one release judgment: identity first, then proof of absence.
     seen = await asyncio.wait_for(contact(adapter, binding), timeout=_bounded(120))
     observation = seen.observation
+    from app.services.work_node_lifecycle import keep_observation
+
+    # I1: another VM the observation reported is kept as evidence before anything is decided from it.
+    from app.database import async_session_factory
+
+    await keep_observation(
+        getattr(claim, "session_factory", None) or async_session_factory,
+        {**binding, "organization_id": node.organization_id},
+        observation,
+    )
     if observation.state == "unknown" or (observation.state not in ("absent",) and not observation.identity_matches):
         return StopResult(STOP_STATE_UNKNOWN, prefix=prefix)
     from app.platform.work_node_evidence import observation_authorizes

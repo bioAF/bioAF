@@ -140,6 +140,9 @@ class LaunchJournal:
     # ``instance_name``, ``zone``, ``operation``, ``proven_at``): a distinct, durable outcome. It is never a binding:
     # it authorizes no readiness, access or deletion, only the release accounting of a VM already gone.
     removal: "Removal | None" = None
+    # Every immutable ID any read of this launch saw deleted or being deleted (evidence, never shortened): such a VM
+    # is never authorized for use, contact or deletion, even when a later read no longer shows the deletion.
+    deletions: tuple[str, ...] = ()
 
     @property
     def sent_any(self) -> bool:
@@ -186,6 +189,8 @@ class LaunchJournal:
             doc["answer"] = self.answer
         if self.removal is not None:
             doc["removal"] = self.removal.to_dict()
+        if self.deletions:
+            doc["deletions"] = list(self.deletions)
         if self.reserved_at:
             doc["reserved_at"] = self.reserved_at
         if self.readiness_deadline:
@@ -199,6 +204,20 @@ class LaunchJournal:
 
 
 _REMOVAL_REQUIRED = ("instance_name", "zone", "proven_at")
+
+
+def _deletions(doc: dict) -> tuple[str, ...]:
+    raw = _field(doc, "deletions", list) or []
+    if not all(isinstance(i, str) and i for i in raw):
+        raise JournalError("malformed launch deletions")
+    return tuple(raw)
+
+
+def validate_removal(raw: dict, requests) -> "Removal":
+    """A removal record as every reader validates it (``JournalError`` when it does not agree with the launch)."""
+    removal = _removal(raw, requests)
+    assert removal is not None
+    return removal
 
 
 def _removal(raw: dict | None, requests) -> "Removal | None":
@@ -219,9 +238,12 @@ def _removal(raw: dict | None, requests) -> "Removal | None":
     if not set(ids) <= named:
         raise JournalError("a launch removal names a VM its launch never named")
     zones = {str(r.zone).rsplit("/", 1)[-1] for r in live if r.zone}
-    if str(raw["zone"]).rsplit("/", 1)[-1] not in zones:
+    if zones and str(raw["zone"]).rsplit("/", 1)[-1] not in zones:
+        # A launch that recorded zones: the removal is in one of them (a request recorded by subnet alone, as the
+        # earlier release and single-subnet EC2 do, records no zone to compare; the provider's proof checked it).
         raise JournalError("a launch removal is in a zone its launch never used")
-    if raw.get("operation") and raw["operation"] not in {r.operation for r in live if r.operation}:
+    own = {r.operation for r in live if r.operation} | {r.idempotency for r in live if r.idempotency}
+    if raw.get("operation") and raw["operation"] not in own:
         raise JournalError("a launch removal cites an operation that is not its launch's own")
     from app.platform.work_node_evidence import Removal
 
@@ -263,15 +285,27 @@ def _target(raw) -> dict | None:
     return raw
 
 
+def _keeping_evidence(existing: LaunchRequest, entry: LaunchRequest) -> LaunchRequest:
+    """``existing`` (its state and answer unchanged) with every immutable ID ``entry`` adds kept as evidence: a merge
+    never drops an identity (I1); two IDs on one request then read as conflicting evidence."""
+    if existing.state == "refused":
+        return existing  # a refusal names no VM (the reader rejects one that does): nothing to keep here
+    ids = tuple(dict.fromkeys([*existing.named_ids, *entry.named_ids]))
+    if ids == existing.named_ids:
+        return existing
+    return replace(existing, reported_ids=ids if len(ids) > 1 else ())
+
+
 def _merge_request(existing: LaunchRequest, entry: LaunchRequest) -> LaunchRequest:
     if existing.state != "requested" and entry.state == "requested":
-        return existing  # a late or repeated "requested" never undoes a known answer
+        return _keeping_evidence(existing, entry)  # a late "requested" never undoes an answer, nor drops evidence
     if existing.state == "created" and entry.state != "created":
-        return existing  # a contradictory later refusal never undoes a VM the provider said it made
+        return _keeping_evidence(existing, entry)  # a later refusal never undoes a VM the provider said it made
     if existing.state == "created" and existing.instance_id and entry.instance_id not in (None, existing.instance_id):
-        return existing  # another immutable ID for the same request is a contradiction, never a replacement
-    fields = {k: v for k, v in asdict(entry).items() if v is not None}
-    return replace(existing, **fields)
+        return _keeping_evidence(existing, entry)  # another immutable ID: a contradiction kept, never a replacement
+    fields = {k: v for k, v in asdict(entry).items() if v is not None and k != "reported_ids"}
+    merged = replace(existing, **fields)
+    return _keeping_evidence(merged, entry) if entry.named_ids else merged
 
 
 def launch_doc(node) -> dict:
@@ -423,7 +457,7 @@ def _requests(doc: dict) -> list:
 # Evidence only a reservation of this release records with its launch. A genuine legacy (version 1) journal, as
 # the earlier release wrote it, has none of it; a journal that has any of it is a modern record, and one with any
 # of it removed (its target, or its version) is incomplete evidence, never read as legacy.
-LEGACY_ABSENT = ("target", "reservation", "reserved_at", "answer", "sent")
+LEGACY_ABSENT = ("target", "reservation", "reserved_at", "answer", "sent")  # deletions: either version
 
 
 def candidate_key(attempt_id: str, index: int) -> str:
@@ -453,6 +487,7 @@ def _read_v1(doc: dict) -> LaunchJournal:
         version=1,
         requests=tuple(requests),
         removal=_removal(_field(doc, "removal", dict), requests),
+        deletions=_deletions(doc),
         **_bookkeeping(doc),
     )
 
@@ -514,6 +549,7 @@ def _read_v2(doc: dict) -> LaunchJournal:
         reservation=_field(doc, "reservation", dict),
         answer=_field(doc, "answer", dict),
         removal=_removal(_field(doc, "removal", dict), requests),
+        deletions=_deletions(doc),
         sent=sent,
         **_bookkeeping(doc),
     )

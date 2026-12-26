@@ -1075,7 +1075,9 @@ class WorkNodeService:
         await session.refresh(node)
         if isinstance(settled, dict):
             return None, settled
-        if settled in ("none", "removed"):
+        if settled == "removed":
+            return None, {"removed": True}  # accounted for by the caller, never as "nothing was made"
+        if settled == "none":
             return None, None
         logger.info("Work node %d: its launch has no settled outcome yet; keeping it", node.id)
         return STOP_STATE_UNKNOWN, None
@@ -1095,6 +1097,13 @@ class WorkNodeService:
             return None
         removal = journal.removal if journal is not None else None
         if removal is None:
+            return None
+        from app.platform.work_node_evidence import proof_covers
+
+        if not proof_covers(removal.ids, journal):
+            # The launch has named another identity since the removal was proven (a late reply, another read): the
+            # same coverage rule ``released_record`` applies to the proof, enforced before it is written.
+            logger.warning("Work node %d: its removal does not cover every identity; keeping it", node.id)
             return None
         # The removal this Stop's own settlement recorded (a guarded journal write) is now part of the binding every
         # later write of this Stop is guarded by, exactly as a settled bind is.
@@ -1183,10 +1192,12 @@ class WorkNodeService:
                 )
                 if unresolved:
                     outcome = work_node_stop.StopResult(unresolved)
-                elif settled is None:
-                    removed = await WorkNodeService._account_removal(node, claim)
-                    if removed is not None:
-                        outcome = removed
+                elif isinstance(settled, dict) and settled.get("removed"):
+                    # The removal this settlement recorded: released only with a proof covering every identity.
+                    settled = None
+                    outcome = await WorkNodeService._account_removal(node, claim) or work_node_stop.StopResult(
+                        STOP_STATE_UNKNOWN
+                    )
             from app.platform.work_node_inventory import binding_of
 
             # A simulated node has no VM to settle (baseline ones never recorded an immutable ID): released below.

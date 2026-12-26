@@ -118,7 +118,13 @@ from app.platform.work_node_journal import read_journal  # noqa: E402
 from app.services import work_node_lifecycle as lifecycle  # noqa: E402
 from app.services import work_node_records as records  # noqa: E402
 from tests import test_work_node_lifecycle as nodes  # noqa: E402
-from tests.test_work_node_recovery_regressions import initial_timeout, key_eligible, stop_node  # noqa: E402
+from tests.test_work_node_recovery_regressions import (  # noqa: E402
+    initial_timeout,
+    key_eligible,
+    lost_cloud,
+    stop_node,
+    swap_candidate,
+)
 
 seed_environment = nodes.seed_environment
 seed_platform_config = nodes.seed_platform_config
@@ -218,8 +224,10 @@ async def _check(ctx, step: str, *, interrupted: bool) -> None:
     journal = read_journal(row.provider_metadata)
     # I1, against the independent ledger: every ID the cloud reported to a persisting worker is in the launch's
     # evidence once a step completes (an interrupted step's evidence must be there by the next completed one).
+    # Evidence an attempt could not persist is held for the next one (never dropped): it counts as the launch's.
+    held = {i for _, i in lifecycle._UNPERSISTED.get((ctx["node_id"], row.launch_attempt_id), set())}
     if not interrupted:
-        assert ctx["ledger"].ids <= named, (step, ctx["ledger"].ids - named)
+        assert ctx["ledger"].ids <= named | held, (step, ctx["ledger"].ids - named - held)
     elif ctx["ledger"].snapshot is not None:
         # Interrupted at the provider call after one that returned an ID: that ID was persisted before the call.
         assert ctx["ledger"].snapshot <= named, (step, ctx["ledger"].snapshot - named)
@@ -247,7 +255,7 @@ async def _check(ctx, step: str, *, interrupted: bool) -> None:
         ctx["ledger"].recording = True
 
 
-async def _heartbeat(ctx, *, interrupt: bool, interrupt_read: bool = False) -> bool:
+async def _heartbeat(ctx, *, interrupt: bool, interrupt_read: bool = False, fail_write: bool = False) -> bool:
     """One heartbeat pass with real readiness; ``interrupt`` cancels it right after its first journal write commits
     (a persistence boundary). Returns whether it was interrupted."""
     ctx["clock"][0] += timedelta(seconds=65)
@@ -255,6 +263,9 @@ async def _heartbeat(ctx, *, interrupt: bool, interrupt_read: bool = False) -> b
     hit = []
 
     async def write_then_cancel(*a, **kw):
+        if fail_write and not hit and "_keep_reported" in kw["change"].__qualname__:
+            hit.append(True)
+            raise RuntimeError("one evidence write unavailable")
         result = await real(*a, **kw)
         if interrupt and not hit:
             hit.append(True)
@@ -283,9 +294,12 @@ async def _run(ctx, sequence, actions) -> None:
     await _check(ctx, "launch", interrupted=False)
     for step in sequence:
         interrupted = False
-        if step in ("heartbeat", "interrupt_write", "interrupt_read"):
+        if step in ("heartbeat", "interrupt_write", "interrupt_read", "write_fails"):
             interrupted = await _heartbeat(
-                ctx, interrupt=step == "interrupt_write", interrupt_read=step == "interrupt_read"
+                ctx,
+                interrupt=step == "interrupt_write",
+                interrupt_read=step == "interrupt_read",
+                fail_write=step == "write_fails",
             )
         elif step == "stop":
             await stop_node(ctx["session"], ctx["user"], ctx["node_id"])
@@ -389,5 +403,58 @@ async def test_ec2_launch_evidence_invariants_hold_after_every_step(
                 if live:
                     fake.terminate_instances(InstanceIds=sorted(live))
                     ctx["operator_deletes"] += 1
+
+        await _run(ctx, sequence, actions)
+
+
+_HANDOFF_EVENTS = ("heartbeat", "write_fails", "interrupt_read", "swap", "stop")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+@pytest.mark.parametrize("sequence", list(itertools.product(_HANDOFF_EVENTS, repeat=3)), ids="-".join)
+async def test_handoffs_across_attempts_keep_the_invariants(
+    session,
+    comp_bio_user,
+    seed_environment,
+    seed_project,
+    seed_session_credentials,
+    seed_platform_config,
+    cloud,
+    sequence,
+):
+    """A launch whose reply was lost entirely, then any three of: a heartbeat pass, one whose evidence write fails
+    once, one interrupted at the provider call after an ID was returned, the cloud swapping in a different VM for the
+    same request, a Stop. Evidence a failed or interrupted attempt saw is never lost to the next one."""
+    fake = lost_cloud(cloud)
+    ledger = _Ledger()
+    async with nodes._cloud(session, cloud, fake) as adapter, contextlib.AsyncExitStack() as stack:
+        stack.enter_context(patch.object(lifecycle, "runner_may_still_run", return_value=False))
+        with patch.object(lifecycle, "start_readiness"):
+            node_id = await nodes._launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+        for p in _watch_ec2(fake, ledger) if cloud == "aws" else _watch_gce(fake, ledger):
+            stack.enter_context(p)
+        ledger.recording = True
+        nodes._boot(cloud, fake)
+        ((key, vm),) = fake.instances.items()
+        ctx = {
+            "cloud": cloud,
+            "fake": fake,
+            "adapter": adapter,
+            "user": comp_bio_user,
+            "session": session,
+            "node_id": node_id,
+            "ledger": ledger,
+            "seen": set(),
+            "released": None,
+            "operator_deletes": 0,
+            "clock": [datetime.now(timezone.utc)],
+            "swapped": False,
+        }
+
+        def actions(step):
+            if step == "swap" and not ctx["swapped"]:
+                ctx["swapped"] = True
+                swap_candidate(fake, cloud, key, vm)
 
         await _run(ctx, sequence, actions)
