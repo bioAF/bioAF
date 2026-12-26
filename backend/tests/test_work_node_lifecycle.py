@@ -731,6 +731,8 @@ async def test_a_restart_during_readiness_resumes_it_with_the_original_deadline(
             node_id = await _launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
             for task in await _readiness_tasks():
                 task.cancel()  # the process observing it died
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task  # and is gone (its read's shielded cleanup included) before anything resumes
             (iid,) = ec2.instances
             ec2.boot(iid, "34.0.0.8")
             now[0] = start + timedelta(minutes=2)
@@ -990,6 +992,8 @@ async def test_a_resumed_readiness_still_refuses_a_vm_booted_from_another_image(
         node_id = await _launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
         for task in await _readiness_tasks():
             task.cancel()  # the process observing it died
+            with contextlib.suppress(asyncio.CancelledError):
+                await task  # and is gone (its read's shielded cleanup included) before anything resumes
         (iid,) = ec2.instances
         ec2.instances[iid]["ImageId"] = "ami-0substituted"
         ec2.boot(iid, "34.0.0.8")
