@@ -235,6 +235,19 @@ def released_record(node) -> dict | None:
     binding = binding_of(node)
     if binding.get("conflict"):
         return None
+    if "removal" in gone:
+        # The release of VMs proven deleted outside bioAF: valid only for an unbound row whose launch's validated
+        # removal record is exactly the one the proof was recorded for (one reader, every journal version).
+        from app.platform.work_node_journal import JournalError, read_journal
+
+        try:
+            journal = read_journal(getattr(node, "provider_metadata", None))
+        except JournalError:
+            return None
+        removal = journal.removal if journal is not None else None
+        if binding.get("instance_name") or removal is None or gone.get("removal") != removal:
+            return None
+        return gone if gone.get("absence_proven") is True else None
     facts = _proof_facts(binding)
     if any(str(gone.get(k) or "") != str(facts[k] or "") for k in _PROOF_FIELDS):
         return None
@@ -248,6 +261,11 @@ def released_record(node) -> dict | None:
     if state == "absent" and gone.get("absence_proven") is True:
         return gone
     return None
+
+
+def removal_release_proof(removal: dict, *, at: str, evidence_gap: str | None) -> dict:
+    """The durable release proof for VMs proven deleted outside bioAF (``released_record`` validates it)."""
+    return {"removal": removal, "at": at, "absence_proven": True, "evidence_gap": evidence_gap}
 
 
 def vm_evidence(node) -> str:

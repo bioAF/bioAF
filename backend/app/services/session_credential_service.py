@@ -281,7 +281,15 @@ class SessionCredentialService:
             raise ConflictError(KEY_REPLACEMENT_REFUSAL)
         # A launch attempt with no recorded instance may still have created one: only its settled
         # outcome (no VM made) lets the key change.
-        unresolved_ids = [r.id for r in rows if vm_evidence(r) == "unbound_launch"]
+        # A recorded removal is not release proof on its own: unless the Stop committed one (``released_record``),
+        # it is confirmed by the same read-only settlement as an unbound launch (a VM seen again keeps the key).
+        from app.platform.work_node_inventory import released_record
+
+        unresolved_ids = [
+            r.id
+            for r in rows
+            if vm_evidence(r) == "unbound_launch" or (vm_evidence(r) == "removed" and released_record(r) is None)
+        ]
         if unresolved_ids:
             from app.services.work_node_service import WorkNodeService
 
@@ -295,15 +303,20 @@ class SessionCredentialService:
                 if (await WorkNodeService.launch_outcome(node)).state not in ("none", "removed"):
                     raise ConflictError(KEY_REPLACEMENT_REFUSAL)
         with_instances = {str(r.id) for r in rows if r.gce_instance_name}
-        if not with_instances:
+        # Every launched row, bound or not (a VM proven removed included): any VM the provider still lists for it
+        # keeps the key, whatever the row's own evidence says.
+        launched = {str(r.id) for r in rows if r.gce_instance_name or r.launch_attempt_id}
+        if not launched:
             return
         try:
             instances = await get_work_node_adapter().inventory_instances()
         except Exception:
             logger.warning("Work node inventory unavailable; keeping the current SSH key for user %s", user_id)
             raise ConflictError(KEY_REPLACEMENT_REFUSAL) from None
-        if any(i.session_id in with_instances for i in instances):
+        if any(i.session_id in launched for i in instances):
             raise ConflictError(KEY_REPLACEMENT_REFUSAL)
+        if not with_instances:
+            return
         # Not listed is not proof (a listing lags, and one page can be empty): each recorded instance is read
         # by itself, and only the provider's own answer that it is terminated or proven absent lets go.
         from app.platform.work_node_inventory import binding_of, proves_released, released_record

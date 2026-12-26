@@ -1085,10 +1085,16 @@ async def settled_outcome(adapter, node, *, timeout: float | None = None, persis
                 attempt_id=node.launch_attempt_id,
                 deployment=journal.target,
             )
+            if persist:
+                # I1: every ID this read observed is persisted before anything is decided or verified from it, on
+                # every outcome (a verification that fails or is cancelled below cannot lose it).
+                journal = await _keep_reported(node, journal, outcome.reported) or journal
             named = _reported_ids(journal) | {i for _, i in outcome.reported}
-            if outcome.state in ("unknown", "none"):
-                if persist:
-                    await _keep_reported(node, journal, outcome.reported)
+            if journal.removal is not None and outcome.state != "removed":
+                # A recorded removal is terminal for authority (I3): any other reading now is a contradiction for an
+                # operator to reconcile, never a VM to bind, observe, publish or delete.
+                logger.warning("Work node %s: the provider contradicts its recorded removal; unresolved", node.id)
+                return LaunchOutcome("unknown", reported=outcome.reported)
             if outcome.state == "removed":
                 # Every VM this launch's evidence named must be proven deleted on its own; the provider's own
                 # operations tie each one to the launch (no live VM is left to observe).
@@ -1126,7 +1132,7 @@ def _reported_ids(journal) -> set[str]:
     return {str(i) for r in journal.requests if r.state != "refused" for i in r.named_ids}
 
 
-async def _keep_reported(node, journal, reported) -> None:
+async def _keep_reported(node, journal, reported):
     """Persist immutable IDs only a settlement read saw (``LaunchOutcome.reported``: request key, ID) onto the
     outstanding requests that named them: evidence is kept as soon as it is seen. Only while the row's evidence is
     still what the settlement read; never on a decided outcome (a bind records its own)."""
@@ -1138,7 +1144,7 @@ async def _keep_reported(node, journal, reported) -> None:
         if request is not None and request.state == "requested" and iid not in request.named_ids:
             new.setdefault(key, []).append(iid)
     if not new:
-        return
+        return None
 
     def change(j):
         updated = j
@@ -1151,7 +1157,7 @@ async def _keep_reported(node, journal, reported) -> None:
         return updated
 
     try:
-        await records.update_journal(
+        written = await records.update_journal(
             async_session_factory,
             node_id=node.id,
             org_id=node.organization_id,
@@ -1161,6 +1167,17 @@ async def _keep_reported(node, journal, reported) -> None:
         )
     except Exception:
         logger.warning("Work node %s: could not record the IDs its settlement saw", node.id)
+        return None
+    if written is None:
+        return None
+    # The caller's row now reads as written (without marking it changed), so every later guarded write of this
+    # worker requires exactly the evidence it persisted.
+    from sqlalchemy.orm.attributes import set_committed_value
+
+    from app.platform.work_node_journal import JOURNAL_KEY
+
+    set_committed_value(node, "provider_metadata", {**(node.provider_metadata or {}), JOURNAL_KEY: written.to_dict()})
+    return written
 
 
 def settlement_binding(node, instance) -> dict:
@@ -1279,6 +1296,11 @@ def _contract_conflict(node) -> str | None:
 
 
 async def _advance_unbound(adapter, session_factory, node, journal) -> None:
+    if journal.removal is not None:
+        # A recorded removal is terminal (I3, I6): a starting launch is failed as removed from any intermediate
+        # state (whatever discovery recorded before an interruption), and nothing else is ever done for it here.
+        await _fail_removed(session_factory, node)
+        return
     if sender_may_still_run(node, journal):
         return  # the sender may still be talking to the provider
     # Conflicting evidence is unresolved: nothing is settled, discovered or bound on it, and the launch fails
@@ -1315,6 +1337,9 @@ async def bind_found(
     """
     if removed:
         return await _record_removal(session_factory, node, instance, removed, unclaimed=unclaimed)
+    if _journal_removal(node) is not None:
+        logger.warning("Work node %s: its launch recorded a removal; nothing is bound", node.id)
+        return None  # a recorded removal is terminal for authority (I3)
     # An instance correlated through this launch's own recorded requests (``journal``) may lack the label;
     # one found by listing must carry this launch's.
     labelled = instance.launch_attempt_id == node.launch_attempt_id
@@ -1357,10 +1382,23 @@ async def _record_removal(session_factory, node, instance, removed: frozenset[st
     }
     record = {k: v for k, v in record.items() if v is not None}
 
+    zone = str(instance.zone or "").rsplit("/", 1)[-1]
+
     def change(journal):
         if journal.removal is not None:
             return journal if set(journal.removal.get("ids") or ()) == removed else None
-        return replace(journal, removal=record)
+        updated = journal
+        for request in journal.requests:
+            if request.state == "refused" or str(request.zone or "").rsplit("/", 1)[-1] != zone:
+                continue
+            # Every ID the removal names is this request's evidence first (I1), and the operation that proved it
+            # is recorded as its reference when the reply lost it, so the removal validates against the launch.
+            ids = tuple(i for i in sorted(removed) if i not in request.named_ids)
+            merged = _merged(request, replace(request, instance_id=None, reported_ids=ids)) if ids else request
+            if instance.answered_by and not merged.operation:
+                merged = replace(merged, operation=instance.answered_by)
+            updated = updated.with_request(merged)
+        return replace(updated, removal=record)
 
     written = await records.update_journal(
         session_factory,
@@ -1372,6 +1410,16 @@ async def _record_removal(session_factory, node, instance, removed: frozenset[st
         unclaimed=unclaimed,
     )
     return written.removal if written is not None else None
+
+
+def _journal_removal(node) -> dict | None:
+    from app.platform.work_node_journal import JournalError, read_journal
+
+    try:
+        journal = read_journal(node.provider_metadata)
+    except JournalError:
+        return None
+    return journal.removal if journal is not None else None
 
 
 def settled_answers(node, instance) -> tuple[list, dict | None] | None:
@@ -1633,8 +1681,9 @@ async def _run_round(adapter, session_factory, node, journal, now: datetime, tok
             session_factory, node, outcome.instance, journal=journal, unclaimed=True, removed=outcome.removed
         ):
             return
-        await _end_discovery(session_factory, node, "removed")
+        # Failed before discovery's bookkeeping ends, so a restart after any of these writes converges (I6).
         await _fail_removed(session_factory, node)
+        await _end_discovery(session_factory, node, "removed")
         return
     if outcome.state == "none":
         # Applied as strictly as a binding: only while the row's complete evidence is still exactly what the

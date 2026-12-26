@@ -855,17 +855,32 @@ class Ec2VmInstance(VmInstance):
         )
         if len(regions) != 1:
             return LaunchOutcome("unknown")  # one launch is one known Region; anything else is not provable
+        found: dict[str, dict] = {}
+
+        def reported() -> frozenset:
+            """(request key, instance ID) for every instance this read saw, kept by the lifecycle as evidence on
+            every outcome (a partial read, two matches and an unverified candidate included)."""
+            pairs = set()
+            for iid, inst in found.items():
+                token = inst.get("ClientToken")
+                owners = [r.key for r in live if (token and r.idempotency == token) or iid in r.named_ids]
+                pairs.update((key, iid) for key in owners)
+            return frozenset(pairs)
+
         try:
             await self.load_config()
             # Read where the requests were sent (their recorded Region), never the current configuration's.
             ec2 = self._client("ec2", region=next(iter(regions)))
-            found: dict[str, dict] = {}
             if tokens:
                 paginator = ec2.get_paginator("describe_instances")
-                pages = await asyncio.to_thread(
-                    lambda: list(paginator.paginate(Filters=[{"Name": "client-token", "Values": tokens}]))
-                )
-                for page in pages:
+                pages = paginator.paginate(Filters=[{"Name": "client-token", "Values": tokens}])
+                iterator = iter(pages)
+                while True:
+                    # One page at a time, each one's instances kept as soon as it is read: a later page that fails
+                    # never loses what the earlier ones showed.
+                    page = await asyncio.to_thread(next, iterator, None)
+                    if page is None:
+                        break
                     for reservation in page.get("Reservations", []):
                         for inst in reservation.get("Instances", []):
                             found[inst["InstanceId"]] = inst
@@ -874,22 +889,22 @@ class Ec2VmInstance(VmInstance):
                     continue
                 inst = await self._describe_instance(ec2, iid)
                 if inst is _UNKNOWN:
-                    return LaunchOutcome("unknown")
+                    return LaunchOutcome("unknown", reported=reported())
                 if inst is not None:
                     found[iid] = inst
         except Exception as exc:
             logger.warning("Could not read the launch of work node %s: %s", session_id, type(exc).__name__)
-            return LaunchOutcome("unknown")
+            return LaunchOutcome("unknown", reported=reported())
         if len(found) > 1:
             logger.warning("Work node %s: %d instances answer one launch; not binding any", session_id, len(found))
-            return LaunchOutcome("unknown")
+            return LaunchOutcome("unknown", reported=reported())
         if len(found) == 1:
             (inst,) = found.values()
             # The one instance answers the launch only when nothing else is unsettled: every answered request
             # named this instance, and no other request is still unanswered (its instance may not be listed yet).
             if any(i != inst["InstanceId"] for i in answered_ids):
                 logger.warning("Work node %s: the listed instance is not the recorded answer", session_id)
-                return LaunchOutcome("unknown")
+                return LaunchOutcome("unknown", reported=reported())
             token = inst.get("ClientToken")
             # Correlation: the instance answers a request only through that request's own recorded ClientToken.
             # One found by an answered ID whose request recorded another token (or found under no recorded
@@ -898,10 +913,10 @@ class Ec2VmInstance(VmInstance):
                 r.idempotency and r.idempotency != token for r in live if r.instance_id == inst["InstanceId"]
             ):
                 logger.warning("Work node %s: the instance is not correlated with a recorded request", session_id)
-                return LaunchOutcome("unknown")
+                return LaunchOutcome("unknown", reported=reported())
             unanswered_elsewhere = [r for r in live if r.state == "requested" and r.idempotency != token]
             if unanswered_elsewhere:
-                return LaunchOutcome("unknown")
+                return LaunchOutcome("unknown", reported=reported())
             tags = {t["Key"]: t["Value"] for t in inst.get("Tags", [])}
             return LaunchOutcome(
                 "created",
@@ -916,10 +931,11 @@ class Ec2VmInstance(VmInstance):
                     state=inst.get("State", {}).get("Name"),
                     answered_by=token or None,  # the token the instance itself reports
                 ),
+                reported=reported(),
             )
         # Nothing listed: proof only if every live request was answered and none named or made an instance.
         if any(r.state == "requested" for r in live) or answered_ids or created_unnamed:
-            return LaunchOutcome("unknown")
+            return LaunchOutcome("unknown", reported=reported())
         return LaunchOutcome("none")
 
     async def inventory_instances(self) -> list:

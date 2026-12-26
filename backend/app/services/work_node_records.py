@@ -302,7 +302,10 @@ async def bind_instance(
                 f"WHERE {_GUARD} AND launch_attempt_id = :attempt AND gce_instance_name IS NULL "
                 "AND (provider_instance_id IS NULL OR provider_instance_id = CAST(:iid AS text)) "
                 f"AND {_BINDING_HELD} AND {_LAUNCH_HELD} AND {_RESERVATION_HELD} AND {_NO_CONTRADICTING_ID} "
-                f"AND {_REQUEST_HELD}{' AND ' + _UNCLAIMED if unclaimed else ''} RETURNING {_BINDING_DOC} AS doc"
+                f"AND {_REQUEST_HELD}{' AND ' + _UNCLAIMED if unclaimed else ''} "
+                # A recorded removal is terminal for authority: no binding is ever written over one.
+                "AND provider_metadata #> '{launch_journal,removal}' IS NULL "
+                f"RETURNING {_BINDING_DOC} AS doc"
             ),
             {
                 "binding": _doc(expected),
@@ -345,6 +348,7 @@ async def complete_binding(
                 f"WHERE {_GUARD} AND launch_attempt_id = :attempt AND gce_instance_name = :name "
                 f"AND provider_instance_id IS NULL AND {_BINDING_HELD} AND {_RESERVATION_HELD} "
                 + (f"AND {_UNCLAIMED} " if unclaimed else "")
+                + "AND provider_metadata #> '{launch_journal,removal}' IS NULL "  # removal: never completed into a binding
                 + f"RETURNING {_BINDING_DOC} AS doc"
             ),
             {

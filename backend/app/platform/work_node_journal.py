@@ -195,15 +195,31 @@ class LaunchJournal:
         return doc
 
 
-def _removal(raw: dict | None) -> dict | None:
-    """A recorded removal, validated: the IDs proven deleted (non-empty text) and the identity they were found as."""
+_REMOVAL_REQUIRED = ("instance_name", "zone", "proven_at")
+
+
+def _removal(raw: dict | None, requests) -> dict | None:
+    """A recorded removal, validated against the launch it belongs to: every ID it names is one this launch's
+    requests named, its zone is one of theirs, its operation (when recorded) is one of their own references, and
+    its identity fields are all present. Anything else is unreadable evidence, never a removal anyone trusts."""
     if raw is None:
         return None
     ids = raw.get("ids")
     if not (isinstance(ids, list) and ids and all(isinstance(i, str) and i for i in ids)):
         raise JournalError("malformed launch removal")
     _text_fields(raw, ("instance_name", "zone", "operation", "proven_at"))
+    if any(not raw.get(k) for k in _REMOVAL_REQUIRED):
+        raise JournalError("a launch removal is missing its identity")
     _timestamps(raw.get("proven_at"))
+    live = [r for r in requests if r.state != "refused"]
+    named = {i for r in live for i in r.named_ids}
+    if not set(ids) <= named:
+        raise JournalError("a launch removal names a VM its launch never named")
+    zones = {str(r.zone).rsplit("/", 1)[-1] for r in live if r.zone}
+    if str(raw["zone"]).rsplit("/", 1)[-1] not in zones:
+        raise JournalError("a launch removal is in a zone its launch never used")
+    if raw.get("operation") and raw["operation"] not in {r.operation for r in live if r.operation}:
+        raise JournalError("a launch removal cites an operation that is not its launch's own")
     return raw
 
 
@@ -421,7 +437,13 @@ def _read_v1(doc: dict) -> LaunchJournal:
         raise JournalError(f"a legacy launch journal never records {', '.join(present)}")
     # Its requests as the earlier release recorded them, or as this release rewrote them (``to_dict``).
     requests = [_v1_request(raw) if _v1_shaped(raw) else _v2_request(raw, modern=False) for raw in _requests(doc)]
-    return LaunchJournal(version=1, requests=tuple(requests), **_bookkeeping(doc))
+    # Evidence fields are version independent: a removal recorded on an earlier release's journal is kept.
+    return LaunchJournal(
+        version=1,
+        requests=tuple(requests),
+        removal=_removal(_field(doc, "removal", dict), requests),
+        **_bookkeeping(doc),
+    )
 
 
 def _v1_shaped(raw) -> bool:
@@ -480,7 +502,7 @@ def _read_v2(doc: dict) -> LaunchJournal:
         reserved_at=_field(doc, "reserved_at", str),
         reservation=_field(doc, "reservation", dict),
         answer=_field(doc, "answer", dict),
-        removal=_removal(_field(doc, "removal", dict)),
+        removal=_removal(_field(doc, "removal", dict), requests),
         sent=sent,
         **_bookkeeping(doc),
     )

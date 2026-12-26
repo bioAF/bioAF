@@ -491,8 +491,14 @@ async def test_gce_settlement_reads_the_recorded_operation_and_ignores_older_ins
     ):
         # An earlier attempt's failed insert is not this request's answer: still unknown, never "none".
         assert (await provider.settle_launch(coerce_requests([unanswered]), session_id=7)).state == "unknown"
+        # As GCE returns an operation read by its reference: that operation, dated after the send.
         zone_ops.get.return_value = compute_v1.Operation(
-            status=compute_v1.Operation.Status.DONE, error=failed, operation_type="insert", target_link=link
+            name="operation-77",
+            status=compute_v1.Operation.Status.DONE,
+            error=failed,
+            operation_type="insert",
+            target_link=link,
+            insert_time=(sent + timedelta(seconds=5)).isoformat(),
         )
         recorded = {**unanswered, "operation": "operation-77"}
         assert (await provider.settle_launch(coerce_requests([recorded]), session_id=7)).state == "none"

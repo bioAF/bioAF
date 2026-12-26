@@ -480,10 +480,17 @@ class FakeGce:
             )
         self.calls.append(("list_operations", {"request": request}))
         rows = []
+        import re
+
+        by_id = re.search(r'targetId = "?(\d+)"?', request.filter or "")
         for op in self.operations:
             if op["zone"] != request.zone:
                 continue
-            if f"/instances/{op['name']}" not in (request.filter or ""):
+            if by_id is not None:
+                # GCE filters on the immutable ID whatever the VM is called now.
+                if str(op.get("target_id") or "") != by_id.group(1):
+                    continue
+            elif f"/instances/{op['name']}" not in (request.filter or ""):
                 continue
             if f'operationType = "{op.get("type", "insert")}"' not in (request.filter or ""):
                 continue

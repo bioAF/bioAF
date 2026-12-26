@@ -246,6 +246,7 @@ def _op(
     operation_type="insert",
     name="bioaf-worknode-7",
     insert_time="2026-12-22T10:00:05+00:00",
+    op_name="op-own",
 ):
     """A zone operation as GCE reports it (the SDK's own ``compute_v1.Operation``): its type and the VM it targets
     are part of the evidence; ``error`` given means it finished with a structured error."""
@@ -258,6 +259,7 @@ def _op(
         operation_type=operation_type,
         target_link=f"https://www.googleapis.com/compute/v1/projects/proj/zones/us-central1-b/instances/{name}",
         insert_time=insert_time,  # GCE dates every operation
+        name=op_name,  # an operation read by its reference returns that reference
     )
 
 
@@ -560,6 +562,7 @@ async def test_gce_only_an_insert_of_this_vm_is_evidence_about_a_request(evidenc
         "location": "proj",
         "state": "requested",
         "operation": "op-own",
+        "sent_at": "2026-12-22T10:00:00+00:00",
     }
     kind = {
         "a_delete": {"operation_type": "delete"},

@@ -1261,6 +1261,7 @@ class _RequestFacts:
     inserts_readable: bool = True
     undated: bool = False  # a listed insert of this VM whose time cannot be read: it may be this request's
     deleted: frozenset[str] = frozenset()  # IDs with a successful delete of exactly that VM, dated after the send
+    deleting: frozenset[str] = frozenset()  # IDs with deletion activity that proves nothing (pending, undated)
     deletes_readable: bool = True
 
 
@@ -1282,26 +1283,40 @@ def _collect_request_facts(instances, operations, req, name: str, deployment) ->
         vm = _UNKNOWN
     inserts: list[_InsertFact] = []
     inserts_readable, undated = True, False
+    ops: list = []
     try:
         if req.operation:
-            ops = [operations.get(project=project, zone=zone, operation=req.operation)]
+            ops.append(operations.get(project=project, zone=zone, operation=req.operation))
         else:
             query = f'(operationType = "insert") AND (targetLink = "{target}")'
-            ops = list(
-                operations.list(request=compute_v1.ListZoneOperationsRequest(project=project, zone=zone, filter=query))
-            )
+            # Each operation kept as it arrives: a page that fails later never loses what earlier pages showed.
+            for op in operations.list(
+                request=compute_v1.ListZoneOperationsRequest(project=project, zone=zone, filter=query)
+            ):
+                ops.append(op)
+    except Exception as exc:
+        logger.warning("Could not read insert operations in %s: %s", zone, type(exc).__name__)
+        inserts_readable = False
+    try:
         for op in ops:
+            if req.operation and (str(getattr(op, "name", "") or "") != req.operation or not _is_insert_of(op, target)):
+                # The operation returned for this request's own reference must be exactly it: that name, an insert of
+                # exactly this VM. Anything else is not its evidence, and nothing is concluded from it.
+                inserts_readable = False
+                continue
             if not _is_insert_of(op, target):
                 continue
             evidence = operation_evidence(op)
-            if not req.operation:
-                # One time rule: a listed insert is this request's only when dated after its send; one dated before
-                # is an earlier attempt's; one whose time cannot be read may be either, so nothing is concluded.
-                if evidence.at is None or _sent(req) is None:
-                    undated = True
-                    continue
-                if not _dated_since(op, req.sent_at):
-                    continue
+            # One time rule (I5), for a referenced operation and a listed one alike: an insert is this request's only
+            # when dated after its send. Dated before is an earlier attempt's (a referenced one then contradicts the
+            # reference); a time that cannot be read decides nothing.
+            if evidence.at is None or _sent(req) is None:
+                undated = True
+                continue
+            if not _dated_since(op, req.sent_at):
+                if req.operation:
+                    inserts_readable = False
+                continue
             inserts.append(_InsertFact(str(getattr(op, "name", "") or "") or None, evidence))
     except Exception as exc:
         logger.warning("Could not read insert operations in %s: %s", zone, type(exc).__name__)
@@ -1316,22 +1331,36 @@ def _collect_request_facts(instances, operations, req, name: str, deployment) ->
         except Exception as exc:
             logger.warning("Could not re-read VM %s in %s: %s", name, zone, type(exc).__name__)
             vm = _UNKNOWN
+    # Deletion evidence for every VM this request's evidence names (and the VM under the name), found by its immutable
+    # ID in this project and zone, whatever the VM is called now (an operator may have renamed it).
+    candidates = {*req.named_ids, *(f.evidence.target_id for f in inserts if f.evidence.target_id)}
+    if vm is not None and vm is not _UNKNOWN and getattr(vm, "id", None):
+        candidates.add(str(vm.id))
     deleted: set[str] = set()
+    deleting: set[str] = set()  # a delete still pending, undated or unreadable: deletion activity, never proof
     deletes_readable = True
+    where = f"https://www.googleapis.com/compute/v1/projects/{project}/zones/{zone}/instances/"
     try:
-        query = f'(operationType = "delete") AND (targetLink = "{target}")'
-        for op in operations.list(
-            request=compute_v1.ListZoneOperationsRequest(project=project, zone=zone, filter=query)
-        ):
-            evidence = operation_evidence(op)
-            if (
-                str(getattr(op, "operation_type", "") or "") == "delete"
-                and str(getattr(op, "target_link", "") or "") == target
-                and evidence.state == "succeeded"
-                and evidence.target_id
-                and _dated_since(op, req.sent_at)
+        for iid in sorted(candidates):
+            query = f'(operationType = "delete") AND (targetId = "{iid}")'
+            for op in operations.list(
+                request=compute_v1.ListZoneOperationsRequest(project=project, zone=zone, filter=query)
             ):
-                deleted.add(evidence.target_id)
+                evidence = operation_evidence(op)
+                if (
+                    str(getattr(op, "operation_type", "") or "") != "delete"
+                    or not str(getattr(op, "target_link", "") or "").startswith(where)
+                    or evidence.target_id != iid
+                ):
+                    continue
+                if evidence.state == "failed":
+                    continue
+                if evidence.state == "succeeded" and _dated_since(op, req.sent_at):
+                    deleted.add(iid)
+                elif evidence.state == "succeeded" and evidence.at is not None and _sent(req) is not None:
+                    continue  # a delete from before this request was sent is an earlier VM's
+                else:
+                    deleting.add(iid)
     except Exception as exc:
         logger.warning("Could not read delete operations in %s: %s", zone, type(exc).__name__)
         deletes_readable = False
@@ -1346,6 +1375,7 @@ def _collect_request_facts(instances, operations, req, name: str, deployment) ->
         inserts_readable=inserts_readable,
         undated=undated,
         deleted=frozenset(deleted),
+        deleting=frozenset(deleting),
         deletes_readable=deletes_readable,
     )
 
@@ -1367,8 +1397,13 @@ def _request_decision(facts: _RequestFacts, name: str):
         return ("unknown",)
     if any(f.evidence.state not in ("succeeded", "failed") for f in facts.inserts):
         return ("unknown",)  # an insert still pending, or unreadable, proves nothing yet
+    touched = facts.deleted | facts.deleting
     if facts.vm is not None:
         vm_id = str(getattr(facts.vm, "id", "") or "")
+        if not facts.deletes_readable or touched & {vm_id, *ids}:
+            # A VM visible while it (or any VM this request named) was deleted, is being deleted, or cannot be
+            # checked for deletion: contradictory evidence (I2), never a VM to bind.
+            return ("unknown",)
         answers = [f for f in facts.inserts if f.evidence.state == "succeeded" and f.evidence.target_id == vm_id]
         # A VM is this request's only when its evidence names exactly that one VM and a successful insert of it
         # names it; anything else (two IDs, a contradiction, a VM no insert names) is unresolved.
@@ -1377,7 +1412,7 @@ def _request_decision(facts: _RequestFacts, name: str):
         return ("created", facts.vm, answers[0].name)
     if ids:
         # No VM under the name: removed only when every VM this request named has its own proven delete.
-        if facts.deletes_readable and set(ids) <= facts.deleted:
+        if facts.deletes_readable and set(ids) <= facts.deleted and not facts.deleting:
             operation = next((f.name for f in facts.inserts if f.evidence.target_id in ids and f.name), None)
             return ("removed", ids, operation)
         return ("unknown",)
@@ -1489,20 +1524,6 @@ def operation_evidence(op) -> OperationEvidence:
     if entries or http:
         return OperationEvidence("failed", codes, target, at)
     return OperationEvidence("succeeded", codes, target, at)
-
-
-def _finished(op) -> bool:
-    """Whether a GCE operation has finished with readable evidence either way: pending or unreadable proves
-    nothing yet."""
-    return operation_evidence(op).state in ("succeeded", "failed")
-
-
-def _succeeded(op) -> bool:
-    return operation_evidence(op).state == "succeeded"
-
-
-def _failed(op) -> bool:
-    return operation_evidence(op).state == "failed"
 
 
 def _dated_since(op, sent_at: str | None) -> bool:

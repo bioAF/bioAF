@@ -1169,15 +1169,12 @@ class WorkNodeService:
                         claim.binding = _doc_of(_bound(node))
                         # Every VM it named was made and then deleted outside bioAF: the release accounting of a VM
                         # already gone (its proof and the save it leaves owed), and nothing is deleted.
+                        from app.platform.work_node_inventory import removal_release_proof
+
                         gap = "vm_removed_before_save"
                         await claim.store_part(
                             "gone",
-                            {
-                                "removal": removal,
-                                "at": datetime.now(timezone.utc).isoformat(),
-                                "absence_proven": True,
-                                "evidence_gap": gap,
-                            },
+                            removal_release_proof(removal, at=datetime.now(timezone.utc).isoformat(), evidence_gap=gap),
                         )
                         outcome = work_node_stop.StopResult(None, evidence_gap=gap)
             from app.platform.work_node_inventory import binding_of

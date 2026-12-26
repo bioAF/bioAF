@@ -7285,6 +7285,15 @@
    "evidence": [],
    "route": "none"
   },
+  "test_work_node_evidence_invariants.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session",
+    "async_session_factory"
+   ],
+   "route": "committed_reset_candidate"
+  },
   "test_work_node_experiment_link.py": {
    "category": "real_commit",
    "evidence": [
