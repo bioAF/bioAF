@@ -3011,3 +3011,472 @@ async def test_verification_across_clouds(
         else:
             assert not before.provider_instance_id and not bound.access_url and not sent
             assert result == "stop_failed" and final.sync_private_key
+
+
+# -- Round 31: evidence after a fallback write, a lost read before removal, verification and bound observations
+# under the durable read, key replacement agreeing with Stop on every identity, a late identity during Stop.
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+@pytest.mark.parametrize("case", ["clean", "all_recorded", "fallback", "both_fail_live", "both_fail_removed"])
+async def test_recovery_after_evidence_error(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config, cloud, case
+):
+    """Lost initial reply, then a read naming A and B. Check both ordinary and failed commits, then lose one result."""
+    from app.services import work_node_records as records
+    import copy
+
+    fake = lost_cloud(cloud)
+    async with lifecycle_tests._cloud(session, cloud, fake) as adapter, contextlib.AsyncExitStack() as stack:
+        ready = stack.enter_context(patch.object(lifecycle, "start_readiness"))
+        nid = await lifecycle_tests._launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+        lifecycle_tests._boot(cloud, fake)
+        ((key, vm),) = fake.instances.items()
+        first = str(key) if cloud == "aws" else str(vm.id)
+        other = "i-00000000000000999" if cloud == "aws" else "9999"
+        seen = []
+        if cloud == "aws":
+            if case != "clean":
+                fake.instances[other] = {**copy.deepcopy(vm), "InstanceId": other}
+            orig_pager = fake.get_paginator
+
+            def pager(*a, **kw):
+                base = orig_pager(*a, **kw)
+
+                def pages(**k):
+                    for page in base.paginate(**k):
+                        for res in page["Reservations"]:
+                            seen.append(res["Instances"][0]["InstanceId"])
+                            yield {"Reservations": [res]}
+
+                return SimpleNamespace(paginate=pages)
+
+            boundary = patch.object(fake, "get_paginator", side_effect=pager)
+        else:
+            if case != "clean":
+                fake.operations.append({**fake.operations[0], "op_name": "second-insert", "target_id": 9999})
+            orig_list = fake.list
+
+            def listed(*a, **kw):
+                for row in orig_list(*a, **kw):
+                    if getattr(row, "operation_type", "") == "insert":
+                        seen.append(str(row.target_id))
+                    yield row
+
+            boundary = patch.object(fake, "list", side_effect=listed)
+        commit = records.update_journal
+        hits = []
+
+        async def fail(*a, **kw):
+            op = kw["change"].__qualname__
+            if (
+                "_keep_reported" in op
+                and case == "fallback"
+                and not hits
+                or case.startswith("both_fail")
+                and ("_keep_reported" in op or "_hold_evidence" in op)
+            ):
+                hits.append(op)
+                raise RuntimeError("write unavailable")
+            return await commit(*a, **kw)
+
+        with boundary, patch.object(records, "update_journal", side_effect=fail):
+            await lifecycle.advance_launches(adapter, database.async_session_factory)
+        before = await lifecycle_tests._fresh(nid)
+        stored = read_journal(before.provider_metadata)
+        assert first in seen and (case == "clean" or other in seen)
+        if case != "clean":
+            assert not ready.called and not before.provider_instance_id
+            if cloud == "aws":
+                fake.hidden.add(other)
+            else:
+                zone, name = key
+                renamed = copy.deepcopy(vm)
+                renamed.name = name + "-renamed"
+                renamed.id = 9999
+                fake.instances[(zone, renamed.name)] = renamed
+                fake.operations.pop()
+            if case == "both_fail_removed":
+                if cloud == "aws":
+                    fake.terminate_instances(InstanceIds=[first])
+                else:
+                    fake.caller = "operator@example.invalid"
+                    fake.delete(project=fake.project, zone=zone, instance=name)
+            else:
+                with patch.object(lifecycle, "_now", return_value=datetime.now(timezone.utc) + timedelta(seconds=65)):
+                    await lifecycle.advance_launches(adapter, database.async_session_factory)
+        if ready.called:
+            await lifecycle.observe_readiness(*ready.call_args.args, **ready.call_args.kwargs)
+        bound = await lifecycle_tests._fresh(nid)
+        previous = len(lifecycle_tests._vm_deletes(cloud, fake))
+        status = await stop_node(session, comp_bio_user, nid)
+        final = await lifecycle_tests._fresh(nid)
+        key_kept = bool(final.sync_private_key)
+        eligible = await key_eligible(adapter, comp_bio_user)
+        deletes = len(lifecycle_tests._vm_deletes(cloud, fake)) - previous
+        if case == "clean":
+            assert bound.access_url and status == "stopped" and deletes == 1
+        else:
+            assert not bound.access_url and not deletes and status == "stop_failed" and key_kept and not eligible
+            assert stored.open_read or set(stored.requests[0].named_ids) == set(seen)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("via", ["readiness", "stop", "last_check", "confirmation"])
+@pytest.mark.parametrize("other", ["control", "loss"])
+async def test_bound_loss(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config, via, other
+):
+    """The same labelled second VM is observed on one of four paths. Preserve any conflict and reconcile both deletes."""
+    import copy
+
+    fake = lifecycle_tests.FakeGce()
+    async with lifecycle_tests._cloud(session, "gcp", fake) as adapter, contextlib.AsyncExitStack() as stack:
+        ready = stack.enter_context(patch.object(lifecycle, "start_readiness"))
+        nid = await lifecycle_tests._launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+        lifecycle_tests._boot("gcp", fake)
+        ((zone, name),) = fake.instances
+        original = fake.instances[(zone, name)]
+        newname = name + "-renamed"
+        other_vm = copy.deepcopy(original)
+        other_vm.id = 9999
+        remove = fake.delete
+        read = fake.get
+        new_seen = []
+
+        def replace_vm():
+            fake.instances[(zone, name)] = other_vm
+            fake.operations.append(
+                {
+                    **fake.operations[0],
+                    "op_name": "second-insert",
+                    "target_id": 9999,
+                    "insert_time": datetime.now(timezone.utc).isoformat(),
+                }
+            )
+
+        def after_delete(**kw):
+            answer = remove(**kw)
+            if via == "confirmation" and other != "absent":
+                replace_vm()
+            return answer
+
+        def get(*a, **kw):
+            item = read(*a, **kw)
+            if kw.get("instance") == name and item.id == 9999:
+                new_seen.append(item.id)
+                # Change the name after this response. It is still a live VM from this launch.
+                fake.instances.pop((zone, name))
+                changed = copy.deepcopy(item)
+                changed.name = newname
+                fake.instances[(zone, newname)] = changed
+            return item
+
+        stack.enter_context(patch.object(fake, "get", side_effect=get))
+        stack.enter_context(patch.object(fake, "delete", side_effect=after_delete))
+
+        def external_change():
+            if other != "absent":
+                fake.caller = "operator@example.invalid"
+                remove(project=fake.project, zone=zone, instance=name)
+                replace_vm()
+
+        from app.services import work_node_records as records
+
+        commit = records.update_journal
+        failures = []
+
+        async def fail(*a, **kw):
+            if other == "loss" and "record_observation" in kw["change"].__qualname__ and not failures:
+                failures.append(True)
+                raise RuntimeError("observation write unavailable")
+            return await commit(*a, **kw)
+
+        stack.enter_context(patch.object(records, "update_journal", side_effect=fail))
+        if via in ("readiness", "stop"):
+            external_change()
+        if via == "readiness":
+            first = await lifecycle.observe_readiness(*ready.call_args.args, **ready.call_args.kwargs)
+        elif via == "last_check":
+            await lifecycle_tests._seed(session, working_bucket_name="bioaf-working")
+
+            async def change():
+                external_change()
+
+            with contextlib.ExitStack() as saved:
+                for item in lifecycle_tests._saved_then(change):
+                    saved.enter_context(item)
+                first = await lifecycle_tests._stop(comp_bio_user, nid)
+        else:
+            first = await stop_node(session, comp_bio_user, nid)
+        before = await lifecycle_tests._fresh(nid)
+        journal = read_journal(before.provider_metadata)
+        if other != "absent":
+            assert new_seen == [9999]
+
+        len(fake.calls)
+        status = await stop_node(session, comp_bio_user, nid) if before.status != "stopped" else first
+        final = await lifecycle_tests._fresh(nid)
+        key_kept = bool(final.sync_private_key)
+        await key_eligible(adapter, comp_bio_user)
+        before_kept = bool(before.sync_private_key)
+        assert bool(failures) == (other == "loss")
+        assert first != "stopped" and before_kept and ("9999" in journal.requests[0].named_ids or journal.open_read)
+        assert status == "stop_failed" and key_kept
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["gcp", "aws"])
+@pytest.mark.parametrize("kind", ["live", "deleting", "deleted"])
+async def test_verification_writes(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config, cloud, kind
+):
+    """Only the verification read sees this deletion. Recovery must not publish access on a later stale running read."""
+    fake = lost_cloud(cloud)
+    async with lifecycle_tests._cloud(session, cloud, fake) as adapter, contextlib.AsyncExitStack() as stack:
+        ready = stack.enter_context(patch.object(lifecycle, "start_readiness"))
+        nid = await lifecycle_tests._launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+        lifecycle_tests._boot(cloud, fake)
+        ((key, vm),) = fake.instances.items()
+        if cloud == "gcp":
+            zone, name = key
+            orig = fake.get
+            seen = []
+
+            def read(*a, **kw):
+                item = orig(*a, **kw)
+                if kw.get("instance"):
+                    seen.append(True)
+                    if len(seen) == 2 and kind != "live":
+                        fake.caller = "operator@example.invalid"
+                        fake.delete(project=fake.project, zone=zone, instance=name)
+                        fake.instances[(zone, name)] = vm
+                        if kind == "deleting":
+                            fake.operations[-1]["status"] = "RUNNING"
+                return item
+
+            boundary = patch.object(fake, "get", side_effect=read)
+        else:
+            orig = fake.describe_instances
+
+            def describe(**kw):
+                response = orig(**kw)
+                if kw.get("InstanceIds") and kind != "live":
+                    response["Reservations"][0]["Instances"][0]["State"] = {
+                        "Name": "shutting-down" if kind == "deleting" else "terminated"
+                    }
+                return response
+
+            boundary = patch.object(fake, "describe_instances", side_effect=describe)
+        observed = []
+        from app.services import work_node_records as records
+
+        commit = records.update_journal
+        failures = []
+
+        async def fail(*a, **kw):
+            if observed and any(n in kw["change"].__qualname__ for n in ("_keep_reported", "_hold_evidence")):
+                failures.append(True)
+                raise RuntimeError("verification write failed")
+            return await commit(*a, **kw)
+
+        original_observe = adapter.observe_instance
+
+        async def watch(*a, **kw):
+            value = await original_observe(*a, **kw)
+            observed.append((value.state, value.deletion, value.identity_matches))
+            return value
+
+        with (
+            boundary,
+            patch.object(records, "update_journal", side_effect=fail),
+            patch.object(adapter, "observe_instance", side_effect=watch),
+        ):
+            await lifecycle.advance_launches(adapter, database.async_session_factory)
+        before = await lifecycle_tests._fresh(nid)
+        read_journal(before.provider_metadata)
+        if cloud == "gcp" and kind != "live":
+            fake.operations.pop()
+        previous = len(lifecycle_tests._vm_deletes(cloud, fake))
+        if not ready.called:
+            with patch.object(lifecycle, "_now", return_value=datetime.now(timezone.utc) + timedelta(seconds=65)):
+                await lifecycle.advance_launches(adapter, database.async_session_factory)
+        if ready.called:
+            await lifecycle.observe_readiness(*ready.call_args.args, **ready.call_args.kwargs)
+        bound = await lifecycle_tests._fresh(nid)
+        result = await stop_node(session, comp_bio_user, nid)
+        final = await lifecycle_tests._fresh(nid)
+        key_kept = bool(final.sync_private_key)
+        sent = len(lifecycle_tests._vm_deletes(cloud, fake)) - previous
+        assert len(observed) == 1
+        if kind != "live":
+            assert observed[0][1] == kind
+        if kind == "live":
+            assert bound.access_url and sent == 1 and result == "stopped"
+        else:
+            assert not before.provider_instance_id and not bound.access_url and not sent
+            assert result == "stop_failed" and key_kept
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("other", ["absent", "live", "lag"])
+async def test_key_bound(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config, other
+):
+    """Verify key eligibility after failed readiness for a journal with multiple IDs."""
+    via = "readiness"
+    import copy
+
+    fake = lifecycle_tests.FakeGce()
+    async with lifecycle_tests._cloud(session, "gcp", fake) as adapter, contextlib.AsyncExitStack() as stack:
+        ready = stack.enter_context(patch.object(lifecycle, "start_readiness"))
+        nid = await lifecycle_tests._launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+        lifecycle_tests._boot("gcp", fake)
+        ((zone, name),) = fake.instances
+        original = fake.instances[(zone, name)]
+        newname = name + "-renamed"
+        other_vm = copy.deepcopy(original)
+        other_vm.id = 9999
+        remove = fake.delete
+        read = fake.get
+        new_seen = []
+
+        def replace_vm():
+            fake.instances[(zone, name)] = other_vm
+            fake.operations.append(
+                {
+                    **fake.operations[0],
+                    "op_name": "second-insert",
+                    "target_id": 9999,
+                    "insert_time": datetime.now(timezone.utc).isoformat(),
+                }
+            )
+
+        def after_delete(**kw):
+            answer = remove(**kw)
+            if via == "confirmation" and other != "absent":
+                replace_vm()
+            return answer
+
+        def get(*a, **kw):
+            item = read(*a, **kw)
+            if kw.get("instance") == name and item.id == 9999:
+                new_seen.append(item.id)
+                # Change the name after this response. It is still a live VM from this launch.
+                fake.instances.pop((zone, name))
+                changed = copy.deepcopy(item)
+                changed.name = newname
+                fake.instances[(zone, newname)] = changed
+            return item
+
+        stack.enter_context(patch.object(fake, "get", side_effect=get))
+        stack.enter_context(patch.object(fake, "delete", side_effect=after_delete))
+
+        def external_change():
+            if other != "absent":
+                fake.caller = "operator@example.invalid"
+                remove(project=fake.project, zone=zone, instance=name)
+                replace_vm()
+
+        if other == "absent":
+            remove(project=fake.project, zone=zone, instance=name)
+        else:
+            external_change()
+            assert await lifecycle.observe_readiness(*ready.call_args.args, **ready.call_args.kwargs) == "superseded"
+        with patch.object(lifecycle, "_now", return_value=ready.call_args.kwargs["deadline"] + timedelta(seconds=1)):
+            if other != "absent":
+                ready.reset_mock()
+                await lifecycle.advance_launches(adapter, database.async_session_factory)
+            if ready.called:
+                await lifecycle.observe_readiness(*ready.call_args.args, **ready.call_args.kwargs)
+        row = await lifecycle_tests._fresh(nid)
+        ids = read_journal(row.provider_metadata).requests[0].named_ids
+        if other == "lag":
+            with patch.object(fake, "aggregated_list", return_value=iter([])):
+                eligible = await key_eligible(adapter, comp_bio_user)
+        else:
+            eligible = await key_eligible(adapter, comp_bio_user)
+        status = await stop_node(session, comp_bio_user, nid)
+        assert row.status == "failed"
+        if other == "absent":
+            assert eligible and status == "stopped"
+        else:
+            assert new_seen == [9999] and "9999" in ids and status == "stop_failed"
+            assert not eligible
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("late", [True, False])
+async def test_delayed_gce_poll_with_stop(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config, late
+):
+    """Hold a sender's poll past its bound. Supply a target between the no-VM verdict and Stop's refresh."""
+    import asyncio
+    import threading
+    from app.services import work_node_service
+    from google.api_core.exceptions import DeadlineExceeded
+
+    fake = lifecycle_tests.FakeGce(zone_behaviors={"us-central1-b": "quota"})
+    original = fake.insert
+    begun = threading.Event()
+    resume = threading.Event()
+
+    def slow_insert(**kw):
+        made = original(**kw)
+        operation = SimpleNamespace(
+            name=made.name, target_id=0, error=made.error, status="DONE", error_code=made.error_code
+        )
+
+        def wait():
+            begun.set()
+            assert resume.wait(40)
+            if not late:
+                raise DeadlineExceeded("no new evidence in control")
+            operation.target_id = 9999
+            return True
+
+        operation.done = wait
+        return operation
+
+    async with lifecycle_tests._cloud(session, "gcp", fake):
+        with patch.object(fake, "insert", side_effect=slow_insert), patch.object(lifecycle, "start_readiness"):
+            sending = asyncio.create_task(
+                lifecycle_tests._launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+            )
+            try:
+                assert await asyncio.to_thread(begun.wait, 15)
+                (nid,) = work_node_service._LAUNCHING
+                first = await lifecycle_tests._fresh(nid)
+                elapsed = lifecycle.sender_bound(first, read_journal(first.provider_metadata)) + timedelta(seconds=1)
+                settle = lifecycle.settle_unbound
+                settled = []
+
+                async def answer(*a, **kw):
+                    res = await settle(*a, **kw)
+                    settled.append(res)
+                    resume.set()
+                    await sending
+                    snapshot = await lifecycle_tests._fresh(nid)
+                    assert snapshot.status == "stopping"
+                    assert bool(read_journal(snapshot.provider_metadata).requests[0].named_ids) == late
+                    return res
+
+                with (
+                    patch.object(work_node_service, "_LAUNCHING", set()),
+                    patch.object(lifecycle, "_now", return_value=elapsed),
+                    patch.object(lifecycle, "settle_unbound", side_effect=answer),
+                ):
+                    result = await stop_node(session, comp_bio_user, nid)
+            finally:
+                resume.set()
+                await sending
+        final = await lifecycle_tests._fresh(nid)
+        key_kept = bool(final.sync_private_key)
+        ids = read_journal(final.provider_metadata).requests[0].named_ids
+        assert settled == ["none"]
+        if late:
+            assert "9999" in ids
+            assert result != "stopped" and key_kept
+        else:
+            assert result == "stopped" and not key_kept
