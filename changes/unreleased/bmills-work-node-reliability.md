@@ -288,3 +288,7 @@
   contract and both adapters implement it.
 - GCE settlement collects every fact (VM, own or dated inserts, deletes) before deciding; a removal is a durable
   journal record that never binds a VM; read-only key checks never write launch evidence.
+- Launch evidence invariants enforced structurally: every observed ID is persisted before verification on both
+  clouds; a removal is validated against its launch and terminal for binding, access and deletion; GCE operations
+  are accepted by one rule; deletions are found by immutable ID; exhaustive invariant tests cover the decision
+  space and bounded event sequences on both clouds.

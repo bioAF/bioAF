@@ -161,10 +161,12 @@ another) is marked `conflicting_evidence` on its request: nothing fails over fro
 ID the insert operation names is recorded as soon as it is seen (a cancelled launcher keeps it), and a failed insert
 that names a VM never moves to another zone. Every ID any observation named is
 kept on the request (`instance_id`, then `reported_ids`). To reconcile, find and delete every one of those VMs
-yourself, whatever name it now has (a renamed VM is still one of them): a later Retry stop records `stopped` only
+yourself, whatever name it now has (a renamed VM is still one of them; its delete operation is found by its
+immutable ID in the request's project and zone): a later Retry stop records `stopped` only
 when GCE's own successful delete operation of each exact ID, dated after the request was sent, is still readable.
 It then records the removal (`launch_journal.removal`: never a binding, so nothing can use or delete that VM),
-`stop.gone` and the `vm_removed_before_save` gap, and the login key can change without another cloud read; one ID without that proof keeps `stop_failed` and the key. GCE operations are read one way everywhere:
+`stop.gone` and the `vm_removed_before_save` gap, and the login key can change once GCE lists no VM for the work
+node; one ID without that proof keeps `stop_failed` and the key. GCE operations are read one way everywhere:
 any error evidence (a structured entry with or without a code, an HTTP status or message) is a failure, and
 anything unreadable or undated decides nothing. An operation only counts as a request's own when it is
 dated after that request was sent (for a launch the earlier release recorded, after the work node was created). GCE refusals are classified only by the operation's structured error codes (a confirmed zone
@@ -194,3 +196,9 @@ attempt keeps its key, and a Stop of it ends `stop_failed` with an unknown state
   a Stop is running, or File work is owed: older code cannot read the version 2 journal or the Stop state
   and could treat an unresolved launch as settled. Finish or settle those first. A rollback never deletes
   images, discards keys or undoes security checks.
+
+A recorded removal (`launch_journal.removal`) is checked against its launch (every ID one the launch named, its
+zone and operation the launch's own); a record that does not agree makes the launch evidence unreadable, and the
+node keeps its keys. Once recorded, nothing ever binds, opens access to or deletes a VM it names: if GCE shows one
+of those VMs again, Stop ends `stop_failed` with an unknown state and the keys stay until you delete that VM and
+Retry stop.
