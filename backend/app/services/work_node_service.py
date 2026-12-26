@@ -6,7 +6,6 @@ with Packer-built images and conda environments.
 
 import asyncio
 import logging
-from types import SimpleNamespace
 import secrets
 import uuid
 from datetime import datetime, timezone
@@ -1082,6 +1081,31 @@ class WorkNodeService:
         return STOP_STATE_UNKNOWN, None
 
     @staticmethod
+    async def _account_removal(node: ComputeSession, claim):
+        """The release accounting of VMs proven deleted outside bioAF (the launch's recorded removal): its durable
+        proof and the save it leaves owed, nothing deleted. None when no valid removal is recorded."""
+        from app.platform.work_node_inventory import binding_of, removal_release_proof
+        from app.platform.work_node_journal import JournalError, read_journal
+        from app.services import work_node_stop
+        from app.services.work_node_records import binding_doc
+
+        try:
+            journal = read_journal(node.provider_metadata)
+        except JournalError:
+            return None
+        removal = journal.removal if journal is not None else None
+        if removal is None:
+            return None
+        # The removal this Stop's own settlement recorded (a guarded journal write) is now part of the binding every
+        # later write of this Stop is guarded by, exactly as a settled bind is.
+        claim.binding = binding_doc(binding_of(node))
+        gap = "vm_removed_before_save"
+        await claim.store_part(
+            "gone", removal_release_proof(removal, at=datetime.now(timezone.utc).isoformat(), evidence_gap=gap)
+        )
+        return work_node_stop.StopResult(None, evidence_gap=gap)
+
+    @staticmethod
     async def _finish_stop(
         session: AsyncSession,
         node: ComputeSession,
@@ -1160,23 +1184,9 @@ class WorkNodeService:
                 if unresolved:
                     outcome = work_node_stop.StopResult(unresolved)
                 elif settled is None:
-                    from app.platform.work_node_journal import read_journal as _read
-
-                    removal = (_read(node.provider_metadata) or SimpleNamespace(removal=None)).removal
-                    if removal is not None:
-                        # The removal this Stop's own settlement recorded (a guarded journal write) is now part of
-                        # the binding every later write of this Stop is guarded by, exactly as a settled bind is.
-                        claim.binding = _doc_of(_bound(node))
-                        # Every VM it named was made and then deleted outside bioAF: the release accounting of a VM
-                        # already gone (its proof and the save it leaves owed), and nothing is deleted.
-                        from app.platform.work_node_inventory import removal_release_proof
-
-                        gap = "vm_removed_before_save"
-                        await claim.store_part(
-                            "gone",
-                            removal_release_proof(removal, at=datetime.now(timezone.utc).isoformat(), evidence_gap=gap),
-                        )
-                        outcome = work_node_stop.StopResult(None, evidence_gap=gap)
+                    removed = await WorkNodeService._account_removal(node, claim)
+                    if removed is not None:
+                        outcome = removed
             from app.platform.work_node_inventory import binding_of
 
             # A simulated node has no VM to settle (baseline ones never recorded an immutable ID): released below.
@@ -1197,12 +1207,18 @@ class WorkNodeService:
                     lambda budget: complete_partial_binding(adapter, async_session_factory, node, timeout=budget),
                     budget=_settlement_budget(claim),
                 )
-                if isinstance(completed, dict):
+                await session.refresh(node)
+                if isinstance(completed, dict) and completed.get("removed"):
+                    # A name-only (earlier release) binding whose VM was proven deleted: the same removal accounting.
+                    outcome = await WorkNodeService._account_removal(node, claim) or work_node_stop.StopResult(
+                        STOP_STATE_UNKNOWN
+                    )
+                elif isinstance(completed, dict):
                     settled = completed
                 else:
                     outcome = work_node_stop.StopResult(STOP_STATE_UNKNOWN)
-                await session.refresh(node)
-            if released is None and node.gce_instance_name and not outcome.stop_failure:
+            accounted = outcome.evidence_gap == "vm_removed_before_save"  # a recorded removal: nothing left to release
+            if released is None and node.gce_instance_name and not outcome.stop_failure and not accounted:
                 try:
                     await session.refresh(node)
                     from app.platform.work_node_inventory import binding_of as _binding_of

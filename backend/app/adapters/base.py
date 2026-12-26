@@ -12,7 +12,14 @@ from typing import TYPE_CHECKING, BinaryIO
 from app.adapters.capabilities import CapabilityNotSupported, ProviderCapabilities
 
 if TYPE_CHECKING:
-    from app.platform.work_node_inventory import LaunchOutcome, Placement, ReportEvidence, RequestOutcome
+    from app.platform.work_node_evidence import LaunchFacts
+    from app.platform.work_node_inventory import (
+        LaunchOutcome,
+        Placement,
+        ReportEvidence,
+        ReportIdentities,
+        RequestOutcome,
+    )
     from app.platform.work_node_journal import LaunchRequest
 from app.adapters.job_specs import JobSpec
 from app.adapters.task_cleanup import TaskCleanupOutcome, TaskCleanupResult
@@ -1325,6 +1332,26 @@ class WorkNodeProvider(ABC):
 
         raise ValidationError(f"{type(self).__name__} cannot place Work Nodes")
 
+    async def launch_facts(
+        self,
+        requests: "Sequence[LaunchRequest]",
+        *,
+        session_id: int,
+        attempt_id: str | None = None,
+        deployment: dict | None = None,
+        report: "ReportIdentities | None" = None,
+    ) -> "LaunchFacts":
+        """Every cloud fact about a launch's recorded requests, normalized and undecided (``LaunchFacts``): what each
+        request made, every instance reported for it, its visibility and its deletion state. ``report`` is awaited
+        with each newly observed (request key, immutable ID) before the read goes on; when it fails the read stops.
+        Providers collect facts only: every decision is ``work_node_evidence.launch_verdict``'s. The default reads
+        nothing, so it proves nothing."""
+        from app.platform.work_node_evidence import REQUEST_UNKNOWN, LaunchFacts
+        from app.platform.work_node_journal import coerce_requests
+
+        live = [r for r in coerce_requests(requests) if r.state != "refused"]
+        return LaunchFacts(requests={r.key: REQUEST_UNKNOWN for r in live}, complete=not live)
+
     async def settle_launch(
         self,
         requests: "Sequence[LaunchRequest]",
@@ -1333,15 +1360,17 @@ class WorkNodeProvider(ABC):
         attempt_id: str | None = None,
         deployment: dict | None = None,
     ) -> "LaunchOutcome":
-        """The settled outcome of a launch attempt from its recorded provider requests (LaunchOutcome: created,
-        removed, none or unknown, with every ID the provider's records named in ``reported``).
+        """A launch's outcome from its requests alone: this provider's facts judged by the one shared decision
+        (``launch_verdict``). Not overridden by any provider (the BAL contract test checks it): providers supply
+        ``launch_facts`` only. The lifecycle decides with the launch's full journal through the same verdict."""
+        from types import SimpleNamespace
 
-        An attempt that recorded no request never reached the provider. Providers that can read
-        their request history override this; the default cannot prove anything else.
-        """
-        from app.platform.work_node_inventory import LaunchOutcome
+        from app.platform.work_node_evidence import launch_verdict, outcome_of
+        from app.platform.work_node_journal import coerce_requests
 
-        return LaunchOutcome("none") if not requests else LaunchOutcome("unknown")
+        facts = await self.launch_facts(requests, session_id=session_id, attempt_id=attempt_id, deployment=deployment)
+        journal = SimpleNamespace(requests=tuple(coerce_requests(requests)), removal=None)
+        return outcome_of(launch_verdict(journal, facts), facts)
 
     async def inventory_instances(self) -> list:
         """Every existing bioAF Work Node instance in this installation, as ManagedInstance records.

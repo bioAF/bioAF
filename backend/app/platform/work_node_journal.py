@@ -19,7 +19,10 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
+
+if TYPE_CHECKING:
+    from app.platform.work_node_evidence import Removal
 
 JOURNAL_KEY = "launch_journal"
 JOURNAL_VERSION = 2
@@ -136,7 +139,7 @@ class LaunchJournal:
     # The provider's proof that every VM this launch named was made and then deleted outside bioAF (``ids``,
     # ``instance_name``, ``zone``, ``operation``, ``proven_at``): a distinct, durable outcome. It is never a binding:
     # it authorizes no readiness, access or deletion, only the release accounting of a VM already gone.
-    removal: dict | None = None
+    removal: "Removal | None" = None
 
     @property
     def sent_any(self) -> bool:
@@ -182,7 +185,7 @@ class LaunchJournal:
         if self.answer is not None:
             doc["answer"] = self.answer
         if self.removal is not None:
-            doc["removal"] = self.removal
+            doc["removal"] = self.removal.to_dict()
         if self.reserved_at:
             doc["reserved_at"] = self.reserved_at
         if self.readiness_deadline:
@@ -198,7 +201,7 @@ class LaunchJournal:
 _REMOVAL_REQUIRED = ("instance_name", "zone", "proven_at")
 
 
-def _removal(raw: dict | None, requests) -> dict | None:
+def _removal(raw: dict | None, requests) -> "Removal | None":
     """A recorded removal, validated against the launch it belongs to: every ID it names is one this launch's
     requests named, its zone is one of theirs, its operation (when recorded) is one of their own references, and
     its identity fields are all present. Anything else is unreadable evidence, never a removal anyone trusts."""
@@ -220,7 +223,15 @@ def _removal(raw: dict | None, requests) -> dict | None:
         raise JournalError("a launch removal is in a zone its launch never used")
     if raw.get("operation") and raw["operation"] not in {r.operation for r in live if r.operation}:
         raise JournalError("a launch removal cites an operation that is not its launch's own")
-    return raw
+    from app.platform.work_node_evidence import Removal
+
+    return Removal(
+        ids=tuple(ids),
+        instance_name=raw["instance_name"],
+        zone=raw["zone"],
+        proven_at=raw["proven_at"],
+        operation=raw.get("operation") or None,
+    )
 
 
 def _target(raw) -> dict | None:

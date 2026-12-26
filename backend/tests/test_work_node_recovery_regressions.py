@@ -17,6 +17,7 @@ from typing import Any
 
 import pytest
 
+
 from app import database
 from app.platform.work_node_journal import read_journal
 from app.services import work_node_lifecycle as lifecycle, work_node_records as records
@@ -234,7 +235,7 @@ async def test_original_readiness_window(
             initial = await lifecycle_tests._fresh(nid)
             j0 = read_journal(initial.provider_metadata)
             deadline0 = lifecycle.launch_readiness_deadline(j0, initial.created_at)
-            orig = adapter.settle_launch
+            orig = adapter.launch_facts  # the provider's read (its facts), delayed
 
             async def delayed(*args, **kwargs):
                 r = await orig(*args, **kwargs)
@@ -244,7 +245,7 @@ async def test_original_readiness_window(
 
             now[0] = t0 + timedelta(seconds=270)
             if case != "direct":
-                with patch.object(adapter, "settle_launch", side_effect=delayed):
+                with patch.object(adapter, "launch_facts", side_effect=delayed):
                     await lifecycle.advance_launches(adapter, database.async_session_factory)
             bound = await lifecycle_tests._fresh(nid)
             journal = read_journal(bound.provider_metadata)
@@ -557,7 +558,7 @@ async def test_retry_after_operator_reconciliation(
             assert not fake.instances
             assert str(fake.operations[-1]["target_id"]) == request.instance_id
         count = len(fake.calls)
-        with patch.object(adapter, "settle_launch", wraps=adapter.settle_launch) as settled:
+        with patch.object(adapter, "launch_facts", wraps=adapter.launch_facts) as settled:
             result = await stop_node(session, comp_bio_user, nid)
         final = await lifecycle_tests._fresh(nid)
         calls = [name for name, _ in fake.calls[count:]]

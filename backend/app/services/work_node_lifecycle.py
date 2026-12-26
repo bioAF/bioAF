@@ -203,6 +203,11 @@ async def place(
             logger.warning("Work node %s request %s changed after it was sent; reply not recorded", node_id, key)
             return Placed("uncertain", sent=sent)
         if outcome.kind == "created" and outcome.instance is not None:
+            # The same one decision as every recovery path: the reply's VM is bound only when ``launch_verdict``
+            # authorizes it on the launch's complete evidence (one identity, tied, visible, nothing deleting it).
+            if not await _reply_authorized(session_factory, node_id, org_id, answered, outcome.instance):
+                logger.warning("Work node %s request %s: the reply's VM is not authorized; unresolved", node_id, key)
+                return Placed("uncertain", sent=sent)
             return Placed(
                 "created",
                 instance=outcome.instance,
@@ -218,6 +223,52 @@ async def place(
             return Placed("refused", reason=outcome.reason, sent=sent, message=message)
         return Placed("uncertain", sent=sent)
     return Placed("exhausted", sent=sent)
+
+
+async def _reply_authorized(session_factory, node_id: int, org_id: int, answered: LaunchRequest, instance) -> bool:
+    """Whether ``launch_verdict`` authorizes the VM a reply created, on the launch's journal as it now stands."""
+    from sqlalchemy import select
+
+    from app.models.notebook_session import ComputeSession
+    from app.platform.work_node_evidence import (
+        DELETION_NONE,
+        REQUEST_MADE,
+        REQUEST_REFUSED,
+        REQUEST_UNKNOWN,
+        InstanceFact,
+        LaunchFacts,
+        launch_verdict,
+    )
+    from app.platform.work_node_journal import JournalError, read_journal
+
+    async with session_factory() as db:
+        row = (
+            await db.execute(
+                select(ComputeSession).where(ComputeSession.id == node_id, ComputeSession.organization_id == org_id)
+            )
+        ).scalar_one_or_none()
+    try:
+        journal = read_journal(row.provider_metadata) if row is not None else None
+    except JournalError:
+        journal = None
+    if journal is None:
+        return False
+    fact = InstanceFact(
+        id=str(instance.provider_instance_id or ""),
+        request_key=answered.key,
+        tied=True,  # the reply's answer passed ``answer_verified`` above
+        visible=True,
+        deletion=DELETION_NONE,
+        name=instance.name,
+        zone=instance.zone,
+        answered_by=instance.answered_by,
+    )
+    states = {
+        r.key: (REQUEST_MADE if r.key == answered.key else REQUEST_REFUSED if r.state == "refused" else REQUEST_UNKNOWN)
+        for r in journal.requests
+        if r.state != "refused" or r.key == answered.key
+    }
+    return launch_verdict(journal, LaunchFacts(instances=(fact,), requests=states)).authorizes
 
 
 async def _record_answer(
@@ -440,6 +491,22 @@ async def _observe(
         if observation.state not in ("unknown", "absent") and not observation.identity_matches:
             logger.warning("Work node %s: the instance under its binding is not this launch's", node_id)
             return await _fail(session_factory, node_id, org_id, attempt_id, *_MISMATCH, binding=binding, observer=mine)
+        from app.platform.work_node_evidence import observation_authorizes
+
+        if observation.state not in ("unknown", "absent") and not observation_authorizes(binding, observation):
+            # The bound VM is deleted, being deleted, or its deletion history cannot be read: never made available
+            # (the one authority rule); the launch fails unresolved with its keys kept.
+            logger.warning("Work node %s: its VM shows deletion evidence; not made available", node_id)
+            return await _fail(
+                session_factory,
+                node_id,
+                org_id,
+                attempt_id,
+                FAILURE_REASON_UNKNOWN,
+                UNRESOLVED_MESSAGE,
+                binding=binding,
+                observer=mine,
+            )
         if _now() >= deadline:
             # The deadline is checked before any success: a VM first seen ready after it is not made available.
             reason, message = await adapter.readiness_failure(binding, last_state)
@@ -1067,58 +1134,57 @@ async def settled_outcome(adapter, node, *, timeout: float | None = None, persis
         return LaunchOutcome("unknown")
     if _contract_conflict(node):
         return LaunchOutcome("unknown")
-    # Conflicting evidence (two IDs, or a contradiction) never settles to a VM (no bind, access or release of
-    # one); only the provider's proof that every VM it named was deleted settles it (a removal).
-    conflicted = any(r.conflicting for r in journal.requests if r.state != "refused")
     if not journal.outstanding:
         return LaunchOutcome("none")
+    from app.platform.work_node_evidence import EvidenceNotPersisted, launch_verdict, outcome_of
+
     budget = SETTLE_READ_TIMEOUT if timeout is None else max(0.0, timeout)
+    current: dict = {"journal": journal, "failed": False}
+
+    async def keep(pairs) -> None:
+        # I1: each identity a read observes is persisted before the read goes on (a later page, timeout or
+        # cancellation loses nothing). One that cannot be persisted ends any decision from this read: reading may
+        # finish (it changes nothing), but nothing is verified, bound or released from it.
+        if current["failed"]:
+            return
+        try:
+            current["journal"] = await _keep_reported(node, current["journal"], pairs)
+        except EvidenceNotPersisted:
+            current["failed"] = True
+
     try:
         async with asyncio.timeout(budget):
             # One time rule for every request: its own send time, or for a request an earlier release recorded
             # without one, the session's creation (plan stage 4.6), so operations from before it are never its own.
             created = node.created_at.isoformat() if node.created_at else None
             timed = [r if r.sent_at else replace(r, sent_at=created) for r in journal.requests]
-            outcome = await adapter.settle_launch(
+            facts = await adapter.launch_facts(
                 timed,
                 session_id=node.id,
                 attempt_id=node.launch_attempt_id,
                 deployment=journal.target,
+                report=keep if persist else None,
             )
             if persist:
-                # I1: every ID this read observed is persisted before anything is decided or verified from it, on
-                # every outcome (a verification that fails or is cancelled below cannot lose it).
-                journal = await _keep_reported(node, journal, outcome.reported) or journal
-            named = _reported_ids(journal) | {i for _, i in outcome.reported}
-            if journal.removal is not None and outcome.state != "removed":
-                # A recorded removal is terminal for authority (I3): any other reading now is a contradiction for an
-                # operator to reconcile, never a VM to bind, observe, publish or delete.
-                logger.warning("Work node %s: the provider contradicts its recorded removal; unresolved", node.id)
-                return LaunchOutcome("unknown", reported=outcome.reported)
-            if outcome.state == "removed":
-                # Every VM this launch's evidence named must be proven deleted on its own; the provider's own
-                # operations tie each one to the launch (no live VM is left to observe).
-                if outcome.instance is None or not named <= set(outcome.removed):
-                    logger.warning("Work node %s: not every named VM is proven removed; unresolved", node.id)
-                    return LaunchOutcome("unknown")
+                await keep(facts.reported())
+            if current["failed"]:
+                raise EvidenceNotPersisted("an observed identity was not persisted")
+            # The one decision (``launch_verdict``) on the launch's complete evidence and this read's facts.
+            verdict = launch_verdict(current["journal"], facts)
+            outcome = outcome_of(verdict, facts)
+            if verdict.state != "authorized" or outcome.instance is None:
+                if verdict.state == "unresolved":
+                    logger.warning("Work node %s: launch unresolved (%s)", node.id, verdict.reason)
                 return outcome
-            if outcome.state == "none" and named:
-                # Absence contradicts evidence: a request whose evidence named a VM settles only through proof that
-                # exactly that VM was deleted (a removal), never from a lookup that finds nothing (any cloud).
-                logger.warning("Work node %s: absence contradicts a reported VM; unresolved", node.id)
-                return LaunchOutcome("unknown")
-            if conflicted and outcome.state != "none":
-                logger.warning("Work node %s: the launch's evidence names more than one VM; unresolved", node.id)
-                return LaunchOutcome("unknown")
-            if outcome.state != "created" or outcome.instance is None:
-                return outcome
-            # The provider's answer names a candidate; the VM is this launch's only when the one identity
-            # judgment (``target_mismatch``, through an observation of exactly that VM) accepts it against the
-            # binding this launch recorded: owner, account, the exact requested placement and deployment.
+            # The provider ties the VM to the request; the identity judgment (``target_mismatch``, through an
+            # observation of exactly that VM) must also accept it against the binding this launch recorded.
             if not await _verified_settlement(adapter, node, outcome.instance):
                 logger.warning("Work node %s: the settled VM is not proven this launch's; unresolved", node.id)
-                return LaunchOutcome("unknown")
+                return LaunchOutcome("unknown", reported=outcome.reported)
             return outcome
+    except EvidenceNotPersisted:
+        logger.warning("Work node %s: an observed identity could not be persisted; nothing decided", node.id)
+        return LaunchOutcome("unknown")
     except TimeoutError:
         logger.warning("Settling the launch of work node %s did not finish in time; it stays unresolved", node.id)
         return LaunchOutcome("unknown")
@@ -1127,30 +1193,27 @@ async def settled_outcome(adapter, node, *, timeout: float | None = None, persis
         return LaunchOutcome("unknown")
 
 
-def _reported_ids(journal) -> set[str]:
-    """Every immutable ID this launch's evidence named for a request not refused (a refusal names none)."""
-    return {str(i) for r in journal.requests if r.state != "refused" for i in r.named_ids}
-
-
 async def _keep_reported(node, journal, reported):
-    """Persist immutable IDs only a settlement read saw (``LaunchOutcome.reported``: request key, ID) onto the
-    outstanding requests that named them: evidence is kept as soon as it is seen. Only while the row's evidence is
-    still what the settlement read; never on a decided outcome (a bind records its own)."""
+    """Persist identities a read observed (``(request key, ID)`` pairs) onto the requests whose own evidence named
+    them, created ones included: evidence is kept as soon as it is seen (I1). Only while the row's evidence is still
+    what the reader read. Returns the journal as it now stands; raises ``EvidenceNotPersisted`` when it cannot write
+    (the read then stops and nothing is decided)."""
     from app.database import async_session_factory
+    from app.platform.work_node_evidence import EvidenceNotPersisted
 
-    new = {}
+    new: dict[str, list[str]] = {}
     for key, iid in reported:
         request = journal.request(key)
-        if request is not None and request.state == "requested" and iid not in request.named_ids:
+        if request is not None and request.state != "refused" and iid not in request.named_ids:
             new.setdefault(key, []).append(iid)
     if not new:
-        return None
+        return journal
 
     def change(j):
         updated = j
         for key, ids in new.items():
             current = updated.request(key)
-            if current is None or current.state != "requested":
+            if current is None or current.state == "refused":
                 continue
             merged = _merged(current, replace(current, instance_id=None, reported_ids=tuple(ids)))
             updated = updated.with_request(merged)
@@ -1165,11 +1228,10 @@ async def _keep_reported(node, journal, reported):
             change=change,
             expected=_settled_on(node),
         )
-    except Exception:
-        logger.warning("Work node %s: could not record the IDs its settlement saw", node.id)
-        return None
+    except Exception as exc:
+        raise EvidenceNotPersisted(type(exc).__name__) from exc
     if written is None:
-        return None
+        raise EvidenceNotPersisted("the row's evidence changed")
     # The caller's row now reads as written (without marking it changed), so every later guarded write of this
     # worker requires exactly the evidence it persisted.
     from sqlalchemy.orm.attributes import set_committed_value
@@ -1237,7 +1299,15 @@ async def complete_partial_binding(
     ``coordinated_settlement``)."""
     if node.provider_instance_id or not node.gce_instance_name:
         return None
-    outcome = await settled_outcome(adapter, node, timeout=timeout)
+    # The same settlement, evidence persistence and removal handling as every other recovery path.
+    outcome = await settled_outcome(adapter, node, timeout=timeout, persist=True)
+    if outcome.state == "removed" and outcome.instance is not None:
+        if outcome.instance.name != node.gce_instance_name:
+            return None
+        written = await bind_found(
+            session_factory, node, outcome.instance, removed=outcome.removed, unclaimed=unclaimed
+        )
+        return {"removed": True} if written else None
     instance = outcome.instance if outcome.state == "created" else None
     if instance is None or instance.name != node.gce_instance_name or not instance.provider_instance_id:
         return None
@@ -1369,24 +1439,29 @@ async def bind_found(
     )
 
 
-async def _record_removal(session_factory, node, instance, removed: frozenset[str], *, unclaimed: bool) -> dict | None:
+async def _record_removal(session_factory, node, instance, removed: frozenset[str], *, unclaimed: bool):
     """Record the provider's proof that every VM this launch named was made and then deleted: a durable removal on
     the journal, written only while the row's evidence is still what the settlement read and the row is unbound.
+    A recorded removal grows to a proven superset (a VM found later and proven deleted too), never shrinks.
     The removal record it wrote, or None."""
-    record = {
-        "ids": sorted(removed),
-        "instance_name": instance.name,
-        "zone": instance.zone,
-        "operation": instance.answered_by,
-        "proven_at": _now().isoformat(),
-    }
-    record = {k: v for k, v in record.items() if v is not None}
+    from app.platform.work_node_evidence import Removal
 
     zone = str(instance.zone or "").rsplit("/", 1)[-1]
 
     def change(journal):
-        if journal.removal is not None:
-            return journal if set(journal.removal.get("ids") or ()) == removed else None
+        existing = journal.removal
+        if existing is not None:
+            if set(existing.ids) == set(removed):
+                return journal
+            if not set(existing.ids) < set(removed):
+                return None  # a removal only ever grows: a narrower or different proof is never written over one
+        record = Removal(
+            ids=tuple(sorted(removed)),
+            instance_name=(existing.instance_name if existing is not None else None) or str(instance.name or ""),
+            zone=(existing.zone if existing is not None else None) or str(instance.zone or ""),
+            proven_at=_now().isoformat(),
+            operation=(existing.operation if existing is not None else None) or instance.answered_by or None,
+        )
         updated = journal
         for request in journal.requests:
             if request.state == "refused" or str(request.zone or "").rsplit("/", 1)[-1] != zone:
@@ -1412,7 +1487,7 @@ async def _record_removal(session_factory, node, instance, removed: frozenset[st
     return written.removal if written is not None else None
 
 
-def _journal_removal(node) -> dict | None:
+def _journal_removal(node):
     from app.platform.work_node_journal import JournalError, read_journal
 
     try:

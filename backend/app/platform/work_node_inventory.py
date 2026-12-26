@@ -142,6 +142,9 @@ class RequestOutcome:
 # The callback a launch's sender records evidence with while a request is outstanding (``send_request``'s
 # ``report``): each call carries everything known so far, as an ``uncertain`` RequestOutcome.
 ReportEvidence = Callable[[RequestOutcome], Awaitable[None]]
+# The callback a settlement read passes each newly observed (request key, immutable ID) to as soon as it is seen
+# (``launch_facts``'s ``report``): the lifecycle persists it before the read goes on; a failure stops the read.
+ReportIdentities = Callable[[frozenset[tuple[str, str]]], Awaitable[None]]
 
 
 @dataclass(frozen=True)
@@ -171,6 +174,9 @@ class InstanceObservation:
     gpu_model: str | None = None
     failure_reason: str | None = None
     failure_message: str | None = None
+    # The provider's deletion facts for exactly this VM (``work_node_evidence.DELETION_*``): anything but "none" means
+    # the VM may not be used, contacted or deleted again (``work_node_evidence.observation_authorizes``).
+    deletion: str = "none"
 
 
 def proves_released(observation) -> bool:
@@ -244,8 +250,15 @@ def released_record(node) -> dict | None:
             journal = read_journal(getattr(node, "provider_metadata", None))
         except JournalError:
             return None
+        from app.platform.work_node_evidence import proof_covers
+
         removal = journal.removal if journal is not None else None
-        if binding.get("instance_name") or removal is None or gone.get("removal") != removal:
+        if removal is None or binding.get("provider_instance_id") or gone.get("removal") != removal:
+            return None
+        if binding.get("instance_name") and binding.get("instance_name") != removal.instance_name:
+            return None  # a row bound by name alone is released only for the VM under that name
+        # The proof must cover every identity the launch has named so far: one learned later voids it (I4).
+        if not proof_covers((gone.get("removal") or {}).get("ids"), journal):
             return None
         return gone if gone.get("absence_proven") is True else None
     facts = _proof_facts(binding)
@@ -256,6 +269,15 @@ def released_record(node) -> dict | None:
         return gone if state == "simulated" and gone.get("simulated") is True else None
     if not facts["instance_id"]:
         return None
+    from app.platform.work_node_evidence import identities
+    from app.platform.work_node_journal import JournalError, read_journal
+
+    try:
+        named = identities(read_journal(getattr(node, "provider_metadata", None)))
+    except JournalError:
+        return None
+    if not named <= {str(facts["instance_id"])}:
+        return None  # the launch has named another VM since: this proof does not cover it (I4)
     if state == "terminated" and gone.get("identity_matches") is True:
         return gone
     if state == "absent" and gone.get("absence_proven") is True:
@@ -263,9 +285,9 @@ def released_record(node) -> dict | None:
     return None
 
 
-def removal_release_proof(removal: dict, *, at: str, evidence_gap: str | None) -> dict:
+def removal_release_proof(removal, *, at: str, evidence_gap: str | None) -> dict:
     """The durable release proof for VMs proven deleted outside bioAF (``released_record`` validates it)."""
-    return {"removal": removal, "at": at, "absence_proven": True, "evidence_gap": evidence_gap}
+    return {"removal": dict(removal), "at": at, "absence_proven": True, "evidence_gap": evidence_gap}
 
 
 def vm_evidence(node) -> str:

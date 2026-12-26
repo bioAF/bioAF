@@ -12,6 +12,8 @@ import threading
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+
+from tests.support.work_node_clouds import launch_facts_mock
 from sqlalchemy import select, text
 
 from app.adapters.work_nodes.ec2 import Ec2WorkNodeProvider
@@ -971,7 +973,7 @@ async def test_a_stop_never_binds_a_listed_vm_without_its_launch_settled(
             (iid,) = ec2.instances
             ec2.boot(iid, "34.0.0.7")  # listed and tagged for this session and attempt
             settle = AsyncMock(return_value=LaunchOutcome("unknown"))
-            with patch.object(adapter, "settle_launch", settle):
+            with patch.object(adapter, "launch_facts", launch_facts_mock(side_effect=settle)):
                 status = await _stop(comp_bio_user, node_id)
     assert status == "stop_failed"
     assert settle.await_count == 1
@@ -1049,12 +1051,12 @@ async def test_an_interrupted_launch_with_nothing_outstanding_is_settled_not_lef
         {"version": 2, "requests": requests, "runner": {"process": "gone"}, "reserved_at": reserved},
     )
     adapter = MagicMock()
-    adapter.settle_launch = AsyncMock()
+    adapter.launch_facts = launch_facts_mock()
     with patch.object(work_node_lifecycle, "runner_may_still_run", return_value=False):
         await work_node_lifecycle.advance_launches(adapter, async_session_factory)
     row = await _fresh(node_id)
     assert row.status == "failed"
-    assert adapter.settle_launch.await_count == 0  # nothing was sent that could have made a VM
+    assert adapter.launch_facts.await_count == 0  # nothing was sent that could have made a VM
 
 
 @pytest.mark.asyncio
@@ -1092,7 +1094,7 @@ async def test_two_workers_never_claim_the_same_discovery_round(session, comp_bi
         return LaunchOutcome("unknown")
 
     adapter = MagicMock()
-    adapter.settle_launch = AsyncMock(side_effect=slow_settle)
+    adapter.launch_facts = launch_facts_mock(side_effect=slow_settle)
     now = datetime.now(timezone.utc)
     with patch.object(work_node_lifecycle, "runner_may_still_run", return_value=False):
         rounds = [
@@ -1104,7 +1106,7 @@ async def test_two_workers_never_claim_the_same_discovery_round(session, comp_bi
         await asyncio.sleep(0.5)
         gate.set()
         await asyncio.gather(*rounds)
-    assert adapter.settle_launch.await_count == 1
+    assert adapter.launch_facts.await_count == 1
     stored = read_journal((await _fresh(node_id)).provider_metadata)
     assert stored.discovery.rounds == 1
 
@@ -1200,8 +1202,8 @@ async def test_a_binding_recorded_without_its_immutable_id_is_completed_from_set
             state="running", identity_matches=True
         )
     )
-    adapter.settle_launch = AsyncMock(
-        return_value=LaunchOutcome(
+    adapter.launch_facts = launch_facts_mock(
+        LaunchOutcome(
             "created",
             ManagedInstance(
                 name="bioaf-worknode-x",
@@ -1250,7 +1252,7 @@ async def test_a_partial_binding_that_cannot_be_completed_fails_at_its_readiness
     )
     await session.commit()
     adapter = MagicMock()
-    adapter.settle_launch = AsyncMock(return_value=LaunchOutcome("unknown"))
+    adapter.launch_facts = launch_facts_mock(LaunchOutcome("unknown"))
     with patch.object(work_node_lifecycle, "runner_may_still_run", return_value=False):
         await work_node_lifecycle.advance_launches(adapter, async_session_factory)
     row = await _fresh(node_id)
@@ -1294,8 +1296,8 @@ async def test_a_failed_partial_launch_still_has_its_binding_completed_within_bo
             state="running", identity_matches=True
         )
     )
-    adapter.settle_launch = AsyncMock(
-        return_value=LaunchOutcome(
+    adapter.launch_facts = launch_facts_mock(
+        LaunchOutcome(
             "created",
             ManagedInstance(
                 name="bioaf-worknode-x",
@@ -1311,7 +1313,7 @@ async def test_a_failed_partial_launch_still_has_its_binding_completed_within_bo
         await work_node_lifecycle.advance_launches(adapter, async_session_factory)  # same minute: no second read
     row = await _fresh(node_id)
     assert (row.status, row.provider_instance_id) == ("failed", "77")
-    assert adapter.settle_launch.await_count == 1
+    assert adapter.launch_facts.await_count == 1
 
 
 @pytest.mark.asyncio
@@ -1450,7 +1452,7 @@ async def test_a_later_round_never_starts_while_an_earlier_rounds_read_is_in_fli
         return LaunchOutcome("unknown")
 
     adapter = MagicMock()
-    adapter.settle_launch = AsyncMock(side_effect=slow_settle)
+    adapter.launch_facts = launch_facts_mock(side_effect=slow_settle)
     now = work_node_lifecycle._now()
     with patch.object(work_node_lifecycle, "runner_may_still_run", return_value=False):
         first = asyncio.create_task(
@@ -1462,7 +1464,7 @@ async def test_a_later_round_never_starts_while_an_earlier_rounds_read_is_in_fli
         await work_node_lifecycle._discovery_round(
             adapter, async_session_factory, await _fresh(node_id), current, later
         )
-        assert adapter.settle_launch.await_count == 1  # never a second read while the first is in flight
+        assert adapter.launch_facts.await_count == 1  # never a second read while the first is in flight
         gate.set()
         await first
     stored = read_journal((await _fresh(node_id)).provider_metadata)
@@ -1481,7 +1483,7 @@ async def test_a_discovery_read_is_bounded_and_its_round_released(session, comp_
         await asyncio.sleep(30)
 
     adapter = MagicMock()
-    adapter.settle_launch = AsyncMock(side_effect=never)
+    adapter.launch_facts = launch_facts_mock(side_effect=never)
     with (
         patch.object(work_node_lifecycle, "runner_may_still_run", return_value=False),
         patch.object(work_node_lifecycle, "SETTLE_READ_TIMEOUT", 0.2),
@@ -1737,7 +1739,7 @@ async def test_two_workers_resuming_a_partial_binding_read_the_provider_once(ses
         return LaunchOutcome("unknown")
 
     adapter = MagicMock()
-    adapter.settle_launch = AsyncMock(side_effect=slow)
+    adapter.launch_facts = launch_facts_mock(side_effect=slow)
     with patch.object(work_node_lifecycle, "runner_may_still_run", return_value=False):
         passes = [
             asyncio.create_task(work_node_lifecycle.advance_launches(adapter, async_session_factory)) for _ in range(2)
@@ -1745,7 +1747,7 @@ async def test_two_workers_resuming_a_partial_binding_read_the_provider_once(ses
         await asyncio.sleep(0.5)
         gate.set()
         await asyncio.gather(*passes)
-    assert adapter.settle_launch.await_count == 1
+    assert adapter.launch_facts.await_count == 1
 
 
 # -- Round 9: production configurations end to end (launch, readiness, Stop with a real save) -------------
@@ -1963,12 +1965,12 @@ async def test_one_malformed_journal_never_stops_the_heartbeat_from_advancing_ot
         },
     )
     adapter = MagicMock()
-    adapter.settle_launch = AsyncMock(
-        return_value=__import__("app.platform.work_node_inventory", fromlist=["x"]).LaunchOutcome("unknown")
+    adapter.launch_facts = launch_facts_mock(
+        __import__("app.platform.work_node_inventory", fromlist=["x"]).LaunchOutcome("unknown")
     )
     with patch.object(work_node_lifecycle, "runner_may_still_run", return_value=False):
         await work_node_lifecycle.advance_launches(adapter, async_session_factory)
-    assert adapter.settle_launch.await_count == 1  # the good launch's discovery round ran
+    assert adapter.launch_facts.await_count == 1  # the good launch's discovery round ran
     assert (await _fresh(good)).status == "starting"
 
 
@@ -2017,7 +2019,7 @@ async def test_a_settled_vm_is_never_bound_once_the_journal_recorded_another_imm
         )
 
     adapter = MagicMock()
-    adapter.settle_launch = AsyncMock(side_effect=settle_while_rejournaled)
+    adapter.launch_facts = launch_facts_mock(side_effect=settle_while_rejournaled)
     adapter.observe_instance = AsyncMock(return_value=InstanceObservation(state="running", identity_matches=True))
     node = await _fresh(node_id)
     with (
@@ -2099,8 +2101,8 @@ async def test_a_capacity_refusal_before_failover_never_shortens_the_alternates_
         },
     )
     adapter = MagicMock()
-    adapter.settle_launch = AsyncMock(
-        return_value=LaunchOutcome(
+    adapter.launch_facts = launch_facts_mock(
+        LaunchOutcome(
             "created",
             ManagedInstance(
                 name="bioaf-worknode-x",
@@ -4031,7 +4033,7 @@ async def test_a_negative_settlement_applies_only_to_the_evidence_it_read(
 
         with (
             patch.object(work_node_lifecycle, "runner_may_still_run", return_value=False),
-            patch.object(adapter, "settle_launch", AsyncMock(side_effect=answered_while_settling)),
+            patch.object(adapter, "launch_facts", launch_facts_mock(side_effect=answered_while_settling)),
         ):
             await work_node_lifecycle.advance_launches(adapter, async_session_factory)
     row = await _fresh(node_id)

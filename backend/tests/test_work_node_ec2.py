@@ -12,6 +12,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from app.adapters.base import WorkNodeProvider
+
 from app.platform.work_node_journal import coerce_requests
 
 from app.settings_contract import ComputeMode
@@ -21,9 +23,9 @@ from app.exceptions import ValidationError
 from app.platform.work_node_inventory import Placement
 
 
-def _aws_provider() -> Ec2VmInstance:
+def _aws_provider(cls=Ec2VmInstance):
     """An EC2 provider in real (non-local) mode with networking config preloaded."""
-    p = build_mode_adapter(Ec2VmInstance, mode=ComputeMode.KUBERNETES)
+    p = build_mode_adapter(cls, mode=ComputeMode.KUBERNETES)
     p._aws_config = {
         "aws_region": "us-west-1",
         "aws_account_id": "111122223333",
@@ -299,7 +301,9 @@ def test_every_machine_type_has_an_ec2_instance_type():
 
 
 async def _ec2_settle(requests, reservations=(), error=None):
-    p = _aws_provider()
+    from app.adapters.work_nodes.ec2 import Ec2WorkNodeProvider
+
+    p = _aws_provider(Ec2WorkNodeProvider)  # settlement is a Work Node provider capability (the BAL's template)
     ec2 = MagicMock()
     # Settlement reads every page of the client-token listing (step 11).
     paginate = ec2.get_paginator.return_value.paginate
@@ -412,7 +416,7 @@ async def test_ec2_settlement_reads_in_the_requests_recorded_region():
         "region": "eu-west-2",
     }
     with patch.object(p, "_client", side_effect=client):
-        await p.settle_launch(coerce_requests([request]), session_id=7)
+        await WorkNodeProvider.settle_launch(p, coerce_requests([request]), session_id=7)
     assert regions == ["eu-west-2"]
 
 
@@ -421,7 +425,9 @@ async def test_ec2_settlement_without_any_known_region_stays_unknown_and_never_r
     p = _aws_provider()
     request = {"key": "subnet-a", "state": "requested", "idempotency": "t", "location": "111122223333"}
     with patch.object(p, "_client", side_effect=AssertionError("read with the current configuration")):
-        assert (await p.settle_launch(coerce_requests([request]), session_id=7)).state == "unknown"
+        assert (await WorkNodeProvider.settle_launch(p, coerce_requests([request]), session_id=7)).state == "unknown"
     with patch.object(p, "_client", return_value=MagicMock()) as client:
-        await p.settle_launch(coerce_requests([request]), session_id=7, deployment={"region": "us-west-1"})
+        await WorkNodeProvider.settle_launch(
+            p, coerce_requests([request]), session_id=7, deployment={"region": "us-west-1"}
+        )
     assert client.call_args.kwargs["region"] == "us-west-1"

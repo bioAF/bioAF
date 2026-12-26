@@ -6,9 +6,11 @@ continue under the new owners.
 """
 
 from datetime import datetime, timedelta, timezone
-from unittest.mock import AsyncMock, patch
+from unittest.mock import patch
 
 import pytest
+
+from tests.support.work_node_clouds import launch_facts_mock
 import pytest_asyncio
 from sqlalchemy import select
 
@@ -144,12 +146,12 @@ async def test_an_in_flight_launch_with_a_version_one_journal_is_settled_by_the_
     node.created_at = datetime.now(timezone.utc) - timedelta(minutes=10)
     await session.commit()
     adapter = adapter_double()
-    adapter.settle_launch = AsyncMock(return_value=LaunchOutcome("none"))
+    adapter.launch_facts = launch_facts_mock(LaunchOutcome("none"))
     with patch("app.services.work_node_lifecycle.runner_may_still_run", return_value=False):
         await work_node_lifecycle.advance_launches(adapter, async_session_factory)
     row = await _fresh(session, node.id)
     assert row.status == "failed"
-    requests = adapter.settle_launch.await_args.args[0]
+    requests = adapter.launch_facts.await_args.args[0]
     assert [(r.key, r.state, r.zone, r.location) for r in requests] == [
         ("us-central1-b", "requested", "us-central1-b", "proj")
     ]

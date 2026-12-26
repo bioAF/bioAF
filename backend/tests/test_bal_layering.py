@@ -995,7 +995,19 @@ def test_the_catalog_data_exemption_is_exactly_one_tag_per_cloud():
         assert sorted(str(t) for t in tags) == sorted(POLICY), tags
 
 
-@pytest.mark.parametrize("method", ["send_request", "settle_launch"])
+@pytest.mark.parametrize("adapter", ["gce", "ec2"])
+def test_no_work_node_adapter_decides_a_launch_outcome(adapter):
+    """Providers collect facts only: the launch outcome is the shared verdict's (``settle_launch`` is the BAL's own
+    template over ``launch_facts`` and ``work_node_evidence.launch_verdict``), never a provider's override."""
+    from app.adapters.base import WorkNodeProvider
+    from app.adapters.work_nodes.ec2 import Ec2WorkNodeProvider
+    from app.adapters.work_nodes.gce import GCEWorkNodeProvider
+
+    impl = {"gce": GCEWorkNodeProvider, "ec2": Ec2WorkNodeProvider}[adapter]
+    assert impl.settle_launch is WorkNodeProvider.settle_launch
+
+
+@pytest.mark.parametrize("method", ["send_request", "launch_facts"])
 @pytest.mark.parametrize("adapter", ["gce", "ec2"])
 def test_both_work_node_adapters_implement_the_declared_launch_evidence_contract(adapter, method):
     """Rule 1: the BAL declares the typed launch evidence contract (typed requests in, a reporting callback, typed

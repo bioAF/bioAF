@@ -44,7 +44,8 @@ from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from app.platform.work_node_inventory import LaunchOutcome, Placement, ReportEvidence, RequestOutcome
+    from app.platform.work_node_evidence import LaunchFacts
+    from app.platform.work_node_inventory import Placement, ReportEvidence, ReportIdentities, RequestOutcome
     from app.platform.work_node_journal import LaunchRequest
 
 logger = logging.getLogger("bioaf.adapters.work_nodes.ec2")
@@ -818,125 +819,128 @@ class Ec2VmInstance(VmInstance):
             logger.exception("Failed to list EC2 work nodes")
             return []
 
-    async def settle_launch(
+    async def launch_facts(
         self,
         requests: "Sequence[LaunchRequest]",
         *,
         session_id: int,
         attempt_id: str | None = None,
         deployment: dict | None = None,
-    ) -> "LaunchOutcome":
-        """Settle a launch attempt from its recorded RunInstances requests (see LaunchOutcome).
-
-        Refused by AWS: no instance from that request. Otherwise every instance launched with one of the
-        attempt's client tokens (all pages, any state) or under an answered instance ID is read. Exactly
-        one such instance is the answer; two are a conflict (unknown). DescribeInstances is eventually
-        consistent, so an empty read proves nothing while any request is unanswered or was answered with
-        an instance it cannot find yet.
-        """
-        from app.platform.work_node_inventory import LaunchOutcome, ManagedInstance
+        report: "ReportIdentities | None" = None,
+    ) -> "LaunchFacts":
+        """Every EC2 fact about a launch's recorded RunInstances requests, normalized and undecided
+        (``work_node_evidence``): every instance launched with one of the attempt's client tokens (all pages, any
+        state) or under a reported instance ID, its visibility and its deletion state. Each page's instances are
+        passed to ``report`` as soon as the page is read; a ``report`` that fails stops the read.
+        DescribeInstances is eventually consistent: a request with no instance found stays unknown."""
+        from app.platform.work_node_evidence import (
+            DELETION_DELETED,
+            DELETION_DELETING,
+            DELETION_NONE,
+            REQUEST_MADE,
+            REQUEST_UNKNOWN,
+            InstanceFact,
+            LaunchFacts,
+        )
         from app.platform.work_node_journal import coerce_requests
 
         live = [r for r in coerce_requests(requests) if r.state != "refused"]
         if not live:
-            return LaunchOutcome("none")
+            return LaunchFacts()
         if self.is_local:
-            return LaunchOutcome("unknown")
+            return LaunchFacts(requests={r.key: REQUEST_UNKNOWN for r in live}, complete=False)
         tokens = [r.idempotency for r in live if r.idempotency]
-        # Every immutable ID a request's reply reported, answered "created" or kept as unverified evidence.
-        answered_ids = [r.instance_id for r in live if r.instance_id]
-        # A request answered "created" without the instance's ID (an older journal) proves a VM was made:
-        # nothing about it can settle to "none".
-        created_unnamed = any(r.state == "created" and not r.instance_id for r in live)
-        # The Region the requests were sent in (each request's own, else the launch's recorded target), never
-        # the account and never the current configuration.
+        named = {i for r in live for i in r.named_ids}
         regions = {r.region for r in live if r.region} | (
             {str(deployment["region"])} if isinstance(deployment, dict) and deployment.get("region") else set()
         )
-        if len(regions) != 1:
-            return LaunchOutcome("unknown")  # one launch is one known Region; anything else is not provable
         found: dict[str, dict] = {}
+        complete = len(regions) == 1  # one launch is one known Region; anything else is not provable
 
-        def reported() -> frozenset:
-            """(request key, instance ID) for every instance this read saw, kept by the lifecycle as evidence on
-            every outcome (a partial read, two matches and an unverified candidate included)."""
-            pairs = set()
-            for iid, inst in found.items():
-                token = inst.get("ClientToken")
-                owners = [r.key for r in live if (token and r.idempotency == token) or iid in r.named_ids]
-                pairs.update((key, iid) for key in owners)
-            return frozenset(pairs)
-
-        try:
-            await self.load_config()
-            # Read where the requests were sent (their recorded Region), never the current configuration's.
-            ec2 = self._client("ec2", region=next(iter(regions)))
-            if tokens:
-                paginator = ec2.get_paginator("describe_instances")
-                pages = paginator.paginate(Filters=[{"Name": "client-token", "Values": tokens}])
-                iterator = iter(pages)
-                while True:
-                    # One page at a time, each one's instances kept as soon as it is read: a later page that fails
-                    # never loses what the earlier ones showed.
-                    page = await asyncio.to_thread(next, iterator, None)
-                    if page is None:
-                        break
-                    for reservation in page.get("Reservations", []):
-                        for inst in reservation.get("Instances", []):
-                            found[inst["InstanceId"]] = inst
-            for iid in answered_ids:
-                if iid in found:
-                    continue
-                inst = await self._describe_instance(ec2, iid)
-                if inst is _UNKNOWN:
-                    return LaunchOutcome("unknown", reported=reported())
-                if inst is not None:
-                    found[iid] = inst
-        except Exception as exc:
-            logger.warning("Could not read the launch of work node %s: %s", session_id, type(exc).__name__)
-            return LaunchOutcome("unknown", reported=reported())
-        if len(found) > 1:
-            logger.warning("Work node %s: %d instances answer one launch; not binding any", session_id, len(found))
-            return LaunchOutcome("unknown", reported=reported())
-        if len(found) == 1:
-            (inst,) = found.values()
-            # The one instance answers the launch only when nothing else is unsettled: every answered request
-            # named this instance, and no other request is still unanswered (its instance may not be listed yet).
-            if any(i != inst["InstanceId"] for i in answered_ids):
-                logger.warning("Work node %s: the listed instance is not the recorded answer", session_id)
-                return LaunchOutcome("unknown", reported=reported())
+        def owner(inst: dict):
             token = inst.get("ClientToken")
-            # Correlation: the instance answers a request only through that request's own recorded ClientToken.
-            # One found by an answered ID whose request recorded another token (or found under no recorded
-            # token at all) is not this launch's answer.
-            if (tokens and token not in tokens) or any(
-                r.idempotency and r.idempotency != token for r in live if r.instance_id == inst["InstanceId"]
-            ):
-                logger.warning("Work node %s: the instance is not correlated with a recorded request", session_id)
-                return LaunchOutcome("unknown", reported=reported())
-            unanswered_elsewhere = [r for r in live if r.state == "requested" and r.idempotency != token]
-            if unanswered_elsewhere:
-                return LaunchOutcome("unknown", reported=reported())
+            by_token = next((r for r in live if token and r.idempotency == token), None)
+            return by_token or next((r for r in live if inst["InstanceId"] in r.named_ids), None)
+
+        async def take(instances_seen: list[dict]) -> None:
+            new = []
+            for inst in instances_seen:
+                found[inst["InstanceId"]] = inst
+                request = owner(inst)
+                if request is not None and inst["InstanceId"] not in request.named_ids:
+                    new.append((request.key, inst["InstanceId"]))
+            if new and report is not None:
+                await report(frozenset(new))  # a failure stops this read
+
+        if complete:
+            try:
+                await self.load_config()
+                # Read where the requests were sent (their recorded Region), never the current configuration's.
+                ec2 = self._client("ec2", region=next(iter(regions)))
+            except Exception as exc:
+                logger.warning("Could not read the launch of work node %s: %s", session_id, type(exc).__name__)
+                complete = False
+        if complete and tokens:
+            try:
+                pages = iter(
+                    ec2.get_paginator("describe_instances").paginate(
+                        Filters=[{"Name": "client-token", "Values": tokens}]
+                    )
+                )
+            except Exception:
+                complete, pages = False, iter(())
+            while True:
+                # One page at a time, each one's instances reported as soon as it is read: a later page that fails,
+                # times out or is cancelled never loses what earlier pages showed.
+                try:
+                    page = await asyncio.to_thread(next, pages, None)
+                except Exception as exc:
+                    logger.warning("Could not read the launch of work node %s: %s", session_id, type(exc).__name__)
+                    complete = False
+                    break
+                if page is None:
+                    break
+                await take([i for res in page.get("Reservations", []) for i in res.get("Instances", [])])
+        if complete:
+            for iid in sorted(named - set(found)):
+                try:
+                    inst = await self._describe_instance(ec2, iid)
+                except Exception:
+                    inst = _UNKNOWN
+                if inst is _UNKNOWN:
+                    complete = False
+                    break
+                if inst is not None:
+                    await take([inst])
+        facts = []
+        for iid, inst in found.items():
+            request = owner(inst)
+            state = inst.get("State", {}).get("Name")
+            token = inst.get("ClientToken")
             tags = {t["Key"]: t["Value"] for t in inst.get("Tags", [])}
-            return LaunchOutcome(
-                "created",
-                ManagedInstance(
-                    name=inst["InstanceId"],
-                    session_id=tags.get("bioaf-session"),
+            facts.append(
+                InstanceFact(
+                    id=iid,
+                    request_key=request.key if request is not None else None,
+                    # The provider ties it to a request only through that request's own recorded ClientToken.
+                    tied=bool(request is not None and token and request.idempotency == token),
+                    visible=state not in ("terminated",),
+                    deletion={"terminated": DELETION_DELETED, "shutting-down": DELETION_DELETING}.get(
+                        state, DELETION_NONE
+                    ),
+                    name=iid,
                     zone=inst.get("Placement", {}).get("AvailabilityZone"),
-                    provider_instance_id=inst["InstanceId"],
+                    session_id=tags.get("bioaf-session"),
                     launch_attempt_id=tags.get("bioaf-launch"),
+                    answered_by=token or None,
                     native_type=inst.get("InstanceType"),
                     image_id=inst.get("ImageId"),
-                    state=inst.get("State", {}).get("Name"),
-                    answered_by=token or None,  # the token the instance itself reports
-                ),
-                reported=reported(),
+                    state=state,
+                )
             )
-        # Nothing listed: proof only if every live request was answered and none named or made an instance.
-        if any(r.state == "requested" for r in live) or answered_ids or created_unnamed:
-            return LaunchOutcome("unknown", reported=reported())
-        return LaunchOutcome("none")
+        owned = {f.request_key for f in facts if f.request_key}
+        states = {r.key: (REQUEST_MADE if r.key in owned else REQUEST_UNKNOWN) for r in live}
+        return LaunchFacts(instances=tuple(facts), requests=states, complete=complete)
 
     async def inventory_instances(self) -> list:
         """Every existing (not terminated) bioAF Work Node instance in the Region, including stopped

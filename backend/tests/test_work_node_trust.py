@@ -11,6 +11,8 @@ from dataclasses import replace
 
 import pytest
 
+from tests.support.work_node_clouds import launch_facts_mock
+
 from tests.support.work_node_clouds import adapter_double, reserve, seed_working_bucket, stop_double
 
 from app.platform.work_node_journal import coerce_requests
@@ -420,7 +422,7 @@ async def test_stop_of_an_unbound_launch_keeps_the_node_when_the_provider_cannot
     await _unbound(session, durable_node)
     durable_node.provider_metadata = _journal(REQUESTED)
     await session.commit()
-    adapter.settle_launch = AsyncMock(side_effect=TimeoutError("timeout"))
+    adapter.launch_facts = launch_facts_mock(side_effect=TimeoutError("timeout"))
     response = await client.post(f"/api/v1/work-nodes/sessions/{durable_node.id}/stop", headers=_bearer(comp_bio_token))
     assert response.status_code == 200
     row = await _row(session, durable_node.id)
@@ -441,8 +443,8 @@ async def test_stop_of_an_unbound_launch_binds_the_found_instance_and_saves_it(
     await _unbound(session, durable_node)
     durable_node.provider_metadata = _journal(REQUESTED)
     await session.commit()
-    adapter.settle_launch = AsyncMock(
-        return_value=LaunchOutcome(
+    adapter.launch_facts = launch_facts_mock(
+        LaunchOutcome(
             "created",
             instance=ManagedInstance(
                 name="bioaf-worknode-1",
@@ -477,8 +479,8 @@ async def test_stop_of_an_unbound_launch_keeps_the_node_when_the_found_instance_
     await _unbound(session, durable_node)
     durable_node.provider_metadata = _journal(REQUESTED)
     await session.commit()
-    adapter.settle_launch = AsyncMock(
-        return_value=LaunchOutcome(
+    adapter.launch_facts = launch_facts_mock(
+        LaunchOutcome(
             "created",
             instance=ManagedInstance(
                 name="bioaf-worknode-1", session_id=str(durable_node.id), zone="us-central1-c", launch_attempt_id="x"
@@ -502,14 +504,14 @@ async def test_stop_of_an_unbound_launch_completes_only_when_the_provider_confir
     durable_node.provider_metadata = _journal(REQUESTED)
     await session.commit()
     adapter.inventory_instances = AsyncMock(return_value=[])
-    adapter.settle_launch = AsyncMock(return_value=LaunchOutcome("none"))
+    adapter.launch_facts = launch_facts_mock(LaunchOutcome("none"))
     response = await client.post(f"/api/v1/work-nodes/sessions/{durable_node.id}/stop", headers=_bearer(comp_bio_token))
     assert response.json()["status"] == "stopped"
     # Exactly the recorded requests; one recorded without a send time carries the session's creation (plan 4.6).
-    passed = adapter.settle_launch.await_args.args[0]
+    passed = adapter.launch_facts.await_args.args[0]
     assert [replace(r, sent_at=None) for r in passed] == [replace(r, sent_at=None) for r in coerce_requests(REQUESTED)]
     assert all(r.sent_at for r in passed)
-    assert adapter.settle_launch.await_args.kwargs["session_id"] == durable_node.id
+    assert adapter.launch_facts.await_args.kwargs["session_id"] == durable_node.id
     assert not adapter.saves and not adapter.delete_instance.await_count
     row = await _row(session, durable_node.id)
     assert row.sync_private_key is None
@@ -568,7 +570,7 @@ async def test_an_unbound_launch_without_a_settled_outcome_keeps_its_key(
         durable_node.provider_metadata = _journal(REQUESTED)
     await session.commit()
     adapter.inventory_instances = AsyncMock(return_value=[])
-    adapter.settle_launch = AsyncMock(return_value=LaunchOutcome("unknown" if case == "unknown" else "none"))
+    adapter.launch_facts = launch_facts_mock(LaunchOutcome("unknown" if case == "unknown" else "none"))
     if case == "in_flight":
         work_node_service._LAUNCHING.add(durable_node.id)
     try:
@@ -579,7 +581,7 @@ async def test_an_unbound_launch_without_a_settled_outcome_keeps_its_key(
     assert (row.status, row.stop_failure) == ("stop_failed", "state_unknown")
     assert row.sync_private_key == "sync-private"
     if case != "unknown":
-        adapter.settle_launch.assert_not_called()
+        adapter.launch_facts.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -593,8 +595,8 @@ async def test_an_unbound_launch_whose_requests_settled_to_a_vm_binds_and_saves_
     durable_node.provider_metadata = _journal(REQUESTED)
     await session.commit()
     adapter.inventory_instances = AsyncMock(return_value=[])
-    adapter.settle_launch = AsyncMock(
-        return_value=LaunchOutcome(
+    adapter.launch_facts = launch_facts_mock(
+        LaunchOutcome(
             "created",
             ManagedInstance(
                 name="bioaf-worknode-1",
@@ -692,7 +694,7 @@ async def test_stop_of_an_unbound_launch_never_overwrites_a_binding_recorded_mea
             ),
         )
 
-    adapter.settle_launch = AsyncMock(side_effect=settle_while_the_launch_records_its_vm)
+    adapter.launch_facts = launch_facts_mock(side_effect=settle_while_the_launch_records_its_vm)
     await client.post(f"/api/v1/work-nodes/sessions/{durable_node.id}/stop", headers=_bearer(comp_bio_token))
     row = await _row(session, durable_node.id)
     assert (row.gce_instance_name, row.gce_zone) == ("recorded", "z-1")

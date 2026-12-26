@@ -9,6 +9,8 @@ keys, and maintenance blocks on active rows and on listed VMs outside them. None
 from unittest.mock import AsyncMock, patch
 
 import pytest
+
+from tests.support.work_node_clouds import launch_facts_mock
 import pytest_asyncio
 from sqlalchemy import select, text
 
@@ -140,7 +142,7 @@ async def test_key_replacement_waits_for_an_unresolved_failed_launch_until_it_se
     adapter = adapter_double()
     adapter.inventory_instances = AsyncMock(return_value=[])
     instance = ManagedInstance(name="vm", session_id=str(failed_unresolved.id), launch_attempt_id="attempt-1")
-    adapter.settle_launch = AsyncMock(return_value=LaunchOutcome(outcome, instance if outcome == "created" else None))
+    adapter.launch_facts = launch_facts_mock(LaunchOutcome(outcome, instance if outcome == "created" else None))
     with (
         patch("app.services.session_credential_service.get_work_node_adapter", return_value=adapter),
         patch("app.services.work_node_service.get_work_node_adapter", return_value=adapter),

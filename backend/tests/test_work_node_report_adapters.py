@@ -65,6 +65,8 @@ async def _gce_report(get, read=None, **over):
     read = read or AsyncMock(return_value=NodeReport(ssh_policy_status="applied"))
     with (
         patch("google.cloud.compute_v1.InstancesClient", return_value=client),
+        # GCE's zone operations: no deletion of this VM (every observation reads its deletion facts).
+        patch("google.cloud.compute_v1.ZoneOperationsClient", return_value=MagicMock(list=MagicMock(return_value=[]))),
         patch.object(provider, "_get_gcp_credentials", return_value=MagicMock()),
         patch("app.services.work_node_contact.read_node_report", read),
     ):
@@ -173,6 +175,8 @@ async def test_gce_the_provider_read_does_not_hold_the_event_loop():
     client.get.side_effect = get
     with (
         patch("google.cloud.compute_v1.InstancesClient", return_value=client),
+        # GCE's zone operations: no deletion of this VM (every observation reads its deletion facts).
+        patch("google.cloud.compute_v1.ZoneOperationsClient", return_value=MagicMock(list=MagicMock(return_value=[]))),
         patch.object(provider, "_get_gcp_credentials", return_value=MagicMock()),
         patch("app.services.work_node_contact.read_node_report", AsyncMock(return_value=NodeReport(None))),
     ):

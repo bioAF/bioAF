@@ -12,85 +12,103 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.adapters.work_nodes.gce import (
-    _UNKNOWN,
-    OperationEvidence,
-    _InsertFact,
-    _request_decision,
-    _RequestFacts,
+from app.platform.work_node_evidence import (
+    DELETION_DELETED,
+    DELETION_DELETING,
+    DELETION_NONE,
+    DELETION_UNKNOWN,
+    REQUEST_MADE,
+    REQUEST_PENDING,
+    REQUEST_REFUSED,
+    REQUEST_UNKNOWN,
+    InstanceFact,
+    LaunchFacts,
+    Removal,
+    identities,
+    launch_verdict,
 )
+from app.platform.work_node_journal import LaunchRequest
 
-_VMS = {"none": None, "unknown": _UNKNOWN, "A": SimpleNamespace(id="A"), "B": SimpleNamespace(id="B")}
-_INSERTS = {
-    "no_insert": (),
-    "succeeded_A": (_InsertFact("op", OperationEvidence("succeeded", target_id="A")),),
-    "succeeded_B": (_InsertFact("op", OperationEvidence("succeeded", target_id="B")),),
-    "failed_no_id": (_InsertFact("op", OperationEvidence("failed", frozenset({"QUOTA"}))),),
-    "failed_A": (_InsertFact("op", OperationEvidence("failed", target_id="A")),),
-    "pending_A": (_InsertFact("op", OperationEvidence("pending", target_id="A")),),
-    "inconclusive": (_InsertFact("op", OperationEvidence("inconclusive")),),
+
+def _journal(named, conflicting, removal):
+    request = LaunchRequest(
+        key="k",
+        state="requested",
+        zone="z",
+        instance_id=named[0] if named else None,
+        reported_ids=tuple(named) if len(named) > 1 else (),
+        reason="conflicting_evidence" if conflicting else None,
+    )
+    return SimpleNamespace(requests=(request,), removal=removal)
+
+
+_INSTANCE_SHAPES = {
+    "none": (),
+    "A_live_tied": (InstanceFact("A", "k", tied=True, visible=True, deletion=DELETION_NONE),),
+    "A_live_untied": (InstanceFact("A", "k", tied=False, visible=True, deletion=DELETION_NONE),),
+    "A_live_deleting": (InstanceFact("A", "k", tied=True, visible=True, deletion=DELETION_DELETING),),
+    "A_live_unknown_deletion": (InstanceFact("A", "k", tied=True, visible=True, deletion=DELETION_UNKNOWN),),
+    "A_deleted": (InstanceFact("A", "k", tied=True, visible=False, deletion=DELETION_DELETED),),
+    "A_absent_undeleted": (InstanceFact("A", "k", tied=True, visible=False, deletion=DELETION_NONE),),
+    "B_live_tied": (InstanceFact("B", "k", tied=True, visible=True, deletion=DELETION_NONE),),
+    "A_deleted_B_live": (
+        InstanceFact("A", "k", tied=True, visible=False, deletion=DELETION_DELETED),
+        InstanceFact("B", "k", tied=True, visible=True, deletion=DELETION_NONE),
+    ),
+    "A_B_deleted": (
+        InstanceFact("A", "k", tied=True, visible=False, deletion=DELETION_DELETED),
+        InstanceFact("B", "k", tied=True, visible=False, deletion=DELETION_DELETED),
+    ),
+}
+_REMOVALS = {
+    "no_removal": None,
+    "removal_A": Removal(ids=("A",), instance_name="vm", zone="z", proven_at="2026-12-25T00:00:00+00:00"),
 }
 
 
-def _spaces():
-    return itertools.product(
-        [(), ("A",), ("A", "B")],  # named
-        list(_VMS),
-        list(_INSERTS),
-        [True, False],  # own
-        [True, False],  # inserts readable
-        [False, True],  # undated
-        [frozenset(), frozenset({"A"}), frozenset({"A", "B"})],  # deleted
-        [frozenset(), frozenset({"A"})],  # deleting
-        [True, False],  # deletes readable
-        [False, True],  # conflicting
-    )
-
-
-def test_the_gce_decision_keeps_every_invariant_over_its_whole_fact_space():
+def test_the_one_verdict_keeps_every_invariant_over_its_whole_fact_space():
+    """``launch_verdict``, the only owner of launch decisions, over every combination of recorded identities,
+    contradictions, recorded removal, release proof, provider facts and request states."""
     checked = 0
-    for named, vm, inserts, own, readable, undated, deleted, deleting, deletes_readable, conflicting in _spaces():
-        facts = _RequestFacts(
-            key="k",
-            zone="z",
-            named=named,
-            conflicting=conflicting or len(named) > 1,
-            own=own,
-            vm=_VMS[vm],
-            inserts=_INSERTS[inserts],
-            inserts_readable=readable,
-            undated=undated,
-            deleted=deleted,
-            deleting=deleting,
-            deletes_readable=deletes_readable,
-        )
-        decision = _request_decision(facts, "bioaf-worknode-1")
-        ids = set(named) | {f.evidence.target_id for f in facts.inserts if f.evidence.target_id}
-        finished = all(f.evidence.state in ("succeeded", "failed") for f in facts.inserts)
-        complete = readable and not undated and finished and facts.vm is not _UNKNOWN
-        label = (named, vm, inserts, own, readable, undated, set(deleted), set(deleting), deletes_readable, conflicting)
-        if decision[0] == "created":
-            # I2: exactly one ID, the visible VM, a successful insert naming it, no deletion activity anywhere.
-            vm_id = facts.vm.id
-            assert complete and ids == {vm_id} and not facts.conflicting, label
-            assert deletes_readable and not (deleted | deleting) & ids, label
-            assert any(f.evidence.state == "succeeded" and f.evidence.target_id == vm_id for f in facts.inserts), label
-        elif decision[0] == "removed":
-            # I3/I4: no VM under the name, every named ID with its own proven delete, nothing still deleting.
-            assert complete and facts.vm is None and ids and ids <= deleted, label
-            assert deletes_readable and not deleting, label
-        elif decision[0] == "none":
-            # Nothing made: no ID anywhere, this request's own inserts all failed.
-            assert complete and facts.vm is None and not ids and own and facts.inserts, label
-            assert all(f.evidence.state == "failed" for f in facts.inserts) and not facts.conflicting, label
+    for named, conflicting, removal, proof, shape, state, complete in itertools.product(
+        [(), ("A",), ("A", "B")],
+        [False, True],
+        list(_REMOVALS),
+        [None, ("A",), ("A", "B")],
+        list(_INSTANCE_SHAPES),
+        [REQUEST_MADE, REQUEST_REFUSED, REQUEST_PENDING, REQUEST_UNKNOWN],
+        [True, False],
+    ):
+        journal = _journal(named, conflicting, _REMOVALS[removal])
+        facts = LaunchFacts(instances=_INSTANCE_SHAPES[shape], requests={"k": state}, complete=complete)
+        verdict = launch_verdict(journal, facts, proof_ids=proof)
+        known = identities(journal) | facts.ids()
+        label = (named, conflicting, removal, proof, shape, state, complete)
+        visible = [i for i in facts.instances if i.visible]
+        if verdict.state == "released":
+            assert proof is not None and known and known <= set(proof), label  # I4
+        elif verdict.state == "authorized":
+            vm = verdict.vm
+            assert vm is not None and known == {vm.id} and vm.tied and vm.visible, label  # I2
+            assert vm.deletion == DELETION_NONE and visible == [vm] and complete, label
+            assert journal.removal is None and not conflicting and state not in (REQUEST_PENDING, REQUEST_UNKNOWN), (
+                label
+            )
+        elif verdict.state == "removed":
+            deleted = {i.id for i in facts.instances if i.deletion == DELETION_DELETED and not i.visible}
+            assert complete and known and known <= deleted and not visible, label  # I3
+        elif verdict.state == "nothing_made":
+            assert complete and not known and state == REQUEST_REFUSED and journal.removal is None, label
+            assert not conflicting, label
         else:
-            assert decision == ("unknown",), label
+            assert verdict.state == "unresolved", label
         checked += 1
-    assert checked == 3 * 4 * 7 * 2 * 2 * 2 * 3 * 2 * 2 * 2
+    assert checked == 3 * 2 * 2 * 3 * len(_INSTANCE_SHAPES) * 4 * 2
 
 
 # -- Sequences through the production callers ------------------------------------------------------------------
 
+import asyncio  # noqa: E402
 import contextlib  # noqa: E402
 from datetime import datetime, timedelta, timezone  # noqa: E402
 from unittest.mock import patch  # noqa: E402
@@ -98,6 +116,7 @@ from unittest.mock import patch  # noqa: E402
 from app import database  # noqa: E402
 from app.platform.work_node_journal import read_journal  # noqa: E402
 from app.services import work_node_lifecycle as lifecycle  # noqa: E402
+from app.services import work_node_records as records  # noqa: E402
 from tests import test_work_node_lifecycle as nodes  # noqa: E402
 from tests.test_work_node_recovery_regressions import initial_timeout, key_eligible, stop_node  # noqa: E402
 
@@ -106,14 +125,85 @@ seed_platform_config = nodes.seed_platform_config
 seed_project = nodes.seed_project
 seed_session_credentials = nodes.seed_session_credentials
 
-_GCE_EVENTS = ("heartbeat", "operator_delete", "restore", "rename", "lose_history", "stop")
-_EC2_EVENTS = ("heartbeat", "operator_terminate", "stop")
+_GCE_EVENTS = (
+    "heartbeat",
+    "interrupt_write",
+    "interrupt_read",
+    "operator_delete",
+    "restore",
+    "rename",
+    "lose_history",
+    "stop",
+)
+_EC2_EVENTS = ("heartbeat", "interrupt_write", "interrupt_read", "operator_terminate", "stop")
+
+
+class _Ledger:
+    """The independent model: every immutable ID the simulated cloud returned to the adapter while a persisting
+    lifecycle worker (heartbeat, Stop) was reading, whatever the application then did with it."""
+
+    def __init__(self):
+        self.ids: set[str] = set()
+        self.recording = False
+        # ``interrupt_read``: the next provider call after one that returned an ID is cancelled; by then the adapter
+        # has processed that answer, so every ID returned before it must already be persisted (``snapshot``).
+        self.interrupt = False
+        self.returned_this_pass = False
+        self.snapshot: set[str] | None = None
+
+    def saw(self, iid) -> None:
+        if self.recording and iid and str(iid) != "0":
+            self.ids.add(str(iid))
+            self.returned_this_pass = True
+
+    def call(self) -> None:
+        if self.interrupt and self.returned_this_pass and self.snapshot is None:
+            self.snapshot = set(self.ids)
+            raise asyncio.CancelledError
+
+
+def _watch_gce(fake, ledger: _Ledger) -> list:
+    real_get, real_list = fake.get, fake.list
+
+    def get(*a, **kw):
+        ledger.call()
+        result = real_get(*a, **kw)
+        if kw.get("instance") or kw.get("operation"):
+            ledger.saw(getattr(result, "id", None) or getattr(result, "target_id", None))
+        return result
+
+    def listed(*a, **kw):
+        ledger.call()
+        for row in real_list(*a, **kw):
+            if getattr(row, "operation_type", "") == "insert":
+                ledger.saw(getattr(row, "target_id", None))
+            yield row
+
+    return [patch.object(fake, "get", side_effect=get), patch.object(fake, "list", side_effect=listed)]
+
+
+def _watch_ec2(fake, ledger: _Ledger) -> list:
+    real_pager = fake.get_paginator
+
+    def pager(*a, **kw):
+        base = real_pager(*a, **kw)
+
+        def pages(**request):
+            ledger.call()
+            for page in base.paginate(**request):
+                for res in page.get("Reservations", []):
+                    for inst in res.get("Instances", []):
+                        ledger.saw(inst.get("InstanceId"))
+                yield page
+                ledger.call()  # the read of the next page
+
+        return SimpleNamespace(paginate=pages)
+
+    return [patch.object(fake, "get_paginator", side_effect=pager)]
 
 
 def _named(row) -> set[str]:
-    journal = read_journal(row.provider_metadata)  # an unreadable journal fails the sequence outright
-    ids = {i for r in journal.requests for i in r.named_ids}
-    return ids | set((journal.removal or {}).get("ids") or ())
+    return set(identities(read_journal(row.provider_metadata)))  # an unreadable journal fails the sequence outright
 
 
 def _live_ids(cloud, fake) -> set[str]:
@@ -122,76 +212,133 @@ def _live_ids(cloud, fake) -> set[str]:
     return {str(vm.id) for vm in fake.instances.values()}
 
 
-async def _check(cloud, fake, adapter, user, node_id, seen: set[str], operator_deletes: int, step: str, released: dict):
-    row = await nodes._fresh(node_id)
+async def _check(ctx, step: str, *, interrupted: bool) -> None:
+    row = await nodes._fresh(ctx["node_id"])
     named = _named(row)
     journal = read_journal(row.provider_metadata)
-    # I1: the launch's evidence never shrinks.
-    assert seen <= named, (step, seen, named)
-    seen |= named
-    live = _live_ids(cloud, fake) & named
-    # I3: a recorded removal never coexists with a binding or published access.
+    # I1, against the independent ledger: every ID the cloud reported to a persisting worker is in the launch's
+    # evidence once a step completes (an interrupted step's evidence must be there by the next completed one).
+    if not interrupted:
+        assert ctx["ledger"].ids <= named, (step, ctx["ledger"].ids - named)
+    elif ctx["ledger"].snapshot is not None:
+        # Interrupted at the provider call after one that returned an ID: that ID was persisted before the call.
+        assert ctx["ledger"].snapshot <= named, (step, ctx["ledger"].snapshot - named)
+    assert ctx["seen"] <= named, (step, ctx["seen"], named)  # monotonic
+    ctx["seen"] |= named
+    live = _live_ids(ctx["cloud"], ctx["fake"]) & named
     if journal.removal is not None:
-        assert not row.provider_instance_id and not row.access_url, step
-    # I2: access is published only for exactly one named VM, never over a removal.
-    if row.access_url:
-        assert len(named) == 1 and journal.removal is None, (step, named)
-    # I2/I3: bioAF deletes only a bound VM, never after a removal.
-    bioaf_deletes = len(nodes._vm_deletes(cloud, fake)) - operator_deletes
+        assert not row.provider_instance_id and not row.access_url, step  # I3
+    if row.access_url and ctx.get("published") is None:
+        # I2 at the moment access is published: exactly one identity, live, no removal (an operator deleting the VM
+        # later does not retract what was valid then).
+        ctx["published"] = step
+        assert len(named) == 1 and journal.removal is None and named <= _live_ids(ctx["cloud"], ctx["fake"]), step
+    bioaf_deletes = len(nodes._vm_deletes(ctx["cloud"], ctx["fake"])) - ctx["operator_deletes"]
     if bioaf_deletes:
         assert row.provider_instance_id or row.status == "stopped", step
-    # I4: credentials are released only when no named VM is live (judged at the step that releases the sync key: a
-    # VM shown again after its proven delete and a finished release contradicts a proof that was valid then), and
-    # the login key may change only while no named VM is live, at every step.
-    if row.sync_private_key is None and released.get("step") is None:
-        released["step"] = step
-        assert not live, (step, live)
-    if await key_eligible(adapter, user):
-        assert not live, (step, live)
+    if row.sync_private_key is None and ctx["released"] is None:
+        ctx["released"] = step
+        assert not live, (step, live)  # I4 at the moment of release
+    ctx["ledger"].recording = False
+    try:
+        if await key_eligible(ctx["adapter"], ctx["user"]):
+            assert not live, (step, live)  # I4 at every step
+    finally:
+        ctx["ledger"].recording = True
 
 
-def _sequences(events, length=3):
-    return [seq for seq in itertools.product(events, repeat=length)]
+async def _heartbeat(ctx, *, interrupt: bool, interrupt_read: bool = False) -> bool:
+    """One heartbeat pass with real readiness; ``interrupt`` cancels it right after its first journal write commits
+    (a persistence boundary). Returns whether it was interrupted."""
+    ctx["clock"][0] += timedelta(seconds=65)
+    real = records.update_journal
+    hit = []
+
+    async def write_then_cancel(*a, **kw):
+        result = await real(*a, **kw)
+        if interrupt and not hit:
+            hit.append(True)
+            raise asyncio.CancelledError
+        return result
+
+    ledger = ctx["ledger"]
+    ledger.interrupt, ledger.returned_this_pass, ledger.snapshot = interrupt_read, False, None
+    with (
+        patch.object(lifecycle, "_now", return_value=ctx["clock"][0]),
+        patch.object(records, "update_journal", side_effect=write_then_cancel),
+    ):
+        try:
+            await lifecycle.advance_launches(ctx["adapter"], database.async_session_factory)
+        except asyncio.CancelledError:
+            pass
+        finally:
+            ledger.interrupt = False
+        for task in await nodes._readiness_tasks():
+            with contextlib.suppress(Exception, asyncio.CancelledError):
+                await asyncio.wait_for(task, 10)
+    return bool(hit) or ledger.snapshot is not None
+
+
+async def _run(ctx, sequence, actions) -> None:
+    await _check(ctx, "launch", interrupted=False)
+    for step in sequence:
+        interrupted = False
+        if step in ("heartbeat", "interrupt_write", "interrupt_read"):
+            interrupted = await _heartbeat(
+                ctx, interrupt=step == "interrupt_write", interrupt_read=step == "interrupt_read"
+            )
+        elif step == "stop":
+            await stop_node(ctx["session"], ctx["user"], ctx["node_id"])
+        else:
+            actions(step)
+        await _check(ctx, step, interrupted=interrupted)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("sequence", _sequences(_GCE_EVENTS), ids="-".join)
+@pytest.mark.parametrize("sequence", list(itertools.product(_GCE_EVENTS, repeat=3)), ids="-".join)
 async def test_gce_launch_evidence_invariants_hold_after_every_step(
     session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config, sequence
 ):
-    """A launch whose reply named VM 4242 before its wait timed out, then any three of: a heartbeat pass, an
-    operator deleting the VM, the VM appearing again, a rename, the provider's operation history disappearing, a
-    Stop. The invariants hold after every step."""
+    """A launch whose reply named VM 4242 before its wait timed out, then any three of: a heartbeat pass with real
+    readiness, a heartbeat interrupted right after a journal write, an operator deleting the VM, that VM shown
+    again, a rename, the provider's operation history disappearing, a Stop."""
     fake = nodes.FakeGce()
-    clock = [datetime.now(timezone.utc)]
+    ledger = _Ledger()
     async with nodes._cloud(session, "gcp", fake) as adapter, contextlib.AsyncExitStack() as stack:
-        stack.enter_context(patch.object(lifecycle, "start_readiness"))
         stack.enter_context(patch.object(lifecycle, "runner_may_still_run", return_value=False))
-        with initial_timeout(fake, 4242):
+        with initial_timeout(fake, 4242), patch.object(lifecycle, "start_readiness"):
             node_id = await nodes._launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+        ledger.ids.add("4242")  # the reply named it to the launcher
+        for p in _watch_gce(fake, ledger):
+            stack.enter_context(p)
+        ledger.recording = True
         nodes._boot("gcp", fake)
         ((zone, name),) = fake.instances
         original = fake.instances[(zone, name)]
-        removed_by_operator = False
-        seen: set[str] = set()
-        released: dict = {}
-        operator_deletes = 0
-        await _check("gcp", fake, adapter, comp_bio_user, node_id, seen, operator_deletes, "launch", released)
-        for step in sequence:
-            if step == "heartbeat":
-                clock[0] += timedelta(seconds=65)
-                with patch.object(lifecycle, "_now", return_value=clock[0]):
-                    await lifecycle.advance_launches(adapter, database.async_session_factory)
-            elif step == "operator_delete" and fake.instances:
+        ctx = {
+            "cloud": "gcp",
+            "fake": fake,
+            "adapter": adapter,
+            "user": comp_bio_user,
+            "session": session,
+            "node_id": node_id,
+            "ledger": ledger,
+            "seen": set(),
+            "released": None,
+            "operator_deletes": 0,
+            "clock": [datetime.now(timezone.utc)],
+            "removed_by_operator": False,
+        }
+
+        def actions(step):
+            if step == "operator_delete" and fake.instances:
                 ((z, n),) = fake.instances
                 fake.caller = "operator@example.invalid"
                 fake.delete(project=fake.project, zone=z, instance=n)
-                operator_deletes += 1
-                removed_by_operator = True
-            elif step == "restore" and not fake.instances and removed_by_operator:
-                # The provider shows the VM an operator removed again (contradicting the removal); a VM bioAF itself
-                # confirmed deleted never returns.
-                fake.instances[(zone, name)] = original
+                ctx["operator_deletes"] += 1
+                ctx["removed_by_operator"] = True
+            elif step == "restore" and not fake.instances and ctx["removed_by_operator"]:
+                fake.instances[(zone, name)] = original  # shown again after an operator's removal
             elif step == "rename" and fake.instances:
                 ((z, n),) = fake.instances
                 vm = fake.instances.pop((z, n))
@@ -199,41 +346,48 @@ async def test_gce_launch_evidence_invariants_hold_after_every_step(
                 fake.instances[(z, vm.name)] = vm
             elif step == "lose_history":
                 fake.operations.clear()
-            elif step == "stop":
-                await stop_node(session, comp_bio_user, node_id)
-            await _check("gcp", fake, adapter, comp_bio_user, node_id, seen, operator_deletes, step, released)
+
+        await _run(ctx, sequence, actions)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("sequence", _sequences(_EC2_EVENTS), ids="-".join)
+@pytest.mark.parametrize("sequence", list(itertools.product(_EC2_EVENTS, repeat=3)), ids="-".join)
 async def test_ec2_launch_evidence_invariants_hold_after_every_step(
     session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config, sequence
 ):
-    """A launch whose RunInstances reply was lost, then any three of: a heartbeat pass, an operator terminating the
-    instance, a Stop. The invariants hold after every step."""
+    """A launch whose RunInstances reply was lost, then any three of: a heartbeat pass with real readiness, one
+    interrupted right after a journal write, an operator terminating the instance, a Stop."""
     from botocore.exceptions import ReadTimeoutError
 
     fake = nodes.FakeEc2(run_behaviors=[("lost", ReadTimeoutError(endpoint_url="https://ec2"))])
-    clock = [datetime.now(timezone.utc)]
+    ledger = _Ledger()
     async with nodes._cloud(session, "aws", fake) as adapter, contextlib.AsyncExitStack() as stack:
-        stack.enter_context(patch.object(lifecycle, "start_readiness"))
         stack.enter_context(patch.object(lifecycle, "runner_may_still_run", return_value=False))
-        node_id = await nodes._launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+        with patch.object(lifecycle, "start_readiness"):
+            node_id = await nodes._launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+        for p in _watch_ec2(fake, ledger):
+            stack.enter_context(p)
+        ledger.recording = True
         nodes._boot("aws", fake)
-        seen: set[str] = set()
-        released: dict = {}
-        operator_deletes = 0
-        await _check("aws", fake, adapter, comp_bio_user, node_id, seen, operator_deletes, "launch", released)
-        for step in sequence:
-            if step == "heartbeat":
-                clock[0] += timedelta(seconds=65)
-                with patch.object(lifecycle, "_now", return_value=clock[0]):
-                    await lifecycle.advance_launches(adapter, database.async_session_factory)
-            elif step == "operator_terminate":
+        ctx = {
+            "cloud": "aws",
+            "fake": fake,
+            "adapter": adapter,
+            "user": comp_bio_user,
+            "session": session,
+            "node_id": node_id,
+            "ledger": ledger,
+            "seen": set(),
+            "released": None,
+            "operator_deletes": 0,
+            "clock": [datetime.now(timezone.utc)],
+        }
+
+        def actions(step):
+            if step == "operator_terminate":
                 live = _live_ids("aws", fake)
                 if live:
                     fake.terminate_instances(InstanceIds=sorted(live))
-                    operator_deletes += 1
-            elif step == "stop":
-                await stop_node(session, comp_bio_user, node_id)
-            await _check("aws", fake, adapter, comp_bio_user, node_id, seen, operator_deletes, step, released)
+                    ctx["operator_deletes"] += 1
+
+        await _run(ctx, sequence, actions)

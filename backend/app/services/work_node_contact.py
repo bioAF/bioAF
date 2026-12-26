@@ -57,6 +57,11 @@ async def contact(adapter, binding: dict) -> Contact:
         return Contact(observation, None, REPORT_UNAVAILABLE)
     if observation.state == "absent" or not observation.identity_matches:
         return Contact(observation, None, REPORT_MISMATCH)  # another instance, or none: never contacted
+    from app.platform.work_node_evidence import observation_authorizes
+
+    if not observation_authorizes(binding, observation):
+        # Deleted, being deleted, or with unreadable deletion history: never contacted (the one authority rule).
+        return Contact(observation, None, REPORT_UNAVAILABLE)
     if observation.state != "running":
         return Contact(observation, None, REPORT_UNREACHABLE)
     address = route_address(observation, binding.get("sync_route"))

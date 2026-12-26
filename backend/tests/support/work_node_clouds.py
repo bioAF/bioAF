@@ -821,3 +821,68 @@ def reserve(node):
     if isinstance(journal, dict) and isinstance(journal.get("target"), dict) and "reservation" not in journal:
         node.provider_metadata = {**metadata, "launch_journal": {**journal, "reservation": launch_doc(node)}}
     return node
+
+
+def facts_from_outcome(outcome, requests):
+    """The provider facts that settle to ``outcome`` (a ``LaunchOutcome``) for ``requests``: how tests script what a
+    provider read now that providers report facts and ``work_node_evidence.launch_verdict`` decides."""
+    from app.platform.work_node_evidence import (
+        DELETION_DELETED,
+        DELETION_NONE,
+        REQUEST_MADE,
+        REQUEST_REFUSED,
+        REQUEST_UNKNOWN,
+        InstanceFact,
+        LaunchFacts,
+    )
+    from app.platform.work_node_journal import coerce_requests
+
+    live = [r for r in coerce_requests(requests) if r.state != "refused"]
+    state = getattr(outcome, "state", "unknown")
+    if state == "none":
+        return LaunchFacts(requests={r.key: REQUEST_REFUSED for r in live})
+    instance = getattr(outcome, "instance", None)
+    if state in ("created", "removed") and instance is not None and live:
+        zone = str(instance.zone or "").rsplit("/", 1)[-1]
+        owner = next((r for r in live if str(r.zone or "").rsplit("/", 1)[-1] == zone), live[0])
+        ids = [str(instance.provider_instance_id)] if state == "created" else sorted(outcome.removed)
+        facts = tuple(
+            InstanceFact(
+                id=iid,
+                request_key=owner.key,
+                tied=True,
+                visible=state == "created",
+                deletion=DELETION_NONE if state == "created" else DELETION_DELETED,
+                name=instance.name,
+                zone=instance.zone,
+                session_id=instance.session_id,
+                launch_attempt_id=instance.launch_attempt_id,
+                answered_by=instance.answered_by,
+                native_type=instance.native_type,
+                image_id=instance.image_id,
+                state=instance.state,
+            )
+            for iid in ids
+        )
+        return LaunchFacts(
+            instances=facts, requests={r.key: (REQUEST_MADE if r is owner else REQUEST_REFUSED) for r in live}
+        )
+    return LaunchFacts(requests={r.key: REQUEST_UNKNOWN for r in live})
+
+
+def launch_facts_mock(outcome=None, *, side_effect=None):
+    """An ``AsyncMock`` for a provider's ``launch_facts`` that reports the facts settling to ``outcome`` (or to what
+    ``side_effect``, an old-style settle coroutine or an exception, returns or raises)."""
+    from unittest.mock import AsyncMock
+
+    async def facts(requests, *, session_id=None, attempt_id=None, deployment=None, report=None):
+        result = outcome
+        if isinstance(side_effect, BaseException) or (
+            isinstance(side_effect, type) and issubclass(side_effect, BaseException)
+        ):
+            raise side_effect
+        if side_effect is not None:
+            result = await side_effect(requests, session_id=session_id, attempt_id=attempt_id, deployment=deployment)
+        return facts_from_outcome(result, requests)
+
+    return AsyncMock(side_effect=facts)

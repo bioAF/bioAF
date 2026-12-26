@@ -939,6 +939,17 @@ async def _release(node, *, adapter, storage, working_bucket: str, claim: StopCl
     observation = seen.observation
     if observation.state == "unknown" or (observation.state not in ("absent",) and not observation.identity_matches):
         return StopResult(STOP_STATE_UNKNOWN, prefix=prefix)
+    from app.platform.work_node_evidence import observation_authorizes
+
+    if (
+        accepted_at is None
+        and observation.state not in ("absent", "terminated")
+        and not observation_authorizes(binding, observation)
+    ):
+        # A visible VM with deletion evidence (deleted, deleting, unreadable) that is not this Stop's own outstanding
+        # deletion (handled below, never repeated): nothing is saved from it or deleted; the keys are kept.
+        logger.warning("Work node %s: its VM shows deletion evidence; nothing is done to it", node.id)
+        return StopResult(STOP_STATE_UNKNOWN, prefix=prefix)
     if observation.state == "absent" and not proves_released(observation):
         # Not proven gone (EC2 can answer NotFound for an instance it does not show yet): never released on it.
         logger.warning("Work node %s: its VM is not listed, and nothing proves it terminated", node.id)

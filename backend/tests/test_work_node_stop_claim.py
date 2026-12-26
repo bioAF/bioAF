@@ -12,6 +12,8 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from tests.support.work_node_clouds import launch_facts_mock
+
 from tests.support.work_node_clouds import reserve
 from sqlalchemy import select, text
 
@@ -833,7 +835,7 @@ async def test_an_unbound_launch_with_unreadable_requests_is_never_stopped_as_la
     with patch("app.services.work_node_service.get_work_node_adapter") as adapter:
         adapter.return_value.is_local = False
         adapter.return_value.observe_instance = AsyncMock(side_effect=AssertionError("read the provider"))
-        adapter.return_value.settle_launch = AsyncMock(side_effect=AssertionError("settled unreadable evidence"))
+        adapter.return_value.launch_facts = launch_facts_mock(side_effect=AssertionError("settled unreadable evidence"))
         async with async_session_factory() as db:
             await WorkNodeService.stop_work_node(db, node.id, comp_bio_user.id, org_id=comp_bio_user.organization_id)
     row = await _fresh(node.id)

@@ -12,6 +12,8 @@ from dataclasses import replace
 
 import pytest
 
+from tests.support.work_node_clouds import launch_facts_mock
+
 from tests.support.work_node_clouds import adapter_double, reserve
 
 from app.platform.work_node_journal import coerce_requests
@@ -335,7 +337,7 @@ async def test_a_failed_launch_without_a_recorded_instance_is_checked_before_rep
     adapter.inventory_instances = AsyncMock(return_value=[])
 
     async def generate(state):
-        adapter.settle_launch = AsyncMock(return_value=LaunchOutcome(state))
+        adapter.launch_facts = launch_facts_mock(LaunchOutcome(state))
         with (
             patch("app.services.session_credential_service.get_work_node_adapter", return_value=adapter),
             patch("app.services.work_node_service.get_work_node_adapter", return_value=adapter),
@@ -345,8 +347,8 @@ async def test_a_failed_launch_without_a_recorded_instance_is_checked_before_rep
     assert (await generate("unknown")).status_code == 409
     assert (await generate("created")).status_code == 409
     # Exactly the recorded requests; one recorded without a send time carries the session's creation (plan 4.6).
-    sent = [r.sent_at for r in adapter.settle_launch.await_args.args[0]]
-    assert [replace(r, sent_at=None) for r in adapter.settle_launch.await_args.args[0]] == [
+    sent = [r.sent_at for r in adapter.launch_facts.await_args.args[0]]
+    assert [replace(r, sent_at=None) for r in adapter.launch_facts.await_args.args[0]] == [
         replace(r, sent_at=None) for r in coerce_requests(requests)
     ]
     assert all(sent) and all(r.sent_at in (None, t) for r, t in zip(coerce_requests(requests), sent))
@@ -551,7 +553,7 @@ async def test_replacement_never_settles_a_launch_while_another_read_is_in_fligh
     await session.commit()
     adapter = adapter_double()
     adapter.inventory_instances = AsyncMock(return_value=[])
-    adapter.settle_launch = AsyncMock(side_effect=AssertionError("a second read"))
+    adapter.launch_facts = launch_facts_mock(side_effect=AssertionError("a second read"))
     with (
         patch("app.services.session_credential_service.get_work_node_adapter", return_value=adapter),
         patch("app.services.work_node_service.get_work_node_adapter", return_value=adapter),
@@ -559,7 +561,7 @@ async def test_replacement_never_settles_a_launch_while_another_read_is_in_fligh
     ):
         response = await client.post("/api/auth/me/ssh-key/generate", headers=_bearer(comp_bio_token))
     assert response.status_code == 409
-    adapter.settle_launch.assert_not_awaited()
+    adapter.launch_facts.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -582,7 +584,7 @@ async def test_a_refused_replacement_never_rewrites_a_legacy_launch_journal(
     await session.commit()
     adapter = adapter_double()
     adapter.inventory_instances = AsyncMock(return_value=[])
-    adapter.settle_launch = AsyncMock(return_value=LaunchOutcome("unknown"))
+    adapter.launch_facts = launch_facts_mock(LaunchOutcome("unknown"))
     with (
         patch("app.services.session_credential_service.get_work_node_adapter", return_value=adapter),
         patch("app.services.work_node_service.get_work_node_adapter", return_value=adapter),
@@ -639,7 +641,7 @@ async def test_a_request_answered_created_during_the_provider_check_refuses_the_
 
     adapter = adapter_double()
     adapter.inventory_instances = AsyncMock(return_value=[])
-    adapter.settle_launch = AsyncMock(side_effect=settle_while_the_request_is_answered)
+    adapter.launch_facts = launch_facts_mock(side_effect=settle_while_the_request_is_answered)
     before = keyed_user.ssh_public_key
     with (
         patch("app.services.session_credential_service.get_work_node_adapter", return_value=adapter),
@@ -647,7 +649,7 @@ async def test_a_request_answered_created_during_the_provider_check_refuses_the_
         patch("app.services.work_node_lifecycle.runner_may_still_run", return_value=False),
     ):
         response = await client.post("/api/auth/me/ssh-key/generate", headers=_bearer(comp_bio_token))
-    adapter.settle_launch.assert_awaited()
+    adapter.launch_facts.assert_awaited()
     assert response.status_code == 409
     await session.refresh(keyed_user)
     assert keyed_user.ssh_public_key == before
@@ -807,7 +809,7 @@ async def test_an_allocation_changed_during_the_provider_check_refuses_the_repla
 
     adapter = adapter_double()
     adapter.inventory_instances = AsyncMock(return_value=[])
-    adapter.settle_launch = AsyncMock(side_effect=settle_while_the_allocation_changes)
+    adapter.launch_facts = launch_facts_mock(side_effect=settle_while_the_allocation_changes)
     before = keyed_user.ssh_public_key
     with (
         patch("app.services.session_credential_service.get_work_node_adapter", return_value=adapter),
@@ -815,7 +817,7 @@ async def test_an_allocation_changed_during_the_provider_check_refuses_the_repla
         patch("app.services.work_node_lifecycle.runner_may_still_run", return_value=False),
     ):
         response = await client.post("/api/auth/me/ssh-key/generate", headers=_bearer(comp_bio_token))
-    adapter.settle_launch.assert_awaited()
+    adapter.launch_facts.assert_awaited()
     assert response.status_code == 409
     await session.refresh(keyed_user)
     assert keyed_user.ssh_public_key == before
