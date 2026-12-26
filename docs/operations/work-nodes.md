@@ -202,3 +202,9 @@ zone and operation the launch's own); a record that does not agree makes the lau
 node keeps its keys. Once recorded, nothing ever binds, opens access to or deletes a VM it names: if GCE shows one
 of those VMs again, Stop ends `stop_failed` with an unknown state and the keys stay until you delete that VM and
 Retry stop.
+
+Every launch decision (which VM a launch made, whether it may be used, contacted or deleted, whether it was
+removed, whether its keys may be released) is made in one place from the facts the cloud reported, on both clouds.
+A bound VM that GCE shows deleted, being deleted, or whose deletion history cannot be read is never made available,
+contacted or deleted again. If you delete a VM and a second one later appears for the same launch, delete that one
+too: the next Retry stop extends the recorded removal to cover both and then records `stopped`.

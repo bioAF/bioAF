@@ -292,3 +292,6 @@
   clouds; a removal is validated against its launch and terminal for binding, access and deletion; GCE operations
   are accepted by one rule; deletions are found by immutable ID; exhaustive invariant tests cover the decision
   space and bounded event sequences on both clouds.
+- One owner for launch evidence decisions (`work_node_evidence.launch_verdict`): providers report normalized
+  facts only and persist each observed identity as it is read; bound-VM readiness, contact and deletion check the
+  provider's deletion facts; a removal grows only to a proven superset; a release proof must cover every identity.
