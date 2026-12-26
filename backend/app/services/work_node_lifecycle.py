@@ -1166,7 +1166,11 @@ async def settled_outcome(adapter, node, *, timeout: float | None = None, persis
         except BaseException as exc:
             current["failed"] = True
             try:
-                current["journal"] = await asyncio.shield(_hold_evidence(node, current["journal"], pairs, deletions))
+                from app.runtime import shielded
+
+                current["journal"] = await shielded(
+                    _hold_evidence(node, current["journal"], pairs, deletions), role="work-node-evidence"
+                )
             except BaseException:
                 current["lost"] = True
                 logger.warning("Work node %s: an observation could not be persisted; its read stays open", node.id)
@@ -1183,7 +1187,9 @@ async def settled_outcome(adapter, node, *, timeout: float | None = None, persis
         if token is None or current["lost"]:
             return
         try:
-            closed = await asyncio.shield(_set_open_read(node, token, None))
+            from app.runtime import shielded
+
+            closed = await shielded(_set_open_read(node, token, None), role="work-node-evidence")
         except BaseException:
             return
         if closed is not None:

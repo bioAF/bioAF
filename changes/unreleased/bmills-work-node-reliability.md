@@ -295,3 +295,6 @@
 - One owner for launch evidence decisions (`work_node_evidence.launch_verdict`): providers report normalized
   facts only and persist each observed identity as it is read; bound-VM readiness, contact and deletion check the
   provider's deletion facts; a removal grows only to a proven superset; a release proof must cover every identity.
+- Launch evidence is decided from the database alone: a settlement read records an open marker first, every bound
+  VM observation persists the identities and deletion evidence it sees, and the recorded answer stays immutable while
+  evidence accumulates.
