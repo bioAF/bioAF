@@ -696,7 +696,12 @@ class Ec2VmInstance(VmInstance):
             logger.warning("Work node instance %s is not the recorded target (%s)", inst.get("InstanceId"), why)
         matches = why is None
         mapped = {"pending": "pending", "running": "running", "shutting-down": "stopping", "stopping": "stopping"}
+        from app.platform.work_node_evidence import DELETION_DELETED, DELETION_DELETING, DELETION_NONE
+
         return InstanceObservation(
+            # The provider's deletion facts, normalized like every provider's: terminated is deleted, shutting-down is
+            # being deleted.
+            deletion={"terminated": DELETION_DELETED, "shutting-down": DELETION_DELETING}.get(state, DELETION_NONE),
             state=mapped.get(
                 state, "terminated" if state == "terminated" else "stopped" if state == "stopped" else "unknown"
             ),

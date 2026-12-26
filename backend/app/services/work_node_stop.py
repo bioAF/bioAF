@@ -841,7 +841,13 @@ async def _confirm_gone(adapter, binding: dict):
 
     try:
         for _ in range(DELETE_POLLS):
-            observation = await asyncio.wait_for(adapter.observe_instance(binding), timeout=_bounded(60))
+            from app.services.work_node_lifecycle import observe_bound
+
+            # Confirming this Stop's own deletion: another VM it reports is kept as evidence; the expected deletion of
+            # its own target is not new evidence.
+            observation = await asyncio.wait_for(
+                observe_bound(adapter, binding, own_deletion=True), timeout=_bounded(60)
+            )
             if proves_released(observation):
                 return observation
             await asyncio.sleep(_bounded(DELETE_POLL_INTERVAL))
@@ -937,16 +943,7 @@ async def _release(node, *, adapter, storage, working_bucket: str, claim: StopCl
     # Every observation below passes the one release judgment: identity first, then proof of absence.
     seen = await asyncio.wait_for(contact(adapter, binding), timeout=_bounded(120))
     observation = seen.observation
-    from app.services.work_node_lifecycle import keep_observation
-
-    # I1: another VM the observation reported is kept as evidence before anything is decided from it.
-    from app.database import async_session_factory
-
-    await keep_observation(
-        getattr(claim, "session_factory", None) or async_session_factory,
-        {**binding, "organization_id": node.organization_id},
-        observation,
-    )
+    # (``contact`` observed through the one observation owner: anything new it saw is already persisted.)
     if observation.state == "unknown" or (observation.state not in ("absent",) and not observation.identity_matches):
         return StopResult(STOP_STATE_UNKNOWN, prefix=prefix)
     from app.platform.work_node_evidence import observation_authorizes

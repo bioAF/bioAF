@@ -166,12 +166,15 @@ def launch_verdict(journal, facts: LaunchFacts | None = None, *, proof_ids=None)
         return Verdict("unresolved", reason="a refusal contradicted by an instance its request named")
     by_id = {i.id: i for i in facts.instances}
     visible = [i for i in facts.instances if i.visible]
+    lost = bool(getattr(journal, "open_read", None))  # an earlier read's observations may never have been persisted
     if known:
         # Removed: every identity ever named has its own proof of deletion and none is visible.
         if not visible and all(by_id.get(i) is not None and by_id[i].deletion == DELETION_DELETED for i in known):
             return Verdict("removed", ids=frozenset(known))
         if removal is not None:
             return Verdict("unresolved", reason="contradicts the recorded removal")
+        if lost:
+            return Verdict("unresolved", reason="an earlier read's evidence may be lost")
         if conflicting or len(known) != 1:
             return Verdict("unresolved", reason="more than one identity")
         (only,) = known
@@ -192,6 +195,7 @@ def launch_verdict(journal, facts: LaunchFacts | None = None, *, proof_ids=None)
         return Verdict("unresolved", reason="the identity is not proven usable")
     if (
         removal is None
+        and not lost
         and not conflicting
         and not facts.instances
         and all(s == REQUEST_REFUSED for s in facts.requests.values())
@@ -202,10 +206,27 @@ def launch_verdict(journal, facts: LaunchFacts | None = None, *, proof_ids=None)
 
 
 def observation_authorizes(binding: dict, observation) -> bool:
-    """The authority decision for a bound VM at readiness, contact and deletion: the observation is of exactly the
-    bound VM and nothing shows it deleted or being deleted (the same rule ``launch_verdict`` applies)."""
-    deletion = getattr(observation, "deletion", DELETION_NONE)
-    return deletion == DELETION_NONE and not binding.get("removal")
+    """The authority decision for a bound VM at readiness, contact and deletion, from the observation and the
+    persisted launch evidence alike (the same rules ``launch_verdict`` applies): nothing now shows the VM deleted or
+    being deleted, no read ever recorded its deletion, the launch names no identity but the bound one, no removal is
+    recorded and no read's evidence may be lost."""
+    if getattr(observation, "deletion", DELETION_NONE) != DELETION_NONE or binding.get("removal"):
+        return False
+    bound = str(binding.get("provider_instance_id") or "")
+    raw = binding.get("raw_journal")
+    if not bound or not isinstance(raw, dict):
+        return bool(bound) and raw is None  # a launch with no journal (an earlier release's) has nothing more to say
+    from app.platform.work_node_journal import JournalError, read_journal
+
+    try:
+        journal = read_journal({"launch_journal": raw})
+    except JournalError:
+        return False
+    if journal is None:
+        return False
+    if bound in set(journal.deletions) or journal.removal is not None or journal.open_read:
+        return False
+    return identities(journal) <= {bound}
 
 
 def outcome_of(verdict: Verdict, facts: LaunchFacts | None):

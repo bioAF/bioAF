@@ -421,6 +421,18 @@ def _request_from_adapter(entry: dict):
     )
 
 
+def _names_other_identities(node) -> bool:
+    """Whether the launch's evidence names an immutable ID besides the one the row is bound to."""
+    from app.platform.work_node_evidence import identities
+    from app.platform.work_node_journal import JournalError, read_journal
+
+    try:
+        journal = read_journal(node.provider_metadata)
+    except JournalError:
+        return True
+    return bool(identities(journal) - {str(node.provider_instance_id or "")})
+
+
 class WorkNodeService:
     @staticmethod
     async def _resolve_inputs(session, org_id: int, input_file_ids: list[int] | None) -> tuple[list[dict], dict]:
@@ -1183,6 +1195,11 @@ class WorkNodeService:
                 # A VM may exist that this row cannot name: kept, its key with it (the one shared decision).
                 logger.warning("Work node %d records VM evidence it cannot act on; keeping it", node.id)
                 outcome = work_node_stop.StopResult(STOP_STATE_UNKNOWN)
+            if released is None and evidence == "bound" and _names_other_identities(node):
+                # The launch has named another VM than the bound one (an observation since the bind): the bound VM is
+                # never released alone. Every identity is settled together; only a removal proven for all of them
+                # (an operator's reconciliation) releases, otherwise the node is kept with its keys.
+                evidence = "removed"
             if released is None and evidence in ("unbound_launch", "removed"):
                 # The launch was committed before the provider call; a restart can lose the result.
                 # Only the provider can say whether a VM exists, so ask it before anything is discarded (a recorded
@@ -1190,6 +1207,11 @@ class WorkNodeService:
                 unresolved, settled = await WorkNodeService._bind_unrecorded_launch(
                     session, node, budget=_settlement_budget(claim)
                 )
+                if not unresolved and settled is None:
+                    # Settled to nothing made: the journal writes that settlement made itself (its read marker, the
+                    # evidence it persisted, each guarded by what it read) are part of the binding this Stop is
+                    # guarded by from here, as a settled bind or a removal is.
+                    claim.binding = _doc_of(_bound(node))
                 if unresolved:
                     outcome = work_node_stop.StopResult(unresolved)
                 elif isinstance(settled, dict) and settled.get("removed"):

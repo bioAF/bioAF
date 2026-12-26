@@ -253,8 +253,10 @@ def released_record(node) -> dict | None:
         from app.platform.work_node_evidence import proof_covers
 
         removal = journal.removal if journal is not None else None
-        if removal is None or binding.get("provider_instance_id") or gone.get("removal") != removal:
+        if removal is None or gone.get("removal") != removal:
             return None
+        if binding.get("provider_instance_id") and str(binding["provider_instance_id"]) not in removal.ids:
+            return None  # a bound row is released by a removal only when it covers the bound VM too
         if binding.get("instance_name") and binding.get("instance_name") != removal.instance_name:
             return None  # a row bound by name alone is released only for the VM under that name
         # The proof must cover every identity the launch has named so far: one learned later voids it (I4).
@@ -351,6 +353,7 @@ def binding_of(node) -> dict:
         "provider_instance_id": node.provider_instance_id,
         "launch_attempt_id": node.launch_attempt_id,
         "session_id": node.id,
+        "organization_id": getattr(node, "organization_id", None),
         "user_id": getattr(node, "user_id", None),
         "sync_route": node.sync_route,
         # The deployment the launch bound: every read and action uses it, never the current configuration.
@@ -553,7 +556,13 @@ def answer_conflict(node, journal) -> str | None:
     # Exact: the journal's created request is the whole answer the bind recorded, field for field (an empty,
     # partial or extended answer is not it). A partial binding (its ID recorded later) changes the row, never
     # the answered request, so it keeps the same answer.
-    if not isinstance(journal.answer, dict) or journal.answer != request.to_dict():
+    # The answer is immutable; evidence accumulates beside it (``reported_ids``: every other ID an observation reported
+    # since), which never makes the recorded answer invalid: the verdict reads that evidence through ``identities``.
+    answered = {k: v for k, v in request.to_dict().items() if k != "reported_ids"}
+    recorded = (
+        {k: v for k, v in journal.answer.items() if k != "reported_ids"} if isinstance(journal.answer, dict) else None
+    )
+    if recorded is None or recorded != answered:
         return "answer"
     if not request_correlated(request, attempt_id=getattr(node, "launch_attempt_id", None), target=journal.target):
         return "correlation"

@@ -335,7 +335,9 @@ class SessionCredentialService:
             # The same judgment a Stop releases on, and the proof it recorded: they never disagree.
             if released_record(node) is not None:
                 continue
-            observation = await adapter.observe_instance(binding_of(node))
+            from app.services.work_node_lifecycle import observe_bound
+
+            observation = await observe_bound(adapter, binding_of(node), persist=False)  # a read-only check
             if not proves_released(observation):
                 logger.info(
                     "Work node %s may still exist (%s); keeping the current SSH key", node.id, observation.state

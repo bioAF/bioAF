@@ -143,6 +143,10 @@ class LaunchJournal:
     # Every immutable ID any read of this launch saw deleted or being deleted (evidence, never shortened): such a VM
     # is never authorized for use, contact or deletion, even when a later read no longer shows the deletion.
     deletions: tuple[str, ...] = ()
+    # A persisting settlement read in progress (its token): written before the read, cleared once nothing it observed
+    # can have been lost. One left behind means an observation may never have reached the database: the launch stays
+    # unresolved for authorization (only a proven removal resolves it). Bookkeeping, not part of the fingerprint.
+    open_read: str | None = None
 
     @property
     def sent_any(self) -> bool:
@@ -191,6 +195,8 @@ class LaunchJournal:
             doc["removal"] = self.removal.to_dict()
         if self.deletions:
             doc["deletions"] = list(self.deletions)
+        if self.open_read:
+            doc["open_read"] = self.open_read
         if self.reserved_at:
             doc["reserved_at"] = self.reserved_at
         if self.readiness_deadline:
@@ -517,6 +523,7 @@ def _bookkeeping(doc: dict) -> dict:
         readiness_runner.get("seen_at"),
     )
     return {
+        "open_read": _field(doc, "open_read", str),
         "runner": _field(doc, "runner", dict),
         "readiness_deadline": _field(doc, "readiness_deadline", str),
         "readiness_runner": _field(doc, "readiness_runner", dict),

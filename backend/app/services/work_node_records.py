@@ -435,7 +435,7 @@ async def transition(
 # and its liveness stamp): records of who is watching, never evidence about the launch or its VM. Discovery stays
 # evidence (its rounds are what a settlement is decided on); a stale round never writes it (its claim is guarded
 # by the evidence it read).
-_READINESS_BOOKKEEPING = ("readiness_deadline", "readiness_runner")
+_READINESS_BOOKKEEPING = ("readiness_deadline", "readiness_runner", "open_read")
 # The launch journal's complete evidence: the whole recorded document (target, requests, version, sender,
 # reservation and its time, discovery), less only its readiness bookkeeping; a journal that is not a document
 # is compared exactly as stored.

@@ -52,7 +52,9 @@ async def contact(adapter, binding: dict) -> Contact:
 
     if adapter.is_local:
         return Contact(InstanceObservation(state="running"), None, REPORT_UNAVAILABLE)  # nothing to contact
-    observation = await adapter.observe_instance(binding)
+    from app.services.work_node_lifecycle import observe_bound
+
+    observation = await observe_bound(adapter, binding)  # the one observation owner (its evidence persisted)
     if observation.state == "unknown":
         return Contact(observation, None, REPORT_UNAVAILABLE)
     if observation.state == "absent" or not observation.identity_matches:

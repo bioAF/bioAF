@@ -224,10 +224,12 @@ async def _check(ctx, step: str, *, interrupted: bool) -> None:
     journal = read_journal(row.provider_metadata)
     # I1, against the independent ledger: every ID the cloud reported to a persisting worker is in the launch's
     # evidence once a step completes (an interrupted step's evidence must be there by the next completed one).
-    # Evidence an attempt could not persist is held for the next one (never dropped): it counts as the launch's.
-    held = {i for _, i in lifecycle._UNPERSISTED.get((ctx["node_id"], row.launch_attempt_id), set())}
-    if not interrupted:
-        assert ctx["ledger"].ids <= named | held, (step, ctx["ledger"].ids - named - held)
+    # Against the database alone (no worker memory counts): unless the read left its open marker behind, which itself
+    # keeps the launch unresolved, every ID the cloud reported is persisted.
+    if not interrupted and not journal.open_read:
+        assert ctx["ledger"].ids <= named, (step, ctx["ledger"].ids - named)
+    if journal.open_read:
+        assert not row.access_url or ctx.get("published") is not None, step  # nothing new is authorized over it
     elif ctx["ledger"].snapshot is not None:
         # Interrupted at the provider call after one that returned an ID: that ID was persisted before the call.
         assert ctx["ledger"].snapshot <= named, (step, ctx["ledger"].snapshot - named)
