@@ -7,6 +7,7 @@ Supports local/mock mode for development and real GCE API for production.
 import asyncio
 import logging
 import uuid
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 
 from app.config import compute_mode_for
@@ -25,6 +26,13 @@ from app.adapters.storage.gcs import gcs_cli_source, gcs_fetch_command
 from app.platform.shell_args import shell_join
 from app.adapters.work_nodes.startup import EACH_FILE, StartupTooling, render_startup_script
 from app.adapters.credentials.credential_injector import load_gcp_credentials
+
+from collections.abc import Sequence
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from app.platform.work_node_inventory import LaunchOutcome, Placement, ReportEvidence, RequestOutcome
+    from app.platform.work_node_journal import LaunchRequest
 
 logger = logging.getLogger("bioaf.adapters.work_nodes.gce")
 
@@ -423,7 +431,14 @@ class GceVmInstance(VmInstance):
             instance.scheduling = scheduling
         return instance
 
-    async def send_request(self, vm_spec: dict, placement, *, idempotency: str | None, report=None):
+    async def send_request(
+        self,
+        vm_spec: dict,
+        placement: "Placement",
+        *,
+        idempotency: str | None,
+        report: "ReportEvidence | None" = None,
+    ) -> "RequestOutcome":
         """Insert the VM into ``placement.zone`` and report what GCE's answer proves (RequestOutcome).
 
         ``report``: an async callback the caller records evidence with as soon as it exists (the insert's own
@@ -486,31 +501,36 @@ class GceVmInstance(VmInstance):
                 name=instance.name, session_id=str(vm_spec.get("session_id")), zone=zone, provider_instance_id=target
             )
 
-        async def record(target: str | None, *, conflict: bool = False) -> None:
-            if report is None or not (operation_ref or target or conflict):
-                return
-            try:
-                await report(
-                    RequestOutcome("uncertain", operation=operation_ref, instance=reported(target), conflict=conflict)
-                )
-            except Exception as exc:  # the final answer is recorded again; nothing is decided from this failure
-                logger.warning("Could not record insert evidence of %s: %s", instance.name, type(exc).__name__)
-
         # Every immutable ID any observation of the operation names, in order (the reply's first, before any
         # polling; then each refresh). Two different IDs are conflicting evidence, wherever they were seen.
         seen: list[str] = []
 
-        async def observe(target: str | None) -> bool:
-            """Record a newly named ID at once; False when it contradicts one seen before."""
-            if not target or target in seen:
-                return True
-            seen.append(target)
-            conflict = len(seen) > 1
-            await record(seen[0], conflict=conflict)
-            return not conflict
+        async def record() -> None:
+            """One write of everything known so far (the operation and every ID seen): an observation's evidence is
+            never split across writes, so a cancellation between writes cannot lose part of it."""
+            if report is None or not (operation_ref or seen):
+                return
+            try:
+                await report(
+                    RequestOutcome(
+                        "uncertain",
+                        operation=operation_ref,
+                        instance=reported(seen[0] if seen else None),
+                        reported=tuple(seen),
+                    )
+                )
+            except Exception as exc:  # the final answer is recorded again; nothing is decided from this failure
+                logger.warning("Could not record insert evidence of %s: %s", instance.name, type(exc).__name__)
 
-        await record(None)  # the operation reference, before any wait
-        await observe(_target_of(operation))
+        async def observe(target: str | None, *, first: bool = False) -> None:
+            """Record an observation at once when it adds evidence (always for the reply itself)."""
+            new = bool(target) and target not in seen
+            if new:
+                seen.append(str(target))
+            if new or first:
+                await record()
+
+        await observe(_target_of(operation), first=True)  # the reply: its operation and any ID, in one write
 
         def poll():
             """One refresh of the operation off the event loop (the SDK's ``done()`` reads GCE)."""
@@ -526,21 +546,25 @@ class GceVmInstance(VmInstance):
             except Exception as exc:
                 raised = type(exc).__name__
                 break
-            if not await observe(target):
+            await observe(target)
+            if len(seen) > 1:
                 logger.warning("Insert of work node %s in %s named two VMs", instance.name, zone)
                 return RequestOutcome(
                     "uncertain",
                     operation=operation_ref,
                     detail="target_changed",
                     instance=reported(seen[0]),
-                    conflict=True,
+                    reported=tuple(seen),
                 )
             if done:
-                # Finished: an error is any of GCE's error evidence, structured codes included (a completion
-                # carrying only ``error.errors`` is a failure even when no HTTP error fields came with it).
-                codes = _error_codes(operation)
-                failed = bool(codes) or _has_http_error(operation)
-                settled = not failed
+                # Finished: judged by the one classifier (any error evidence is a failure, structured-only
+                # included; unreadable evidence decides nothing).
+                evidence = operation_evidence(operation)
+                codes = evidence.codes
+                failed = evidence.state == "failed"
+                settled = evidence.state == "succeeded"
+                if not (failed or settled):
+                    raised = f"operation_{evidence.state}"
                 break
             if asyncio.get_running_loop().time() >= waited_until:
                 raised = "DeadlineExceeded"
@@ -549,7 +573,9 @@ class GceVmInstance(VmInstance):
         target_id = seen[0] if seen else None
         if not settled and not failed:
             logger.warning("Insert of work node %s in %s not settled: %s", instance.name, zone, raised)
-            return RequestOutcome("uncertain", operation=operation_ref, detail=raised, instance=reported(target_id))
+            return RequestOutcome(
+                "uncertain", operation=operation_ref, detail=raised, instance=reported(target_id), reported=tuple(seen)
+            )
         if failed:
             detail = ",".join(sorted(codes)) or "error"
             if target_id:
@@ -575,6 +601,7 @@ class GceVmInstance(VmInstance):
                     detail="contradictory" if contradicted else "failed_naming_vm",
                     instance=reported(target_id),
                     conflict=contradicted,
+                    reported=tuple(seen),
                 )
             # Only GCE's structured error codes classify a refusal (never the HTTP status or message wording).
             if codes and codes <= _STOCKOUT_CODES:
@@ -604,6 +631,7 @@ class GceVmInstance(VmInstance):
                 detail="target_mismatch",
                 instance=reported(target_id),
                 conflict=True,
+                reported=tuple(seen),
             )
         logger.info("Created GCE instance %s in %s/%s", instance.name, project, zone)
         # The insert operation answers for the VM only when it names it: its target ID is the immutable ID of the
@@ -625,6 +653,7 @@ class GceVmInstance(VmInstance):
                 answered_by=operation_ref if verified else None,
             ),
             operation=operation_ref,
+            reported=tuple(seen),
         )
 
     def _classify_vm_failure_from_operations(
@@ -845,9 +874,10 @@ class GceVmInstance(VmInstance):
                 f"/projects/{project}/zones/{zone}/instances/{name}"
             ):
                 return "unknown"  # the complete target: this project, zone and VM
-            if str(getattr(op, "target_id", "") or "") != recorded or not _finished(op):
+            evidence = operation_evidence(op)
+            if evidence.target_id != recorded or evidence.state not in ("succeeded", "failed"):
                 return "unknown"
-            return "refused" if op.error else "accepted"
+            return "refused" if evidence.state == "failed" else "accepted"
 
         try:
             return await asyncio.to_thread(read)
@@ -1071,8 +1101,13 @@ class GceVmInstance(VmInstance):
         return "boot_features" if missing else None
 
     async def settle_launch(
-        self, requests: list[dict], *, session_id: int, attempt_id: str | None = None, deployment: dict | None = None
-    ):
+        self,
+        requests: "Sequence[LaunchRequest]",
+        *,
+        session_id: int,
+        attempt_id: str | None = None,
+        deployment: dict | None = None,
+    ) -> "LaunchOutcome":
         """Settle a launch attempt from its recorded zone requests (see LaunchOutcome).
 
         Per zone: the VM under the attempt's fixed name is the answer when it carries this session's and this
@@ -1137,15 +1172,15 @@ class GceVmInstance(VmInstance):
                     str(getattr(op, "operation_type", "") or "") == "delete"
                     and str(getattr(op, "target_link", "") or "") == target
                     and str(getattr(op, "target_id", "") or "") == iid
-                    and _finished(op)
-                    and not op.error
-                    and _inserted_since(op, since)
+                    and _succeeded(op)
+                    and _dated_since(op, since)
                     for op in ops
                 )
 
             unknown = False
             found: list = []
-            removed: set[str] = set()
+            removed: dict[str, tuple] = {}  # immutable ID -> (zone, its insert operation), each made then deleted
+            reported: set[tuple[str, str]] = set()  # (request key, immutable ID) each operation of it named
             for req in coerce_requests(requests):
                 if req.state == "refused":
                     continue  # GCE finished this request's operation with an error
@@ -1164,15 +1199,20 @@ class GceVmInstance(VmInstance):
                     continue
                 target = f"https://www.googleapis.com/compute/v1/projects/{project}/zones/{zone}/instances/{name}"
                 query = f'(operationType = "insert") AND (targetLink = "{target}")'
-                if vm is None and req.instance_id:
-                    # The VM a reply named is not under the name: absent only when GCE shows exactly that VM
-                    # deleted (an operator's removal included); otherwise nothing is concluded from the lookup.
+                if vm is None and req.named_ids:
+                    # The VMs this request's evidence named are not under the name: absent only when GCE shows each
+                    # of them deleted on its own (an operator's removal included). One without that proof (renamed,
+                    # elsewhere, or just not listed) leaves the launch unresolved; nothing is concluded from a lookup.
                     try:
-                        gone = deleted(project, zone, target, str(req.instance_id), req.sent_at)
+                        proven = [i for i in req.named_ids if deleted(project, zone, target, str(i), req.sent_at)]
                     except Exception:
-                        gone = False
-                    if gone:
-                        removed.add(str(req.instance_id))
+                        proven = []
+                    if len(proven) == len(req.named_ids):
+                        for i in proven:
+                            removed[str(i)] = (zone, req.operation)
+                        continue
+                    if req.conflicting or proven:
+                        unknown = True
                         continue
                 if vm is not None:
                     # The VM is this request's only when this request's own insert operation names the same
@@ -1201,7 +1241,7 @@ class GceVmInstance(VmInstance):
                     if any(not _finished(op) for op in ops):
                         unknown = True
                         continue
-                    targets = {str(getattr(op, "target_id", "") or "") for op in ops if not op.error} - {"", "0"}
+                    targets = {str(getattr(op, "target_id", "") or "") for op in ops if _succeeded(op)} - {"", "0"}
                     if targets != {str(vm.instance.provider_instance_id)}:
                         logger.warning(
                             "Work node %s: no insert of this request names the VM under its name", session_id
@@ -1232,6 +1272,9 @@ class GceVmInstance(VmInstance):
                     continue
                 # Only an insert of exactly this VM is evidence (a delete, or an insert of another VM, never is).
                 found_ops = [op for op in found_ops if _is_insert_of(op, target)]
+                if own:
+                    # Every ID this request's own operation named is evidence to keep, whatever its outcome.
+                    reported.update((req.key, t) for t in (operation_evidence(op).target_id for op in found_ops) if t)
                 if not found_ops:
                     # No VM and no operation for a request that never got an answer is not proof
                     # that nothing was made (review 5): the outcome stays unknown.
@@ -1240,15 +1283,18 @@ class GceVmInstance(VmInstance):
                 if any(not _finished(op) for op in found_ops):
                     unknown = True
                     continue
-                if req.state == "created" and not any(not op.error for op in found_ops):
+                if req.state == "created" and not any(_succeeded(op) for op in found_ops):
                     # This request was answered "created": another insert's failure never undoes that.
                     unknown = True
                     continue
-                if any(not op.error for op in found_ops):
+                if any(_succeeded(op) for op in found_ops):
                     # An insert finished without an error after the first read: read the VM again so it
                     # is bound, never discarded (creation is asynchronous). Its immutable ID must be the one
                     # that insert names.
-                    targets = {str(getattr(op, "target_id", "") or "") for op in found_ops if not op.error} - {"", "0"}
+                    targets = {str(getattr(op, "target_id", "") or "") for op in found_ops if _succeeded(op)} - {
+                        "",
+                        "0",
+                    }
                     # Exactly one immutable ID, named by the successful insert (and the same one the answer
                     # recorded, when it recorded one): an insert naming no VM, or two, binds nothing.
                     if len(targets) != 1 or (req.instance_id and targets != {str(req.instance_id)}):
@@ -1269,17 +1315,38 @@ class GceVmInstance(VmInstance):
                 if not own:
                     unknown = True  # a failure not recorded as this request's own may be another's: never "none"
                     continue
-                if req.instance_id:
-                    # The reply named a VM this request made: its insert's later failure never proves there is none.
+                if req.named_ids or any(operation_evidence(op).target_id for op in found_ops):
+                    # A failed insert that names a VM (in the reply or only now, in recovery) never proves there is
+                    # none: the ID is kept and the launch stays unresolved.
                     unknown = True
                     continue
-                # Every insert for it finished with an error: no VM from this request.
+                # Every insert for it finished with an error naming no VM: no VM from this request.
             if len(found) > 1:
                 logger.warning("Work node %s: %d VMs answer one launch; not binding any", session_id, len(found))
                 return LaunchOutcome("unknown")
+            seen = frozenset(reported)
             if found:
-                return found[0] if not unknown else LaunchOutcome("unknown")
-            return LaunchOutcome("unknown") if unknown else LaunchOutcome("none", removed=frozenset(removed))
+                return replace(found[0], reported=seen) if not unknown else LaunchOutcome("unknown", reported=seen)
+            if unknown:
+                return LaunchOutcome("unknown", reported=seen)
+            if removed:
+                # Every VM these requests named was made and then deleted: a removal, never "nothing was made". Its
+                # identity (the first named) is what the release accounting records proof for.
+                first = next(i for r in coerce_requests(requests) for i in r.named_ids if i in removed)
+                zone_of, operation_of = removed[first]
+                return LaunchOutcome(
+                    "removed",
+                    ManagedInstance(
+                        name=name,
+                        session_id=str(session_id),
+                        zone=zone_of,
+                        provider_instance_id=first,
+                        answered_by=operation_of or None,  # the request's own insert that named it
+                    ),
+                    removed=frozenset(removed),
+                    reported=seen,
+                )
+            return LaunchOutcome("none", reported=seen)
 
         return await asyncio.to_thread(check)
 
@@ -1365,20 +1432,6 @@ def _target_of(operation) -> str | None:
     return value if value and value != "0" else None
 
 
-def _error_codes(operation) -> frozenset[str]:
-    """The structured error codes GCE reports for an operation (``error.errors[].code``)."""
-    try:
-        errors = getattr(getattr(operation, "error", None), "errors", None) or []
-        return frozenset(str(getattr(e, "code", "") or "") for e in errors) - {""}
-    except Exception:
-        return frozenset()
-
-
-def _has_http_error(operation) -> bool:
-    """Whether the SDK's operation carries HTTP error fields (numeric status or message)."""
-    return bool(getattr(operation, "error_code", None) or getattr(operation, "error_message", None))
-
-
 # Machine families whose VMs boot only from images declaring these guest OS features.
 _GCE_BOOT_FEATURES: dict[str, set[str]] = {
     family: {"UEFI_COMPATIBLE", "GVNIC"} for family in ("c3", "c3d", "c4", "c4a", "c4d", "n4", "h3", "z3", "a3", "x4")
@@ -1401,9 +1454,78 @@ def _is_insert_of(op, target_link: str) -> bool:
     )
 
 
+@dataclass(frozen=True)
+class OperationEvidence:
+    """What one GCE zone operation proves, as the one classifier (``operation_evidence``) reads it.
+
+    ``state``: ``pending`` (not done), ``succeeded`` (done, no error evidence at all), ``failed`` (done with any
+    error evidence: an ``error.errors`` entry with or without a code, an HTTP status or message), or
+    ``inconclusive`` (anything unreadable). ``codes``: GCE's structured error codes. ``target_id``: the immutable
+    ID it names (None for none). ``at``: its insert time, None when missing or malformed."""
+
+    state: str
+    codes: frozenset[str] = frozenset()
+    target_id: str | None = None
+    at: datetime | None = None
+
+
+def operation_evidence(op) -> OperationEvidence:
+    """The one reading of a GCE operation, for the initial insert, recovery (insert and delete operations) and
+    deletion settlement alike. Missing or contradictory required evidence is ``inconclusive``, never success."""
+    try:
+        status = getattr(op, "status", None)
+        status_name = str(getattr(status, "name", status) or "")
+        entries = list(getattr(getattr(op, "error", None), "errors", None) or [])
+        codes = frozenset(str(getattr(e, "code", "") or "") for e in entries) - {""}
+        http = any(
+            getattr(op, field, None)
+            for field in ("http_error_status_code", "http_error_message", "error_code", "error_message")
+        )
+        target = _target_of(op)
+        raw = getattr(op, "insert_time", None)
+        at = None
+        if isinstance(raw, str) and raw:
+            try:
+                at = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+                at = at if at.tzinfo else at.replace(tzinfo=timezone.utc)
+            except ValueError:
+                at = None
+    except Exception:
+        return OperationEvidence("inconclusive")
+    if status_name in ("PENDING", "RUNNING"):
+        return OperationEvidence("pending", codes, target, at)
+    if status_name != "DONE":
+        return OperationEvidence("inconclusive", codes, target, at)
+    if entries or http:
+        return OperationEvidence("failed", codes, target, at)
+    return OperationEvidence("succeeded", codes, target, at)
+
+
 def _finished(op) -> bool:
-    """Whether a GCE operation has finished (``DONE``): a pending one proves nothing yet."""
-    return str(getattr(op.status, "name", op.status)) == "DONE"
+    """Whether a GCE operation has finished with readable evidence either way: pending or unreadable proves
+    nothing yet."""
+    return operation_evidence(op).state in ("succeeded", "failed")
+
+
+def _succeeded(op) -> bool:
+    return operation_evidence(op).state == "succeeded"
+
+
+def _failed(op) -> bool:
+    return operation_evidence(op).state == "failed"
+
+
+def _dated_since(op, sent_at: str | None) -> bool:
+    """Strictly dated after the send: a missing or malformed time (on the operation or the request) is never
+    proof that an operation happened after it."""
+    from app.platform.work_node_journal import parse_time
+
+    try:
+        sent = parse_time(sent_at)
+    except (TypeError, ValueError):
+        return False
+    at = operation_evidence(op).at
+    return sent is not None and at is not None and (at - sent).total_seconds() >= -_INSERT_SKEW_SECONDS
 
 
 # Clock skew allowed between the backend's record of a send and GCE's operation insert time (an operation
@@ -1483,7 +1605,7 @@ def _answered_by(outcome, operations):
     names = [
         str(getattr(op, "name", "") or "")
         for op in operations
-        if not op.error and vm_id and str(getattr(op, "target_id", "") or "") == vm_id
+        if _succeeded(op) and vm_id and str(getattr(op, "target_id", "") or "") == vm_id
     ]
     names = [n for n in names if n]
     if instance is None or len(set(names)) != 1:

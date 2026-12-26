@@ -240,14 +240,17 @@ async def test_gce_launch_installs_host_key_labels_attempt_and_returns_instance_
 
 
 def _op(status="DONE", error=None, target_id=4242, operation_type="insert", name="bioaf-worknode-7"):
-    """A zone operation as GCE reports it: its type and the VM it targets are part of the evidence."""
-    op = MagicMock()
-    op.status = status
-    op.error = error
-    op.target_id = target_id
-    op.operation_type = operation_type
-    op.target_link = f"https://www.googleapis.com/compute/v1/projects/proj/zones/us-central1-b/instances/{name}"
-    return op
+    """A zone operation as GCE reports it (the SDK's own ``compute_v1.Operation``): its type and the VM it targets
+    are part of the evidence; ``error`` given means it finished with a structured error."""
+    from google.cloud import compute_v1
+
+    return compute_v1.Operation(
+        status=getattr(compute_v1.Operation.Status, status),
+        error={"errors": [{"code": "ZONE_RESOURCE_POOL_EXHAUSTED", "message": "failed"}]} if error else None,
+        target_id=target_id or 0,
+        operation_type=operation_type,
+        target_link=f"https://www.googleapis.com/compute/v1/projects/proj/zones/us-central1-b/instances/{name}",
+    )
 
 
 async def _settle(requests, ops=None, instance=None, ops_error=None, instance_reads=None, own_op=None):
@@ -308,7 +311,7 @@ async def test_gce_a_failed_insert_operation_settles_as_no_vm():
         "state": "requested",
         "sent_at": sent,
     }
-    failed = _op(error=MagicMock(errors=[MagicMock()]))
+    failed = _op(error=True, target_id=0)
     failed.insert_time = "2026-12-22T10:00:05+00:00"
     # Review round 7: only the request's own recorded operation proves it made nothing. A failed insert of
     # the same name found by listing, even dated after the send, may be another request's.
@@ -316,7 +319,7 @@ async def test_gce_a_failed_insert_operation_settles_as_no_vm():
     assert outcome.state == "none"
     outcome, _ = await _settle([request], ops=[failed])
     assert outcome.state == "unknown"
-    undated = _op(error=MagicMock(errors=[MagicMock()]))
+    undated = _op(error=True, target_id=0)
     undated.insert_time = ""
     outcome, _ = await _settle([REQ], ops=[undated])
     assert outcome.state == "unknown"
@@ -408,7 +411,7 @@ async def test_gce_a_malformed_or_earlier_failure_never_proves_nothing_was_made(
         "state": "requested",
         "sent_at": sent,
     }
-    failed = _op(error=MagicMock(errors=[MagicMock()]))
+    failed = _op(error=True, target_id=0)
     failed.insert_time = stamp
     outcome, _ = await _settle([request], ops=[failed])
     assert outcome.state == "unknown"
@@ -430,7 +433,7 @@ async def test_gce_a_recorded_creation_never_settles_to_none_on_another_inserts_
         "state": "created",
         "sent_at": "2026-12-22T10:00:00+00:00",
     }
-    failed = _op(error=MagicMock(errors=[MagicMock()]))
+    failed = _op(error=True, target_id=0)
     failed.insert_time = "2026-12-22T10:00:05+00:00"
     outcome, _ = await _settle([created], ops=[failed])
     assert outcome.state == "unknown"
@@ -440,7 +443,7 @@ async def test_gce_a_recorded_creation_never_settles_to_none_on_another_inserts_
 @pytest.mark.parametrize("op", ["failed", "no_target"])
 async def test_gce_a_vm_under_the_name_needs_a_successful_insert_naming_it(op):
     """Review round 6: a failed insert, or one naming no VM, never correlates a VM to the request."""
-    operation = _op(error=MagicMock(errors=[MagicMock()])) if op == "failed" else _op(error=None, target_id=0)
+    operation = _op(error=True, target_id=0) if op == "failed" else _op(error=None, target_id=0)
     outcome, _ = await _settle([REQ], ops=[operation], instance=_gce_instance(instance_id=4242))
     assert outcome.state == "unknown"
 
@@ -455,7 +458,7 @@ async def test_gce_an_insert_from_before_the_send_never_proves_absence():
         "state": "requested",
         "sent_at": sent,
     }
-    failed = _op(error=MagicMock(errors=[MagicMock()]))
+    failed = _op(error=True, target_id=0)
     failed.insert_time = "2026-12-22T09:59:55+00:00"  # five seconds before this request was sent
     outcome, _ = await _settle([request], ops=[failed])
     assert outcome.state == "unknown"
@@ -548,7 +551,7 @@ async def test_gce_only_an_insert_of_this_vm_is_evidence_about_a_request(evidenc
         "another_vm": {"name": "bioaf-worknode-8"},
         "no_type": {"operation_type": ""},
     }[evidence]
-    outcome, _ = await _settle([request], own_op=_op(error=MagicMock(errors=[MagicMock()]), **kind))
+    outcome, _ = await _settle([request], own_op=_op(error=True, target_id=0, **kind))
     assert outcome.state == "unknown"
-    outcome, _ = await _settle([request], own_op=_op(error=MagicMock(errors=[MagicMock()])))
+    outcome, _ = await _settle([request], own_op=_op(error=True, target_id=0))
     assert outcome.state == "none"  # the positive control: this VM's own failed insert

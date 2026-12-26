@@ -6,9 +6,14 @@ All service-layer code depends on these abstractions, never concrete implementat
 
 from abc import ABC, abstractmethod
 from collections.abc import Callable
-from typing import BinaryIO
+from collections.abc import Sequence
+from typing import TYPE_CHECKING, BinaryIO
 
 from app.adapters.capabilities import CapabilityNotSupported, ProviderCapabilities
+
+if TYPE_CHECKING:
+    from app.platform.work_node_inventory import LaunchOutcome, Placement, ReportEvidence, RequestOutcome
+    from app.platform.work_node_journal import LaunchRequest
 from app.adapters.job_specs import JobSpec
 from app.adapters.task_cleanup import TaskCleanupOutcome, TaskCleanupResult
 from app.adapters.models import (
@@ -1302,10 +1307,34 @@ class WorkNodeProvider(ABC):
         when it can or the provider cannot say (its own refusal of a request is then authoritative)."""
         return None
 
+    async def send_request(
+        self,
+        vm_spec: dict,
+        placement: "Placement",
+        *,
+        idempotency: str | None,
+        report: "ReportEvidence | None" = None,
+    ) -> "RequestOutcome":
+        """Send one candidate request and report what the provider's answer proves (RequestOutcome).
+
+        ``report``: awaited with everything known so far (operation, every immutable ID observed) each time an
+        observation adds evidence while the request is outstanding, before the final answer: a cancelled or
+        interrupted sender never loses evidence it had seen. ``RequestOutcome.reported`` carries every ID seen.
+        """
+        from app.exceptions import ValidationError
+
+        raise ValidationError(f"{type(self).__name__} cannot place Work Nodes")
+
     async def settle_launch(
-        self, requests: list[dict], *, session_id: int, attempt_id: str | None = None, deployment: dict | None = None
-    ):
-        """The settled outcome of a launch attempt from its recorded provider requests (LaunchOutcome).
+        self,
+        requests: "Sequence[LaunchRequest]",
+        *,
+        session_id: int,
+        attempt_id: str | None = None,
+        deployment: dict | None = None,
+    ) -> "LaunchOutcome":
+        """The settled outcome of a launch attempt from its recorded provider requests (LaunchOutcome: created,
+        removed, none or unknown, with every ID the provider's records named in ``reported``).
 
         An attempt that recorded no request never reached the provider. Providers that can read
         their request history override this; the default cannot prove anything else.

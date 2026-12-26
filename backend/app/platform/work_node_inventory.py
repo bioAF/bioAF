@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
 
@@ -31,8 +32,9 @@ class ManagedInstance:
 class LaunchOutcome:
     """What a launch attempt's recorded provider requests settled to.
 
-    ``created``: a VM exists for it (``instance``); ``none``: the provider confirms none was made;
-    ``unknown``: not yet provable either way, so the node's credentials are kept.
+    ``created``: a VM exists for it (``instance``); ``removed``: every VM it named was made and has since been
+    deleted (``instance``: the first, ``removed``: all of them), never read as "nothing was made"; ``none``: the
+    provider confirms none was made; ``unknown``: not yet provable either way, so the node's credentials are kept.
     """
 
     state: str
@@ -40,6 +42,9 @@ class LaunchOutcome:
     # Immutable IDs the provider's own evidence shows were made for this launch's requests and have since been
     # deleted (a finished, successful delete of exactly that VM): the only way a reported ID settles to ``none``.
     removed: frozenset[str] = frozenset()
+    # (request key, immutable ID) for every ID the provider's operations named for these requests: the lifecycle
+    # keeps each one as that request's evidence.
+    reported: frozenset[tuple[str, str]] = frozenset()
 
 
 def journal_entry(key: str, state: str, **fields) -> dict:
@@ -130,6 +135,13 @@ class RequestOutcome:
     # ``uncertain`` only: the reply contradicted itself (the adapter's reading of its own evidence). The request is
     # kept outstanding and marked so: nothing is ever settled from it automatically.
     conflict: bool = False
+    # Every immutable ID the adapter's observations named for this request, in order (the instance's first).
+    reported: tuple[str, ...] = ()
+
+
+# The callback a launch's sender records evidence with while a request is outstanding (``send_request``'s
+# ``report``): each call carries everything known so far, as an ``uncertain`` RequestOutcome.
+ReportEvidence = Callable[[RequestOutcome], Awaitable[None]]
 
 
 @dataclass(frozen=True)

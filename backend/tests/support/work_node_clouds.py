@@ -238,6 +238,18 @@ class FakeGceOperation:
         self.error = _OpError(code) if code else None
         self.name = f"operation-{zone}-{name}"
 
+    def _row(self) -> dict | None:
+        for op in reversed(self._gce.operations):
+            if op["zone"] == self.zone and (op.get("op_name") or f"operation-{op['zone']}-{op['name']}") == self.name:
+                return op
+        return None
+
+    @property
+    def status(self):
+        """As the SDK's ExtendedOperation reports it: the operation's own status (``DONE`` once finished)."""
+        row = self._row()
+        return (row or {}).get("status") or ("RUNNING" if self.outcome == "running" else "DONE")
+
     @property
     def target_id(self):
         """As the SDK's ExtendedOperation reports it: the immutable ID of the VM the insert made (0 before)."""

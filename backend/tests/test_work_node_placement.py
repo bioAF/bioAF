@@ -456,9 +456,13 @@ async def test_gce_settlement_reads_the_recorded_operation_and_ignores_older_ins
     provider = _gce_provider()
     sent = datetime.now(timezone.utc)
     link = "https://www.googleapis.com/compute/v1/projects/proj/zones/us-central1-b/instances/bioaf-worknode-7"
-    older_failed = MagicMock(
-        status="DONE",
-        error=MagicMock(),
+    from google.cloud import compute_v1
+
+    failed = {"errors": [{"code": "ZONE_RESOURCE_POOL_EXHAUSTED", "message": "failed"}]}
+    # As the SDK reports them (``compute_v1.Operation``): a failed insert names no VM.
+    older_failed = compute_v1.Operation(
+        status=compute_v1.Operation.Status.DONE,
+        error=failed,
         insert_time=(sent - timedelta(hours=1)).isoformat(),
         operation_type="insert",
         target_link=link,
@@ -483,8 +487,8 @@ async def test_gce_settlement_reads_the_recorded_operation_and_ignores_older_ins
     ):
         # An earlier attempt's failed insert is not this request's answer: still unknown, never "none".
         assert (await provider.settle_launch([unanswered], session_id=7)).state == "unknown"
-        zone_ops.get.return_value = MagicMock(
-            status="DONE", error=MagicMock(), operation_type="insert", target_link=link
+        zone_ops.get.return_value = compute_v1.Operation(
+            status=compute_v1.Operation.Status.DONE, error=failed, operation_type="insert", target_link=link
         )
         recorded = {**unanswered, "operation": "operation-77"}
         assert (await provider.settle_launch([recorded], session_id=7)).state == "none"

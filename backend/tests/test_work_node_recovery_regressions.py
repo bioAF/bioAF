@@ -924,3 +924,45 @@ async def test_operator_removed_before_stop(
         assert len(lifecycle_tests._vm_deletes(cloud, fake)) == before
         assert result == "stopped" and not final.sync_private_key
         assert gap == "vm_removed_before_save" and gone
+
+
+# -- The one GCE operation classifier (initial insert, recovery and deletion read operations only through it).
+
+
+@pytest.mark.parametrize(
+    "fields, state",
+    [
+        ({"status": "RUNNING"}, "pending"),
+        ({"status": "PENDING"}, "pending"),
+        ({"status": "DONE"}, "succeeded"),
+        ({"status": "DONE", "error": {"errors": [{"code": "QUOTA_EXCEEDED", "message": "x"}]}}, "failed"),
+        ({"status": "DONE", "error": {"errors": [{"message": "Operation failed"}]}}, "failed"),
+        ({"status": "DONE", "http_error_status_code": 403}, "failed"),
+        ({"status": "DONE", "http_error_message": "Refused"}, "failed"),
+        ({}, "inconclusive"),
+    ],
+)
+def test_the_gce_operation_classifier_reads_every_shape_one_way(fields, state):
+    from google.cloud import compute_v1 as compute
+
+    from app.adapters.work_nodes.gce import operation_evidence
+
+    op = compute.Operation(
+        **{**fields, **({"status": getattr(compute.Operation.Status, fields["status"])} if "status" in fields else {})}
+    )
+    assert operation_evidence(op).state == state
+
+
+@pytest.mark.parametrize(
+    "stamp, dated",
+    [("", False), ("broken", False), ("2026-12-25T10:00:00Z", True), ("2026-12-25T10:00:00+00:00", True)],
+)
+def test_the_gce_operation_classifier_never_invents_a_time(stamp, dated):
+    from google.cloud import compute_v1 as compute
+
+    from app.adapters.work_nodes.gce import _dated_since, operation_evidence
+
+    op = compute.Operation(status=compute.Operation.Status.DONE, insert_time=stamp)
+    assert (operation_evidence(op).at is not None) == dated
+    assert _dated_since(op, "2026-12-25T09:00:00+00:00") == dated
+    assert not _dated_since(op, None) and not _dated_since(op, "broken")

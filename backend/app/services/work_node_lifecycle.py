@@ -227,7 +227,20 @@ async def _record_answer(
     exactly that one, unanswered (state, zone, subnet, token, deployment): the request as recorded with the
     answer, or None when it changed and nothing was written."""
     key = opened.key
-    reported = (str(outcome.instance.provider_instance_id or "") or None) if outcome.instance else None
+    # Every immutable ID the reply names: its instance's, then any other its observations reported, in order.
+    named = tuple(
+        dict.fromkeys(
+            [
+                *(
+                    [str(outcome.instance.provider_instance_id)]
+                    if outcome.instance and outcome.instance.provider_instance_id
+                    else []
+                ),
+                *outcome.reported,
+            ]
+        )
+    )
+    reported = named[0] if named else None
     if outcome.kind == "uncertain" and not outcome.operation and not reported and not outcome.conflict:
         return opened  # nothing to record: it stays "requested", and nothing is decided from the reply
     if outcome.kind == "uncertain":
@@ -238,6 +251,7 @@ async def _record_answer(
             state="requested",
             operation=outcome.operation,
             instance_id=reported,
+            reported_ids=named if len(named) > 1 else (),
             reason=CONFLICTING_EVIDENCE if outcome.conflict else None,
         )
     else:
@@ -250,6 +264,7 @@ async def _record_answer(
             # Only the provider's own immutable ID: a name never stands in for it (a missing ID stays missing
             # and is recovered from correlated evidence later).
             instance_id=(outcome.instance.provider_instance_id or None) if outcome.instance else None,
+            reported_ids=named if len(named) > 1 else (),
             answered_at=_now().isoformat(),
         )
 
@@ -266,30 +281,32 @@ async def _record_answer(
 
 
 def _merged(current: LaunchRequest, answer: LaunchRequest) -> LaunchRequest:
-    """The answer as recorded over what this request already carries: evidence is never dropped. An operation or
-    immutable ID already recorded stays; a different one is conflicting evidence, as is any answer to a request
-    already marked so, and the request then stays outstanding with the first ID (no bind, refusal or failover)."""
+    """The answer as recorded over what this request already carries: evidence is never dropped. Every operation
+    and immutable ID already recorded stays, and every new ID is added; two IDs (or two operations, or a
+    contradiction already recorded) keep the request outstanding as conflicting evidence, each ID kept for its own
+    resolution (no bind, refusal or failover)."""
     operation = current.operation or answer.operation
-    iid = current.instance_id or answer.instance_id
-    conflict = (
+    ids = tuple(dict.fromkeys([*current.named_ids, *answer.named_ids]))
+    first = ids[0] if ids else None
+    contradiction = (
         current.reason == CONFLICTING_EVIDENCE
         or answer.reason == CONFLICTING_EVIDENCE
         or bool(current.operation and answer.operation and current.operation != answer.operation)
-        or bool(current.instance_id and answer.instance_id and current.instance_id != answer.instance_id)
     )
-    if conflict:
+    if len(ids) > 1 or contradiction:
         return replace(
             answer,
             state="requested",
             operation=operation,
-            instance_id=iid,
-            reason=CONFLICTING_EVIDENCE,
+            instance_id=first,
+            reported_ids=ids if len(ids) > 1 else (),
+            reason=CONFLICTING_EVIDENCE if contradiction else None,
             answered_at=None,
         )
-    if answer.state == "refused" and iid:
+    if answer.state == "refused" and first:
         # A refusal of a request a reply already named a VM for proves nothing: it stays outstanding with that ID.
-        return replace(answer, state="requested", operation=operation, instance_id=iid, reason=None, answered_at=None)
-    return replace(answer, operation=operation, instance_id=iid)
+        return replace(answer, state="requested", operation=operation, instance_id=first, reason=None, answered_at=None)
+    return replace(answer, operation=operation, instance_id=first)
 
 
 def _still_opened(current: LaunchRequest, opened: LaunchRequest) -> bool:
@@ -672,6 +689,10 @@ UNRESOLVED_MESSAGE = (
     "charges: ask your administrator to check it."
 )
 NOTHING_CREATED_MESSAGE = "The cloud confirmed nothing was created for this work node. Launch it again."
+REMOVED_MESSAGE = (
+    "This work node's VM was deleted outside bioAF before it became available. Any outputs it held were not saved. "
+    "Launch it again."
+)
 
 
 def runner_may_still_run(runner: dict | None, *, active_here: bool) -> bool:
@@ -1043,9 +1064,9 @@ async def settled_outcome(adapter, node, *, timeout: float | None = None):
         return LaunchOutcome("unknown")
     if _contract_conflict(node):
         return LaunchOutcome("unknown")
-    # A reply that contradicted itself never settles to a VM (no bind, access or release of one); only the
-    # provider's proof that every VM it named was deleted settles it, to none (an operator's reconciliation).
-    conflicted = any(r.reason == CONFLICTING_EVIDENCE for r in journal.requests if r.state != "refused")
+    # Conflicting evidence (two IDs, or a contradiction) never settles to a VM (no bind, access or release of
+    # one); only the provider's proof that every VM it named was deleted settles it (a removal).
+    conflicted = any(r.conflicting for r in journal.requests if r.state != "refused")
     if not journal.outstanding:
         return LaunchOutcome("none")
     budget = SETTLE_READ_TIMEOUT if timeout is None else max(0.0, timeout)
@@ -1057,13 +1078,23 @@ async def settled_outcome(adapter, node, *, timeout: float | None = None):
                 attempt_id=node.launch_attempt_id,
                 deployment=journal.target,
             )
-            if outcome.state == "none" and not _reported_ids(journal) <= set(outcome.removed):
-                # Absence contradicts evidence: a request whose reply named a VM it made settles to "none" only when
-                # the provider shows exactly that VM deleted, never from a lookup that finds nothing (any cloud).
+            named = _reported_ids(journal) | {i for _, i in outcome.reported}
+            if outcome.state in ("unknown", "none"):
+                await _keep_reported(node, journal, outcome.reported)
+            if outcome.state == "removed":
+                # Every VM this launch's evidence named must be proven deleted on its own; the provider's own
+                # operations tie each one to the launch (no live VM is left to observe).
+                if outcome.instance is None or not named <= set(outcome.removed):
+                    logger.warning("Work node %s: not every named VM is proven removed; unresolved", node.id)
+                    return LaunchOutcome("unknown")
+                return outcome
+            if outcome.state == "none" and named:
+                # Absence contradicts evidence: a request whose evidence named a VM settles only through proof that
+                # exactly that VM was deleted (a removal), never from a lookup that finds nothing (any cloud).
                 logger.warning("Work node %s: absence contradicts a reported VM; unresolved", node.id)
                 return LaunchOutcome("unknown")
             if conflicted and outcome.state != "none":
-                logger.warning("Work node %s: a request's reply contradicted itself; unresolved", node.id)
+                logger.warning("Work node %s: the launch's evidence names more than one VM; unresolved", node.id)
                 return LaunchOutcome("unknown")
             if outcome.state != "created" or outcome.instance is None:
                 return outcome
@@ -1083,8 +1114,45 @@ async def settled_outcome(adapter, node, *, timeout: float | None = None):
 
 
 def _reported_ids(journal) -> set[str]:
-    """Every immutable ID a reply of this launch reported for a request not refused (a refusal names none)."""
-    return {str(r.instance_id) for r in journal.requests if r.instance_id and r.state != "refused"}
+    """Every immutable ID this launch's evidence named for a request not refused (a refusal names none)."""
+    return {str(i) for r in journal.requests if r.state != "refused" for i in r.named_ids}
+
+
+async def _keep_reported(node, journal, reported) -> None:
+    """Persist immutable IDs only a settlement read saw (``LaunchOutcome.reported``: request key, ID) onto the
+    outstanding requests that named them: evidence is kept as soon as it is seen. Only while the row's evidence is
+    still what the settlement read; never on a decided outcome (a bind records its own)."""
+    from app.database import async_session_factory
+
+    new = {}
+    for key, iid in reported:
+        request = journal.request(key)
+        if request is not None and request.state == "requested" and iid not in request.named_ids:
+            new.setdefault(key, []).append(iid)
+    if not new:
+        return
+
+    def change(j):
+        updated = j
+        for key, ids in new.items():
+            current = updated.request(key)
+            if current is None or current.state != "requested":
+                continue
+            merged = _merged(current, replace(current, instance_id=None, reported_ids=tuple(ids)))
+            updated = updated.with_request(merged)
+        return updated
+
+    try:
+        await records.update_journal(
+            async_session_factory,
+            node_id=node.id,
+            org_id=node.organization_id,
+            attempt_id=node.launch_attempt_id,
+            change=change,
+            expected=_settled_on(node),
+        )
+    except Exception:
+        logger.warning("Work node %s: could not record the IDs its settlement saw", node.id)
 
 
 def settlement_binding(node, instance) -> dict:
@@ -1169,14 +1237,21 @@ async def complete_partial_binding(
 
 async def settle_unbound(adapter, session_factory, node, *, timeout: float | None = None) -> str | dict:
     """Settle an unbound launch for a Stop: ``"none"``, the complete binding this settlement recorded (the
-    settled VM, through ``bind_found``), or ``"unknown"`` (including a settled VM that conflicts with the row)."""
+    settled VM, through ``bind_found``; a removed VM is bound the same way, so the release records its proof and
+    the save it leaves owed), or ``"unknown"`` (including a settled VM that conflicts with the row)."""
     from app.platform.work_node_journal import read_journal
 
     outcome = await settled_outcome(adapter, node, timeout=timeout)
     if outcome.state == "none":
         return "none"
-    if outcome.state == "created" and outcome.instance is not None:
-        bound = await bind_found(session_factory, node, outcome.instance, journal=read_journal(node.provider_metadata))
+    if outcome.state in ("created", "removed") and outcome.instance is not None:
+        bound = await bind_found(
+            session_factory,
+            node,
+            outcome.instance,
+            journal=read_journal(node.provider_metadata),
+            removed=outcome.state == "removed",
+        )
         if bound:
             return bound
     return "unknown"
@@ -1221,7 +1296,9 @@ async def _advance_unbound(adapter, session_factory, node, journal) -> None:
         await _discovery_round(adapter, session_factory, node, journal, now)
 
 
-async def bind_found(session_factory, node, instance, *, journal=None, unclaimed: bool = False) -> dict | None:
+async def bind_found(
+    session_factory, node, instance, *, journal=None, unclaimed: bool = False, removed: bool = False
+) -> dict | None:
     """Bind ``instance`` (a ManagedInstance the provider correlated with this launch) to the row: the one
     binding owner for discovery and for a Stop that finds an unrecorded launch's VM.
 
@@ -1236,7 +1313,7 @@ async def bind_found(session_factory, node, instance, *, journal=None, unclaimed
     if instance.session_id not in (None, str(node.id)):
         return None
     location = node.gce_project_id or _recorded_location(node)  # one owner, both journal versions
-    settled = settled_answers(node, instance)
+    settled = settled_answers(node, instance, removed=removed)
     if settled is None:
         logger.warning("Work node %s: the settled VM matches no one correlated request; not bound", node.id)
         return None
@@ -1257,7 +1334,7 @@ async def bind_found(session_factory, node, instance, *, journal=None, unclaimed
     )
 
 
-def settled_answers(node, instance) -> tuple[list, dict | None] | None:
+def settled_answers(node, instance, *, removed: bool = False) -> tuple[list, dict | None] | None:
     """The request list a settlement concluded, recorded with its binding: the one request the settled VM answers
     (the only one outstanding, else the only outstanding one in the VM's zone) becomes ``created`` with the VM's
     immutable ID, and every other outstanding request, which the provider's settlement proved made nothing,
@@ -1289,6 +1366,8 @@ def settled_answers(node, instance) -> tuple[list, dict | None] | None:
         return None
     if any(r is not answer and r.instance_id for r in outstanding):
         return None  # another request reported its own VM: never settled away as having made none
+    if answer.conflicting and not removed:
+        return None  # its evidence names more than one VM: bound only as a removal proven for every one of them
     if journal.version != 1 and not answer_verified(instance, answer, journal.target):
         return None  # the provider does not tie this VM to the request: the same rule as the initial reply
     field = (journal.target or {}).get("answered_by_field") if journal.version != 1 else None
@@ -1501,6 +1580,26 @@ async def _run_round(adapter, session_factory, node, journal, now: datetime, tok
             expected_image=expected_image_of(journal),
             observer=launch_runner(),  # the identity just committed
         )
+        return
+    if outcome.state == "removed" and outcome.instance is not None:
+        # The VM was made and then deleted outside bioAF: bound (so a Stop records its removal proof and the save it
+        # leaves owed) and failed as removed, never as "nothing was created".
+        bound = await bind_found(session_factory, node, outcome.instance, journal=journal, unclaimed=True, removed=True)
+        if not bound:
+            return
+        await _end_discovery(session_factory, node, "removed")
+        if node.status == "starting":
+            decided_on = await current_binding(session_factory, node.id, node.organization_id)
+            if decided_on is not None:
+                await _fail(
+                    session_factory,
+                    node.id,
+                    node.organization_id,
+                    node.launch_attempt_id,
+                    FAILURE_REASON_UNKNOWN,
+                    REMOVED_MESSAGE,
+                    binding=decided_on,
+                )
         return
     if outcome.state == "none":
         # Applied as strictly as a binding: only while the row's complete evidence is still exactly what the

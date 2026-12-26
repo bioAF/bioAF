@@ -993,3 +993,28 @@ def test_the_catalog_data_exemption_is_exactly_one_tag_per_cloud():
             if kw.arg == keyword and isinstance(kw.value, ast.Constant)
         ]
         assert sorted(str(t) for t in tags) == sorted(POLICY), tags
+
+
+@pytest.mark.parametrize("method", ["send_request", "settle_launch"])
+@pytest.mark.parametrize("adapter", ["gce", "ec2"])
+def test_both_work_node_adapters_implement_the_declared_launch_evidence_contract(adapter, method):
+    """Rule 1: the BAL declares the typed launch evidence contract (typed requests in, a reporting callback, typed
+    outcomes out) and both production adapters implement exactly that signature, names, kinds, defaults and
+    annotations alike."""
+    import inspect
+
+    from app.adapters.base import WorkNodeProvider
+    from app.adapters.work_nodes.ec2 import Ec2WorkNodeProvider
+    from app.adapters.work_nodes.gce import GCEWorkNodeProvider
+
+    impl = {"gce": GCEWorkNodeProvider, "ec2": Ec2WorkNodeProvider}[adapter]
+    declared = inspect.signature(getattr(WorkNodeProvider, method))
+    implemented = inspect.signature(getattr(impl, method))
+    assert getattr(impl, method) is not getattr(WorkNodeProvider, method), "implemented, not inherited"
+
+    def shape(sig):
+        return [(p.name, p.kind, p.default, str(p.annotation).replace("'", "")) for p in sig.parameters.values()], str(
+            sig.return_annotation
+        ).replace("'", "")
+
+    assert shape(implemented) == shape(declared)

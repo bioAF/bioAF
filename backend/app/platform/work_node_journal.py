@@ -77,9 +77,26 @@ class LaunchRequest:
     instance_id: str | None = None
     sent_at: str | None = None
     answered_at: str | None = None
+    # Every immutable ID any observation of this request named, in the order seen, never shortened. More than one
+    # is conflicting evidence: each must be resolved on its own before anything is bound, released or replaced.
+    reported_ids: tuple[str, ...] = ()
 
     def to_dict(self) -> dict:
-        return {k: v for k, v in asdict(self).items() if v is not None}
+        doc = {k: v for k, v in asdict(self).items() if v is not None and k != "reported_ids"}
+        if self.reported_ids:
+            doc["reported_ids"] = list(self.reported_ids)
+        return doc
+
+    @property
+    def named_ids(self) -> tuple[str, ...]:
+        """Every immutable ID this request's evidence names (its answer's and every reported one), in order."""
+        ids = [self.instance_id] if self.instance_id else []
+        return tuple(dict.fromkeys([*ids, *self.reported_ids]))
+
+    @property
+    def conflicting(self) -> bool:
+        """Evidence that names two VMs, or contradicts itself in a way IDs cannot express."""
+        return len(self.named_ids) > 1 or self.reason == CONFLICTING_EVIDENCE
 
     @property
     def settled_without_vm(self) -> bool:
@@ -314,9 +331,15 @@ def _v2_request(raw: dict, *, modern: bool = True) -> LaunchRequest:
         # when it answered. A state alone proves nothing. (A legacy journal's refusals, recorded by the earlier
         # release as "failed" with neither, keep the legacy reading however often they are rewritten.)
         raise JournalError("a refused launch request records no refusal")
-    _text_fields(raw, _V2_FIELDS)
+    _text_fields(raw, _V2_FIELDS - {"reported_ids"})
     _timestamps(raw.get("sent_at"), raw.get("answered_at"))
-    return LaunchRequest(**{k: v for k, v in raw.items() if k in _V2_FIELDS})
+    reported = raw.get("reported_ids")
+    if reported is not None and (not isinstance(reported, list) or not all(isinstance(i, str) and i for i in reported)):
+        raise JournalError("malformed launch request field reported_ids")
+    if reported and raw.get("state") == "refused":
+        raise JournalError("a refused launch request names a VM")
+    fields = {k: v for k, v in raw.items() if k in _V2_FIELDS and k != "reported_ids"}
+    return LaunchRequest(**fields, reported_ids=tuple(reported or ()))
 
 
 def coerce_requests(requests) -> tuple[LaunchRequest, ...]:

@@ -291,7 +291,8 @@ class SessionCredentialService:
                 .all()
             )
             for node in nodes:
-                if (await WorkNodeService.launch_outcome(node)).state != "none":
+                # Nothing made, or every VM it made proven deleted: the key may change.
+                if (await WorkNodeService.launch_outcome(node)).state not in ("none", "removed"):
                     raise ConflictError(KEY_REPLACEMENT_REFUSAL)
         with_instances = {str(r.id) for r in rows if r.gce_instance_name}
         if not with_instances:

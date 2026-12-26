@@ -159,8 +159,14 @@ absence read later never settles a request whose reply named a VM: it stays unre
 reply that contradicts itself (a failed insert naming a VM that exists, or an operation that names one VM and then
 another) is marked `conflicting_evidence` on its request: nothing fails over from it, binds it or releases it. Every
 ID the insert operation names is recorded as soon as it is seen (a cancelled launcher keeps it), and a failed insert
-that names a VM never moves to another zone. To reconcile, delete each named VM yourself: a later Retry stop reads
-GCE's own delete operation of exactly that VM and then records `stopped`. GCE refusals are classified only by the operation's structured error codes (a confirmed zone
+that names a VM never moves to another zone. Every ID any observation named is
+kept on the request (`instance_id`, then `reported_ids`). To reconcile, find and delete every one of those VMs
+yourself, whatever name it now has (a renamed VM is still one of them): a later Retry stop records `stopped` only
+when GCE's own successful delete operation of each exact ID, dated after the request was sent, is still readable.
+It then records the removal like any release (`stop.gone` and the `vm_removed_before_save` gap) and the login key
+can change; one ID without that proof keeps `stop_failed` and the key. GCE operations are read one way everywhere:
+any error evidence (a structured entry with or without a code, an HTTP status or message) is a failure, and
+anything unreadable or undated decides nothing. GCE refusals are classified only by the operation's structured error codes (a confirmed zone
 stockout moves to the next zone; a quota code stops placement), never by HTTP status or message wording. A VM is bound, at the first reply or in recovery alike, only when the provider itself ties it to the
 request (the ClientToken the EC2 instance reports, or a GCE insert operation that names exactly that VM). Only the
 launch's recorded readiness observer can make the node available, and readiness is claimed one way by every

@@ -40,6 +40,13 @@ from app.exceptions import ValidationError
 from app.platform.shell_args import shell_join
 from app.adapters.work_nodes.startup import EACH_FILE, StartupTooling, render_startup_script
 
+from collections.abc import Sequence
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from app.platform.work_node_inventory import LaunchOutcome, Placement, ReportEvidence, RequestOutcome
+    from app.platform.work_node_journal import LaunchRequest
+
 logger = logging.getLogger("bioaf.adapters.work_nodes.ec2")
 
 # In-memory session store for local mode
@@ -572,7 +579,14 @@ class Ec2VmInstance(VmInstance):
             run_kwargs["ClientToken"] = idempotency
         return run_kwargs
 
-    async def send_request(self, vm_spec: dict, placement, *, idempotency: str | None, report=None):
+    async def send_request(
+        self,
+        vm_spec: dict,
+        placement: "Placement",
+        *,
+        idempotency: str | None,
+        report: "ReportEvidence | None" = None,
+    ) -> "RequestOutcome":
         # ``report`` (intermediate evidence): RunInstances answers in one reply, so there is none to record early.
         """Send one RunInstances request for ``placement`` and report what its reply proves (RequestOutcome).
 
@@ -805,8 +819,13 @@ class Ec2VmInstance(VmInstance):
             return []
 
     async def settle_launch(
-        self, requests: list[dict], *, session_id: int, attempt_id: str | None = None, deployment: dict | None = None
-    ):
+        self,
+        requests: "Sequence[LaunchRequest]",
+        *,
+        session_id: int,
+        attempt_id: str | None = None,
+        deployment: dict | None = None,
+    ) -> "LaunchOutcome":
         """Settle a launch attempt from its recorded RunInstances requests (see LaunchOutcome).
 
         Refused by AWS: no instance from that request. Otherwise every instance launched with one of the
