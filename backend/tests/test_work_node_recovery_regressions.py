@@ -823,11 +823,12 @@ async def test_recovery_evidence(
         row = orig_get(*a, **kw)
         if not kw.get("operation"):
             return row
-        fields = {}
+        fields: dict[str, object] = {}
         if case in ("failed_no_id", "failed_late_id", "structured_error"):
             fields["error"] = {"errors": [{"code": "QUOTA_EXCEEDED", "message": "Rejected"}]}
         if case == "http_only":
-            fields.update(http_error_status_code=403, http_error_message="Refused")
+            fields["http_error_status_code"] = 403
+            fields["http_error_message"] = "Refused"
         observations.append(row.target_id)
         return compute.Operation(
             name=row.name,
@@ -912,7 +913,7 @@ async def test_operator_removed_before_stop(
         if cloud == "aws":
             fake.terminate_instances(InstanceIds=[req.instance_id])
         else:
-            ((zone, name),) = fake.instances
+            ((zone, name),) = list(fake.instances)
             fake.caller = "operator@example.invalid"
             fake.delete(project=fake.project, zone=zone, instance=name)
         before = len(lifecycle_tests._vm_deletes(cloud, fake))

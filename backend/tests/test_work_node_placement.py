@@ -9,6 +9,8 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from app.platform.work_node_journal import coerce_requests
+
 from app.adapters.work_nodes.ec2 import Ec2WorkNodeProvider
 from app.adapters.work_nodes.gce import GCEWorkNodeProvider
 from app.settings_contract import ComputeMode
@@ -104,7 +106,7 @@ async def test_ec2_two_instances_for_one_launch_are_a_conflict_not_a_binding():
                 subnet,
             )
         outcome = await provider.settle_launch(
-            [{"key": "attempt-1", "state": "requested", "client_token": "attempt-1"}], session_id=7
+            coerce_requests([{"key": "attempt-1", "state": "requested", "client_token": "attempt-1"}]), session_id=7
         )
     assert outcome.state == "unknown"
 
@@ -121,7 +123,9 @@ async def test_ec2_a_lost_reply_stays_unresolved_and_settles_to_its_instance():
         )
         assert sent.kind == "uncertain"
         settled = await provider.settle_launch(
-            [{"key": "subnet-a", "state": "requested", "idempotency": "attempt-1-0", "region": "us-west-1"}],
+            coerce_requests(
+                [{"key": "subnet-a", "state": "requested", "idempotency": "attempt-1-0", "region": "us-west-1"}]
+            ),
             session_id=7,
         )
     assert settled.state == "created"
@@ -486,12 +490,12 @@ async def test_gce_settlement_reads_the_recorded_operation_and_ignores_older_ins
         patch.object(provider, "_get_gcp_credentials", return_value=MagicMock()),
     ):
         # An earlier attempt's failed insert is not this request's answer: still unknown, never "none".
-        assert (await provider.settle_launch([unanswered], session_id=7)).state == "unknown"
+        assert (await provider.settle_launch(coerce_requests([unanswered]), session_id=7)).state == "unknown"
         zone_ops.get.return_value = compute_v1.Operation(
             status=compute_v1.Operation.Status.DONE, error=failed, operation_type="insert", target_link=link
         )
         recorded = {**unanswered, "operation": "operation-77"}
-        assert (await provider.settle_launch([recorded], session_id=7)).state == "none"
+        assert (await provider.settle_launch(coerce_requests([recorded]), session_id=7)).state == "none"
     assert zone_ops.get.call_args.kwargs["operation"] == "operation-77"
 
 

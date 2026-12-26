@@ -12,6 +12,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from app.platform.work_node_journal import coerce_requests
+
 from app.settings_contract import ComputeMode
 from tests.support.mode_adapters import build_mode_adapter
 from app.adapters.work_nodes.ec2 import Ec2VmInstance, Ec2WorkNodeProvider, _build_ec2_startup_script
@@ -410,7 +412,7 @@ async def test_ec2_settlement_reads_in_the_requests_recorded_region():
         "region": "eu-west-2",
     }
     with patch.object(p, "_client", side_effect=client):
-        await p.settle_launch([request], session_id=7)
+        await p.settle_launch(coerce_requests([request]), session_id=7)
     assert regions == ["eu-west-2"]
 
 
@@ -419,7 +421,7 @@ async def test_ec2_settlement_without_any_known_region_stays_unknown_and_never_r
     p = _aws_provider()
     request = {"key": "subnet-a", "state": "requested", "idempotency": "t", "location": "111122223333"}
     with patch.object(p, "_client", side_effect=AssertionError("read with the current configuration")):
-        assert (await p.settle_launch([request], session_id=7)).state == "unknown"
+        assert (await p.settle_launch(coerce_requests([request]), session_id=7)).state == "unknown"
     with patch.object(p, "_client", return_value=MagicMock()) as client:
-        await p.settle_launch([request], session_id=7, deployment={"region": "us-west-1"})
+        await p.settle_launch(coerce_requests([request]), session_id=7, deployment={"region": "us-west-1"})
     assert client.call_args.kwargs["region"] == "us-west-1"
