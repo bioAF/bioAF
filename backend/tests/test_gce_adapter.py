@@ -239,7 +239,14 @@ async def test_gce_launch_installs_host_key_labels_attempt_and_returns_instance_
 # -- Recorded launch requests and their settled outcome (review 3, item 4) ----------------------
 
 
-def _op(status="DONE", error=None, target_id=4242, operation_type="insert", name="bioaf-worknode-7"):
+def _op(
+    status="DONE",
+    error=None,
+    target_id=4242,
+    operation_type="insert",
+    name="bioaf-worknode-7",
+    insert_time="2026-12-22T10:00:05+00:00",
+):
     """A zone operation as GCE reports it (the SDK's own ``compute_v1.Operation``): its type and the VM it targets
     are part of the evidence; ``error`` given means it finished with a structured error."""
     from google.cloud import compute_v1
@@ -250,6 +257,7 @@ def _op(status="DONE", error=None, target_id=4242, operation_type="insert", name
         target_id=target_id or 0,
         operation_type=operation_type,
         target_link=f"https://www.googleapis.com/compute/v1/projects/proj/zones/us-central1-b/instances/{name}",
+        insert_time=insert_time,  # GCE dates every operation
     )
 
 
@@ -279,7 +287,13 @@ async def _settle(requests, ops=None, instance=None, ops_error=None, instance_re
         return await provider.settle_launch(requests, session_id=7), zone_ops
 
 
-REQ = {"key": "us-central1-b", "zone": "us-central1-b", "project": "proj", "state": "requested"}
+REQ = {
+    "key": "us-central1-b",
+    "zone": "us-central1-b",
+    "location": "proj",
+    "state": "requested",
+    "sent_at": "2026-12-22T10:00:00+00:00",  # every request of this release records when it was sent
+}
 
 
 @pytest.mark.asyncio
@@ -294,9 +308,10 @@ async def test_gce_a_request_the_zone_never_accepted_settles_as_no_vm():
     # unanswered request is not proof that nothing was made, so it stays unknown (the key is kept).
     outcome, zone_ops = await _settle([REQ], ops=[])
     assert outcome.state == "unknown"
-    query = zone_ops.list.call_args.kwargs["request"].filter
-    assert 'operationType = "insert"' in query
-    assert "zones/us-central1-b/instances/bioaf-worknode-7" in query
+    queries = [c.kwargs["request"].filter for c in zone_ops.list.call_args_list]
+    assert any(
+        'operationType = "insert"' in q and "zones/us-central1-b/instances/bioaf-worknode-7" in q for q in queries
+    )
 
 
 @pytest.mark.asyncio

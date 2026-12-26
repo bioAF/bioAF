@@ -133,6 +133,10 @@ class LaunchJournal:
     # How many requests this launch has opened, recorded with each one (``with_request``): a list shorter than
     # it is lost request history, never a reservation that sent nothing.
     sent: int = 0
+    # The provider's proof that every VM this launch named was made and then deleted outside bioAF (``ids``,
+    # ``instance_name``, ``zone``, ``operation``, ``proven_at``): a distinct, durable outcome. It is never a binding:
+    # it authorizes no readiness, access or deletion, only the release accounting of a VM already gone.
+    removal: dict | None = None
 
     @property
     def sent_any(self) -> bool:
@@ -177,6 +181,8 @@ class LaunchJournal:
             doc["reservation"] = self.reservation
         if self.answer is not None:
             doc["answer"] = self.answer
+        if self.removal is not None:
+            doc["removal"] = self.removal
         if self.reserved_at:
             doc["reserved_at"] = self.reserved_at
         if self.readiness_deadline:
@@ -187,6 +193,18 @@ class LaunchJournal:
         if discovery:
             doc["discovery"] = discovery
         return doc
+
+
+def _removal(raw: dict | None) -> dict | None:
+    """A recorded removal, validated: the IDs proven deleted (non-empty text) and the identity they were found as."""
+    if raw is None:
+        return None
+    ids = raw.get("ids")
+    if not (isinstance(ids, list) and ids and all(isinstance(i, str) and i for i in ids)):
+        raise JournalError("malformed launch removal")
+    _text_fields(raw, ("instance_name", "zone", "operation", "proven_at"))
+    _timestamps(raw.get("proven_at"))
+    return raw
 
 
 def _target(raw) -> dict | None:
@@ -462,6 +480,7 @@ def _read_v2(doc: dict) -> LaunchJournal:
         reserved_at=_field(doc, "reserved_at", str),
         reservation=_field(doc, "reservation", dict),
         answer=_field(doc, "answer", dict),
+        removal=_removal(_field(doc, "removal", dict)),
         sent=sent,
         **_bookkeeping(doc),
     )

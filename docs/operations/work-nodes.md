@@ -163,10 +163,11 @@ that names a VM never moves to another zone. Every ID any observation named is
 kept on the request (`instance_id`, then `reported_ids`). To reconcile, find and delete every one of those VMs
 yourself, whatever name it now has (a renamed VM is still one of them): a later Retry stop records `stopped` only
 when GCE's own successful delete operation of each exact ID, dated after the request was sent, is still readable.
-It then records the removal like any release (`stop.gone` and the `vm_removed_before_save` gap) and the login key
-can change; one ID without that proof keeps `stop_failed` and the key. GCE operations are read one way everywhere:
+It then records the removal (`launch_journal.removal`: never a binding, so nothing can use or delete that VM),
+`stop.gone` and the `vm_removed_before_save` gap, and the login key can change without another cloud read; one ID without that proof keeps `stop_failed` and the key. GCE operations are read one way everywhere:
 any error evidence (a structured entry with or without a code, an HTTP status or message) is a failure, and
-anything unreadable or undated decides nothing. GCE refusals are classified only by the operation's structured error codes (a confirmed zone
+anything unreadable or undated decides nothing. An operation only counts as a request's own when it is
+dated after that request was sent (for a launch the earlier release recorded, after the work node was created). GCE refusals are classified only by the operation's structured error codes (a confirmed zone
 stockout moves to the next zone; a quota code stops placement), never by HTTP status or message wording. A VM is bound, at the first reply or in recovery alike, only when the provider itself ties it to the
 request (the ClientToken the EC2 instance reports, or a GCE insert operation that names exactly that VM). Only the
 launch's recorded readiness observer can make the node available, and readiness is claimed one way by every

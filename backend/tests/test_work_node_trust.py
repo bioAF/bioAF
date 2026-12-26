@@ -7,6 +7,8 @@ provider deletion paths in the adapter suites.
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from dataclasses import replace
+
 import pytest
 
 from tests.support.work_node_clouds import adapter_double, reserve, seed_working_bucket, stop_double
@@ -503,7 +505,10 @@ async def test_stop_of_an_unbound_launch_completes_only_when_the_provider_confir
     adapter.settle_launch = AsyncMock(return_value=LaunchOutcome("none"))
     response = await client.post(f"/api/v1/work-nodes/sessions/{durable_node.id}/stop", headers=_bearer(comp_bio_token))
     assert response.json()["status"] == "stopped"
-    assert adapter.settle_launch.await_args.args[0] == list(coerce_requests(REQUESTED))
+    # Exactly the recorded requests; one recorded without a send time carries the session's creation (plan 4.6).
+    passed = adapter.settle_launch.await_args.args[0]
+    assert [replace(r, sent_at=None) for r in passed] == [replace(r, sent_at=None) for r in coerce_requests(REQUESTED)]
+    assert all(r.sent_at for r in passed)
     assert adapter.settle_launch.await_args.kwargs["session_id"] == durable_node.id
     assert not adapter.saves and not adapter.delete_instance.await_count
     row = await _row(session, durable_node.id)

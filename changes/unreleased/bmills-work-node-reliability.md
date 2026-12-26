@@ -286,3 +286,5 @@
   classifier serves launch, recovery and deletion; a VM made and then deleted outside bioAF is a removal (bound,
   recorded with its save gap, never "nothing was created"); the BAL declares the typed send, report and settle
   contract and both adapters implement it.
+- GCE settlement collects every fact (VM, own or dated inserts, deletes) before deciding; a removal is a durable
+  journal record that never binds a VM; read-only key checks never write launch evidence.

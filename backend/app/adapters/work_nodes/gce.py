@@ -7,7 +7,7 @@ Supports local/mock mode for development and real GCE API for production.
 import asyncio
 import logging
 import uuid
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import datetime, timezone
 
 from app.config import compute_mode_for
@@ -1118,7 +1118,7 @@ class GceVmInstance(VmInstance):
         have been created after the first read); one still running, none at all, or anything unreadable,
         unknown.
         """
-        from app.platform.work_node_inventory import LaunchOutcome, ManagedInstance
+        from app.platform.work_node_inventory import LaunchOutcome
         from app.platform.work_node_journal import coerce_requests
 
         if not requests:
@@ -1127,226 +1127,20 @@ class GceVmInstance(VmInstance):
             return LaunchOutcome("unknown")
 
         def check():
-            from google.api_core.exceptions import NotFound
             from google.cloud import compute_v1
 
             credentials = self._get_gcp_credentials()
             instances = compute_v1.InstancesClient(credentials=credentials)
             operations = compute_v1.ZoneOperationsClient(credentials=credentials)
             name = f"bioaf-worknode-{session_id}"
-
-            def read_vm(project: str, zone: str, recorded_id: str | None = None):
-                """The attempt's VM as an outcome, None when GCE says it does not exist. Raises otherwise."""
-                try:
-                    found = instances.get(project=project, zone=zone, instance=name)
-                except NotFound:
-                    return None
-                # Facts only: whether this VM is the launch's is decided by the shared identity owner
-                # (``settled_outcome`` verifies every created answer through ``target_mismatch``). A request
-                # whose own answer recorded another immutable ID is not answered by this VM (correlation).
-                if recorded_id and str(found.id) != str(recorded_id):
-                    return LaunchOutcome("unknown")
-                labels = dict(found.labels or {})
-                return LaunchOutcome(
-                    "created",
-                    ManagedInstance(
-                        name=name,
-                        session_id=labels.get("bioaf-session"),
-                        zone=zone,
-                        provider_instance_id=str(found.id),
-                        launch_attempt_id=labels.get("bioaf-launch"),
-                    ),
-                )
-
-            # Every recorded request is settled before anything is concluded: one VM is the answer only when
-            # every other request is proven to have made none; two VMs, or any request still unproven, is
-            # unknown. Absence needs each request's own dated (or recorded) insert finished with an error.
-            def deleted(project: str, zone: str, target: str, iid: str, since: str | None) -> bool:
-                """Whether GCE shows exactly VM ``iid`` deleted: a finished, successful delete operation of this
-                VM (its complete target and immutable ID) since the request was sent."""
-                query = f'(operationType = "delete") AND (targetLink = "{target}")'
-                ops = operations.list(
-                    request=compute_v1.ListZoneOperationsRequest(project=project, zone=zone, filter=query)
-                )
-                return any(
-                    str(getattr(op, "operation_type", "") or "") == "delete"
-                    and str(getattr(op, "target_link", "") or "") == target
-                    and str(getattr(op, "target_id", "") or "") == iid
-                    and _succeeded(op)
-                    and _dated_since(op, since)
-                    for op in ops
-                )
-
-            unknown = False
-            found: list = []
-            removed: dict[str, tuple] = {}  # immutable ID -> (zone, its insert operation), each made then deleted
-            reported: set[tuple[str, str]] = set()  # (request key, immutable ID) each operation of it named
-            for req in coerce_requests(requests):
-                if req.state == "refused":
-                    continue  # GCE finished this request's operation with an error
-                # Where this request was sent: its own recorded project, else the launch's recorded target
-                # (never the current configuration).
-                project = req.location or str((deployment or {}).get("location") or "")
-                zone = req.zone or ""
-                try:
-                    vm = read_vm(project, zone, req.instance_id)
-                except Exception as exc:
-                    logger.warning("Could not read VM %s in %s: %s", name, zone, type(exc).__name__)
-                    unknown = True
-                    continue
-                if vm is not None and vm.state == "unknown":
-                    unknown = True  # the VM under the name is not the one this request's answer recorded
-                    continue
-                target = f"https://www.googleapis.com/compute/v1/projects/{project}/zones/{zone}/instances/{name}"
-                query = f'(operationType = "insert") AND (targetLink = "{target}")'
-                if vm is None and req.named_ids:
-                    # The VMs this request's evidence named are not under the name: absent only when GCE shows each
-                    # of them deleted on its own (an operator's removal included). One without that proof (renamed,
-                    # elsewhere, or just not listed) leaves the launch unresolved; nothing is concluded from a lookup.
-                    try:
-                        proven = [i for i in req.named_ids if deleted(project, zone, target, str(i), req.sent_at)]
-                    except Exception:
-                        proven = []
-                    if len(proven) == len(req.named_ids):
-                        for i in proven:
-                            removed[str(i)] = (zone, req.operation)
-                        continue
-                    if req.conflicting or proven:
-                        unknown = True
-                        continue
-                if vm is not None:
-                    # The VM is this request's only when this request's own insert operation names the same
-                    # immutable ID, however much of the reply was recorded: its operation when recorded, else
-                    # the inserts of exactly this VM since it was sent (an answered ID alone never correlates).
-                    try:
-                        ops = (
-                            [operations.get(project=project, zone=zone, operation=req.operation)]
-                            if req.operation
-                            else [
-                                op
-                                for op in operations.list(
-                                    request=compute_v1.ListZoneOperationsRequest(
-                                        project=project, zone=zone, filter=query
-                                    )
-                                )
-                                if _inserted_since(op, req.sent_at)
-                            ]
-                        )
-                    except Exception:
-                        unknown = True
-                        continue
-                    ops = [op for op in ops if _is_insert_of(op, target)]
-                    # Positive correlation only: one finished, successful insert of this request names exactly
-                    # this VM. A pending insert, a failed one, or one that names no VM proves nothing.
-                    if any(not _finished(op) for op in ops):
-                        unknown = True
-                        continue
-                    targets = {str(getattr(op, "target_id", "") or "") for op in ops if _succeeded(op)} - {"", "0"}
-                    if targets != {str(vm.instance.provider_instance_id)}:
-                        logger.warning(
-                            "Work node %s: no insert of this request names the VM under its name", session_id
-                        )
-                        unknown = True
-                        continue
-                    vm = _answered_by(vm, ops)
-                    found.append(vm)
-                    continue
-                try:
-                    if req.operation:
-                        # This request's own operation, recorded from its answer: never another attempt's.
-                        found_ops = [operations.get(project=project, zone=zone, operation=req.operation)]
-                        own = True
-                    else:
-                        listed = list(
-                            operations.list(
-                                request=compute_v1.ListZoneOperationsRequest(project=project, zone=zone, filter=query)
-                            )
-                        )
-                        found_ops = [op for op in listed if _inserted_since(op, req.sent_at)]
-                        # Without a recorded operation, an insert of the same name is not provably this request's:
-                        # its success can still be correlated to the VM, but its failure never proves "none".
-                        own = False
-                except Exception as exc:
-                    logger.warning("Could not read insert operations in %s: %s", zone, type(exc).__name__)
-                    unknown = True
-                    continue
-                # Only an insert of exactly this VM is evidence (a delete, or an insert of another VM, never is).
-                found_ops = [op for op in found_ops if _is_insert_of(op, target)]
-                if own:
-                    # Every ID this request's own operation named is evidence to keep, whatever its outcome.
-                    reported.update((req.key, t) for t in (operation_evidence(op).target_id for op in found_ops) if t)
-                if not found_ops:
-                    # No VM and no operation for a request that never got an answer is not proof
-                    # that nothing was made (review 5): the outcome stays unknown.
-                    unknown = True
-                    continue
-                if any(not _finished(op) for op in found_ops):
-                    unknown = True
-                    continue
-                if req.state == "created" and not any(_succeeded(op) for op in found_ops):
-                    # This request was answered "created": another insert's failure never undoes that.
-                    unknown = True
-                    continue
-                if any(_succeeded(op) for op in found_ops):
-                    # An insert finished without an error after the first read: read the VM again so it
-                    # is bound, never discarded (creation is asynchronous). Its immutable ID must be the one
-                    # that insert names.
-                    targets = {str(getattr(op, "target_id", "") or "") for op in found_ops if _succeeded(op)} - {
-                        "",
-                        "0",
-                    }
-                    # Exactly one immutable ID, named by the successful insert (and the same one the answer
-                    # recorded, when it recorded one): an insert naming no VM, or two, binds nothing.
-                    if len(targets) != 1 or (req.instance_id and targets != {str(req.instance_id)}):
-                        unknown = True
-                        continue
-                    expected = next(iter(targets))
-                    try:
-                        vm = read_vm(project, zone, expected)
-                    except Exception as exc:
-                        logger.warning("Could not re-read VM %s in %s: %s", name, zone, type(exc).__name__)
-                        unknown = True
-                        continue
-                    if vm is not None:
-                        found.append(_answered_by(vm, found_ops))
-                    else:
-                        unknown = True  # created and not readable now: never proof that nothing exists
-                    continue
-                if not own:
-                    unknown = True  # a failure not recorded as this request's own may be another's: never "none"
-                    continue
-                if req.named_ids or any(operation_evidence(op).target_id for op in found_ops):
-                    # A failed insert that names a VM (in the reply or only now, in recovery) never proves there is
-                    # none: the ID is kept and the launch stays unresolved.
-                    unknown = True
-                    continue
-                # Every insert for it finished with an error naming no VM: no VM from this request.
-            if len(found) > 1:
-                logger.warning("Work node %s: %d VMs answer one launch; not binding any", session_id, len(found))
-                return LaunchOutcome("unknown")
-            seen = frozenset(reported)
-            if found:
-                return replace(found[0], reported=seen) if not unknown else LaunchOutcome("unknown", reported=seen)
-            if unknown:
-                return LaunchOutcome("unknown", reported=seen)
-            if removed:
-                # Every VM these requests named was made and then deleted: a removal, never "nothing was made". Its
-                # identity (the first named) is what the release accounting records proof for.
-                first = next(i for r in coerce_requests(requests) for i in r.named_ids if i in removed)
-                zone_of, operation_of = removed[first]
-                return LaunchOutcome(
-                    "removed",
-                    ManagedInstance(
-                        name=name,
-                        session_id=str(session_id),
-                        zone=zone_of,
-                        provider_instance_id=first,
-                        answered_by=operation_of or None,  # the request's own insert that named it
-                    ),
-                    removed=frozenset(removed),
-                    reported=seen,
-                )
-            return LaunchOutcome("none", reported=seen)
+            # Phase 1: every fact about every recorded request, gathered before anything is decided. Phase 2: one
+            # pure decision (``_settle_from_facts``), identical whatever was visible or readable first.
+            facts = [
+                _collect_request_facts(instances, operations, req, name, deployment)
+                for req in coerce_requests(requests)
+                if req.state != "refused"
+            ]
+            return _settle_from_facts(facts, name=name, session_id=session_id)
 
         return await asyncio.to_thread(check)
 
@@ -1445,6 +1239,202 @@ def _architecture(resource) -> str:
     return "X86_64" if raw in ("", "ARCHITECTURE_UNSPECIFIED", "UNDEFINED_ARCHITECTURE") else raw
 
 
+@dataclass(frozen=True)
+class _InsertFact:
+    """One insert operation that may be a request's own, as the classifier reads it."""
+
+    name: str | None
+    evidence: "OperationEvidence"
+
+
+@dataclass(frozen=True)
+class _RequestFacts:
+    """Everything GCE shows about one recorded request, collected before any decision."""
+
+    key: str
+    zone: str
+    named: tuple[str, ...]
+    conflicting: bool
+    own: bool  # the request recorded its own operation reference
+    vm: object  # None (GCE says no VM under the name), _UNKNOWN (unreadable), or the instance
+    inserts: tuple[_InsertFact, ...] = ()
+    inserts_readable: bool = True
+    undated: bool = False  # a listed insert of this VM whose time cannot be read: it may be this request's
+    deleted: frozenset[str] = frozenset()  # IDs with a successful delete of exactly that VM, dated after the send
+    deletes_readable: bool = True
+
+
+def _collect_request_facts(instances, operations, req, name: str, deployment) -> _RequestFacts:
+    """Read the VM under the name, this request's insert operations (its own by reference, else the listed inserts
+    of exactly this VM dated after the send) and the delete operations of exactly this VM, all of it, every time."""
+    from google.api_core.exceptions import NotFound
+    from google.cloud import compute_v1
+
+    project = req.location or str((deployment or {}).get("location") or "")
+    zone = req.zone or ""
+    target = f"https://www.googleapis.com/compute/v1/projects/{project}/zones/{zone}/instances/{name}"
+    try:
+        vm: object = instances.get(project=project, zone=zone, instance=name)
+    except NotFound:
+        vm = None
+    except Exception as exc:
+        logger.warning("Could not read VM %s in %s: %s", name, zone, type(exc).__name__)
+        vm = _UNKNOWN
+    inserts: list[_InsertFact] = []
+    inserts_readable, undated = True, False
+    try:
+        if req.operation:
+            ops = [operations.get(project=project, zone=zone, operation=req.operation)]
+        else:
+            query = f'(operationType = "insert") AND (targetLink = "{target}")'
+            ops = list(
+                operations.list(request=compute_v1.ListZoneOperationsRequest(project=project, zone=zone, filter=query))
+            )
+        for op in ops:
+            if not _is_insert_of(op, target):
+                continue
+            evidence = operation_evidence(op)
+            if not req.operation:
+                # One time rule: a listed insert is this request's only when dated after its send; one dated before
+                # is an earlier attempt's; one whose time cannot be read may be either, so nothing is concluded.
+                if evidence.at is None or _sent(req) is None:
+                    undated = True
+                    continue
+                if not _dated_since(op, req.sent_at):
+                    continue
+            inserts.append(_InsertFact(str(getattr(op, "name", "") or "") or None, evidence))
+    except Exception as exc:
+        logger.warning("Could not read insert operations in %s: %s", zone, type(exc).__name__)
+        inserts_readable = False
+    if vm is None and any(f.evidence.state == "succeeded" and f.evidence.target_id for f in inserts):
+        # Creation is asynchronous: an insert that finished cleanly after the first read names a VM that may be
+        # readable now. Read once more so the facts are complete before anything is decided.
+        try:
+            vm = instances.get(project=project, zone=zone, instance=name)
+        except NotFound:
+            vm = None
+        except Exception as exc:
+            logger.warning("Could not re-read VM %s in %s: %s", name, zone, type(exc).__name__)
+            vm = _UNKNOWN
+    deleted: set[str] = set()
+    deletes_readable = True
+    try:
+        query = f'(operationType = "delete") AND (targetLink = "{target}")'
+        for op in operations.list(
+            request=compute_v1.ListZoneOperationsRequest(project=project, zone=zone, filter=query)
+        ):
+            evidence = operation_evidence(op)
+            if (
+                str(getattr(op, "operation_type", "") or "") == "delete"
+                and str(getattr(op, "target_link", "") or "") == target
+                and evidence.state == "succeeded"
+                and evidence.target_id
+                and _dated_since(op, req.sent_at)
+            ):
+                deleted.add(evidence.target_id)
+    except Exception as exc:
+        logger.warning("Could not read delete operations in %s: %s", zone, type(exc).__name__)
+        deletes_readable = False
+    return _RequestFacts(
+        key=req.key,
+        zone=zone,
+        named=tuple(req.named_ids),
+        conflicting=req.conflicting,
+        own=bool(req.operation),
+        vm=vm,
+        inserts=tuple(inserts),
+        inserts_readable=inserts_readable,
+        undated=undated,
+        deleted=frozenset(deleted),
+        deletes_readable=deletes_readable,
+    )
+
+
+def _sent(req):
+    from app.platform.work_node_journal import parse_time
+
+    try:
+        return parse_time(req.sent_at)
+    except (TypeError, ValueError):
+        return None
+
+
+def _request_decision(facts: _RequestFacts, name: str):
+    """One request's outcome from its complete facts: ("created", instance-ish tuple), ("removed", ids, operation),
+    ("none",) or ("unknown",). The IDs it names are its recorded ones and every ID its operations named."""
+    ids = tuple(dict.fromkeys([*facts.named, *(f.evidence.target_id for f in facts.inserts if f.evidence.target_id)]))
+    if facts.vm is _UNKNOWN or not facts.inserts_readable or facts.undated:
+        return ("unknown",)
+    if any(f.evidence.state not in ("succeeded", "failed") for f in facts.inserts):
+        return ("unknown",)  # an insert still pending, or unreadable, proves nothing yet
+    if facts.vm is not None:
+        vm_id = str(getattr(facts.vm, "id", "") or "")
+        answers = [f for f in facts.inserts if f.evidence.state == "succeeded" and f.evidence.target_id == vm_id]
+        # A VM is this request's only when its evidence names exactly that one VM and a successful insert of it
+        # names it; anything else (two IDs, a contradiction, a VM no insert names) is unresolved.
+        if facts.conflicting or ids != (vm_id,) or len({f.name for f in answers}) != 1:
+            return ("unknown",)
+        return ("created", facts.vm, answers[0].name)
+    if ids:
+        # No VM under the name: removed only when every VM this request named has its own proven delete.
+        if facts.deletes_readable and set(ids) <= facts.deleted:
+            operation = next((f.name for f in facts.inserts if f.evidence.target_id in ids and f.name), None)
+            return ("removed", ids, operation)
+        return ("unknown",)
+    if facts.conflicting or not facts.own or not facts.inserts:
+        return ("unknown",)  # no own failed insert: a lookup that finds nothing never proves "none"
+    if all(f.evidence.state == "failed" for f in facts.inserts):
+        return ("none",)
+    return ("unknown",)
+
+
+def _settle_from_facts(facts: list[_RequestFacts], *, name: str, session_id):
+    """The launch's outcome from every request's decision: any unresolved request, or two VMs, is unknown."""
+    from app.platform.work_node_inventory import LaunchOutcome, ManagedInstance
+
+    reported = frozenset(
+        (f.key, i)
+        for f in facts
+        for i in (*f.named, *(x.evidence.target_id for x in f.inserts if x.evidence.target_id))
+        if i
+    )
+    decisions = [(f, _request_decision(f, name)) for f in facts]
+    if any(d[0] == "unknown" for _, d in decisions):
+        return LaunchOutcome("unknown", reported=reported)
+    created = [(f, d) for f, d in decisions if d[0] == "created"]
+    removed = [(f, d) for f, d in decisions if d[0] == "removed"]
+    if len(created) > 1 or (created and removed):
+        logger.warning("Work node %s: more than one VM answers one launch; not binding any", session_id)
+        return LaunchOutcome("unknown", reported=reported)
+    if created:
+        f, (_, vm, operation) = created[0]
+        labels = dict(getattr(vm, "labels", None) or {})
+        return LaunchOutcome(
+            "created",
+            ManagedInstance(
+                name=name,
+                session_id=labels.get("bioaf-session"),
+                zone=f.zone,
+                provider_instance_id=str(vm.id),
+                launch_attempt_id=labels.get("bioaf-launch"),
+                answered_by=operation,  # the insert that names exactly this VM
+            ),
+            reported=reported,
+        )
+    if removed:
+        f, (_, ids, operation) = removed[0]
+        every = frozenset(i for _, d in removed for i in d[1])
+        return LaunchOutcome(
+            "removed",
+            ManagedInstance(
+                name=name, session_id=str(session_id), zone=f.zone, provider_instance_id=ids[0], answered_by=operation
+            ),
+            removed=every,
+            reported=reported,
+        )
+    return LaunchOutcome("none", reported=reported)
+
+
 def _is_insert_of(op, target_link: str) -> bool:
     """Whether ``op`` is an insert operation of exactly the VM at ``target_link``: the only operation that is
     evidence about a launch request (a missing type or target is no evidence)."""
@@ -1533,38 +1523,6 @@ def _dated_since(op, sent_at: str | None) -> bool:
 _INSERT_SKEW_SECONDS = 0
 
 
-def _dated(op) -> bool:
-    """Whether ``op`` carries a readable insert time (a malformed one is not a date)."""
-    from datetime import datetime
-
-    raw = getattr(op, "insert_time", None)
-    if not isinstance(raw, str) or not raw:
-        return False
-    try:
-        datetime.fromisoformat(raw.replace("Z", "+00:00"))
-    except ValueError:
-        return False
-    return True
-
-
-def _inserted_since(op, sent_at: str | None) -> bool:
-    """Whether ``op`` may be the insert a request sent at ``sent_at`` started (not an earlier attempt's).
-    An operation or request without a readable time is kept: it can only make the outcome less certain."""
-    from datetime import datetime
-
-    from app.platform.work_node_journal import parse_time
-
-    sent = parse_time(sent_at)
-    raw = getattr(op, "insert_time", None)
-    if sent is None or not isinstance(raw, str) or not raw:
-        return True
-    try:
-        inserted = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-    except ValueError:
-        return True
-    return (inserted - sent).total_seconds() >= -_INSERT_SKEW_SECONDS
-
-
 def _bound_project(binding: dict) -> str:
     """The project a bound VM lives in: the row's, else the one its launch recorded (``binding_of`` has
     already refused a binding whose recorded projects disagree). Never the configured project."""
@@ -1593,21 +1551,3 @@ class GCEWorkNodeProvider(GceVmInstance, WorkNodeProvider):
 
     async def list_vms(self, filters: dict | None = None) -> list[VmStatus]:
         return await self.list_instances(filters)
-
-
-def _answered_by(outcome, operations):
-    """``outcome`` with the insert operation that names its VM (finished without an error, its target ID that VM's
-    immutable ID) reported as the provider's own answer for it (``ManagedInstance.answered_by``)."""
-    from dataclasses import replace
-
-    instance = outcome.instance
-    vm_id = str(getattr(instance, "provider_instance_id", "") or "")
-    names = [
-        str(getattr(op, "name", "") or "")
-        for op in operations
-        if _succeeded(op) and vm_id and str(getattr(op, "target_id", "") or "") == vm_id
-    ]
-    names = [n for n in names if n]
-    if instance is None or len(set(names)) != 1:
-        return outcome
-    return replace(outcome, instance=replace(instance, answered_by=names[0]))

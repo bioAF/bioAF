@@ -1044,8 +1044,11 @@ async def _settle_without_vm(session_factory, node, journal) -> None:
         logger.warning("Work node %s: interrupted launch settled with nothing outstanding (%s)", node.id, reason)
 
 
-async def settled_outcome(adapter, node, *, timeout: float | None = None):
+async def settled_outcome(adapter, node, *, timeout: float | None = None, persist: bool = False):
     """What a launch whose provider result was never recorded settled to (LaunchOutcome), changing nothing.
+
+    ``persist``: only an authorized lifecycle worker (a discovery round holding its round, a Stop holding its claim)
+    keeps immutable IDs only this read saw; a read-only check (key replacement) never writes.
 
     The one settlement decision (Stop, key replacement, discovery's caller): ``none`` when nothing could
     exist (nothing outstanding, or the provider settled every recorded request to no VM); ``created`` with
@@ -1072,15 +1075,20 @@ async def settled_outcome(adapter, node, *, timeout: float | None = None):
     budget = SETTLE_READ_TIMEOUT if timeout is None else max(0.0, timeout)
     try:
         async with asyncio.timeout(budget):
+            # One time rule for every request: its own send time, or for a request an earlier release recorded
+            # without one, the session's creation (plan stage 4.6), so operations from before it are never its own.
+            created = node.created_at.isoformat() if node.created_at else None
+            timed = [r if r.sent_at else replace(r, sent_at=created) for r in journal.requests]
             outcome = await adapter.settle_launch(
-                list(journal.requests),
+                timed,
                 session_id=node.id,
                 attempt_id=node.launch_attempt_id,
                 deployment=journal.target,
             )
             named = _reported_ids(journal) | {i for _, i in outcome.reported}
             if outcome.state in ("unknown", "none"):
-                await _keep_reported(node, journal, outcome.reported)
+                if persist:
+                    await _keep_reported(node, journal, outcome.reported)
             if outcome.state == "removed":
                 # Every VM this launch's evidence named must be proven deleted on its own; the provider's own
                 # operations tie each one to the launch (no live VM is left to observe).
@@ -1241,17 +1249,16 @@ async def settle_unbound(adapter, session_factory, node, *, timeout: float | Non
     the save it leaves owed), or ``"unknown"`` (including a settled VM that conflicts with the row)."""
     from app.platform.work_node_journal import read_journal
 
-    outcome = await settled_outcome(adapter, node, timeout=timeout)
+    outcome = await settled_outcome(adapter, node, timeout=timeout, persist=True)
     if outcome.state == "none":
         return "none"
-    if outcome.state in ("created", "removed") and outcome.instance is not None:
-        bound = await bind_found(
-            session_factory,
-            node,
-            outcome.instance,
-            journal=read_journal(node.provider_metadata),
-            removed=outcome.state == "removed",
-        )
+    if outcome.state == "removed" and outcome.instance is not None:
+        # Recorded as a removal (never a binding): the Stop records its release accounting, nothing is deleted.
+        if await bind_found(session_factory, node, outcome.instance, removed=outcome.removed):
+            return "removed"
+        return "unknown"
+    if outcome.state == "created" and outcome.instance is not None:
+        bound = await bind_found(session_factory, node, outcome.instance, journal=read_journal(node.provider_metadata))
         if bound:
             return bound
     return "unknown"
@@ -1297,14 +1304,17 @@ async def _advance_unbound(adapter, session_factory, node, journal) -> None:
 
 
 async def bind_found(
-    session_factory, node, instance, *, journal=None, unclaimed: bool = False, removed: bool = False
+    session_factory, node, instance, *, journal=None, unclaimed: bool = False, removed: frozenset[str] = frozenset()
 ) -> dict | None:
-    """Bind ``instance`` (a ManagedInstance the provider correlated with this launch) to the row: the one
-    binding owner for discovery and for a Stop that finds an unrecorded launch's VM.
+    """Apply a settled outcome to the row: bind ``instance`` (a ManagedInstance the provider correlated with this
+    launch), the one binding owner for discovery and for a Stop that finds an unrecorded launch's VM; or, with
+    ``removed`` (every ID proven deleted), record the removal, which is never a binding.
 
     Only this launch attempt's VM, only while the row has no binding, through the
     guarded write (never an ORM assignment). The complete binding this call recorded, or None.
     """
+    if removed:
+        return await _record_removal(session_factory, node, instance, removed, unclaimed=unclaimed)
     # An instance correlated through this launch's own recorded requests (``journal``) may lack the label;
     # one found by listing must carry this launch's.
     labelled = instance.launch_attempt_id == node.launch_attempt_id
@@ -1313,7 +1323,7 @@ async def bind_found(
     if instance.session_id not in (None, str(node.id)):
         return None
     location = node.gce_project_id or _recorded_location(node)  # one owner, both journal versions
-    settled = settled_answers(node, instance, removed=removed)
+    settled = settled_answers(node, instance)
     if settled is None:
         logger.warning("Work node %s: the settled VM matches no one correlated request; not bound", node.id)
         return None
@@ -1334,7 +1344,37 @@ async def bind_found(
     )
 
 
-def settled_answers(node, instance, *, removed: bool = False) -> tuple[list, dict | None] | None:
+async def _record_removal(session_factory, node, instance, removed: frozenset[str], *, unclaimed: bool) -> dict | None:
+    """Record the provider's proof that every VM this launch named was made and then deleted: a durable removal on
+    the journal, written only while the row's evidence is still what the settlement read and the row is unbound.
+    The removal record it wrote, or None."""
+    record = {
+        "ids": sorted(removed),
+        "instance_name": instance.name,
+        "zone": instance.zone,
+        "operation": instance.answered_by,
+        "proven_at": _now().isoformat(),
+    }
+    record = {k: v for k, v in record.items() if v is not None}
+
+    def change(journal):
+        if journal.removal is not None:
+            return journal if set(journal.removal.get("ids") or ()) == removed else None
+        return replace(journal, removal=record)
+
+    written = await records.update_journal(
+        session_factory,
+        node_id=node.id,
+        org_id=node.organization_id,
+        attempt_id=node.launch_attempt_id,
+        change=change,
+        expected=_settled_on(node),
+        unclaimed=unclaimed,
+    )
+    return written.removal if written is not None else None
+
+
+def settled_answers(node, instance) -> tuple[list, dict | None] | None:
     """The request list a settlement concluded, recorded with its binding: the one request the settled VM answers
     (the only one outstanding, else the only outstanding one in the VM's zone) becomes ``created`` with the VM's
     immutable ID, and every other outstanding request, which the provider's settlement proved made nothing,
@@ -1366,8 +1406,8 @@ def settled_answers(node, instance, *, removed: bool = False) -> tuple[list, dic
         return None
     if any(r is not answer and r.instance_id for r in outstanding):
         return None  # another request reported its own VM: never settled away as having made none
-    if answer.conflicting and not removed:
-        return None  # its evidence names more than one VM: bound only as a removal proven for every one of them
+    if answer.conflicting:
+        return None  # its evidence names more than one VM (or contradicts itself): never bound
     if journal.version != 1 and not answer_verified(instance, answer, journal.target):
         return None  # the provider does not tie this VM to the request: the same rule as the initial reply
     field = (journal.target or {}).get("answered_by_field") if journal.version != 1 else None
@@ -1537,7 +1577,12 @@ async def _claimed_row(session_factory, node):
 
 async def _run_round(adapter, session_factory, node, journal, now: datetime, token: str) -> None:
     node = await _claimed_row(session_factory, node)
-    outcome = await settled_outcome(adapter, node)  # the one settlement entry point, bounded
+    removal = journal.removal
+    if removal is not None:
+        # Already proven removed (a round interrupted after recording it): failed as removed, nothing else.
+        await _fail_removed(session_factory, node)
+        return
+    outcome = await settled_outcome(adapter, node, persist=True)  # the one settlement entry point, bounded
     if not await _holds_round(session_factory, node, token):
         return  # its time passed: another round may have claimed and acted since; nothing is applied
     if outcome.state == "created" and outcome.instance is not None:
@@ -1582,24 +1627,14 @@ async def _run_round(adapter, session_factory, node, journal, now: datetime, tok
         )
         return
     if outcome.state == "removed" and outcome.instance is not None:
-        # The VM was made and then deleted outside bioAF: bound (so a Stop records its removal proof and the save it
-        # leaves owed) and failed as removed, never as "nothing was created".
-        bound = await bind_found(session_factory, node, outcome.instance, journal=journal, unclaimed=True, removed=True)
-        if not bound:
+        # The VM was made and then deleted outside bioAF: recorded as a removal (never a binding, so nothing can
+        # observe, publish or delete it) and failed as removed, never as "nothing was created".
+        if not await bind_found(
+            session_factory, node, outcome.instance, journal=journal, unclaimed=True, removed=outcome.removed
+        ):
             return
         await _end_discovery(session_factory, node, "removed")
-        if node.status == "starting":
-            decided_on = await current_binding(session_factory, node.id, node.organization_id)
-            if decided_on is not None:
-                await _fail(
-                    session_factory,
-                    node.id,
-                    node.organization_id,
-                    node.launch_attempt_id,
-                    FAILURE_REASON_UNKNOWN,
-                    REMOVED_MESSAGE,
-                    binding=decided_on,
-                )
+        await _fail_removed(session_factory, node)
         return
     if outcome.state == "none":
         # Applied as strictly as a binding: only while the row's complete evidence is still exactly what the
@@ -1620,6 +1655,24 @@ async def _run_round(adapter, session_factory, node, journal, now: datetime, tok
             ):
                 return
         await _end_discovery(session_factory, node, "none", expected=settled_on)
+
+
+async def _fail_removed(session_factory, node) -> None:
+    """Fail a starting launch whose VMs were all proven deleted outside bioAF, on the row as it stands."""
+    if node.status != "starting":
+        return
+    decided_on = await current_binding(session_factory, node.id, node.organization_id)
+    if decided_on is None or decided_on.get("instance_name"):
+        return
+    await _fail(
+        session_factory,
+        node.id,
+        node.organization_id,
+        node.launch_attempt_id,
+        FAILURE_REASON_UNKNOWN,
+        REMOVED_MESSAGE,
+        binding=decided_on,
+    )
 
 
 async def _end_discovery(session_factory, node, why: str, *, expected: dict | None = None) -> None:

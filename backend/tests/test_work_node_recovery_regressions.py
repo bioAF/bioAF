@@ -1314,7 +1314,7 @@ async def test_paired_operator_recovery(
         if cloud == "aws":
             fake.terminate_instances(InstanceIds=list(fake.instances))
         else:
-            ((zone, name),) = fake.instances
+            ((zone, name),) = list(fake.instances)
             fake.operations[0]["insert_time"] = datetime.now(timezone.utc).isoformat()
             fake.caller = "operator@example.invalid"
             fake.delete(project=fake.project, zone=zone, instance=name)

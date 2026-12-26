@@ -6,6 +6,7 @@ with Packer-built images and conda environments.
 
 import asyncio
 import logging
+from types import SimpleNamespace
 import secrets
 import uuid
 from datetime import datetime, timezone
@@ -1075,7 +1076,7 @@ class WorkNodeService:
         await session.refresh(node)
         if isinstance(settled, dict):
             return None, settled
-        if settled == "none":
+        if settled in ("none", "removed"):
             return None, None
         logger.info("Work node %d: its launch has no settled outcome yet; keeping it", node.id)
         return STOP_STATE_UNKNOWN, None
@@ -1149,14 +1150,36 @@ class WorkNodeService:
                 # A VM may exist that this row cannot name: kept, its key with it (the one shared decision).
                 logger.warning("Work node %d records VM evidence it cannot act on; keeping it", node.id)
                 outcome = work_node_stop.StopResult(STOP_STATE_UNKNOWN)
-            if released is None and evidence == "unbound_launch":
+            if released is None and evidence in ("unbound_launch", "removed"):
                 # The launch was committed before the provider call; a restart can lose the result.
-                # Only the provider can say whether a VM exists, so ask it before anything is discarded.
+                # Only the provider can say whether a VM exists, so ask it before anything is discarded (a recorded
+                # removal is confirmed the same way: a VM seen again contradicts it and keeps the node).
                 unresolved, settled = await WorkNodeService._bind_unrecorded_launch(
                     session, node, budget=_settlement_budget(claim)
                 )
                 if unresolved:
                     outcome = work_node_stop.StopResult(unresolved)
+                elif settled is None:
+                    from app.platform.work_node_journal import read_journal as _read
+
+                    removal = (_read(node.provider_metadata) or SimpleNamespace(removal=None)).removal
+                    if removal is not None:
+                        # The removal this Stop's own settlement recorded (a guarded journal write) is now part of
+                        # the binding every later write of this Stop is guarded by, exactly as a settled bind is.
+                        claim.binding = _doc_of(_bound(node))
+                        # Every VM it named was made and then deleted outside bioAF: the release accounting of a VM
+                        # already gone (its proof and the save it leaves owed), and nothing is deleted.
+                        gap = "vm_removed_before_save"
+                        await claim.store_part(
+                            "gone",
+                            {
+                                "removal": removal,
+                                "at": datetime.now(timezone.utc).isoformat(),
+                                "absence_proven": True,
+                                "evidence_gap": gap,
+                            },
+                        )
+                        outcome = work_node_stop.StopResult(None, evidence_gap=gap)
             from app.platform.work_node_inventory import binding_of
 
             # A simulated node has no VM to settle (baseline ones never recorded an immutable ID): released below.

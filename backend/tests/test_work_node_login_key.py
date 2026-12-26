@@ -8,6 +8,8 @@ from datetime import datetime, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import asyncssh
+from dataclasses import replace
+
 import pytest
 
 from tests.support.work_node_clouds import adapter_double, reserve
@@ -342,7 +344,12 @@ async def test_a_failed_launch_without_a_recorded_instance_is_checked_before_rep
 
     assert (await generate("unknown")).status_code == 409
     assert (await generate("created")).status_code == 409
-    assert adapter.settle_launch.await_args.args[0] == list(coerce_requests(requests))
+    # Exactly the recorded requests; one recorded without a send time carries the session's creation (plan 4.6).
+    sent = [r.sent_at for r in adapter.settle_launch.await_args.args[0]]
+    assert [replace(r, sent_at=None) for r in adapter.settle_launch.await_args.args[0]] == [
+        replace(r, sent_at=None) for r in coerce_requests(requests)
+    ]
+    assert all(sent) and all(r.sent_at in (None, t) for r, t in zip(coerce_requests(requests), sent))
     assert (await generate("none")).status_code == 200
 
 

@@ -308,11 +308,27 @@ class FakeGce:
             self._make(zone, instance_resource)
             # As GCE reports it: the insert names the VM it made (its immutable ID).
             made = self.instances[(zone, name)].id
-            self.operations.append({"zone": zone, "name": name, "status": "DONE", "error": None, "target_id": made})
+            self.operations.append(
+                {
+                    "zone": zone,
+                    "name": name,
+                    "status": "DONE",
+                    "error": None,
+                    "target_id": made,
+                    "insert_time": datetime.now(timezone.utc).isoformat(),
+                }
+            )
             raise behavior[1]
         if isinstance(behavior, Exception):
             raise behavior
-        op_row = {"zone": zone, "name": name, "status": "DONE", "error": None}
+        # As GCE reports every operation: when it was inserted (``insert_time``, RFC 3339).
+        op_row = {
+            "zone": zone,
+            "name": name,
+            "status": "DONE",
+            "error": None,
+            "insert_time": datetime.now(timezone.utc).isoformat(),
+        }
         if behavior == "stockout":
             op_row["error"] = "ZONE_RESOURCE_POOL_EXHAUSTED"
         elif behavior == "quota":
