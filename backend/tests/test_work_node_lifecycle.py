@@ -1550,7 +1550,7 @@ async def test_a_readiness_result_never_applies_to_a_binding_recorded_after_it_s
     await session.commit()
     binding = {"instance_name": "vm-old", "zone": "z", "provider_instance_id": "i-old"}
 
-    async def observe(_binding):
+    async def observe(_binding, **_kw):
         async with async_session_factory() as db:  # rebound while this read was answered
             await db.execute(
                 text(
@@ -1684,7 +1684,7 @@ async def test_a_readiness_result_never_applies_after_the_recorded_project_chang
     await session.commit()
     binding = binding_of(await _fresh(node_id))
 
-    async def observe(_b):
+    async def observe(_b, **_kw):
         async with async_session_factory() as db:
             await db.execute(text("UPDATE compute_sessions SET gce_project_id = 'p2' WHERE id = :id"), {"id": node_id})
             await db.commit()
@@ -1830,7 +1830,7 @@ async def test_a_readiness_result_never_applies_after_the_recorded_requests_chan
     await session.commit()
     binding = binding_of(await _fresh(node_id))
 
-    async def observe(_b):
+    async def observe(_b, **_kw):
         async with async_session_factory() as db:
             await db.execute(
                 text(
@@ -4796,7 +4796,7 @@ async def test_a_displaced_readiness_observer_never_publishes_access(
         real_observe = adapter.observe_instance
         taken: list = []
 
-        async def observe_then_displaced(b):
+        async def observe_then_displaced(b, **_kw):
             observation = await real_observe(b)
             if not taken:
                 taken.append(True)
@@ -5076,7 +5076,7 @@ async def test_an_observer_claimed_after_a_restart_writes_only_while_it_is_the_r
         real_observe = adapter.observe_instance
         taken: list = []
 
-        async def observe_then_taken_over(b):
+        async def observe_then_taken_over(b, **_kw):
             observation = await real_observe(b)
             if not taken:
                 taken.append(read_journal((await _fresh(node_id)).provider_metadata).readiness_runner)
@@ -5395,3 +5395,102 @@ def test_only_the_readiness_claim_and_its_renewal_write_the_readiness_bookkeepin
     assert writers == {("work_node_lifecycle.py", "claim_readiness"), ("work_node_lifecycle.py", "_renew_observer")}, (
         writers
     )
+
+
+# -- An interrupted read's marker: taken over by a complete re-read only once its owner cannot still be running it ----
+
+
+async def _running_node_with_marker(session, user, env, project, cloud, fake, token):
+    from app.database import async_session_factory
+    from app.services import work_node_lifecycle, work_node_records as records
+
+    with patch.object(work_node_lifecycle, "start_readiness") as ready:
+        node_id = await _launch(user, env["ready_version"].id, project.id)
+    _boot(cloud, fake)
+    assert await work_node_lifecycle.observe_readiness(*ready.call_args.args, **ready.call_args.kwargs) == "running"
+    row = await _fresh(node_id)
+    assert await records.set_open_read(
+        async_session_factory,
+        node_id=node_id,
+        org_id=row.organization_id,
+        attempt_id=row.launch_attempt_id,
+        held=None,
+        token=token,
+    )
+    return node_id
+
+
+def _foreign_marker(scope: str) -> str:
+    import json
+
+    return json.dumps({"t": "interrupted", "s": scope, "p": "another-process", "r": {"container": "gone"}})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+@pytest.mark.parametrize("owner", ["dead", "running"])
+async def test_an_interrupted_observation_is_reconciled_only_once_its_owner_is_gone(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config, cloud, owner
+):
+    """A bound VM's observation left its marker (its process ended mid-read, or its close could not be written). While
+    its process may still run, nothing takes it over and Stop keeps the node; once that process cannot be running it,
+    the next observation of the same VM takes it over, reads the VM again completely, and Stop completes."""
+    from app.platform.work_node_journal import read_journal
+    from app.services import work_node_lifecycle
+
+    fake = FakeEc2() if cloud == "aws" else FakeGce()
+    async with _cloud(session, cloud, fake):
+        node_id = await _running_node_with_marker(
+            session, comp_bio_user, seed_environment, seed_project, cloud, fake, _foreign_marker("bound")
+        )
+        await _seed(session, working_bucket_name="bioaf-working")
+        with (
+            patch.object(work_node_lifecycle, "runner_may_still_run", return_value=owner == "running"),
+            contextlib.ExitStack() as stack,
+        ):
+            for p in _saved_then():
+                stack.enter_context(p)
+            status = await _stop(comp_bio_user, node_id)
+        row = await _fresh(node_id)
+    if owner == "dead":
+        assert status == "stopped" and row.sync_private_key is None
+    else:
+        assert status == "stop_failed" and row.sync_private_key
+        assert read_journal(row.provider_metadata).open_read == _foreign_marker("bound")
+
+
+@pytest.mark.asyncio
+async def test_a_read_that_lost_an_observation_is_never_taken_over_while_its_process_runs(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config
+):
+    """A read of this process that could not persist an observation owes it: its marker is never taken over while this
+    process runs, whatever any check of other processes says."""
+    from app.platform.work_node_journal import read_journal
+    from app.services import work_node_lifecycle
+
+    fake = FakeGce()
+    token = work_node_lifecycle._marker_token("bound")
+    async with _cloud(session, "gcp", fake):
+        node_id = await _running_node_with_marker(
+            session, comp_bio_user, seed_environment, seed_project, "gcp", fake, token
+        )
+        await _seed(session, working_bucket_name="bioaf-working")
+        with (
+            patch.object(work_node_lifecycle, "_OWED_READS", {token}),
+            patch.object(work_node_lifecycle, "runner_may_still_run", return_value=False),
+            contextlib.ExitStack() as stack,
+        ):
+            for p in _saved_then():
+                stack.enter_context(p)
+            status = await _stop(comp_bio_user, node_id)
+        row = await _fresh(node_id)
+    assert status == "stop_failed" and row.sync_private_key
+    assert read_journal(row.provider_metadata).open_read == token
+
+
+def test_a_read_takes_over_only_markers_whose_sources_it_reads_itself():
+    from app.services.work_node_lifecycle import _COVERS
+
+    assert _COVERS["launch"] == {"launch", "send", "bound"}
+    assert _COVERS["bound"] == {"bound"}
+    assert _COVERS["send"] == set()

@@ -644,8 +644,8 @@ class Ec2VmInstance(VmInstance):
             detail=str(result.get("OwnerId") or ""),
         )
 
-    async def observe_instance(self, binding: dict):
-        """One read of the bound instance (InstanceObservation); never raises."""
+    async def observe_instance(self, binding: dict, *, report=None):
+        """One read of the bound instance (InstanceObservation); never raises (``report``: see the BAL)."""
         from app.platform.work_node_inventory import InstanceObservation, foreign_binding
 
         if foreign_binding(binding, backend="ec2", simulated=self.is_local):
@@ -668,6 +668,9 @@ class Ec2VmInstance(VmInstance):
         if inst is None:
             # NotFound also answers while DescribeInstances lags a create: never proof of termination alone.
             return InstanceObservation(state="absent", absence_proven=False)
+        recorded_id = str(binding.get("provider_instance_id") or "")
+        if report is not None and recorded_id and str(inst.get("InstanceId") or "") not in ("", recorded_id):
+            await report(str(inst["InstanceId"]))  # another instance answered for the bound one: evidence first
         from app.platform.work_node_inventory import target_mismatch
 
         tags = {t["Key"]: t["Value"] for t in inst.get("Tags", [])}
@@ -717,9 +720,10 @@ class Ec2VmInstance(VmInstance):
         """The node-side copy of /outputs to ``prefix_uri`` (links are not followed)."""
         return shell_join(["aws", "s3", "sync", "--no-follow-symlinks", "/outputs", prefix_uri])
 
-    async def delete_instance(self, binding: dict, *, on_sent=None) -> bool | None:
+    async def delete_instance(self, binding: dict, *, on_sent=None, report=None) -> bool | None:
         """Request termination of the bound instance by its immutable ID: True accepted, False refused (an
-        answer that terminated nothing), None unanswered (it may have been)."""
+        answer that terminated nothing), None unanswered (it may have been). TerminateInstances names the instance
+        by its immutable ID and reads no other, so there is nothing to ``report``."""
         from app.platform.work_node_inventory import foreign_binding
 
         if foreign_binding(binding, backend="ec2", simulated=self.is_local):
@@ -867,15 +871,28 @@ class Ec2VmInstance(VmInstance):
             by_token = next((r for r in live if token and r.idempotency == token), None)
             return by_token or next((r for r in live if inst["InstanceId"] in r.named_ids), None)
 
+        # The deletion progress of a state: a later read showing an earlier state never undoes a deletion seen.
+        progress = {"terminated": 2, "shutting-down": 1}
+
         async def take(instances_seen: list[dict]) -> None:
-            new = []
+            new, gone = [], set()
             for inst in instances_seen:
-                found[inst["InstanceId"]] = inst
+                iid = inst["InstanceId"]
+                earlier = found.get(iid)
+                state = inst.get("State", {}).get("Name")
+                if earlier is not None and progress.get(earlier.get("State", {}).get("Name"), 0) > progress.get(
+                    state, 0
+                ):
+                    inst = earlier  # merged conservatively: the most advanced deletion this read saw stands
+                found[iid] = inst
                 request = owner(inst)
-                if request is not None and inst["InstanceId"] not in request.named_ids:
-                    new.append((request.key, inst["InstanceId"]))
-            if new and report is not None:
-                await report(frozenset(new))  # a failure stops this read
+                if request is not None and iid not in request.named_ids:
+                    new.append((request.key, iid))
+                if request is not None and progress.get(inst.get("State", {}).get("Name"), 0):
+                    gone.add(iid)
+            if (new or gone) and report is not None:
+                # Identities and deletion evidence of this page, reported together before the next page is read.
+                await report(frozenset(new), frozenset(gone))  # a failure stops this read
 
         if complete:
             try:

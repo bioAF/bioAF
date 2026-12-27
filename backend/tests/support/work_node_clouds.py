@@ -630,7 +630,7 @@ def stop_double(adapter):
             state["deleted"] = False
         return state["current"]
 
-    async def observe(binding):
+    async def observe(binding, **_kw):
         result = current()
         if isinstance(result, Exception):
             state["current"] = None

@@ -1261,14 +1261,21 @@ class WorkNodeProvider(ABC):
         """The node-side command that copies /outputs to ``prefix_uri`` without following links."""
         raise NotImplementedError(f"{type(self).__name__} cannot save Work Node outputs")
 
-    async def observe_instance(self, binding: dict):
-        """One read of a bound instance (``work_node_inventory.InstanceObservation``); never raises."""
+    async def observe_instance(self, binding: dict, *, report=None):
+        """One read of a bound instance (``work_node_inventory.InstanceObservation``); never raises.
+
+        ``report`` (async, given an immutable ID): awaited with any other VM's ID the read meets (under the bound
+        name, before the rest of the read finishes), so the lifecycle persists it even when the read is then cut
+        short. A ``report`` that raises ends the read."""
         from app.platform.work_node_inventory import InstanceObservation
 
         return InstanceObservation(state="unknown")
 
-    async def delete_instance(self, binding: dict, *, on_sent=None) -> bool | None:
+    async def delete_instance(self, binding: dict, *, on_sent=None, report=None) -> bool | None:
         """Request deletion of the bound instance by its recorded identity; True when accepted.
+
+        ``report``: as for ``observe_instance``, for any other VM's ID a pre-delete check reads (the deletion is then
+        refused, and the ID is reported first).
 
         ``on_sent`` (async, given the provider's operation name) is awaited as soon as the provider has the
         request as an operation, before its result is awaited. Acceptance is not confirmation: the Stop

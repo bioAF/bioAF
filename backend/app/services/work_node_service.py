@@ -422,17 +422,18 @@ def _request_from_adapter(entry: dict):
 
 
 def _names_other_identities(node) -> bool:
-    """Whether a proof about the bound VM alone cannot speak for the launch (the evidence owner's ``covers_bound``:
-    another immutable ID named, or a read open on it): the whole launch is then settled together. Key replacement
-    applies the same rule."""
-    from app.platform.work_node_evidence import covers_bound
+    """Whether the launch names an immutable ID besides the bound one: a proof about the bound VM alone can then never
+    speak for it, and the whole launch is settled together (key replacement applies the same rule). A read left open
+    on it is not another identity: the bound VM's own observation takes an interrupted one over (``observe_bound``),
+    and every release still requires ``covers_bound``."""
+    from app.platform.work_node_evidence import identities
     from app.platform.work_node_journal import JournalError, read_journal
 
     try:
         journal = read_journal(node.provider_metadata)
     except JournalError:
         return True
-    return not covers_bound(journal, str(node.provider_instance_id or ""))
+    return bool(identities(journal) - {str(node.provider_instance_id or "")})
 
 
 class WorkNodeService:

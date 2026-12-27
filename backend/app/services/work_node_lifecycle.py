@@ -17,6 +17,7 @@ state change goes through the guarded writes in ``work_node_records``:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import uuid
 import logging
 from dataclasses import dataclass, replace
@@ -150,49 +151,43 @@ async def place(
             region=target.region,
             sent_at=_now().isoformat(),
         )
-        if not await records.open_request(
-            session_factory,
-            node_id=node_id,
-            org_id=org_id,
-            attempt_id=attempt_id,
-            entry=entry,
-            expected_launch=expected_launch,  # the complete evidence this send was decided on
-        ):
+        # The send is a durable read like every other (``_DurableRead``): its marker is recorded before the request,
+        # every identity the reply or the wait reports is persisted (through the request's own guarded answer write,
+        # or the independent write when that fails or is cancelled), and the reply decides anything only once the
+        # read completes.
+        read = _DurableRead.of_launch(session_factory, node_id, org_id, attempt_id)
+        if not await read.open():
+            return Placed("stopped", sent=sent)
+        try:
+            placed = await _send_one(
+                adapter,
+                session_factory,
+                read,
+                node_id,
+                org_id,
+                attempt_id,
+                vm_spec,
+                placement,
+                key,
+                idempotency,
+                entry,
+                target,
+                expected_launch,
+                sent,
+            )
+        except BaseException:
+            await read.close()
+            raise
+        if placed is None:  # the request could not be opened
+            await read.close()
             return Placed("stopped", sent=sent)
         sent += 1
-        # The request as this sender last recorded it: evidence the adapter reports while it waits (its operation,
-        # each immutable ID an observation names) is recorded at once, so cancellation never loses it.
-        recorded = [entry]
-
-        async def report(evidence: RequestOutcome) -> None:
-            updated = await _record_answer(session_factory, node_id, org_id, attempt_id, recorded[0], evidence)
-            if updated is not None:
-                recorded[0] = updated
-
-        try:
-            outcome = await adapter.send_request(vm_spec, placement, idempotency=idempotency, report=report)
-        except ValidationError as exc:
-            # Refused before anything was sent (configuration, unverified image): nothing can exist.
-            logger.warning("Work node %s request %s not sent: %s", node_id, key, exc)
-            outcome = RequestOutcome("refused", reason="invalid_configuration", detail=f"not_sent:{exc}")
-        except Exception as exc:
-            # A failure the adapter did not classify is no proof either way: the request stays outstanding.
-            logger.warning("Work node %s request %s raised %s; kept unresolved", node_id, key, type(exc).__name__)
-            outcome = RequestOutcome("uncertain", detail=type(exc).__name__)
-        if outcome.kind == "created" and outcome.instance is not None:
-            from app.platform.work_node_inventory import answer_verified
-
-            answered = replace(entry, operation=outcome.operation or entry.operation)
-            if not answer_verified(outcome.instance, answered, target.to_dict()):
-                # The same verification recovery applies: a reply whose VM the provider does not tie to this
-                # request (another ClientToken, an operation naming another VM) binds nothing; the request stays
-                # outstanding (its operation kept) for settlement to judge by the same rule.
-                logger.warning("Work node %s request %s: the provider does not tie the VM to it", node_id, key)
-                # Its reported immutable ID is kept as evidence: recovery then requires exactly that VM.
-                outcome = RequestOutcome(
-                    "uncertain", operation=outcome.operation, detail="unverified_answer", instance=outcome.instance
-                )
-        answered = await _record_answer(session_factory, node_id, org_id, attempt_id, recorded[0], outcome)
+        outcome, answered = placed
+        if not await read.close():
+            # Not every identity the reply reported is known to be persisted, or evidence changed while it was read:
+            # the request stays outstanding and nothing is decided from the reply.
+            logger.warning("Work node %s request %s: its reply's read did not complete; unresolved", node_id, key)
+            return Placed("uncertain", sent=sent)
         if answered is not None and answered.state == "requested" and outcome.kind != "uncertain":
             # The recorded evidence contradicts the reply (another immutable ID seen while waiting, a conflict
             # already recorded): the request stays outstanding and nothing is decided from the reply.
@@ -224,6 +219,85 @@ async def place(
             return Placed("refused", reason=outcome.reason, sent=sent, message=message)
         return Placed("uncertain", sent=sent)
     return Placed("exhausted", sent=sent)
+
+
+def _outcome_ids(outcome: RequestOutcome) -> tuple[str, ...]:
+    """Every immutable ID a reply or a wait's evidence names (its instance's, then any other it reported)."""
+    first = (
+        [str(outcome.instance.provider_instance_id)]
+        if outcome.instance and outcome.instance.provider_instance_id
+        else []
+    )
+    return tuple(dict.fromkeys([*first, *outcome.reported]))
+
+
+async def _send_one(
+    adapter,
+    session_factory,
+    read,
+    node_id,
+    org_id,
+    attempt_id,
+    vm_spec,
+    placement,
+    key,
+    idempotency,
+    entry,
+    target,
+    expected_launch,
+    sent,
+):
+    """Open one request and send it under the sender's read: (the reply's outcome, the request as recorded with it, or
+    None when its answer could not be recorded by its own write), or None when the request could not be opened."""
+    if not await records.open_request(
+        session_factory,
+        node_id=node_id,
+        org_id=org_id,
+        attempt_id=attempt_id,
+        entry=entry,
+        expected_launch=expected_launch,  # the complete evidence this send was decided on
+    ):
+        return None
+    # The request as this sender last recorded it: evidence the adapter reports while it waits (its operation, each
+    # immutable ID an observation names) is recorded at once, so a failed write or a cancellation never loses it.
+    recorded = [entry]
+
+    async def report(evidence: RequestOutcome) -> None:
+        pairs = {(key, i) for i in _outcome_ids(evidence)}
+        updated = await read.keep_with(
+            lambda: _record_answer(session_factory, node_id, org_id, attempt_id, recorded[0], evidence), pairs
+        )
+        if updated is not None:
+            recorded[0] = updated
+
+    try:
+        outcome = await adapter.send_request(vm_spec, placement, idempotency=idempotency, report=report)
+    except ValidationError as exc:
+        # Refused before anything was sent (configuration, unverified image): nothing can exist.
+        logger.warning("Work node %s request %s not sent: %s", node_id, key, exc)
+        outcome = RequestOutcome("refused", reason="invalid_configuration", detail=f"not_sent:{exc}")
+    except Exception as exc:
+        # A failure the adapter did not classify is no proof either way: the request stays outstanding.
+        logger.warning("Work node %s request %s raised %s; kept unresolved", node_id, key, type(exc).__name__)
+        outcome = RequestOutcome("uncertain", detail=type(exc).__name__)
+    if outcome.kind == "created" and outcome.instance is not None:
+        from app.platform.work_node_inventory import answer_verified
+
+        answered = replace(entry, operation=outcome.operation or entry.operation)
+        if not answer_verified(outcome.instance, answered, target.to_dict()):
+            # The same verification recovery applies: a reply whose VM the provider does not tie to this
+            # request (another ClientToken, an operation naming another VM) binds nothing; the request stays
+            # outstanding (its operation kept) for settlement to judge by the same rule.
+            logger.warning("Work node %s request %s: the provider does not tie the VM to it", node_id, key)
+            # Its reported immutable ID is kept as evidence: recovery then requires exactly that VM.
+            outcome = RequestOutcome(
+                "uncertain", operation=outcome.operation, detail="unverified_answer", instance=outcome.instance
+            )
+    pairs = {(key, i) for i in _outcome_ids(outcome)}
+    answered = await read.keep_with(
+        lambda: _record_answer(session_factory, node_id, org_id, attempt_id, recorded[0], outcome), pairs
+    )
+    return outcome, answered
 
 
 async def _reply_authorized(session_factory, node_id: int, org_id: int, answered: LaunchRequest, instance) -> bool:
@@ -489,6 +563,11 @@ async def _observe(
         observation = await observe_bound(
             adapter, {**binding, "organization_id": org_id}, session_factory=session_factory
         )
+        if observation.failure_reason == SUPERSEDED:
+            # The binding this observer holds is no longer the row's (or another read is open on it): it stops, and
+            # whoever changed it (or the next readiness claim) decides.
+            logger.warning("Work node %s: its readiness observation was superseded; this observer stops", node_id)
+            return "superseded"
         if observation.state != "unknown":
             last_state = observation.state
         if observation.state not in ("unknown", "absent") and not observation.identity_matches:
@@ -1148,8 +1227,10 @@ async def settled_outcome(adapter, node, *, timeout: float | None = None, persis
         return LaunchOutcome("unknown")
     from app.platform.work_node_evidence import evidence_complete
 
-    if not evidence_complete(journal):
-        return LaunchOutcome("unknown")  # a read is open on it: whatever it saw may be missing from the journal
+    if not persist and not evidence_complete(journal):
+        # A read is open on it (whatever it saw may be missing from the journal): a read-only check decides nothing; a
+        # persisting read may take an interrupted read's marker over below (``_DurableRead.open``).
+        return LaunchOutcome("unknown")
     if not journal.outstanding:
         return LaunchOutcome("none")
     from app.platform.work_node_evidence import EvidenceNotPersisted, launch_verdict, outcome_of
@@ -1172,7 +1253,7 @@ async def settled_outcome(adapter, node, *, timeout: float | None = None, persis
             return {**binding, "raw_journal": {k: v for k, v in raw.items() if k != "open_read"}}
         return binding
 
-    try:
+    async def decide():
         async with asyncio.timeout(budget):
             # One time rule for every request: its own send time, or for a request an earlier release recorded
             # without one, the session's creation (plan stage 4.6), so operations from before it are never its own.
@@ -1190,11 +1271,8 @@ async def settled_outcome(adapter, node, *, timeout: float | None = None, persis
                 # not evidence of deletion: it only blocks the read that met it).
                 await read.keep(
                     facts.reported(),
-                    {
-                        i.id
-                        for i in facts.instances
-                        if i.deletion == "deleting" or (i.deletion == "deleted" and i.visible)
-                    },
+                    # Every deletion fact (deleted or being deleted, visible or not) is evidence (I1).
+                    {i.id for i in facts.instances if i.deletion in ("deleting", "deleted")},
                 )
                 read.require_decidable()
             # The one decision (``launch_verdict``) on the launch's complete evidence and this read's facts.
@@ -1237,18 +1315,86 @@ async def settled_outcome(adapter, node, *, timeout: float | None = None, persis
                 logger.warning("Work node %s: the settled VM is not proven this launch's; unresolved", node.id)
                 return LaunchOutcome("unknown", reported=outcome.reported)
             return outcome
+
+    try:
+        outcome = await decide()
     except EvidenceNotPersisted:
         logger.warning("Work node %s: an observed identity could not be persisted; nothing decided", node.id)
-        return LaunchOutcome("unknown")
+        outcome = LaunchOutcome("unknown")
     except TimeoutError:
         logger.warning("Settling the launch of work node %s did not finish in time; it stays unresolved", node.id)
-        return LaunchOutcome("unknown")
+        outcome = LaunchOutcome("unknown")
     except Exception:
         logger.exception("Settling the launch of work node %s raised", node.id)
-        return LaunchOutcome("unknown")
-    finally:
+        outcome = LaunchOutcome("unknown")
+    except BaseException:
         if read is not None:
             await read.close()
+        raise
+    # The read is complete (its marker cleared by a write guarded by exactly what it wrote) before anything decided
+    # from it is returned: a read that cannot complete, or that another worker's evidence superseded, decides nothing.
+    if read is not None and not await read.close() and outcome.state != "unknown":
+        logger.warning("Work node %s: its settlement read did not complete; nothing decided", node.id)
+        return LaunchOutcome("unknown", reported=outcome.reported)
+    return outcome
+
+
+# How many times a read's guarded close is tried before the read is treated as incomplete.
+CLOSE_ATTEMPTS = 3
+
+# Reads this process is running, and reads of this process that lost an observation (still owed): the liveness of a
+# read marker this process wrote. Never evidence: the marker in the database is what keeps a launch unresolved.
+_ACTIVE_READS: set[str] = set()
+_OWED_READS: set[str] = set()
+
+# Which earlier read's marker a new read may take over (once its owner cannot still be running it): a read takes over
+# only a marker whose sources it reads completely itself. A settlement reads every request's sources (a send's, and a
+# bound VM's under its name and immutable ID); an observation of a bound VM reads only that VM; a send takes over none.
+_COVERS = {"launch": {"launch", "send", "bound"}, "bound": {"bound"}, "send": set()}
+
+
+def _marker_token(scope: str) -> str:
+    """A new read marker: unique, naming the read's scope and the process that owns it."""
+    import json
+
+    from app.services.runner_identity import current_runner
+    from app.services.work_node_service import _PROCESS_TOKEN
+
+    owner = {"t": uuid.uuid4().hex, "s": scope, "p": _PROCESS_TOKEN, "r": current_runner()}
+    return json.dumps(owner, sort_keys=True, default=str)
+
+
+def _marker_owner(token: str) -> tuple[str, str | None, dict | None]:
+    """(scope, owning process, runner) of a read marker; an unreadable one is a settlement's of an unknown owner."""
+    import json
+
+    try:
+        doc = json.loads(token)
+    except (TypeError, ValueError):
+        return "launch", None, None
+    if not isinstance(doc, dict):
+        return "launch", None, None
+    runner = doc.get("r") if isinstance(doc.get("r"), dict) else None
+    return str(doc.get("s") or "launch"), (str(doc["p"]) if doc.get("p") else None), runner
+
+
+def marker_owner_running(token: str, *, node=None, journal=None) -> bool:
+    """Whether the read that wrote ``token`` may still be running, or still owes an observation it could not persist:
+    then nothing may take its marker over. A send's marker lives as long as its sender may (``sender_may_still_run``);
+    a marker this process wrote lives while this process runs that read or owes it; another process's while that
+    process may still run (``runner_may_still_run``). Never decided by elapsed time alone."""
+    from app.services.work_node_service import _PROCESS_TOKEN
+
+    scope, process, runner = _marker_owner(token)
+    if token in _OWED_READS:
+        return True
+    if scope == "send":
+        return node is None or journal is None or sender_may_still_run(node, journal)
+    if token in _ACTIVE_READS:
+        return True
+    if process == _PROCESS_TOKEN:
+        return False  # this process wrote it, is not running that read, and owes nothing from it
+    return runner is None or runner_may_still_run(runner, active_here=False)
 
 
 class _DurableRead:
@@ -1269,7 +1415,7 @@ class _DurableRead:
       from what is now persisted.
     """
 
-    def __init__(self, *, journal, primary, independent, refreshed):
+    def __init__(self, *, journal, primary, independent, refreshed, scope="launch", alive=None, takeover=True):
         self.journal = journal  # the journal as this reader last wrote or read it
         self.raw: dict | None = None  # the stored journal document as this reader last wrote or read it
         self._primary = primary  # (journal, pairs, deletions) -> journal | None, guarded by what the reader read
@@ -1279,6 +1425,12 @@ class _DurableRead:
         self.degraded = False  # a guarded write failed: decide nothing
         self.lost = False  # an observation failed both writes: the marker stays
         self.wrote_evidence = False  # an observation added evidence through this read's guarded write
+        self.completed = False  # closed by a guarded write with nothing lost: its result may be acted on
+        self.superseded = False  # the evidence it was guarded by changed (another worker's write): it decided nothing
+        self.scope = scope  # "launch", "bound" or "send" (``_COVERS``)
+        self._alive = alive or (lambda token: marker_owner_running(token))
+        self._takeover = takeover
+        self.took_over = False  # it replaced an interrupted read's marker (a guarded write of its own)
 
     @classmethod
     def of_row(cls, node, journal):
@@ -1321,10 +1473,12 @@ class _DurableRead:
             primary=lambda j, pairs, gone: _keep_reported(target, pairs, gone),
             independent=lambda j, pairs, gone: _hold_evidence(target, pairs, gone),
             refreshed=refreshed,
+            scope="launch",
+            alive=lambda token: marker_owner_running(token, node=node, journal=journal),
         )._with_target(target, marker)
 
     @classmethod
-    def of_binding(cls, binding: dict, journal, session_factory):
+    def of_binding(cls, binding: dict, journal, session_factory, *, takeover: bool = True):
         state = {"binding": binding}
 
         def refreshed(doc):
@@ -1353,12 +1507,63 @@ class _DurableRead:
                 expected=records.binding_doc(current) if guarded else None,
             )
 
-        return cls(
+        read = cls(
             journal=journal,
             primary=lambda j, pairs, gone: record_observation(target, pairs, gone),
             independent=lambda j, pairs, gone: _hold_evidence(target, pairs, gone),
             refreshed=refreshed,
+            scope="bound",
+            takeover=takeover,
         )._with_target(target, marker)
+        read.binding_state = state
+        return read
+
+    @classmethod
+    def of_launch(cls, session_factory, node_id: int, org_id: int, attempt_id: str):
+        """The sender's read of its own request (the provider's reply and what it reports while waiting): its writes
+        name the launch by session, organization and attempt (the request's own guards are ``_record_answer``'s)."""
+
+        def target(change, guarded):
+            return records.update_journal(
+                session_factory, node_id=node_id, org_id=org_id, attempt_id=attempt_id, change=change
+            )
+
+        def marker(held, token, guarded):
+            return records.set_open_read(
+                session_factory, node_id=node_id, org_id=org_id, attempt_id=attempt_id, held=held, token=token
+            )
+
+        return cls(
+            journal=None,
+            primary=lambda j, pairs, gone: _keep_reported(target, pairs, gone),
+            independent=lambda j, pairs, gone: _hold_evidence(target, pairs, gone),
+            refreshed=lambda doc: None,
+            scope="send",
+            takeover=False,
+        )._with_target(target, marker)
+
+    async def keep_with(self, primary, pairs):
+        """Persist an observation through ``primary()`` (a guarded write of the caller's own: its result is returned),
+        or, when that fails or is cancelled, its identities ``pairs`` through the independent write (shielded): None
+        then, and the read decides nothing. Both failing leaves the marker (``lost``)."""
+        try:
+            return await primary()
+        except BaseException as exc:
+            self.degraded = True
+            if pairs:
+                try:
+                    from app.runtime import shielded
+
+                    written = await shielded(
+                        self._independent(self.journal, frozenset(pairs), frozenset()), role="work-node-evidence"
+                    )
+                    self.journal = written
+                except BaseException:
+                    self.lost = True
+                    logger.warning("A launch reply could not be persisted; its read stays open")
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            return None
 
     def _with_target(self, target, marker):
         self._target, self._marker = target, marker
@@ -1372,14 +1577,37 @@ class _DurableRead:
         self._refreshed(self.raw)
 
     async def open(self) -> bool:
-        token = uuid.uuid4().hex
+        held = getattr(self.journal, "open_read", None) if self.journal is not None else None
+        if held is not None:
+            # Another read's marker: taken over only by a read that reads that read's sources completely itself, and
+            # only once its owner cannot still be running it or owe an observation from it (then whatever it saw is in
+            # the database, or is read again here). Otherwise this read does not start.
+            scope = _marker_owner(held)[0]
+            if not self._takeover or scope not in _COVERS.get(self.scope, set()) or self._alive(held):
+                self.superseded = True
+                return False
+            logger.warning(
+                "A launch read takes over an interrupted %s read's marker and reads its sources again", scope
+            )
+        token = _marker_token(self.scope)
         try:
-            written = await self._marker(None, token, True)
-        except Exception:
+            written = await self._marker(held, token, True)
+        except BaseException as exc:
+            # The marker may have been written before the failure or cancellation reached this read. Nothing has been
+            # read, so nothing can be lost: this read's own marker (by its token) is cleared, never left behind.
+            from app.runtime import shielded
+
+            with contextlib.suppress(BaseException):
+                await shielded(self._marker(token, None, False), role="work-node-evidence")
+            if isinstance(exc, asyncio.CancelledError):
+                raise
             logger.warning("A launch read could not record its marker; nothing is read")
             return False
         if written is None:
+            self.superseded = True  # the evidence it read is no longer the row's, or another read is open
             return False
+        _ACTIVE_READS.add(token)
+        self.took_over = held is not None
         self.token = token
         self._wrote(written, {**(self.raw or {}), "open_read": token})
         return True
@@ -1394,7 +1622,7 @@ class _DurableRead:
     def adopted_journal(self) -> dict | None:
         """The journal document as this read's own guarded writes left it, its marker cleared: what its caller's
         later guarded writes adopt. None when it added no evidence or could not decide."""
-        if not self.wrote_evidence or self.degraded or self.lost or self.journal is None:
+        if not (self.wrote_evidence or self.took_over) or self.degraded or self.lost or self.journal is None:
             return None
         return {k: v for k, v in (self.raw or {}).items() if k != "open_read"}
 
@@ -1406,7 +1634,7 @@ class _DurableRead:
 
     async def keep(self, pairs, deletions=frozenset()) -> None:
         pairs, deletions = frozenset(pairs), frozenset(deletions)
-        if _with_evidence(self.journal, pairs, deletions) == self.journal:
+        if self.journal is not None and _with_evidence(self.journal, pairs, deletions) == self.journal:
             return  # nothing this read has not already persisted
         try:
             written = await self._primary(self.journal, pairs, deletions)
@@ -1427,8 +1655,8 @@ class _DurableRead:
             if isinstance(exc, asyncio.CancelledError):
                 raise
 
-    async def keep_pairs(self, pairs) -> None:
-        await self.keep(pairs)
+    async def keep_pairs(self, pairs, deletions=frozenset()) -> None:
+        await self.keep(pairs, deletions)
 
     async def keep_observation(self, observation, *, expected: str, request_key: str | None) -> None:
         """What an observation of the VM ``expected`` adds: another immutable ID it reported (kept on the request that
@@ -1441,23 +1669,49 @@ class _DurableRead:
         deleting = getattr(observation, "deletion", "none") in ("deleted", "deleting")
         await self.keep(pairs, {expected} if deleting else set())
 
-    async def close(self) -> None:
-        token, self.token = self.token, None
-        if token is None or self.lost:
-            return
+    async def close(self) -> bool:
+        """Complete the read: True only when its marker was cleared by a write guarded by exactly the evidence this
+        read last wrote (nothing anyone else wrote meanwhile), the only state in which anything decided from this read
+        may be acted on. Shielded, retried a few times. When the guard no longer holds (another worker's evidence
+        arrived) the marker is still cleared by its own token (everything this read saw is persisted) and the read is
+        superseded (False). When it cannot be written at all, or an observation was lost, the marker stays (False).
+        A read already closed answers what its close did."""
+        if self.token is None:
+            return self.completed
+        token = self.token
+        _ACTIVE_READS.discard(token)
+        if self.lost:
+            # Owed: this process keeps its marker alive (never taken over) for as long as it runs.
+            _OWED_READS.add(token)
+            self.token = None
+            return False
+        from app.runtime import shielded
 
+        for _ in range(CLOSE_ATTEMPTS):
+            try:
+                written = await shielded(self._marker(token, None, True), role="work-node-evidence")
+            except BaseException:
+                written = None
+            if written is not None:
+                self.token = None
+                # Only this read's own marker is set aside: whatever else the row holds is never adopted, so this
+                # worker's later guarded writes still fail on it.
+                doc = {k: v for k, v in (self.raw or {}).items() if k != "open_read"}
+                base = self.journal if self.journal is not None else written
+                self._wrote(replace(base, open_read=None), doc)
+                self.completed = not (self.degraded or self.lost)
+                return self.completed
         try:
-            from app.runtime import shielded
-
-            written = await shielded(self._marker(token, None, False), role="work-node-evidence")
+            cleared = await shielded(self._marker(token, None, False), role="work-node-evidence")
         except BaseException:
+            cleared = None
+        if cleared is None:
             logger.warning("A launch read's marker could not be cleared; the launch stays unresolved")
-            return
-        if written is not None:
-            # Only this read's own marker is set aside: whatever else the row now holds (another worker's write) is
-            # never adopted, so this worker's later guarded writes still fail on it.
-            doc = {k: v for k, v in (self.raw or {}).items() if k != "open_read"}
-            self._wrote(replace(self.journal, open_read=None), doc)
+        else:
+            self.token = None
+            self.superseded = True
+            logger.warning("A launch read was superseded by evidence written while it read; nothing decided from it")
+        return False
 
 
 def _with_evidence(journal, reported, deletions=frozenset()):
@@ -1550,24 +1804,65 @@ async def observe_bound(
     read = _DurableRead.of_binding(binding, journal, session_factory or async_session_factory)
     read.raw = dict(binding.get("raw_journal") or {})
     if not await read.open():
-        return InstanceObservation(state="unknown")
+        return _unknown(read)
+    expected = str(binding.get("provider_instance_id") or "")
+    owner = next((r for r in journal.requests if expected and expected in r.named_ids), None)
+
+    async def report(seen: str) -> None:
+        # An identity the provider read inside its own operation (before the rest of that read finished): persisted
+        # at once, so a cancellation or a later failure of that operation never loses it.
+        if owner is not None and seen and seen != expected:
+            await read.keep({(owner.key, seen)})
+
     try:
-        observation = await adapter.observe_instance(binding)
-        expected = str(binding.get("provider_instance_id") or "")
+        observation = await adapter.observe_instance(binding, report=report)
         if expected:
             if own_deletion:
-                seen = str(getattr(observation, "instance_id", "") or "")
-                owner = next((r for r in journal.requests if expected in r.named_ids), None)
-                if owner is not None and seen and seen != expected:
-                    await read.keep({(owner.key, seen)})
+                await report(str(getattr(observation, "instance_id", "") or ""))
             else:
                 await read.keep_observation(observation, expected=expected, request_key=None)
-        if read.degraded or read.lost:
-            return InstanceObservation(state="unknown")
-        adopted = read.adopted_journal()
-        return replace(observation, evidence_journal=adopted) if adopted is not None else observation
+    except BaseException:
+        await read.close()
+        raise
+    # The observation counts only once the read completes: its marker cleared by a write guarded by exactly the
+    # evidence it wrote. Superseded (another worker's evidence arrived), incomplete or not persisted: unknown.
+    if not await read.close():
+        return _unknown(read)
+    adopted = read.adopted_journal()
+    return replace(observation, evidence_journal=adopted) if adopted is not None else observation
+
+
+async def delete_bound(adapter, binding: dict, *, on_sent=None, session_factory=None, adopt=None):
+    """The provider's deletion of a bound VM under the durable read: an identity the provider's own pre-delete check
+    reads (another VM under the bound name) is persisted before the refusal is returned. The provider's answer
+    (True, False or None) is returned unchanged; any identity it reported also fails its caller's guarded writes."""
+    readable, journal = _journal_of_binding(binding)
+    if not readable or journal is None or binding.get("conflict") or not binding.get("session_id"):
+        return await adapter.delete_instance(binding, on_sent=on_sent)
+    from app.database import async_session_factory
+
+    read = _DurableRead.of_binding(binding, journal, session_factory or async_session_factory, takeover=False)
+    read.raw = dict(binding.get("raw_journal") or {})
+    if not await read.open():
+        return False  # nothing is deleted under a read that cannot be protected
+    if adopt is not None:
+        # The caller's own writes during the deletion (recording the sent operation) are guarded by the binding with
+        # this read's own marker, and by nothing else.
+        adopt(read.binding_state["binding"])
+    expected = str(binding.get("provider_instance_id") or "")
+    owner = next((r for r in journal.requests if expected and expected in r.named_ids), None)
+
+    async def report(seen: str) -> None:
+        if owner is not None and seen and seen != expected:
+            await read.keep({(owner.key, seen)})
+
+    try:
+        answer = await adapter.delete_instance(binding, on_sent=on_sent, report=report)
     finally:
         await read.close()
+        if adopt is not None:
+            adopt(None)  # back to what the caller held: evidence the deletion reported still fails its guard
+    return answer
 
 
 def adopt_observed(binding: dict, observation) -> dict:
@@ -1575,6 +1870,17 @@ def adopt_observed(binding: dict, observation) -> dict:
     later guarded writes require. Unchanged when the observation wrote nothing."""
     adopted = getattr(observation, "evidence_journal", None)
     return {**binding, "raw_journal": adopted} if adopted is not None else binding
+
+
+SUPERSEDED = "superseded"
+
+
+def _unknown(read):
+    """An observation that decides nothing: ``failure_reason`` ``SUPERSEDED`` when the binding it was guarded by is no
+    longer the row's (its caller stops), plain unknown otherwise (its caller may read again)."""
+    from app.platform.work_node_inventory import InstanceObservation
+
+    return InstanceObservation(state="unknown", failure_reason=SUPERSEDED if read.superseded else None)
 
 
 def _journal_of_binding(binding: dict):

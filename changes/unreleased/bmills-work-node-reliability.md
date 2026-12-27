@@ -303,3 +303,8 @@
   and an unsaved observation keeps the launch unresolved; no verdict, removal or release proof holds while a read is
   open. Stop and login-key replacement share one release rule covering every identity, and a Stop's "nothing made"
   stands only while the evidence it read is unchanged.
+- The durable read now spans the first provider reply to the committed decision: a launch's own reply and its
+  intermediate operation evidence are kept through failed or cancelled writes; a read counts only once its record is
+  cleared against exactly the evidence it wrote; EC2 deletion evidence is kept page by page; GCE identities met inside
+  a readiness check or a pre-delete check are kept before anything else; an interrupted read is reconciled by a full
+  re-read once the process that made it has ended.

@@ -142,9 +142,10 @@ class RequestOutcome:
 # The callback a launch's sender records evidence with while a request is outstanding (``send_request``'s
 # ``report``): each call carries everything known so far, as an ``uncertain`` RequestOutcome.
 ReportEvidence = Callable[[RequestOutcome], Awaitable[None]]
-# The callback a settlement read passes each newly observed (request key, immutable ID) to as soon as it is seen
-# (``launch_facts``'s ``report``): the lifecycle persists it before the read goes on; a failure stops the read.
-ReportIdentities = Callable[[frozenset[tuple[str, str]]], Awaitable[None]]
+# The callback a settlement read passes each newly observed (request key, immutable ID), and the IDs it saw deleted or
+# being deleted, to as soon as they are seen (``launch_facts``'s ``report``): the lifecycle persists them before the
+# read goes on; a failure stops the read.
+ReportIdentities = Callable[..., Awaitable[None]]
 
 
 @dataclass(frozen=True)

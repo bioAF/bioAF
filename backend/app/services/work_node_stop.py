@@ -1086,7 +1086,22 @@ async def _release(node, *, adapter, storage, working_bucket: str, claim: StopCl
         await claim.store_part("delete_operation", operation)
 
     try:
-        accepted = await asyncio.wait_for(adapter.delete_instance(binding, on_sent=sent), timeout=_bounded(120))
+        from app.services.work_node_lifecycle import delete_bound
+        from app.services.work_node_records import binding_doc as _binding_doc
+
+        held_binding = getattr(claim, "binding", None)
+
+        def adopt(current: dict | None) -> None:
+            # While the deletion's own read is open, this Stop's writes are guarded by that read's marker too; after
+            # it, by exactly the binding it held before.
+            claim.binding = _binding_doc(current) if current is not None else held_binding
+
+        accepted = await asyncio.wait_for(
+            delete_bound(
+                adapter, binding, on_sent=sent, session_factory=getattr(claim, "session_factory", None), adopt=adopt
+            ),
+            timeout=_bounded(120),
+        )
     except TimeoutError:
         accepted = None  # unanswered: it may have been accepted
     if accepted is False:

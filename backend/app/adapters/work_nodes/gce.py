@@ -713,8 +713,8 @@ class GceVmInstance(VmInstance):
         except Exception:
             return _UNKNOWN
 
-    async def observe_instance(self, binding: dict):
-        """One read of the bound VM (InstanceObservation); never raises."""
+    async def observe_instance(self, binding: dict, *, report=None):
+        """One read of the bound VM (InstanceObservation); never raises (``report``: see the BAL)."""
         from app.platform.work_node_inventory import InstanceObservation, foreign_binding
 
         if foreign_binding(binding, backend="gce", simulated=self.is_local):
@@ -737,6 +737,15 @@ class GceVmInstance(VmInstance):
         )
         if instance is _UNKNOWN:
             return InstanceObservation(state="unknown")
+        recorded_id = str(binding.get("provider_instance_id") or "")
+        if (
+            instance is not None
+            and report is not None
+            and recorded_id
+            and str(getattr(instance, "id", "")) != recorded_id
+        ):
+            # Another VM under the bound name: its identity is reported before anything else is read.
+            await report(str(instance.id))
         if instance is None:
             # GCE's NotFound answers for the recorded name only. Absence is proven only in the recorded project
             # and zone, and only when no VM there carries the recorded immutable ID under any name (a renamed
@@ -805,9 +814,10 @@ class GceVmInstance(VmInstance):
         """The node-side copy of /outputs to ``prefix_uri`` (``-e``: links are not followed)."""
         return shell_join(["gsutil", "-m", "rsync", "-r", "-e", "/outputs", prefix_uri])
 
-    async def delete_instance(self, binding: dict, *, on_sent=None) -> bool | None:
+    async def delete_instance(self, binding: dict, *, on_sent=None, report=None) -> bool | None:
         """Request deletion of the bound VM, only while the VM under its name is still the recorded one.
-        True accepted, False refused (nothing deleted), None unanswered (it may have been)."""
+        True accepted, False refused (nothing deleted), None unanswered (it may have been). Another VM's ID met by the
+        pre-delete check is passed to ``report`` before the refusal is returned."""
         from app.platform.work_node_inventory import foreign_binding
 
         if foreign_binding(binding, backend="gce", simulated=self.is_local):
@@ -821,10 +831,12 @@ class GceVmInstance(VmInstance):
 
         sent: list[bool] = []
         answered: list[str] = []
+        met: list[str] = []
 
         def send():
             client = compute_v1.InstancesClient(credentials=self._get_gcp_credentials())
             current = client.get(project=project, zone=zone, instance=name)
+            met.append(str(getattr(current, "id", "") or ""))
             if not binding.get("provider_instance_id") or str(current.id) != str(binding["provider_instance_id"]):
                 raise RuntimeError("the VM under the name is not the recorded one")
             from google.api_core.exceptions import ClientError as GoogleClientError
@@ -839,6 +851,9 @@ class GceVmInstance(VmInstance):
         try:
             operation = await asyncio.to_thread(send)
         except Exception as exc:
+            recorded = str(binding.get("provider_instance_id") or "")
+            if report is not None and met and met[0] and recorded and met[0] != recorded:
+                await report(met[0])  # the VM the pre-delete check met instead: evidence before the refusal
             logger.warning("Deletion of work node %s was not sent or not accepted: %s", name, type(exc).__name__)
             # Refused before anything was sent, or the delete request itself refused: not deleted. Anything
             # else after the request left (a lost reply) may have deleted it.
@@ -1392,10 +1407,13 @@ async def _request_facts(instances, operations, req, name: str, deployment, atte
             await observed(str(vm.id))
     visible_id = str(vm.id) if vm is not None and vm is not _UNKNOWN else None
     candidates = set(reported) | ({visible_id} if visible_id else set())
-    deletion = {
-        iid: await asyncio.to_thread(_deletion_state, operations, project, zone, iid, req.sent_at)
-        for iid in sorted(candidates)
-    }
+    deletion: dict[str, str] = {}
+    for iid in sorted(candidates):
+        # Each ID's deletion facts are reported as soon as they are read, before the next ID's are: a cancellation or
+        # a later failure never loses a deletion this read saw.
+        deletion[iid] = await asyncio.to_thread(_deletion_state, operations, project, zone, iid, req.sent_at)
+        if report is not None and deletion[iid] in ("deleted", "deleting"):
+            await report(frozenset(), frozenset({iid}))
     succeeded = {e.target_id: op_name for op_name, e in inserts if e.state == "succeeded" and e.target_id}
     facts = []
     for iid in sorted(candidates):

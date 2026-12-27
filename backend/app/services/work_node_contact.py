@@ -54,7 +54,12 @@ async def contact(adapter, binding: dict) -> Contact:
         return Contact(InstanceObservation(state="running"), None, REPORT_UNAVAILABLE)  # nothing to contact
     from app.services.work_node_lifecycle import observe_bound
 
+    from app.services.work_node_lifecycle import adopt_observed
+
     observation = await observe_bound(adapter, binding)  # the one observation owner (its evidence persisted)
+    # Judged on the evidence as this observation's own guarded writes left it (an interrupted read it took over, or
+    # evidence it persisted): anything another worker wrote meanwhile already made it unknown.
+    binding = adopt_observed(binding, observation)
     if observation.state == "unknown":
         return Contact(observation, None, REPORT_UNAVAILABLE)
     if observation.state == "absent" or not observation.identity_matches:

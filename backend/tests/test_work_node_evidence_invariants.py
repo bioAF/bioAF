@@ -156,13 +156,28 @@ class _Ledger:
         self.interrupt = False
         self.returned_this_pass = False
         self.snapshot: set[str] | None = None
+        self.deleted: set[str] = set()
+        self.cancel_at: int | None = None  # cancel the n-th provider call of a pass (fault injection)
+        self.calls = 0
+        self.cancelled = False
 
     def saw(self, iid) -> None:
         if self.recording and iid and str(iid) != "0":
             self.ids.add(str(iid))
             self.returned_this_pass = True
 
+    def saw_deleted(self, iid) -> None:
+        """The cloud reported this VM deleted or being deleted to a persisting worker (deletion evidence, I1)."""
+        if self.recording and iid and str(iid) != "0":
+            self.deleted.add(str(iid))
+
     def call(self) -> None:
+        if self.cancel_at is not None:
+            self.calls += 1
+            if self.calls == self.cancel_at:
+                self.cancel_at = None
+                self.cancelled = True
+                raise asyncio.CancelledError  # fault injection at exactly this provider call
         if self.interrupt and self.returned_this_pass and self.snapshot is None:
             self.snapshot = set(self.ids)
             raise asyncio.CancelledError
@@ -183,6 +198,8 @@ def _watch_gce(fake, ledger: _Ledger) -> list:
         for row in real_list(*a, **kw):
             if getattr(row, "operation_type", "") == "insert":
                 ledger.saw(getattr(row, "target_id", None))
+            if getattr(row, "operation_type", "") == "delete":
+                ledger.saw_deleted(getattr(row, "target_id", None))
             yield row
 
     return [patch.object(fake, "get", side_effect=get), patch.object(fake, "list", side_effect=listed)]
@@ -199,13 +216,32 @@ def _watch_ec2(fake, ledger: _Ledger) -> list:
             for page in base.paginate(**request):
                 for res in page.get("Reservations", []):
                     for inst in res.get("Instances", []):
-                        ledger.saw(inst.get("InstanceId"))
+                        _saw_ec2(ledger, inst)
                 yield page
                 ledger.call()  # the read of the next page
 
         return SimpleNamespace(paginate=pages)
 
-    return [patch.object(fake, "get_paginator", side_effect=pager)]
+    real_describe = fake.describe_instances
+
+    def describe(*a, **kw):
+        ledger.call()
+        response = real_describe(*a, **kw)
+        for res in response.get("Reservations", []):
+            for inst in res.get("Instances", []):
+                _saw_ec2(ledger, inst)
+        return response
+
+    return [
+        patch.object(fake, "get_paginator", side_effect=pager),
+        patch.object(fake, "describe_instances", side_effect=describe),
+    ]
+
+
+def _saw_ec2(ledger: "_Ledger", inst: dict) -> None:
+    ledger.saw(inst.get("InstanceId"))
+    if (inst.get("State") or {}).get("Name") in ("terminated", "shutting-down"):
+        ledger.saw_deleted(inst.get("InstanceId"))
 
 
 def _named(row) -> set[str]:
@@ -218,7 +254,30 @@ def _live_ids(cloud, fake) -> set[str]:
     return {str(vm.id) for vm in fake.instances.values()}
 
 
+def _watch_contact(contacted: list, ledger: "_Ledger"):
+    """Every time contact authorizes the VM's address (the SSH report, save and pre-delete checks), the launch's evidence
+    as committed at that moment: no read open on it, and no VM the cloud reported but the contacted one still live."""
+    from app.services import work_node_contact
+
+    real = work_node_contact.contact
+
+    async def contact(adapter, binding, *a, **kw):
+        result = await real(adapter, binding, *a, **kw)
+        if result.address:
+            row = await nodes._fresh(int(binding["session_id"]))
+            journal = read_journal(row.provider_metadata)
+            vm = str(binding.get("provider_instance_id"))
+            contacted.append((vm, bool(journal.open_read), vm in ledger.deleted))
+        return result
+
+    return patch.object(work_node_contact, "contact", side_effect=contact)
+
+
 async def _check(ctx, step: str, *, interrupted: bool) -> None:
+    for vm, opened, deleted in ctx.get("contacted", ()):
+        assert not opened, (step, vm)  # never contacted while a read on the launch is open
+        assert not deleted, (step, vm)  # never contacted over deletion evidence the cloud had already reported
+    ctx.get("contacted", []).clear()
     row = await nodes._fresh(ctx["node_id"])
     named = _named(row)
     journal = read_journal(row.provider_metadata)
@@ -249,12 +308,20 @@ async def _check(ctx, step: str, *, interrupted: bool) -> None:
         bound = str(row.provider_instance_id or "")
         assert len(named) == 1 and journal.removal is None and named <= cloud_live, step
         assert live <= {bound}, (step, live, bound)
+        assert bound not in ctx["ledger"].deleted, (step, bound)  # never published over reported deletion evidence
+        assert not journal.open_read, step  # never published while a read on the launch is open
     bioaf_deletes = len(nodes._vm_deletes(ctx["cloud"], ctx["fake"])) - ctx["operator_deletes"]
+    if not interrupted and not journal.open_read and not bioaf_deletes:
+        # Deletion evidence against the ledger: every deletion the cloud reported to a persisting worker is in the
+        # launch's evidence once a step completes (a removal record counts), unless a read is still open.
+        kept = set(journal.deletions) | set(journal.removal.ids if journal.removal is not None else ())
+        assert ctx["ledger"].deleted <= kept, (step, ctx["ledger"].deleted - kept)
     if bioaf_deletes:
         assert row.provider_instance_id or row.status == "stopped", step
     if row.sync_private_key is None and ctx["released"] is None:
         ctx["released"] = step
         assert not live, (step, live)  # I4 at the moment of release
+        assert not journal.open_read, step  # never released while a read on the launch is open
     ctx["ledger"].recording = False
     try:
         if await key_eligible(ctx["adapter"], ctx["user"]):
@@ -274,6 +341,8 @@ async def _heartbeat(
     fail_write: bool = False,
     fail_both: bool = False,
     concurrent: bool = False,
+    fault: str | None = None,
+    action: str = "advance",
 ) -> bool:
     """One heartbeat pass with real readiness; ``interrupt`` cancels it right after its first journal write commits
     (a persistence boundary); ``fail_write`` fails one guarded evidence write; ``fail_both`` fails every evidence
@@ -281,11 +350,37 @@ async def _heartbeat(
     another worker persist the same evidence just before this worker's first guarded evidence write (a concurrent
     update its guard must notice). Returns whether it was interrupted or lost evidence."""
     ctx["clock"][0] += timedelta(seconds=65)
+    fail_both = fail_both or fault == "both_fail"
+    concurrent = concurrent or fault == "concurrent"
     real = records.update_journal
     hit = []
 
+    real_marker = records.set_open_read
+
+    async def marker(*a, **kw):
+        # Faults at the read marker's own writes: opening (failing before it is written, or cancelled right after it
+        # committed) and clearing (every attempt failing, or every guarded attempt finding its guard gone).
+        opening = kw.get("token") is not None
+        if fault == "open_raise" and opening and not hit:
+            hit.append(True)
+            raise RuntimeError("marker write unavailable")
+        if fault == "open_cancel" and opening and not hit:
+            hit.append(True)
+            await real_marker(*a, **kw)
+            raise asyncio.CancelledError
+        if fault == "close_raise" and not opening:
+            hit.append(True)
+            raise RuntimeError("marker write unavailable")
+        if fault == "close_miss" and not opening and kw.get("expected") is not None:
+            hit.append(True)
+            return None
+        return await real_marker(*a, **kw)
+
     async def write_then_cancel(*a, **kw):
         name = kw["change"].__qualname__
+        if fault == "write_cancel" and not hit and any(n in name for n in _EVIDENCE_WRITES[:2]):
+            hit.append(True)
+            raise asyncio.CancelledError  # the read's own evidence write cancelled before it commits
         if fail_write and not hit and "_keep_reported" in name:
             hit.append(True)
             raise RuntimeError("one evidence write unavailable")
@@ -303,12 +398,19 @@ async def _heartbeat(
 
     ledger = ctx["ledger"]
     ledger.interrupt, ledger.returned_this_pass, ledger.snapshot = interrupt_read, False, None
+    ledger.calls, ledger.cancelled = 0, False
+    ledger.cancel_at = int(fault.rsplit("_", 1)[1]) if fault and fault.startswith("call_cancel_") else None
     with (
         patch.object(lifecycle, "_now", return_value=ctx["clock"][0]),
         patch.object(records, "update_journal", side_effect=write_then_cancel),
+        patch.object(records, "set_open_read", side_effect=marker),
     ):
         try:
-            await lifecycle.advance_launches(ctx["adapter"], database.async_session_factory)
+            if action == "stop":
+                # The same faults inside a Stop: its observations, deletion and confirmation reads.
+                await stop_node(ctx["session"], ctx["user"], ctx["node_id"])
+            else:
+                await lifecycle.advance_launches(ctx["adapter"], database.async_session_factory)
         except asyncio.CancelledError:
             pass
         finally:
@@ -316,7 +418,24 @@ async def _heartbeat(
         for task in await nodes._readiness_tasks():
             with contextlib.suppress(Exception, asyncio.CancelledError):
                 await asyncio.wait_for(task, 10)
-    return bool(hit) or ledger.snapshot is not None
+    ledger.cancel_at = None
+    return bool(hit) or ledger.snapshot is not None or ledger.cancelled
+
+
+async def _expire_stop_claim(ctx) -> None:
+    from sqlalchemy import text
+
+    from app.services.work_node_service import STOP_CLAIM_TTL
+
+    async with database.async_session_factory() as db:
+        await db.execute(
+            text(
+                "UPDATE compute_sessions SET stop_claimed_at = stop_claimed_at - make_interval(secs => :secs) "
+                "WHERE id = :id AND stop_claimed_at IS NOT NULL"
+            ),
+            {"secs": int(STOP_CLAIM_TTL.total_seconds()) + 60, "id": ctx["node_id"]},
+        )
+        await db.commit()
 
 
 async def _run(ctx, sequence, actions) -> None:
@@ -332,6 +451,11 @@ async def _run(ctx, sequence, actions) -> None:
                 fail_both=step == "both_fail",
                 concurrent=step == "concurrent",
             )
+        elif step.startswith("fault:"):
+            interrupted = await _heartbeat(ctx, interrupt=False, fault=step.split(":", 1)[1])
+        elif step.startswith("stopfault:"):
+            interrupted = await _heartbeat(ctx, interrupt=False, fault=step.split(":", 1)[1], action="stop")
+            await _expire_stop_claim(ctx)  # a Stop cut short is a dead worker: its claim lapses before the next one
         elif step == "stop":
             await stop_node(ctx["session"], ctx["user"], ctx["node_id"])
         else:
@@ -460,6 +584,12 @@ async def test_handoffs_across_attempts_keep_the_invariants(
     request, every VM disappearing from later reads while still live, a Stop. Evidence a failed or interrupted
     attempt saw is never lost to the next one, and nothing is authorized or released while any VM the cloud reported
     is live."""
+    await _handoff(session, comp_bio_user, seed_environment, seed_project, cloud, sequence)
+
+
+async def _handoff(session, comp_bio_user, seed_environment, seed_project, cloud, sequence) -> None:
+    """A launch whose reply was lost entirely, then ``sequence`` (handoff events, faults included), checked after
+    every step."""
     fake = lost_cloud(cloud)
     ledger = _Ledger()
     async with nodes._cloud(session, cloud, fake) as adapter, contextlib.AsyncExitStack() as stack:
@@ -468,6 +598,8 @@ async def test_handoffs_across_attempts_keep_the_invariants(
             node_id = await nodes._launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
         for p in _watch_ec2(fake, ledger) if cloud == "aws" else _watch_gce(fake, ledger):
             stack.enter_context(p)
+        contacted: list[tuple[str, bool, bool]] = []
+        stack.enter_context(_watch_contact(contacted, ledger))
         ledger.recording = True
         nodes._boot(cloud, fake)
         ((key, vm),) = fake.instances.items()
@@ -484,6 +616,7 @@ async def test_handoffs_across_attempts_keep_the_invariants(
             "operator_deletes": 0,
             "clock": [datetime.now(timezone.utc)],
             "swapped": False,
+            "contacted": contacted,
         }
 
         def actions(step):
@@ -521,3 +654,52 @@ async def test_handoffs_across_attempts_keep_the_invariants(
                     fake.operations.clear()
 
         await _run(ctx, sequence, actions)
+
+
+_FAULTS = (
+    "open_raise",
+    "open_cancel",
+    "close_raise",
+    "close_miss",
+    "write_cancel",
+    "both_fail",
+    "concurrent",
+    "call_cancel_1",
+    "call_cancel_2",
+    "call_cancel_3",
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+@pytest.mark.parametrize("fault", _FAULTS)
+@pytest.mark.parametrize(
+    "shape",
+    [
+        ("second", "{fault}", "hide", "heartbeat", "stop"),
+        ("{fault}", "heartbeat", "stop"),
+        ("heartbeat", "{fault}", "stop"),
+        ("heartbeat", "{stopfault}", "stop"),
+        ("second", "heartbeat", "{stopfault}", "hide", "stop"),
+    ],
+    ids=["second_then_hidden", "first_pass", "bound_pass", "stop_pass", "second_stop_pass"],
+)
+async def test_a_fault_at_every_boundary_keeps_the_invariants(
+    session,
+    comp_bio_user,
+    seed_environment,
+    seed_project,
+    seed_session_credentials,
+    seed_platform_config,
+    cloud,
+    fault,
+    shape,
+):
+    """Fault injection at every persistence and provider boundary of a pass: the read marker's opening (failed, or
+    cancelled once committed) and clearing (failed, or its guard gone), the read's own evidence write cancelled,
+    every evidence write failing, another worker's write racing it, and a cancellation at each of the first three
+    provider calls. Checked against the ledger (identities and deletion evidence) after every step."""
+    step = fault if fault in ("both_fail", "concurrent") else f"fault:{fault}"
+    stop_step = f"stopfault:{fault}"
+    sequence = tuple(step if s == "{fault}" else stop_step if s == "{stopfault}" else s for s in shape)
+    await _handoff(session, comp_bio_user, seed_environment, seed_project, cloud, sequence)

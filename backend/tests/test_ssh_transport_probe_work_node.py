@@ -67,7 +67,7 @@ class _Adapter:
         self.calls = []
         _PORTS.append(port)
 
-    async def observe_instance(self, binding):
+    async def observe_instance(self, binding, **_kw):
         from app.platform.work_node_inventory import InstanceObservation
 
         self.calls.append((binding["instance_name"], binding["session_id"]))

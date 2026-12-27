@@ -768,6 +768,8 @@ async def test_ec2_requests_use_the_targets_deployment_snapshot_not_a_later_conf
     with (
         patch.object(provider, "_client", return_value=ec2),
         patch.object(work_node_lifecycle.records, "open_request", AsyncMock(return_value=True)),
+        patch.object(work_node_lifecycle._DurableRead, "open", AsyncMock(return_value=True)),
+        patch.object(work_node_lifecycle._DurableRead, "close", AsyncMock(return_value=True)),
         patch.object(work_node_lifecycle.records, "update_journal", AsyncMock(return_value=None)),
         patch.object(provider, "incompatible_image", AsyncMock(return_value=None)),
         patch.object(provider, "offered_zones", AsyncMock(return_value=None)),
@@ -951,6 +953,8 @@ async def test_the_listing_and_a_launch_decide_availability_the_same_way(offered
     with (
         patch("app.services.machine_types.work_node_provider", return_value="gcp"),
         patch.object(work_node_lifecycle.records, "open_request", AsyncMock(return_value=True)),
+        patch.object(work_node_lifecycle._DurableRead, "open", AsyncMock(return_value=True)),
+        patch.object(work_node_lifecycle._DurableRead, "close", AsyncMock(return_value=True)),
         patch.object(work_node_lifecycle, "_record_answer", AsyncMock()),
     ):
         await work_node_lifecycle.place(
