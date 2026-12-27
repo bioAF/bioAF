@@ -4413,7 +4413,7 @@ async def test_a_stale_discovery_round_never_invalidates_the_launch_that_bound_m
                 await work_node_lifecycle.advance_launches(adapter, async_session_factory)
             await asyncio.wait_for(launch, 30)
         node_id = seen["node_id"]
-        assert seen["claimed"] is None  # the stale round claimed nothing
+        assert not seen["claimed"]  # the stale round claimed nothing
         if then == "readiness":
             for task in await _readiness_tasks():
                 await asyncio.wait_for(task, 10)
@@ -4528,7 +4528,9 @@ async def test_a_replaced_containers_launch_is_taken_over_inside_its_original_wi
         if cloud == "aws"
         else FakeGce(zone_behaviors={} if bound else {"us-central1-b": ("made", DeadlineExceeded("no answer"))})
     )
-    foreign = {"container_id": "replaced", "container_start": "boot:1", "pid": 7}
+    # The replaced container held the backend registration it made at startup; this container's committed registration
+    # replaced it (the authoritative handoff, round 34: never elapsed time or another container's PID).
+    foreign = {"container_id": "replaced", "container_start": "boot:1", "pid": 7, "generation": "replaced-backend"}
     async with _cloud(session, cloud, fake) as adapter:
         with (
             patch("app.services.work_node_lifecycle.start_readiness"),
@@ -4548,7 +4550,10 @@ async def test_a_replaced_containers_launch_is_taken_over_inside_its_original_wi
         _boot(cloud, fake)
         assert bool((await _fresh(node_id)).gce_instance_name) == bound
         later = work_node_lifecycle._now() + timedelta(minutes=2 if bound else 3)
-        with patch.object(work_node_lifecycle, "_now", return_value=later):
+        with (
+            patch.object(work_node_lifecycle, "_now", return_value=later),
+            patch.object(work_node_lifecycle, "_REGISTERED_BACKEND", {"generation": "this-backend"}),
+        ):
             for _ in range(2):
                 await work_node_lifecycle.advance_launches(adapter, async_session_factory)
                 for task in await _readiness_tasks():
@@ -4913,8 +4918,8 @@ async def test_discovery_never_binds_a_vm_after_a_stop_claimed_the_node(
         now = work_node_lifecycle._now()
         # Another process's discovery round, claimed while the node was still unclaimed...
         with patch.object(work_node_lifecycle, "sender_may_still_run", return_value=False):
-            token = await work_node_lifecycle._claim_discovery_round(async_session_factory, stale, journal, now)
-        assert token is not None
+            claimed = await work_node_lifecycle._claim_discovery_round(async_session_factory, stale, journal, now)
+        assert claimed
         # ...then a Stop claims the node, and the round runs on its earlier read.
         async with async_session_factory() as db:
             await db.execute(
@@ -4923,7 +4928,7 @@ async def test_discovery_never_binds_a_vm_after_a_stop_claimed_the_node(
             )
             await db.commit()
         with patch.object(work_node_lifecycle, "runner_may_still_run", return_value=False):
-            await work_node_lifecycle._run_round(adapter, async_session_factory, stale, journal, now, token)
+            await work_node_lifecycle._run_round(adapter, async_session_factory, stale, journal, now)
     row = await _fresh(node_id)
     assert made and row.gce_instance_name is None  # nothing bound behind the Stop's back
 
@@ -5475,15 +5480,19 @@ async def test_a_read_that_lost_an_observation_is_never_taken_over_while_its_pro
     from app.services import work_node_lifecycle
 
     fake = FakeGce()
-    token = work_node_lifecycle._marker_token("bound")
+    from app.platform.work_node_journal import marker_token
+
+    token = marker_token(scope="bound", owner=work_node_lifecycle._owner(), unique="owed")
     async with _cloud(session, "gcp", fake):
         node_id = await _running_node_with_marker(
             session, comp_bio_user, seed_environment, seed_project, "gcp", fake, token
         )
         await _seed(session, working_bucket_name="bioaf-working")
         with (
-            patch.object(work_node_lifecycle, "_OWED_READS", {token}),
-            patch.object(work_node_lifecycle, "_runner_running", return_value=False),
+            patch.object(work_node_lifecycle, "_HELD_READS", {token}),
+            patch.object(
+                work_node_lifecycle, "runner_may_still_run", side_effect=lambda r, *, active_here: active_here
+            ),
             contextlib.ExitStack() as stack,
         ):
             for p in _saved_then():
@@ -5504,8 +5513,9 @@ def test_a_read_takes_over_only_markers_whose_sources_it_reads_itself():
 
 @pytest.mark.asyncio
 async def test_a_replaced_container_hands_its_reads_over_through_the_startup_registration(session):
-    """The handoff is the durable startup registration (one backend container per installation): only once this
-    container has recorded itself is another container's marker ended; before that, a live PID keeps it."""
+    """The handoff is the committed startup registration (one backend container per installation): only once this
+    container's registration is committed is a read held by another container's earlier registration ended; a
+    registration rolled back hands nothing over, and another container's PID is never consulted."""
     import json
 
     from app.models.component import PlatformConfig
@@ -5513,16 +5523,20 @@ async def test_a_replaced_container_hands_its_reads_over_through_the_startup_reg
 
     old = {"container_id": "first", "container_start": "past", "pid": 1}
     now = {"container_id": "replacement", "container_start": "new", "pid": 1}
-    token = json.dumps({"t": "x", "s": "bound", "p": "gone", "r": old})
+    token = json.dumps({"t": "x", "s": "bound", "p": "gone", "r": old, "g": "first-backend"})
     with (
         patch.object(runner_identity, "current_runner", return_value=now),
-        patch.object(runner_identity, "pid_alive", return_value=True),
+        patch.object(runner_identity, "pid_alive", return_value=False),
         patch.object(work_node_lifecycle, "_REGISTERED_BACKEND", {}),
     ):
-        assert work_node_lifecycle.marker_owner_running(token)  # not handed off: PID 1 answers here, so it may run
+        assert work_node_lifecycle.marker_owner_running(token)  # unregistered: uncertain, whatever the PID says
         await work_node_lifecycle.register_backend(session)
+        await session.rollback()
+        assert work_node_lifecycle.marker_owner_running(token)  # a rolled-back registration hands nothing over
+        await work_node_lifecycle.register_backend(session)
+        assert work_node_lifecycle.marker_owner_running(token)  # not yet committed
         await session.commit()
-        assert not work_node_lifecycle.marker_owner_running(token)  # replaced by this registered backend
+        assert not work_node_lifecycle.marker_owner_running(token)  # replaced by this committed registration
         row = (
             await session.execute(
                 select(PlatformConfig).where(PlatformConfig.key == work_node_lifecycle.BACKEND_RUNNER_KEY)

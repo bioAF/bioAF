@@ -78,6 +78,14 @@ def _spec(**over) -> dict:
 # the placement loop is the service's, and each adapter sends exactly one request (send_request).
 
 
+async def _unguarded_run(self, sequence):
+    """These cases exercise placement with records mocked (no row): the read's sequence runs, unprotected."""
+    from app.services.work_node_lifecycle import ReadResult
+
+    value, _finished = await sequence(self)
+    return ReadResult(value=value)
+
+
 @pytest.mark.asyncio
 async def test_ec2_an_empty_listing_after_a_created_reply_is_not_proof_of_no_vm():
     ec2 = FakeEc2()
@@ -768,8 +776,7 @@ async def test_ec2_requests_use_the_targets_deployment_snapshot_not_a_later_conf
     with (
         patch.object(provider, "_client", return_value=ec2),
         patch.object(work_node_lifecycle.records, "open_request", AsyncMock(return_value=True)),
-        patch.object(work_node_lifecycle._DurableRead, "open", AsyncMock(return_value=True)),
-        patch.object(work_node_lifecycle._DurableRead, "close", AsyncMock(return_value=True)),
+        patch.object(work_node_lifecycle._DurableRead, "run", _unguarded_run),
         patch.object(work_node_lifecycle.records, "update_journal", AsyncMock(return_value=None)),
         patch.object(provider, "incompatible_image", AsyncMock(return_value=None)),
         patch.object(provider, "offered_zones", AsyncMock(return_value=None)),
@@ -953,8 +960,7 @@ async def test_the_listing_and_a_launch_decide_availability_the_same_way(offered
     with (
         patch("app.services.machine_types.work_node_provider", return_value="gcp"),
         patch.object(work_node_lifecycle.records, "open_request", AsyncMock(return_value=True)),
-        patch.object(work_node_lifecycle._DurableRead, "open", AsyncMock(return_value=True)),
-        patch.object(work_node_lifecycle._DurableRead, "close", AsyncMock(return_value=True)),
+        patch.object(work_node_lifecycle._DurableRead, "run", _unguarded_run),
         patch.object(work_node_lifecycle, "_record_answer", AsyncMock()),
     ):
         await work_node_lifecycle.place(

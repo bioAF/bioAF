@@ -19,7 +19,7 @@ import pytest
 
 
 from app import database
-from app.platform.work_node_journal import read_journal
+from app.platform.work_node_journal import read_journal, read_marker
 from app.services import work_node_lifecycle as lifecycle, work_node_records as records
 from tests import test_work_node_lifecycle as lifecycle_tests, test_work_node_login_key as login_tests
 
@@ -1870,7 +1870,7 @@ async def test_page_interruption(
         rejects = []
 
         async def persist(*a, **kw):
-            if case == "save_error" and "_keep_reported" in kw["change"].__qualname__:
+            if case == "save_error" and "_guarded_evidence" in kw["change"].__qualname__:
                 rejects.append(True)
                 raise RuntimeError("journal write unavailable")
             return await commit(*a, **kw)
@@ -2268,7 +2268,7 @@ async def test_delayed_poll(
                 with (
                     patch.object(work_node_service, "_LAUNCHING", set()),
                     # The sender is gone (round 33: ownership is never handed off by elapsed time alone).
-                    patch.object(lifecycle, "_ACTIVE_READS", set()),
+                    patch.object(lifecycle, "_HELD_READS", set()),
                     patch.object(lifecycle, "_now", return_value=elapsed),
                     patch.object(StopClaim, "store_part", die),
                     pytest.raises(asyncio.CancelledError),
@@ -2375,7 +2375,7 @@ async def test_commit_race(
                 with (
                     patch.object(work_node_service, "_LAUNCHING", set()),
                     # The sender is gone (round 33: ownership is never handed off by elapsed time alone).
-                    patch.object(lifecycle, "_ACTIVE_READS", set()),
+                    patch.object(lifecycle, "_HELD_READS", set()),
                     patch.object(lifecycle, "_now", return_value=elapsed),
                     patch.object(lifecycle, "_record_removal", side_effect=complete_poll),
                 ):
@@ -2649,7 +2649,7 @@ async def test_second_pass_after_failed_write(
         hits = []
 
         async def fail_once(*a, **kw):
-            if "_keep_reported" in kw["change"].__qualname__ and not hits:
+            if "_guarded_evidence" in kw["change"].__qualname__ and not hits:
                 hits.append(True)
                 if case == "interrupted":
                     raise asyncio.CancelledError()
@@ -2750,7 +2750,7 @@ async def test_next_worker(
         hits = []
 
         async def fail_once(*a, **kw):
-            if "_keep_reported" in kw["change"].__qualname__ and not hits:
+            if "_guarded_evidence" in kw["change"].__qualname__ and not hits:
                 hits.append(True)
                 if case == "interrupted":
                     raise asyncio.CancelledError()
@@ -3075,11 +3075,11 @@ async def test_recovery_after_evidence_error(
         async def fail(*a, **kw):
             op = kw["change"].__qualname__
             if (
-                "_keep_reported" in op
+                "_guarded_evidence" in op
                 and case == "fallback"
                 and not hits
                 or case.startswith("both_fail")
-                and ("_keep_reported" in op or "_hold_evidence" in op)
+                and ("_guarded_evidence" in op or "_independent_evidence" in op)
             ):
                 hits.append(op)
                 raise RuntimeError("write unavailable")
@@ -3192,7 +3192,7 @@ async def test_bound_loss(
         failures = []
 
         async def fail(*a, **kw):
-            if other == "loss" and "record_observation" in kw["change"].__qualname__ and not failures:
+            if other == "loss" and "_guarded_evidence" in kw["change"].__qualname__ and not failures:
                 failures.append(True)
                 raise RuntimeError("observation write unavailable")
             return await commit(*a, **kw)
@@ -3280,7 +3280,7 @@ async def test_verification_writes(
         failures = []
 
         async def fail(*a, **kw):
-            if observed and any(n in kw["change"].__qualname__ for n in ("_keep_reported", "_hold_evidence")):
+            if observed and any(n in kw["change"].__qualname__ for n in ("_guarded_evidence", "_independent_evidence")):
                 failures.append(True)
                 raise RuntimeError("verification write failed")
             return await commit(*a, **kw)
@@ -3469,7 +3469,7 @@ async def test_delayed_gce_poll_with_stop(
                 with (
                     patch.object(work_node_service, "_LAUNCHING", set()),
                     # The sender is gone (round 33: ownership is never handed off by elapsed time alone).
-                    patch.object(lifecycle, "_ACTIVE_READS", set()),
+                    patch.object(lifecycle, "_HELD_READS", set()),
                     patch.object(lifecycle, "_now", return_value=elapsed),
                     patch.object(lifecycle, "settle_unbound", side_effect=answer),
                 ):
@@ -4123,7 +4123,7 @@ async def test_active_sender(
                 (nid,) = work_node_service._LAUNCHING
                 first = await lifecycle_tests._fresh(nid)
                 j = read_journal(first.provider_metadata)
-                assert lifecycle._marker_owner(j.open_read)[0] == "send"
+                assert read_marker(j.open_read).scope == "send"
                 elapsed = datetime.now(timezone.utc) + timedelta(seconds=wait_seconds)
                 with (
                     patch.object(work_node_service, "_LAUNCHING", set()),
@@ -4134,7 +4134,7 @@ async def test_active_sender(
                         return_value={"container_id": "elsewhere", "container_start": "different", "pid": 77},
                     ),
                     patch.object(lifecycle, "_now", return_value=elapsed),
-                    patch.object(lifecycle, "_ACTIVE_READS", set()),
+                    patch.object(lifecycle, "_HELD_READS", set()),
                 ):
                     owned = lifecycle.marker_owner_running(j.open_read, node=first, journal=j)
                     result = await stop_node(session, comp_bio_user, nid)
@@ -4169,9 +4169,28 @@ async def test_marker_ownership(
             now.update(container_start="new-start")
         if mode == "new_container":
             now.update(container_id="replacement", container_start="different")
+        # Round 34 (F8): a replacement container's handoff is its committed startup registration, never the other
+        # container's PID; the replaced container's marker carries the registration it held.
+        registered = {"generation": "replacement-backend"} if mode == "new_container" else {}
+        if mode == "new_container":
+            import json
+
+            row = await lifecycle_tests._fresh(nid)
+            held = read_journal(row.provider_metadata).open_read
+            from app.services import work_node_records as records
+
+            assert await records.set_open_read(
+                database.async_session_factory,
+                node_id=nid,
+                org_id=row.organization_id,
+                attempt_id=row.launch_attempt_id,
+                held=held,
+                token=json.dumps({**json.loads(held), "g": "first-backend"}),
+            )
         with (
             patch.object(runner_identity, "current_runner", return_value=now),
             patch.object(runner_identity, "pid_alive", return_value=mode == "still_running"),
+            patch.object(lifecycle, "_REGISTERED_BACKEND", registered),
         ):
             status = await stop_node(session, comp_bio_user, nid)
             row = await lifecycle_tests._fresh(nid)
@@ -4341,7 +4360,7 @@ async def test_dual_failure_handoff(
                 initial.append(next(iter(service._LAUNCHING)))
                 if failure != "ok":
                     raise RuntimeError("answer write unavailable")
-            if failure != "ok" and "_hold_evidence" in kw["change"].__qualname__:
+            if failure != "ok" and "_independent_evidence" in kw["change"].__qualname__:
                 raise RuntimeError("fallback unavailable")
             return await orig(*a, **kw)
 
@@ -4372,10 +4391,10 @@ async def test_dual_failure_handoff(
         row = await lifecycle_tests._fresh(nid)
         journal = read_journal(row.provider_metadata)
         if failure != "ok":
-            assert journal.open_read and journal.open_read in lifecycle._OWED_READS
+            assert journal.open_read and journal.open_read in lifecycle._HELD_READS
         if failure == "restarted":
             stack.enter_context(patch.object(service, "_PROCESS_TOKEN", "restarted"))
-            stack.enter_context(patch.object(lifecycle, "_OWED_READS", set()))
+            stack.enter_context(patch.object(lifecycle, "_HELD_READS", set()))
             stack.enter_context(fresh_runner())
         # A is temporarily missing from discovery only. Inventory shows it again before verification and Stop.
         observe = adapter.observe_instance
@@ -4486,7 +4505,7 @@ async def test_lost_marker_write(
                 initial.append(next(iter(service._LAUNCHING)))
                 if failure != "ok":
                     raise RuntimeError("answer write unavailable")
-            if failure != "ok" and "_hold_evidence" in kw["change"].__qualname__:
+            if failure != "ok" and "_independent_evidence" in kw["change"].__qualname__:
                 raise RuntimeError("fallback unavailable")
             return await orig(*a, **kw)
 
@@ -4500,7 +4519,7 @@ async def test_lost_marker_write(
                     raise RuntimeError("database unavailable through all three writes")
             return await save(*a, **kw)
 
-        stack.enter_context(patch.object(lifecycle, "_OWED_READS", set()))
+        stack.enter_context(patch.object(lifecycle, "_HELD_READS", set()))
         with (
             patch.object(records, "set_open_read", side_effect=write_marker),
             patch.object(lifecycle, "start_readiness"),
@@ -4529,11 +4548,11 @@ async def test_lost_marker_write(
         row = await lifecycle_tests._fresh(nid)
         journal = read_journal(row.provider_metadata)
         if failure != "ok":
-            assert journal.open_read and journal.open_read in lifecycle._OWED_READS
+            assert journal.open_read and journal.open_read in lifecycle._HELD_READS
         assert attempts
         if failure != "same_worker":
             stack.enter_context(patch.object(service, "_PROCESS_TOKEN", "restarted"))
-            stack.enter_context(patch.object(lifecycle, "_OWED_READS", set()))
+            stack.enter_context(patch.object(lifecycle, "_HELD_READS", set()))
             stack.enter_context(fresh_runner())
         # A is temporarily missing from discovery only. Inventory shows it again before verification and Stop.
         observe = adapter.observe_instance
@@ -4605,7 +4624,7 @@ async def test_running_sender_across_registration(
                 (nid,) = work_node_service._LAUNCHING
                 first = await lifecycle_tests._fresh(nid)
                 j = read_journal(first.provider_metadata)
-                assert lifecycle._marker_owner(j.open_read)[0] == "send"
+                assert read_marker(j.open_read).scope == "send"
                 elapsed = datetime.now(timezone.utc) + timedelta(seconds=130)
                 with (
                     patch.object(work_node_service, "_LAUNCHING", set()),
@@ -4616,7 +4635,7 @@ async def test_running_sender_across_registration(
                         return_value={"container_id": "elsewhere", "container_start": "different", "pid": 77},
                     ),
                     patch.object(lifecycle, "_now", return_value=elapsed),
-                    patch.object(lifecycle, "_ACTIVE_READS", set()),
+                    patch.object(lifecycle, "_HELD_READS", set()),
                     patch.object(lifecycle, "_REGISTERED_BACKEND", {}),
                     patch.object(runner_identity, "pid_alive", return_value=mode != "other_pid"),
                 ):
@@ -4754,7 +4773,7 @@ async def test_concurrent_recovery(
             try:
                 await asyncio.wait_for(begun.wait(), 5)
                 held = read_journal((await lifecycle_tests._fresh(nid)).provider_metadata).open_read
-                assert held in lifecycle._ACTIVE_READS
+                assert held in lifecycle._HELD_READS
                 later = await lifecycle.observe_bound(adapter, second)
                 remains = read_journal((await lifecycle_tests._fresh(nid)).provider_metadata).open_read
             finally:

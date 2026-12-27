@@ -560,3 +560,92 @@ def _read_v2(doc: dict) -> LaunchJournal:
         sent=sent,
         **_bookkeeping(doc),
     )
+
+
+# -- Read markers (``LaunchJournal.open_read``) -----------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ReadMarker:
+    """A launch read's marker, as the journal records it: a read of the launch is unfinished and may have observed
+    evidence it never persisted. ``scope``: what it reads (``launch``, ``bound`` or ``send``). ``owner``: the process
+    holding it (a runner record: container, start, PID, process token and backend registration generation), None when
+    unknown. ``inherits``: it continues an interrupted read. ``carried``: observations it could not persist as evidence,
+    written into the marker instead (``(pairs, deletions)``), validated against the launch; None when what it carries is
+    malformed or names no live recorded request (then nothing may take it over)."""
+
+    token: str
+    scope: str
+    owner: dict | None
+    inherits: bool
+    carried: tuple[frozenset, frozenset] | None
+
+
+def marker_token(*, scope: str, owner: dict, inherits: bool = False, carried=None, unique: str) -> str:
+    """The stored form of a read marker (``read_marker`` reads it back)."""
+    import json
+
+    doc: dict = {
+        "t": unique,
+        "s": scope,
+        "p": owner.get("process"),
+        "r": {k: v for k, v in owner.items() if k not in ("process", "generation")},
+    }
+    if owner.get("generation"):
+        doc["g"] = owner["generation"]
+    if inherits:
+        doc["i"] = True
+    if carried and (carried[0] or carried[1]):
+        doc["l"] = {"pairs": sorted([list(p) for p in carried[0]]), "deletions": sorted(carried[1])}
+    return json.dumps(doc, sort_keys=True, default=str)
+
+
+def read_marker(token: str | None, journal: "LaunchJournal | None" = None) -> ReadMarker | None:
+    """The marker ``token`` names, or None when there is none. A token that is not a marker document is a settlement's
+    of an unknown owner (never taken over). Carried observations are validated: every pair a live recorded request's
+    key and a non-empty immutable ID, every deletion a non-empty ID; anything else makes ``carried`` None."""
+    import json
+
+    if not token:
+        return None
+    try:
+        doc = json.loads(token)
+    except (TypeError, ValueError):
+        doc = None
+    if not isinstance(doc, dict):
+        return ReadMarker(token=token, scope="launch", owner=None, inherits=False, carried=None)
+    runner = doc.get("r") if isinstance(doc.get("r"), dict) else None
+    owner = None
+    if runner is not None:
+        owner = {**runner, "process": doc.get("p")}
+        if doc.get("g"):
+            owner["generation"] = doc["g"]
+    return ReadMarker(
+        token=token,
+        scope=str(doc.get("s") or "launch"),
+        owner=owner,
+        inherits=bool(doc.get("i")),
+        carried=_carried(doc, journal),
+    )
+
+
+def _carried(doc: dict, journal) -> tuple[frozenset, frozenset] | None:
+    if "l" not in doc:
+        return frozenset(), frozenset()
+    lost = doc.get("l")
+    if not isinstance(lost, dict) or journal is None:
+        return None
+    pairs, deletions = lost.get("pairs", []), lost.get("deletions", [])
+    if not isinstance(pairs, list) or not isinstance(deletions, list):
+        return None
+    live = {r.key for r in journal.requests if r.state != "refused"}
+    kept = set()
+    for pair in pairs:
+        if not (isinstance(pair, list) and len(pair) == 2 and all(isinstance(v, str) and v for v in pair)):
+            return None
+        if pair[0] not in live:
+            return None
+        kept.add((pair[0], pair[1]))
+    if not all(isinstance(d, str) and d for d in deletions):
+        return None
+    return frozenset(kept), frozenset(deletions)

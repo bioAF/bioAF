@@ -52,9 +52,8 @@ RESET_STATE: tuple[tuple[str, str], ...] = (
     ("app.services.work_node_service", "_BACKGROUND_LAUNCHES"),
     ("app.services.machine_types", "_OFFERINGS"),
     ("app.services.work_node_lifecycle", "_OBSERVING"),
-    # Liveness of the read markers this process wrote (reads it runs, reads that lost an observation): per process.
-    ("app.services.work_node_lifecycle", "_ACTIVE_READS"),
-    ("app.services.work_node_lifecycle", "_OWED_READS"),
+    # The read markers this process holds (reads it runs, reads that lost an observation): per process.
+    ("app.services.work_node_lifecycle", "_HELD_READS"),
     # The backend this process registered at startup (the ownership handoff): per process.
     ("app.services.work_node_lifecycle", "_REGISTERED_BACKEND"),
     # One relay slot per process, bound to its event loop: a fresh one per test.

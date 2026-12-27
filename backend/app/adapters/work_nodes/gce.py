@@ -582,19 +582,14 @@ class GceVmInstance(VmInstance):
             if target_id:
                 # A failed insert that names a VM is never a refusal by itself: the reported ID is kept and the
                 # request stays outstanding until settlement concludes (no failover). A VM under the name now
-                # contradicts the failure outright.
-                def exists():
-                    from google.api_core.exceptions import NotFound
-
-                    try:
-                        client.get(project=project, zone=zone, instance=instance.name)
-                    except NotFound:
-                        return False
-                    except Exception:
-                        return None
-                    return True
-
-                contradicted = await asyncio.to_thread(exists) is not False
+                # contradicts the failure outright, and its own immutable ID is evidence too (the same identity
+                # reporting as the successful path's lookup).
+                found_id = await asyncio.to_thread(_lookup_id, client, project, zone, instance.name)
+                if found_id not in (None, False, "") and found_id not in seen:
+                    seen.append(str(found_id))
+                    if report is not None:
+                        await report(RequestOutcome("uncertain", operation=operation_ref, reported=tuple(seen)))
+                contradicted = found_id is not False
                 logger.warning("Insert of work node %s in %s failed yet names a VM", instance.name, zone)
                 return RequestOutcome(
                     "uncertain",
@@ -795,9 +790,12 @@ class GceVmInstance(VmInstance):
             logger.warning("Work node VM %s is not the recorded target (%s)", binding.get("instance_name"), why)
         matches = why is None
         operations = compute_v1.ZoneOperationsClient(credentials=self._get_gcp_credentials())
-        deletion = await asyncio.to_thread(
-            _deletion_state, operations, project, binding.get("zone") or "", str(instance.id), None
-        )
+
+        async def found(state: str) -> None:
+            if report is not None:
+                await report(str(instance.id), deletion=state)  # deletion facts of the bound VM, kept as they are seen
+
+        deletion = await _deletion_state(operations, project, binding.get("zone") or "", str(instance.id), None, found)
         return InstanceObservation(
             deletion=deletion,
             state=state,
@@ -1259,10 +1257,27 @@ def _architecture(resource) -> str:
     return "X86_64" if raw in ("", "ARCHITECTURE_UNSPECIFIED", "UNDEFINED_ARCHITECTURE") else raw
 
 
-def _deletion_state(operations, project: str, zone: str, iid: str, since: str | None) -> str:
+def _lookup_id(client, project: str, zone: str, name: str):
+    """The immutable ID of the VM under ``name`` (a string), False when GCE answers that none exists, None when the
+    lookup could not be read."""
+    from google.api_core.exceptions import NotFound
+
+    try:
+        return str(getattr(client.get(project=project, zone=zone, instance=name), "id", "") or "")
+    except NotFound:
+        return False
+    except Exception:
+        return None
+
+
+async def _deletion_state(operations, project: str, zone: str, iid: str, since: str | None, found=None) -> str:
     """The deletion facts for exactly VM ``iid`` in this project and zone, found by its immutable ID whatever it is
     called now (``work_node_evidence.DELETION_*``). With ``since``, a successful delete counts as proof only when
-    dated after it (one dated before is an earlier VM's); without, any successful delete of that unique ID does."""
+    dated after it (one dated before is an earlier VM's); without, any successful delete of that unique ID does.
+
+    The history is consumed one operation at a time (pages fetched as needed), and each deletion fact is passed to
+    ``found`` (async, given the state) as soon as it is seen: a later page that fails, times out or is cancelled never
+    loses a deletion already seen (the read then answers that fact, never a lesser one)."""
     from google.cloud import compute_v1
 
     from app.platform.work_node_evidence import DELETION_DELETED, DELETION_DELETING, DELETION_NONE, DELETION_UNKNOWN
@@ -1271,32 +1286,45 @@ def _deletion_state(operations, project: str, zone: str, iid: str, since: str | 
     query = f'(operationType = "delete") AND (targetId = "{iid}")'
     state = DELETION_NONE
     try:
-        for op in operations.list(
-            request=compute_v1.ListZoneOperationsRequest(project=project, zone=zone, filter=query)
-        ):
-            evidence = operation_evidence(op)
-            if (
-                str(getattr(op, "operation_type", "") or "") != "delete"
-                or not str(getattr(op, "target_link", "") or "").startswith(where)
-                or evidence.target_id != iid
-                or evidence.state == "failed"
-            ):
-                continue
-            if evidence.state == "succeeded" and (since is None or _dated_since(op, since)):
-                return DELETION_DELETED
-            if evidence.state == "succeeded" and evidence.at is not None and since is not None:
-                try:
-                    from app.platform.work_node_journal import parse_time
-
-                    if parse_time(since) is not None:
-                        continue  # dated before the request was sent: an earlier VM's delete
-                except (TypeError, ValueError):
-                    pass
-            state = DELETION_DELETING
+        pager = await asyncio.to_thread(
+            operations.list, request=compute_v1.ListZoneOperationsRequest(project=project, zone=zone, filter=query)
+        )
+        items = iter(pager)
     except Exception as exc:
         logger.warning("Could not read delete operations of %s in %s: %s", iid, zone, type(exc).__name__)
         return DELETION_UNKNOWN
-    return state
+    while True:
+        try:
+            op = await asyncio.to_thread(next, items, None)
+        except Exception as exc:
+            logger.warning("Could not read delete operations of %s in %s: %s", iid, zone, type(exc).__name__)
+            return state if state != DELETION_NONE else DELETION_UNKNOWN
+        if op is None:
+            return state
+        evidence = operation_evidence(op)
+        if (
+            str(getattr(op, "operation_type", "") or "") != "delete"
+            or not str(getattr(op, "target_link", "") or "").startswith(where)
+            or evidence.target_id != iid
+            or evidence.state == "failed"
+        ):
+            continue
+        if evidence.state == "succeeded" and (since is None or _dated_since(op, since)):
+            if found is not None:
+                await found(DELETION_DELETED)
+            return DELETION_DELETED
+        if evidence.state == "succeeded" and evidence.at is not None and since is not None:
+            try:
+                from app.platform.work_node_journal import parse_time
+
+                if parse_time(since) is not None:
+                    continue  # dated before the request was sent: an earlier VM's delete
+            except (TypeError, ValueError):
+                pass
+        if state != DELETION_DELETING:
+            state = DELETION_DELETING
+            if found is not None:
+                await found(DELETION_DELETING)
 
 
 async def _request_facts(instances, operations, req, name: str, deployment, attempt_id, report):
@@ -1415,9 +1443,11 @@ async def _request_facts(instances, operations, req, name: str, deployment, atte
     for iid in sorted(candidates):
         # Each ID's deletion facts are reported as soon as they are read, before the next ID's are: a cancellation or
         # a later failure never loses a deletion this read saw.
-        deletion[iid] = await asyncio.to_thread(_deletion_state, operations, project, zone, iid, req.sent_at)
-        if report is not None and deletion[iid] in ("deleted", "deleting"):
-            await report(frozenset(), frozenset({iid}))
+        async def found(_state: str, iid: str = iid) -> None:
+            if report is not None:
+                await report(frozenset(), frozenset({iid}))
+
+        deletion[iid] = await _deletion_state(operations, project, zone, iid, req.sent_at, found)
     succeeded = {e.target_id: op_name for op_name, e in inserts if e.state == "succeeded" and e.target_id}
     facts = []
     for iid in sorted(candidates):

@@ -314,3 +314,8 @@
   startup registration; rejected evidence writes fall back like failed ones; a launch with nothing outstanding gets
   the same read and verdict as any other; readiness continues on a recovered binding. The deleted-before-available
   message no longer claims outputs were lost.
+- One recovery operation for every launch read: one ownership rule (never elapsed time, never another container's
+  process ID; a replacement backend's registration counts only once saved), one evidence write with its fallbacks, and
+  one result that every caller uses as is. The separate time-limited settlement lease is gone. Continuing an
+  interrupted read now also checks the provider's VM list; GCE keeps every VM ID its failed-create check meets and its
+  deletion facts page by page; malformed carried evidence keeps a node unresolved.

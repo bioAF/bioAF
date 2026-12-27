@@ -330,7 +330,7 @@ async def _check(ctx, step: str, *, interrupted: bool) -> None:
         ctx["ledger"].recording = True
 
 
-_EVIDENCE_WRITES = ("_keep_reported", "record_observation", "_hold_evidence")
+_EVIDENCE_WRITES = ("_guarded_evidence", "_independent_evidence")
 
 
 async def _heartbeat(
@@ -378,10 +378,10 @@ async def _heartbeat(
 
     async def write_then_cancel(*a, **kw):
         name = kw["change"].__qualname__
-        if fault == "write_cancel" and not hit and any(n in name for n in _EVIDENCE_WRITES[:2]):
+        if fault == "write_cancel" and not hit and any(n in name for n in _EVIDENCE_WRITES[:1]):
             hit.append(True)
             raise asyncio.CancelledError  # the read's own evidence write cancelled before it commits
-        if fail_write and not hit and "_keep_reported" in name:
+        if fail_write and not hit and "_guarded_evidence" in name:
             hit.append(True)
             raise RuntimeError("one evidence write unavailable")
         if fail_both and any(n in name for n in _EVIDENCE_WRITES):
@@ -665,8 +665,8 @@ async def _handoff(session, comp_bio_user, seed_environment, seed_project, cloud
                 # one ran or owed (only the database remains).
                 me["container_start"] = f"start-{int(me['container_start'].rsplit('-', 1)[1]) + 1}"
                 stack.enter_context(patch.object(service, "_PROCESS_TOKEN", f"process-{me['container_start']}"))
-                stack.enter_context(patch.object(lifecycle, "_ACTIVE_READS", set()))
-                stack.enter_context(patch.object(lifecycle, "_OWED_READS", set()))
+                stack.enter_context(patch.object(lifecycle, "_HELD_READS", set()))
+                stack.enter_context(patch.object(lifecycle, "_HELD_READS", set()))
             elif step == "hide":
                 # Every VM the cloud shows stays live but disappears from later reads (EC2: not listed; GCE: renamed
                 # with its operation history gone), so only what was persisted can still name it.

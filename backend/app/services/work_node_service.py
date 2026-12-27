@@ -1057,7 +1057,7 @@ class WorkNodeService:
         from app.platform.work_node_inventory import LaunchOutcome
         from app.services.work_node_lifecycle import SETTLE_READ_TIMEOUT, coordinated_settlement, settled_outcome
 
-        # As the launch's one in-flight read: another read in flight leaves it unknown (the key is kept).
+        # Another read in flight (its marker on the launch) leaves it unknown, and the key is kept.
         adapter = get_work_node_adapter()
         outcome = await coordinated_settlement(
             async_session_factory,

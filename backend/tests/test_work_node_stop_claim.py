@@ -625,35 +625,50 @@ async def test_a_stop_of_a_launch_with_an_unreadable_journal_ends_state_unknown(
 
 @pytest.mark.asyncio
 async def test_a_read_marker_lasts_as_long_as_the_read_it_covers(session, comp_bio_user):
-    """Round 9 item 12: a Stop's settlement may take its whole budget; no other worker starts a read until
-    that budget (plus the margin) has passed."""
+    """Round 9 item 12: a Stop's settlement may take its whole budget; no other read of the launch starts while it is
+    in flight. Its marker lasts exactly as long as the read itself, never a time it expires at."""
     import asyncio
 
+    from sqlalchemy import select
+
     from app.database import async_session_factory
-    from app.services import work_node_lifecycle, work_node_records as records
+    from app.models.notebook_session import ComputeSession
+    from app.platform.work_node_journal import read_journal
+    from app.services import work_node_lifecycle
 
     node = await _row(
         session, comp_bio_user, status="starting", metadata={"launch_journal": {"version": 2, "requests": []}}
     )
-    budget = 300.0
-    now = datetime.now(timezone.utc)
     started = asyncio.Event()
     release = asyncio.Event()
 
-    async def settle(_t):
+    async def slow(_read):
         started.set()
         await release.wait()
+        return "settled", True
 
-    task = asyncio.create_task(
-        work_node_lifecycle.coordinated_settlement(async_session_factory, node, settle, budget=budget)
+    async def fresh():
+        async with async_session_factory() as db:
+            return (await db.execute(select(ComputeSession).where(ComputeSession.id == node.id))).scalar_one()
+
+    first_row = await fresh()
+    first = asyncio.create_task(
+        work_node_lifecycle._DurableRead.of_row(first_row, read_journal(first_row.provider_metadata)).run(slow)
     )
     await started.wait()
-    later = now + timedelta(seconds=budget - 1)
-    assert not await records.claim_settlement_marker(
-        async_session_factory, node_id=node.id, org_id=node.organization_id, token="other", now=later, until=later
+    second_row = await fresh()
+    assert read_journal(second_row.provider_metadata).open_read  # the first read's marker, recorded before it read
+
+    async def never(_read):
+        raise AssertionError("a second read started while the first was in flight")
+
+    second = await work_node_lifecycle._DurableRead.of_row(second_row, read_journal(second_row.provider_metadata)).run(
+        never
     )
+    assert second.superseded and second.value is None
     release.set()
-    await task
+    assert (await first).value == "settled"
+    assert not read_journal((await fresh()).provider_metadata).open_read  # cleared when it finished
 
 
 @pytest.mark.asyncio

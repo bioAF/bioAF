@@ -530,11 +530,11 @@ async def test_replacement_never_trusts_an_invalid_recorded_release(
 async def test_replacement_never_settles_a_launch_while_another_read_is_in_flight(
     client, session, comp_bio_token, comp_bio_user, keyed_user
 ):
-    """Round 8: key replacement settles an unbound launch only as the launch's one in-flight read; another
-    read in flight leaves it unknown, and the key is kept."""
-    from datetime import datetime, timedelta, timezone
+    """Round 8: key replacement settles an unbound launch only when no other read is in flight; another read in
+    flight (its marker on the launch journal) leaves it unknown, and the key is kept."""
+    import json
 
-    until = (datetime.now(timezone.utc) + timedelta(minutes=2)).isoformat()
+    in_flight = json.dumps({"t": "someone", "s": "launch", "p": "another", "r": {"container_id": "c"}})
     session.add(
         _node(
             comp_bio_user,
@@ -545,8 +545,8 @@ async def test_replacement_never_settles_a_launch_while_another_read_is_in_fligh
                     "version": 2,
                     "runner": {"process": "gone"},
                     "requests": [{"key": "z", "state": "requested", "zone": "z"}],
+                    "open_read": in_flight,
                 },
-                "settlement_read": {"token": "someone", "until": until},
             },
         )
     )

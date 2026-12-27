@@ -217,10 +217,13 @@ read, the record stays: the launch keeps its keys and Stop ends `stop_failed` wi
 you can see is gone, because the app cannot know what that read saw. When the evidence itself cannot be saved, the
 app writes what it saw into that record instead, so whoever continues saves it first. The record names the process that
 made the read. While that process is still running, nothing clears it, however long it takes. It ends when the backend
-container restarts, or when a replacement backend container starts: at startup each backend records itself as the
-installation's backend (`work_node_backend_runner` in the platform configuration), which hands over every read the
-container it replaced left open. The next Stop or check of that node then reads the same VMs again in full; the record
-is cleared only once that read finishes, and an interrupted continuation leaves it for the next one. A read interrupted
+container restarts, or when a replacement backend container starts and its startup registration is saved: each backend
+records itself as the installation's backend (`work_node_backend_runner` in the platform configuration), which hands
+over every read the container it replaced left open. Until a replacement's registration is saved, a read held by
+another container is treated as still running. The next Stop or check of that node then reads the same VMs again in
+full, including its verification, and also checks the provider's list of the installation's VMs for any other VM of
+that launch (one found only there keeps the node unresolved); the record is cleared only once all of that finishes, and
+an interrupted continuation leaves it for the next one. A read interrupted
 before it asked the cloud anything clears its own record. If a node stays `stop_failed` with an unknown state after
 the backend has restarted, escalate to bioAF support with the node ID; never edit the node's record, its launch journal
 or the platform configuration. The first reply to a launch is kept the same way: if saving it fails, the VM it named is

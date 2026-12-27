@@ -1264,9 +1264,10 @@ class WorkNodeProvider(ABC):
     async def observe_instance(self, binding: dict, *, report=None):
         """One read of a bound instance (``work_node_inventory.InstanceObservation``); never raises.
 
-        ``report`` (async, given an immutable ID): awaited with any other VM's ID the read meets (under the bound
-        name, before the rest of the read finishes), so the lifecycle persists it even when the read is then cut
-        short. A ``report`` that raises ends the read."""
+        ``report`` (async, ``report(immutable_id, deletion=None)``): awaited with what the read meets before the rest
+        of it runs: another VM's ID under the bound name, or (``deletion``) the bound VM's deletion facts as each is
+        read, so the lifecycle persists them even when the read is then cut short. A ``report`` that raises ends the
+        read. Adapters collect facts only; the lifecycle decides."""
         from app.platform.work_node_inventory import InstanceObservation
 
         return InstanceObservation(state="unknown")
