@@ -4322,7 +4322,7 @@ async def test_dual_failure_handoff(
     from app.services import work_node_records as records
     from app.services import work_node_service as service
 
-    fake = lifecycle_tests.FakeEc2() if cloud == "aws" else lifecycle_tests.FakeGce()
+    fake: Any = lifecycle_tests.FakeEc2() if cloud == "aws" else lifecycle_tests.FakeGce()
     async with lifecycle_tests._cloud(session, cloud, fake) as adapter, contextlib.AsyncExitStack() as stack:
         from app.services import runner_identity
 
