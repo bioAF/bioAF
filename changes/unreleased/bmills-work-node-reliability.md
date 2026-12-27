@@ -308,3 +308,9 @@
   cleared against exactly the evidence it wrote; EC2 deletion evidence is kept page by page; GCE identities met inside
   a readiness check or a pre-delete check are kept before anything else; an interrupted read is reconciled by a full
   re-read once the process that made it has ended.
+- Evidence completeness is one prerequisite for every decision: a read that continues an interrupted one clears its
+  record only after it finishes reading; observations that cannot be saved as evidence travel in the read's record;
+  ownership of a read is never handed over by elapsed time, only by the owner's restart or by a replacement backend's
+  startup registration; rejected evidence writes fall back like failed ones; a launch with nothing outstanding gets
+  the same read and verdict as any other; readiness continues on a recovered binding. The deleted-before-available
+  message no longer claims outputs were lost.

@@ -622,10 +622,14 @@ class GceVmInstance(VmInstance):
             # immutable ID is read again before any action.
             logger.warning("Could not read the instance id of %s: %s", instance.name, type(exc).__name__)
         if found is not None and target_id and str(found.id) != target_id:
-            # The VM under the name is not the one this insert made: another attempt's, or a replacement. The
-            # insert's own report of what it made is kept as evidence (never discarded): recovery then requires
-            # exactly that VM.
+            # The VM under the name is not the one this insert made: another attempt's, or a replacement. Both are
+            # evidence: the insert's own report of what it made and the VM the lookup read (never discarded).
             logger.warning("Work node %s: the VM under its name is not this insert's target", instance.name)
+            other = str(found.id)
+            if other not in seen:
+                seen.append(other)
+                if report is not None:
+                    await report(RequestOutcome("uncertain", operation=operation_ref, reported=tuple(seen)))
             return RequestOutcome(
                 "uncertain",
                 operation=operation_ref,

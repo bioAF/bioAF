@@ -214,10 +214,15 @@ deletion) first records that a read is open on the launch, keeps everything the 
 clears the record only once all of it is saved. While a read is open, nothing about that launch is made available,
 deleted or released, and login-key replacement waits. If the database stops accepting writes in the middle of a
 read, the record stays: the launch keeps its keys and Stop ends `stop_failed` with an unknown state, even if every VM
-you can see is gone, because the app cannot know what that read saw. The record names the process that made the read.
-While that process is still running, nothing clears it; once it has ended (a restart, a container replaced), the next
-Stop or check of that node reads the same VMs again in full and carries on from what it finds. A read interrupted
+you can see is gone, because the app cannot know what that read saw. When the evidence itself cannot be saved, the
+app writes what it saw into that record instead, so whoever continues saves it first. The record names the process that
+made the read. While that process is still running, nothing clears it, however long it takes. It ends when the backend
+container restarts, or when a replacement backend container starts: at startup each backend records itself as the
+installation's backend (`work_node_backend_runner` in the platform configuration), which hands over every read the
+container it replaced left open. The next Stop or check of that node then reads the same VMs again in full; the record
+is cleared only once that read finishes, and an interrupted continuation leaves it for the next one. A read interrupted
 before it asked the cloud anything clears its own record. If a node stays `stop_failed` with an unknown state after
-the backend has restarted, escalate to bioAF support with the node ID; never edit the node's record or its launch
-journal. The first reply to a launch is kept the same way: if saving it fails, the VM it named is still recorded. Login-key replacement and Stop apply the same rule to a node
+the backend has restarted, escalate to bioAF support with the node ID; never edit the node's record, its launch journal
+or the platform configuration. The first reply to a launch is kept the same way: if saving it fails, the VM it named is
+still recorded. Login-key replacement and Stop apply the same rule to a node
 whose launch named more than one VM: the key is kept until every one of them is proven deleted.

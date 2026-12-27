@@ -590,10 +590,17 @@ async def test_handoffs_across_attempts_keep_the_invariants(
 async def _handoff(session, comp_bio_user, seed_environment, seed_project, cloud, sequence) -> None:
     """A launch whose reply was lost entirely, then ``sequence`` (handoff events, faults included), checked after
     every step."""
+    from app.services import runner_identity
+    from app.services import work_node_service as service
+
     fake = lost_cloud(cloud)
     ledger = _Ledger()
+    # The process identity every marker records: a restart (``restart`` below) starts the container again.
+    me = {"container_id": "first", "container_start": "start-1", "pid": 674}
     async with nodes._cloud(session, cloud, fake) as adapter, contextlib.AsyncExitStack() as stack:
         stack.enter_context(patch.object(lifecycle, "runner_may_still_run", return_value=False))
+        stack.enter_context(patch.object(runner_identity, "current_runner", side_effect=lambda: dict(me)))
+        stack.enter_context(patch.object(runner_identity, "pid_alive", return_value=True))
         with patch.object(lifecycle, "start_readiness"):
             node_id = await nodes._launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
         for p in _watch_ec2(fake, ledger) if cloud == "aws" else _watch_gce(fake, ledger):
@@ -641,6 +648,25 @@ async def _handoff(session, comp_bio_user, seed_environment, seed_project, cloud
                     fake.instances[(key[0], twin.name)] = twin
                     if fake.operations:
                         fake.operations.append({**fake.operations[0], "op_name": "second-insert", "target_id": 7777})
+            elif step == "hide_first":
+                # Only the first VM disappears from discovery (still live, still readable by its own ID); a second
+                # one, if any, stays visible.
+                if cloud == "aws":
+                    fake.hidden.add(str(key))
+                else:
+                    fake.operations[:] = [op for op in fake.operations if op.get("target_id") != vm.id]
+                    for (z, n), inst in list(fake.instances.items()):
+                        if inst is vm:
+                            fake.instances.pop((z, n))
+                            vm.name = n + "-hidden"
+                            fake.instances[(z, vm.name)] = vm
+            elif step == "restart":
+                # The backend restarts: a new process in a restarted container, with no memory of the reads the old
+                # one ran or owed (only the database remains).
+                me["container_start"] = f"start-{int(me['container_start'].rsplit('-', 1)[1]) + 1}"
+                stack.enter_context(patch.object(service, "_PROCESS_TOKEN", f"process-{me['container_start']}"))
+                stack.enter_context(patch.object(lifecycle, "_ACTIVE_READS", set()))
+                stack.enter_context(patch.object(lifecycle, "_OWED_READS", set()))
             elif step == "hide":
                 # Every VM the cloud shows stays live but disappears from later reads (EC2: not listed; GCE: renamed
                 # with its operation history gone), so only what was persisted can still name it.
@@ -681,8 +707,22 @@ _FAULTS = (
         ("heartbeat", "{fault}", "stop"),
         ("heartbeat", "{stopfault}", "stop"),
         ("second", "heartbeat", "{stopfault}", "hide", "stop"),
+        ("second", "{fault}", "restart", "hide", "heartbeat", "stop"),
+        ("heartbeat", "{stopfault}", "restart", "stop"),
+        ("second", "{fault}", "restart", "hide_first", "heartbeat", "stop"),
+        ("second", "{fault}", "restart", "hide_first", "{fault}", "heartbeat", "stop"),
     ],
-    ids=["second_then_hidden", "first_pass", "bound_pass", "stop_pass", "second_stop_pass"],
+    ids=[
+        "second_then_hidden",
+        "first_pass",
+        "bound_pass",
+        "stop_pass",
+        "second_stop_pass",
+        "restart",
+        "stop_restart",
+        "restart_first_hidden",
+        "faulted_takeover",
+    ],
 )
 async def test_a_fault_at_every_boundary_keeps_the_invariants(
     session,

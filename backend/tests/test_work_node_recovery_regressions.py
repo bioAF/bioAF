@@ -1505,7 +1505,7 @@ async def test_recovery_before_binding(
                         stack.enter_context(patch.object(fake, "describe_instances", side_effect=describe))
                 if case == "cancelled":
 
-                    async def stop_at_verification(binding):
+                    async def stop_at_verification(binding, **_kw):
                         observed.append(binding["provider_instance_id"])
                         raise asyncio.CancelledError
 
@@ -2267,6 +2267,8 @@ async def test_delayed_poll(
 
                 with (
                     patch.object(work_node_service, "_LAUNCHING", set()),
+                    # The sender is gone (round 33: ownership is never handed off by elapsed time alone).
+                    patch.object(lifecycle, "_ACTIVE_READS", set()),
                     patch.object(lifecycle, "_now", return_value=elapsed),
                     patch.object(StopClaim, "store_part", die),
                     pytest.raises(asyncio.CancelledError),
@@ -2372,6 +2374,8 @@ async def test_commit_race(
 
                 with (
                     patch.object(work_node_service, "_LAUNCHING", set()),
+                    # The sender is gone (round 33: ownership is never handed off by elapsed time alone).
+                    patch.object(lifecycle, "_ACTIVE_READS", set()),
                     patch.object(lifecycle, "_now", return_value=elapsed),
                     patch.object(lifecycle, "_record_removal", side_effect=complete_poll),
                 ):
@@ -3464,6 +3468,8 @@ async def test_delayed_gce_poll_with_stop(
 
                 with (
                     patch.object(work_node_service, "_LAUNCHING", set()),
+                    # The sender is gone (round 33: ownership is never handed off by elapsed time alone).
+                    patch.object(lifecycle, "_ACTIVE_READS", set()),
                     patch.object(lifecycle, "_now", return_value=elapsed),
                     patch.object(lifecycle, "settle_unbound", side_effect=answer),
                 ):

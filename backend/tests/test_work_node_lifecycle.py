@@ -5423,7 +5423,8 @@ async def _running_node_with_marker(session, user, env, project, cloud, fake, to
 def _foreign_marker(scope: str) -> str:
     import json
 
-    return json.dumps({"t": "interrupted", "s": scope, "p": "another-process", "r": {"container": "gone"}})
+    runner = {"container_id": "first", "container_start": "past", "pid": 674}
+    return json.dumps({"t": "interrupted", "s": scope, "p": "another-process", "r": runner})
 
 
 @pytest.mark.asyncio
@@ -5436,7 +5437,6 @@ async def test_an_interrupted_observation_is_reconciled_only_once_its_owner_is_g
     its process may still run, nothing takes it over and Stop keeps the node; once that process cannot be running it,
     the next observation of the same VM takes it over, reads the VM again completely, and Stop completes."""
     from app.platform.work_node_journal import read_journal
-    from app.services import work_node_lifecycle
 
     fake = FakeEc2() if cloud == "aws" else FakeGce()
     async with _cloud(session, cloud, fake):
@@ -5444,8 +5444,14 @@ async def test_an_interrupted_observation_is_reconciled_only_once_its_owner_is_g
             session, comp_bio_user, seed_environment, seed_project, cloud, fake, _foreign_marker("bound")
         )
         await _seed(session, working_bucket_name="bioaf-working")
+        from app.services import runner_identity
+
+        # "dead": the container that wrote the marker has restarted since; "running": the same container and process
+        # start, its process alive.
+        now = {"container_id": "first", "container_start": "next" if owner == "dead" else "past", "pid": 675}
         with (
-            patch.object(work_node_lifecycle, "runner_may_still_run", return_value=owner == "running"),
+            patch.object(runner_identity, "current_runner", return_value=now),
+            patch.object(runner_identity, "pid_alive", return_value=owner == "running"),
             contextlib.ExitStack() as stack,
         ):
             for p in _saved_then():
@@ -5477,7 +5483,7 @@ async def test_a_read_that_lost_an_observation_is_never_taken_over_while_its_pro
         await _seed(session, working_bucket_name="bioaf-working")
         with (
             patch.object(work_node_lifecycle, "_OWED_READS", {token}),
-            patch.object(work_node_lifecycle, "runner_may_still_run", return_value=False),
+            patch.object(work_node_lifecycle, "_runner_running", return_value=False),
             contextlib.ExitStack() as stack,
         ):
             for p in _saved_then():
@@ -5494,3 +5500,38 @@ def test_a_read_takes_over_only_markers_whose_sources_it_reads_itself():
     assert _COVERS["launch"] == {"launch", "send", "bound"}
     assert _COVERS["bound"] == {"bound"}
     assert _COVERS["send"] == set()
+
+
+@pytest.mark.asyncio
+async def test_a_replaced_container_hands_its_reads_over_through_the_startup_registration(session):
+    """The handoff is the durable startup registration (one backend container per installation): only once this
+    container has recorded itself is another container's marker ended; before that, a live PID keeps it."""
+    import json
+
+    from app.models.component import PlatformConfig
+    from app.services import runner_identity, work_node_lifecycle
+
+    old = {"container_id": "first", "container_start": "past", "pid": 1}
+    now = {"container_id": "replacement", "container_start": "new", "pid": 1}
+    token = json.dumps({"t": "x", "s": "bound", "p": "gone", "r": old})
+    with (
+        patch.object(runner_identity, "current_runner", return_value=now),
+        patch.object(runner_identity, "pid_alive", return_value=True),
+        patch.object(work_node_lifecycle, "_REGISTERED_BACKEND", {}),
+    ):
+        assert work_node_lifecycle.marker_owner_running(token)  # not handed off: PID 1 answers here, so it may run
+        await work_node_lifecycle.register_backend(session)
+        await session.commit()
+        assert not work_node_lifecycle.marker_owner_running(token)  # replaced by this registered backend
+        row = (
+            await session.execute(
+                select(PlatformConfig).where(PlatformConfig.key == work_node_lifecycle.BACKEND_RUNNER_KEY)
+            )
+        ).scalar_one()
+        assert json.loads(row.value)["container_id"] == "replacement"
+
+
+def test_the_backend_registers_before_any_work_node_work():
+    from app import startup
+
+    assert "work_node_backend" in [s.name for s in startup.NORMAL_STEPS]

@@ -182,6 +182,8 @@ class InstanceObservation:
     # cleared), when it wrote any: what its caller's later guarded writes adopt, so evidence it persisted itself never
     # fails them while evidence anyone else wrote still does. None when it wrote nothing.
     evidence_journal: dict | None = None
+    # Whether that write added evidence (another identity, deletion facts), not only reconciled a read's marker.
+    evidence_added: bool = False
 
 
 def proves_released(observation) -> bool:
