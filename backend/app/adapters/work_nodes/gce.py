@@ -1131,19 +1131,21 @@ class GceVmInstance(VmInstance):
         attempt_id: str | None = None,
         deployment: dict | None = None,
         report: "ReportIdentities | None" = None,
+        inventory: bool = False,
     ) -> "LaunchFacts":
         """Every GCE fact about a launch's recorded requests, normalized and undecided (``work_node_evidence``).
+        ``inventory``: also every VM labelled for this launch in the recorded project (``with_listing``).
 
         Per request: the VM under the attempt's name, the request's own insert (by its reference) or the listed
         inserts of exactly this VM dated after its send, and the deletion facts of every VM any of that names (found
         by immutable ID). Each newly observed identity is passed to ``report`` before anything else is read, so an
         interruption at any later read never loses it; a ``report`` that fails stops the read.
         """
-        from app.platform.work_node_evidence import LaunchFacts
+        from app.platform.work_node_evidence import LaunchFacts, with_listing
         from app.platform.work_node_journal import coerce_requests
 
         live = [r for r in coerce_requests(requests) if r.state != "refused"]
-        if not live:
+        if not live and not inventory:
             return LaunchFacts()
         if self.is_local:
             return LaunchFacts(requests={r.key: "unknown" for r in live}, complete=False)
@@ -1160,45 +1162,79 @@ class GceVmInstance(VmInstance):
             states[req.key] = state
             for fact in found:
                 facts[fact.id] = _merge_fact(facts.get(fact.id), fact)
-        return LaunchFacts(instances=tuple(facts.values()), requests=states)  # type: ignore[arg-type]
+        result = LaunchFacts(instances=tuple(facts.values()), requests=states)  # type: ignore[arg-type]
+        if not inventory:
+            return result
+        projects = {r.location for r in live if r.location} | (
+            {str(deployment["location"])} if isinstance(deployment, dict) and deployment.get("location") else set()
+        )
+        if len(projects) != 1:
+            # One launch is one recorded project: anything else is not provable (never the configured one).
+            return LaunchFacts(instances=result.instances, requests=result.requests, complete=False)
+        project = next(iter(projects))
 
-    async def inventory_instances(self) -> list:
-        """Every existing bioAF Work Node VM in the project, across all zones (launches fail over
-        between zones). A stopped VM still exists with its disks. Raises InventoryUnavailable."""
+        def list_pages(on_page):
+            return self.inventory_instances({"location": project}, session_id=session_id, on_page=on_page)
+
+        return await with_listing(result, list_pages, session_id=session_id, attempt_id=attempt_id, report=report)
+
+    async def inventory_instances(self, deployment: dict | None = None, *, session_id=None, on_page=None) -> list:
+        """Every existing bioAF Work Node VM in the project (the recorded ``deployment``'s when given, never then the
+        configured one), across all zones (launches fail over between zones), read one page at a time (see the base
+        contract for ``session_id`` and ``on_page``). A stopped VM still exists with its disks. Raises
+        InventoryUnavailable."""
         from app.platform.work_node_inventory import InventoryUnavailable, ManagedInstance
 
         if self.is_local:
             return []
+        labels = 'labels.bioaf-managed="true"'
+        if session_id is not None:
+            labels += f' AND labels.bioaf-session="{int(session_id)}"'
         try:
             from google.cloud import compute_v1
 
-            await self.load_gcp_config()
-            project = (self._gcp_config or {}).get("gcp_project_id", "")
+            if deployment is not None:
+                project = str(deployment.get("location") or "")
+            else:
+                await self.load_gcp_config()
+                project = (self._gcp_config or {}).get("gcp_project_id", "")
             if not project:
-                raise InventoryUnavailable("no GCP project configured")
+                raise InventoryUnavailable("no GCP project recorded or configured")
             client = compute_v1.InstancesClient(credentials=self._get_gcp_credentials())
-            request = compute_v1.AggregatedListInstancesRequest(project=project, filter='labels.bioaf-managed="true"')
-            pages = await asyncio.to_thread(lambda: list(client.aggregated_list(request=request)))
+            request = compute_v1.AggregatedListInstancesRequest(project=project, filter=labels)
+            pages = iter(client.aggregated_list(request=request))
         except InventoryUnavailable:
             raise
         except Exception as exc:
             raise InventoryUnavailable(type(exc).__name__) from exc
         found = []
-        for _zone, scoped in pages:
+        while True:
+            try:
+                item = await asyncio.to_thread(next, pages, None)
+            except Exception as exc:
+                raise InventoryUnavailable(type(exc).__name__) from exc
+            if item is None:
+                return found
+            _zone, scoped = item
+            records = []
             for instance in getattr(scoped, "instances", None) or []:
-                labels = dict(instance.labels or {})
-                if labels.get("bioaf-role") == "image-builder":
+                labels_of = dict(instance.labels or {})
+                if labels_of.get("bioaf-role") == "image-builder":
                     continue  # positively an image builder; anything unclassified stays for the safety checks
-                found.append(
+                if session_id is not None and labels_of.get("bioaf-session") != str(session_id):
+                    continue
+                records.append(
                     ManagedInstance(
                         name=instance.name,
-                        session_id=labels.get("bioaf-session"),
+                        session_id=labels_of.get("bioaf-session"),
                         zone=str(getattr(instance, "zone", "") or "").rsplit("/", 1)[-1] or None,
                         provider_instance_id=str(instance.id) if getattr(instance, "id", None) else None,
-                        launch_attempt_id=labels.get("bioaf-launch"),
+                        launch_attempt_id=labels_of.get("bioaf-launch"),
                     )
                 )
-        return found
+            if on_page is not None:
+                await on_page(records)
+            found.extend(records)
 
     # -- Local mode implementations --
 

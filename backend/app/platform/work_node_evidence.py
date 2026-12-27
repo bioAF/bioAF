@@ -70,9 +70,63 @@ class LaunchFacts:
     def ids(self) -> frozenset[str]:
         return frozenset(i.id for i in self.instances)
 
-    def reported(self) -> frozenset[tuple[str, str]]:
-        """(request key, ID) for every instance a request's own evidence named (persisted before any verdict)."""
-        return frozenset((i.request_key, i.id) for i in self.instances if i.request_key)
+    def reported(self) -> frozenset[tuple[str | None, str]]:
+        """(request key, ID) for every instance a request's own evidence named, and (None, ID) for every one reported
+        for the launch but tied to no request (persisted before any verdict, never attributed by position)."""
+        return frozenset((i.request_key, i.id) for i in self.instances if i.id)
+
+
+async def with_listing(facts: LaunchFacts, list_pages, *, session_id, attempt_id, report=None) -> LaunchFacts:
+    """``facts`` with every VM the provider's listing of the launch's recorded deployment names for this launch (its
+    session and attempt labels or tags): the reconciliation an interrupted read requires, as part of the same fact
+    collection (adapters supply ``list_pages(on_page)``, which awaits ``on_page`` with each page's ``ManagedInstance``
+    records before it reads the next and raises when any page cannot be read).
+
+    Each VM listed and not already among ``facts`` is reported as ``(None, ID)`` (attributed to no request, never by
+    position) as its page arrives. The result is incomplete when any page could not be read (what earlier pages showed
+    is already reported), when a record of this launch carries no immutable ID, or when the listing omits a VM the
+    request reads found visible (a listing that lags proves nothing). Only facts: the verdict decides."""
+    from dataclasses import replace
+
+    known = {i.id for i in facts.instances}
+    listed: set[str] = set()
+    added: dict[str, InstanceFact] = {}
+    anonymous: list[object] = []
+
+    async def on_page(page) -> None:
+        new = []
+        for record in page:
+            if str(getattr(record, "session_id", "") or "") != str(session_id):
+                continue
+            if getattr(record, "launch_attempt_id", None) not in (None, attempt_id):
+                continue  # another launch attempt of the node: never this launch's
+            iid = str(getattr(record, "provider_instance_id", "") or "")
+            if not iid:
+                anonymous.append(record)
+                continue
+            listed.add(iid)
+            if iid not in known and iid not in added:
+                added[iid] = InstanceFact(
+                    id=iid,
+                    visible=True,
+                    name=getattr(record, "name", None),
+                    zone=getattr(record, "zone", None),
+                    session_id=str(session_id),
+                    launch_attempt_id=getattr(record, "launch_attempt_id", None),
+                    state=getattr(record, "state", None),
+                )
+                new.append((None, iid))
+        if new and report is not None:
+            await report(frozenset(new), frozenset())  # a failure stops the read
+
+    complete = facts.complete
+    try:
+        await list_pages(on_page)
+    except Exception:
+        complete = False
+    if anonymous or any(i.visible and i.id not in listed for i in facts.instances):
+        complete = False
+    return replace(facts, instances=(*facts.instances, *added.values()), complete=complete)
 
 
 @dataclass(frozen=True, eq=False)  # compared as the mapping it is stored as
@@ -124,12 +178,13 @@ class Verdict:
 
 
 def identities(journal) -> frozenset[str]:
-    """Every immutable ID this launch has ever named (its requests' evidence and any recorded removal)."""
+    """Every immutable ID this launch has ever named (its requests' evidence, IDs reported for it but attributed to no
+    request, deletion evidence and any recorded removal)."""
     if journal is None:
         return frozenset()
     named = {i for r in journal.requests if r.state != "refused" for i in r.named_ids}
     removal = getattr(journal, "removal", None)
-    deleted = set(getattr(journal, "deletions", ()) or ())
+    deleted = set(getattr(journal, "deletions", ()) or ()) | set(getattr(journal, "listed", ()) or ())
     return frozenset(named | deleted | set(removal.ids if removal is not None else ()))
 
 

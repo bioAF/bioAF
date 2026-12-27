@@ -330,7 +330,7 @@ async def _check(ctx, step: str, *, interrupted: bool) -> None:
         ctx["ledger"].recording = True
 
 
-_EVIDENCE_WRITES = ("_guarded_evidence", "_independent_evidence")
+_EVIDENCE_WRITE = "_evidence_change"  # guarded (with ``expected``) or the independent fallback (without)
 
 
 async def _heartbeat(
@@ -378,16 +378,16 @@ async def _heartbeat(
 
     async def write_then_cancel(*a, **kw):
         name = kw["change"].__qualname__
-        if fault == "write_cancel" and not hit and any(n in name for n in _EVIDENCE_WRITES[:1]):
+        if fault == "write_cancel" and not hit and _EVIDENCE_WRITE in name and kw.get("expected") is not None:
             hit.append(True)
             raise asyncio.CancelledError  # the read's own evidence write cancelled before it commits
-        if fail_write and not hit and "_guarded_evidence" in name:
+        if fail_write and not hit and _EVIDENCE_WRITE in name and kw.get("expected") is not None:
             hit.append(True)
             raise RuntimeError("one evidence write unavailable")
-        if fail_both and any(n in name for n in _EVIDENCE_WRITES):
+        if fail_both and _EVIDENCE_WRITE in name:
             hit.append(True)
             raise RuntimeError("evidence writes unavailable")
-        if concurrent and not hit and kw.get("expected") is not None and any(n in name for n in _EVIDENCE_WRITES):
+        if concurrent and not hit and kw.get("expected") is not None and _EVIDENCE_WRITE in name:
             hit.append(True)
             await real(*a, **{**kw, "expected": None})  # another worker, first
         result = await real(*a, **kw)

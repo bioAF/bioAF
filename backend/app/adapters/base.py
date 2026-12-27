@@ -1348,17 +1348,20 @@ class WorkNodeProvider(ABC):
         attempt_id: str | None = None,
         deployment: dict | None = None,
         report: "ReportIdentities | None" = None,
+        inventory: bool = False,
     ) -> "LaunchFacts":
         """Every cloud fact about a launch's recorded requests, normalized and undecided (``LaunchFacts``): what each
         request made, every instance reported for it, its visibility and its deletion state. ``report`` is awaited
         with each newly observed (request key, immutable ID) before the read goes on; when it fails the read stops.
+        ``inventory``: also list the recorded ``deployment`` (never the current configuration) for every VM of this
+        launch (``work_node_evidence.with_listing``, through ``inventory_instances``), page by page.
         Providers collect facts only: every decision is ``work_node_evidence.launch_verdict``'s. The default reads
         nothing, so it proves nothing."""
         from app.platform.work_node_evidence import REQUEST_UNKNOWN, LaunchFacts
         from app.platform.work_node_journal import coerce_requests
 
         live = [r for r in coerce_requests(requests) if r.state != "refused"]
-        return LaunchFacts(requests={r.key: REQUEST_UNKNOWN for r in live}, complete=not live)
+        return LaunchFacts(requests={r.key: REQUEST_UNKNOWN for r in live}, complete=not live and not inventory)
 
     async def settle_launch(
         self,
@@ -1380,12 +1383,16 @@ class WorkNodeProvider(ABC):
         journal = SimpleNamespace(requests=tuple(coerce_requests(requests)), removal=None)
         return outcome_of(launch_verdict(journal, facts), facts)
 
-    async def inventory_instances(self) -> list:
+    async def inventory_instances(self, deployment: dict | None = None, *, session_id=None, on_page=None) -> list:
         """Every existing bioAF Work Node instance in this installation, as ManagedInstance records.
 
         Used by the first-update gate (``app.services.work_node_readiness``). Unlike ``list_vms`` it
         raises ``InventoryUnavailable`` instead of returning an empty list when the provider cannot
         answer. The default raises: a backend that cannot inventory its nodes cannot prove safety.
+        ``deployment``: list that recorded deployment (``location`` the GCP project, ``region`` the AWS Region) instead
+        of the configured one. ``session_id``: only that work node's instances. ``on_page``: awaited with each page's
+        records (including any without an immutable ID) before the next page is read; a page that cannot be read
+        raises after the earlier ones were passed.
         """
         from app.platform.work_node_inventory import InventoryUnavailable
 

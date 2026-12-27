@@ -852,8 +852,14 @@ def runner_may_still_run(runner: dict | None, *, active_here: bool) -> bool:
     - this process: only while it holds the work (``active_here``);
     - the same container, the same container start: whether that PID is alive (one PID namespace);
     - the same container restarted since: no (a restart ends every process inside it);
-    - another container: no only when this process's committed backend registration replaced the one that process
-      held (``register_backend``: one backend container per installation); otherwise uncertain, so it may.
+    - another container: no only when that process held a backend registration and this process's committed one
+      replaced it (``register_backend``: one backend container per installation); otherwise uncertain, so it may (a
+      record with no registration, from a container that could not register or written before the runner record
+      carried one, stays uncertain until its own container restarts; past the launch's window it fails unresolved with
+      its keys kept, for an operator).
+
+    Every runner record comes from one constructor (``work_node_service.launch_runner``), so a launch's reservation, its
+    readiness observer and every read marker carry the same registration generation.
     """
     from app.services.runner_identity import container_restarted, current_runner, pid_alive, same_container
     from app.services.work_node_service import _PROCESS_TOKEN
@@ -1233,13 +1239,9 @@ async def settled_outcome(adapter, node, *, timeout: float | None = None, persis
         def decided_on():
             return read.decision_journal() if read is not None else journal
 
-        # One time rule for every request: its own send time, or for a request an earlier release recorded without
-        # one, the session's creation (plan stage 4.6), so operations from before it are never its own.
-        created = node.created_at.isoformat() if node.created_at else None
-        timed = [r if r.sent_at else replace(r, sent_at=created) for r in journal.requests]
         if journal.outstanding:
             facts = await adapter.launch_facts(
-                timed,
+                _dated_requests(journal, node.created_at),
                 session_id=node.id,
                 attempt_id=node.launch_attempt_id,
                 deployment=journal.target,
@@ -1296,8 +1298,7 @@ async def settled_outcome(adapter, node, *, timeout: float | None = None, persis
 
     async def bounded(read):
         try:
-            async with asyncio.timeout(budget):
-                return await sequence(read)
+            return await sequence(read)
         except EvidenceNotPersisted:
             logger.warning("Work node %s: an observed identity could not be persisted; nothing decided", node.id)
         except TimeoutError:
@@ -1307,14 +1308,26 @@ async def settled_outcome(adapter, node, *, timeout: float | None = None, persis
         return LaunchOutcome("unknown"), False
 
     if not persist:
-        outcome, _finished = await bounded(None)
+        try:
+            async with asyncio.timeout(budget):
+                outcome, _finished = await bounded(None)
+        except TimeoutError:
+            return LaunchOutcome("unknown")
         return outcome
-    # The durable read owns everything else: its marker, any interrupted read it takes over (and the inventory
-    # reconciliation that follows), evidence persistence and completion. Its value is the outcome, or nothing.
-    result = await _DurableRead.of_row(node, journal, adapter=adapter).run(bounded)
+    # The durable read owns everything else, within the one deadline: its marker, any interrupted read it takes over
+    # (and the reconciliation that follows), evidence persistence and completion. Its value is the outcome, or nothing.
+    result = await _DurableRead.of_row(node, journal, adapter=adapter).run(bounded, budget=budget)
     if result.value is None:
         return LaunchOutcome("unknown")
     return result.value
+
+
+def _dated_requests(journal, created_at) -> list:
+    """The launch's requests as a provider read dates them: each by its own send time, or for a request an earlier
+    release recorded without one, the session's creation (plan stage 4.6), so operations from before it are never
+    its own (none known: undated, which proves nothing)."""
+    created = created_at.isoformat() if created_at else None
+    return [r if r.sent_at or created is None else replace(r, sent_at=created) for r in journal.requests]
 
 
 # How many times a read's guarded close is tried before the read is treated as incomplete.
@@ -1326,23 +1339,26 @@ _HELD_READS: set[str] = set()
 
 # Which interrupted read a new read may take over: only one whose sources it reads completely itself. A settlement
 # reads every request's sources (a send's, and a bound VM's under its name and immutable ID); an observation of a bound
-# VM reads only that VM; a send takes over none.
+# VM reads only that VM; a send takes over none. A send's own source is also the provider's reply, which no later read
+# can read again: a send is covered only once every request has its answer recorded (``_covers``).
 _COVERS = {"launch": {"launch", "send", "bound"}, "bound": {"bound"}, "send": set()}
+
+
+def _covers(scope: str, held, journal) -> bool:
+    """Whether a read of ``scope`` may take over the interrupted read ``held`` (a ``ReadMarker``)."""
+    if held.scope not in _COVERS.get(scope, set()):
+        return False
+    if held.scope == "send":
+        # A reply that arrived and was never recorded is lost with its process: no provider read, the inventory
+        # included, can prove what it named, so the launch stays unresolved (an operator reconciles it).
+        return journal is not None and all(r.state != "requested" for r in journal.requests)
+    return True
+
 
 # The committed backend registration this process holds (``register_backend``): the authoritative handoff from any
 # container registered before it (one backend container per installation).
 _REGISTERED_BACKEND: dict = {}
 BACKEND_RUNNER_KEY = "work_node_backend_runner"
-
-
-def _owner() -> dict:
-    """This process as a holder of work: its runner record and its committed backend registration."""
-    from app.services.work_node_service import launch_runner
-
-    owner = launch_runner()
-    if _REGISTERED_BACKEND.get("generation"):
-        owner["generation"] = _REGISTERED_BACKEND["generation"]
-    return owner
 
 
 async def register_backend(session) -> None:
@@ -1435,7 +1451,7 @@ class _DurableRead:
         self._marker = marker  # (held, token, guarded) -> journal | None
         self._refreshed = refreshed  # told each document this read writes
         self._scope = scope
-        self._inventory = inventory  # (adapter, session_id, attempt_id) for reconciliation after a takeover
+        self._inventory = inventory  # (adapter, session_id, attempt_id, created_at): reconciliation after a takeover
         self._takeover = takeover
         self._binding = binding  # a bound read's binding, as its own writes left it
         self._token: str | None = None
@@ -1487,7 +1503,7 @@ class _DurableRead:
             marker=marker,
             refreshed=refreshed,
             scope="launch",
-            inventory=(adapter, node.id, node.launch_attempt_id) if adapter is not None else None,
+            inventory=(adapter, node.id, node.launch_attempt_id, node.created_at) if adapter is not None else None,
         )
 
     @classmethod
@@ -1527,7 +1543,7 @@ class _DurableRead:
             marker=marker,
             refreshed=refreshed,
             scope="bound",
-            inventory=(adapter, binding["session_id"], binding.get("launch_attempt_id")) if adapter else None,
+            inventory=(adapter, binding["session_id"], binding.get("launch_attempt_id"), None) if adapter else None,
             takeover=takeover,
             binding=state,
         )
@@ -1581,18 +1597,24 @@ class _DurableRead:
 
     # -- run -----------------------------------------------------------------------------------------------------
 
-    async def run(self, sequence) -> ReadResult:
-        """Open, run ``sequence(read)`` (returns ``(value, finished)``), reconcile after a takeover, close."""
+    async def run(self, sequence, *, budget: float | None = None) -> ReadResult:
+        """Open, run ``sequence(read)`` (returns ``(value, finished)``) and, after a takeover, the reconciliation, all
+        within one deadline (``budget`` seconds; None: only the provider calls' own limits), then close. A read the
+        deadline cuts short finishes nothing: its marker, and any obligation it took over, stays."""
         if not await self._open():
             return await self._close(finished=False)
         try:
-            value, finished = await sequence(self)
-            if finished and self._inherited:
-                extra = await self._reconcile()
-                if extra is None:
-                    finished = False
-                elif extra:
-                    value = None  # an identity found only in the inventory: persisted, and nothing decided
+            async with asyncio.timeout(budget):
+                value, finished = await sequence(self)
+                if finished and self._inherited:
+                    extra = await self._reconcile()
+                    if extra is None:
+                        finished = False
+                    elif extra:
+                        value = None  # an identity only the listing named: persisted, and nothing decided
+        except TimeoutError:
+            logger.warning("A launch read did not finish within its deadline; it stays unresolved")
+            value, finished = None, False
         except BaseException:
             await self._close(finished=False)
             raise
@@ -1607,12 +1629,13 @@ class _DurableRead:
 
     async def _open(self) -> bool:
         from app.platform.work_node_journal import marker_token, read_marker
+        from app.services.work_node_service import launch_runner
 
         held = read_marker(getattr(self.journal, "open_read", None) if self.journal is not None else None, self.journal)
         if held is not None:
             if (
                 not self._takeover
-                or held.scope not in _COVERS.get(self._scope, set())
+                or not _covers(self._scope, held, self.journal)
                 or marker_owner_running(held.token, journal=self.journal)
             ):
                 self._superseded = True
@@ -1621,7 +1644,9 @@ class _DurableRead:
                 logger.warning("An interrupted read carries observations that do not match its launch; it stays open")
                 return False
             logger.warning("A launch read takes over an interrupted %s read and reads its sources again", held.scope)
-        token = marker_token(scope=self._scope, owner=_owner(), inherits=held is not None, unique=uuid.uuid4().hex)
+        token = marker_token(
+            scope=self._scope, owner=launch_runner(), inherits=held is not None, unique=uuid.uuid4().hex
+        )
         try:
             carried = held.carried if held is not None and held.carried is not None else (frozenset(), frozenset())
             if carried[0] or carried[1]:
@@ -1659,35 +1684,33 @@ class _DurableRead:
         return True
 
     async def _reconcile(self) -> bool | None:
-        """Every VM the provider's inventory lists for this launch must already be one of its identities; one that is
-        not is persisted (True). None when the inventory cannot be read (the obligation stays)."""
+        """After a takeover: the launch's facts read again together with the provider's listing of its recorded
+        deployment (``launch_facts(inventory=True)``), every identity met persisted as it arrives (one the listing
+        alone names attributed to no request). True when that named an identity the launch did not hold (nothing is
+        decided); None when the read is incomplete (the obligation stays); False otherwise."""
         from app.platform.work_node_evidence import identities
 
         if self._inventory is None:
             return None
-        adapter, session_id, attempt_id = self._inventory
-        try:
-            listed = await adapter.inventory_instances()
-        except Exception as exc:
-            logger.warning(
-                "Work node %s: inventory unavailable to reconcile its launch: %s", session_id, type(exc).__name__
-            )
-            return None
+        adapter, session_id, attempt_id, created_at = self._inventory
         journal = self.decision_journal()
-        known = identities(journal)
-        extra = {
-            str(i.provider_instance_id)
-            for i in listed
-            if i.provider_instance_id
-            and str(getattr(i, "session_id", "") or "") == str(session_id)
-            and getattr(i, "launch_attempt_id", None) in (None, attempt_id)
-        } - set(known)
-        if not extra:
-            return False
-        live = [r for r in journal.requests if r.state != "refused"]
-        if live:
-            await self.persist({(live[0].key, iid) for iid in extra})
-        return True
+        held = identities(journal)
+        try:
+            facts = await adapter.launch_facts(
+                _dated_requests(journal, created_at),
+                session_id=session_id,
+                attempt_id=attempt_id,
+                deployment=journal.target,
+                report=self.persist,
+                inventory=True,
+            )
+        except Exception as exc:
+            logger.warning("Work node %s: its launch could not be reconciled: %s", session_id, type(exc).__name__)
+            return None
+        await self.persist(facts.reported(), {i.id for i in facts.instances if i.deletion in ("deleting", "deleted")})
+        if not facts.complete or self._failure is not None:
+            return None
+        return bool(facts.ids() - held)
 
     # -- the one evidence write ----------------------------------------------------------------------------------
 
@@ -1709,7 +1732,7 @@ class _DurableRead:
             if primary is not None:
                 result = await primary()
             else:
-                result = await self._target(_guarded_evidence(pairs, deletions), True)
+                result = await self._target(_evidence_change(pairs, deletions), True)
                 if result is not None:
                     self._wrote(result)
                     self._added = True
@@ -1723,7 +1746,7 @@ class _DurableRead:
 
             try:
                 written = await shielded(
-                    self._target(_independent_evidence(pairs, deletions), False), role="work-node-evidence"
+                    self._target(_evidence_change(pairs, deletions), False), role="work-node-evidence"
                 )
                 if written is None:
                     raise RuntimeError("no launch journal to write")
@@ -1743,7 +1766,7 @@ class _DurableRead:
         if request_key is None and self.journal is not None:
             owner = next((r for r in self.journal.requests if expected in r.named_ids), None)
             request_key = owner.key if owner is not None else None
-        pairs = {(request_key, seen)} if request_key and seen and seen != expected else set()
+        pairs = {(request_key, seen)} if seen and seen != expected else set()  # request_key None: attributed to none
         deleting = getattr(observation, "deletion", "none") in ("deleted", "deleting")
         await self.persist(pairs, {expected} if deleting else set())
 
@@ -1752,6 +1775,7 @@ class _DurableRead:
         takes it over persists them first. When even that fails, the marker stays: owed while this process runs, and
         an interrupted read any later takeover reconciles against the inventory."""
         from app.platform.work_node_journal import marker_token, read_marker
+        from app.services.work_node_service import launch_runner
 
         if self._token is None:
             return
@@ -1759,7 +1783,7 @@ class _DurableRead:
         before = mine.carried if mine is not None and mine.carried is not None else (frozenset(), frozenset())
         token = marker_token(
             scope=self._scope,
-            owner=_owner(),
+            owner=launch_runner(),
             inherits=self._inherited,
             carried=(before[0] | frozenset(pairs), before[1] | frozenset(deletions)),
             unique=uuid.uuid4().hex,
@@ -1819,29 +1843,30 @@ _COMPLETE = object()  # ``_close``'s mark that the sequence's value may be retur
 
 
 def _with_evidence(journal, reported, deletions=frozenset()):
-    """``journal`` with observed (request key, ID) pairs and deletion evidence added (never removing anything)."""
+    """``journal`` with observed (request key, ID) pairs and deletion evidence added (never removing anything). An ID
+    whose key names no live recorded request (None: tied to none; or a refused one, which it contradicts) is kept
+    attributed to no request (``listed``), never dropped and never given to another request."""
     updated = journal
     gone = tuple(sorted(set(deletions) - set(journal.deletions)))
     if gone:
         updated = replace(updated, deletions=tuple(dict.fromkeys([*updated.deletions, *gone])))
-    for key, iid in reported:
-        request = updated.request(key)
-        if request is not None and request.state != "refused" and iid not in request.named_ids:
-            updated = updated.with_request(_merged(request, replace(request, instance_id=None, reported_ids=(iid,))))
+    unattributed = []
+    for key, iid in sorted(reported, key=lambda p: (p[0] or "", p[1])):
+        request = updated.request(key) if key else None
+        if request is not None and request.state != "refused":
+            if iid not in request.named_ids:
+                updated = updated.with_request(
+                    _merged(request, replace(request, instance_id=None, reported_ids=(iid,)))
+                )
+        elif iid not in updated.listed and not any(iid in r.named_ids for r in updated.outstanding):
+            unattributed.append(iid)
+    if unattributed:
+        updated = replace(updated, listed=tuple(dict.fromkeys([*updated.listed, *unattributed])))
     return updated
 
 
-def _guarded_evidence(pairs, deletions):
-    """The guarded evidence write's change (applied only while the row is what the reader read)."""
-
-    def change(journal):
-        return _with_evidence(journal, pairs, deletions)
-
-    return change
-
-
-def _independent_evidence(pairs, deletions):
-    """The independent evidence write's change (session, organization and attempt only)."""
+def _evidence_change(pairs, deletions):
+    """The evidence write's change, guarded or independent alike."""
 
     def change(journal):
         return _with_evidence(journal, pairs, deletions)
@@ -1902,8 +1927,7 @@ def _bound_report(read, expected: str, request_key: str | None, *, own_deletion:
 
     async def report(seen: str, deletion: str | None = None) -> None:
         if seen and seen != expected:
-            if request_key:
-                await read.persist({(request_key, seen)})
+            await read.persist({(request_key, seen)})  # no request named ``expected``: kept attributed to none
         elif seen and deletion in ("deleted", "deleting") and not own_deletion:
             await read.persist(frozenset(), {expected})
 
@@ -1912,8 +1936,9 @@ def _bound_report(read, expected: str, request_key: str | None, *, own_deletion:
 
 async def delete_bound(adapter, binding: dict, *, on_sent=None, session_factory=None, adopt=None):
     """The provider's deletion of a bound VM as a durable read: an identity its pre-delete check meets is persisted
-    before the refusal returns. The provider's answer (True, False or None) is returned unchanged; nothing is deleted
-    under a read that cannot be recorded."""
+    before the refusal returns. Returns the read's result: the provider's answer (True or False) only when the read
+    completed; False when nothing was sent (the read could not be recorded, so nothing was deleted); None when the
+    deletion was sent and the read did not complete (unconfirmed)."""
     readable, journal = _journal_of_binding(binding)
     if not readable or journal is None or binding.get("conflict") or not binding.get("session_id"):
         return await adapter.delete_instance(binding, on_sent=on_sent)
@@ -1922,21 +1947,23 @@ async def delete_bound(adapter, binding: dict, *, on_sent=None, session_factory=
     read = _DurableRead.of_binding(binding, journal, session_factory or async_session_factory, takeover=False)
     expected = str(binding.get("provider_instance_id") or "")
     owner = next((r for r in journal.requests if expected and expected in r.named_ids), None)
-    answer: list = [False]
+    started: list[bool] = []
 
     async def sequence(read):
         if adopt is not None:
             adopt(read.current_binding())  # the caller's writes meanwhile are guarded by this read's marker too
         report = _bound_report(read, expected, owner.key if owner else None, own_deletion=True)
-        answer[0] = await adapter.delete_instance(binding, on_sent=on_sent, report=report)
-        return answer[0], True
+        started.append(True)
+        return await adapter.delete_instance(binding, on_sent=on_sent, report=report), True
 
     try:
-        await read.run(sequence)
+        result = await read.run(sequence)
     finally:
         if adopt is not None:
             adopt(None)  # back to what the caller held: evidence the deletion reported still fails its guard
-    return answer[0]
+    if result.value is not None:
+        return result.value
+    return None if started else False
 
 
 def adopt_observed(binding: dict, observation) -> dict:

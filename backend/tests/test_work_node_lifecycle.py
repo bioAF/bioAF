@@ -5482,7 +5482,9 @@ async def test_a_read_that_lost_an_observation_is_never_taken_over_while_its_pro
     fake = FakeGce()
     from app.platform.work_node_journal import marker_token
 
-    token = marker_token(scope="bound", owner=work_node_lifecycle._owner(), unique="owed")
+    from app.services import work_node_service
+
+    token = marker_token(scope="bound", owner=work_node_service.launch_runner(), unique="owed")
     async with _cloud(session, "gcp", fake):
         node_id = await _running_node_with_marker(
             session, comp_bio_user, seed_environment, seed_project, "gcp", fake, token

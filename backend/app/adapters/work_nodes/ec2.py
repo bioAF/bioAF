@@ -836,12 +836,14 @@ class Ec2VmInstance(VmInstance):
         attempt_id: str | None = None,
         deployment: dict | None = None,
         report: "ReportIdentities | None" = None,
+        inventory: bool = False,
     ) -> "LaunchFacts":
         """Every EC2 fact about a launch's recorded RunInstances requests, normalized and undecided
         (``work_node_evidence``): every instance launched with one of the attempt's client tokens (all pages, any
         state) or under a reported instance ID, its visibility and its deletion state. Each page's instances are
         passed to ``report`` as soon as the page is read; a ``report`` that fails stops the read.
-        DescribeInstances is eventually consistent: a request with no instance found stays unknown."""
+        DescribeInstances is eventually consistent: a request with no instance found stays unknown. ``inventory``:
+        also every instance tagged for this launch in the recorded Region (``with_listing``)."""
         from app.platform.work_node_evidence import (
             DELETION_DELETED,
             DELETION_DELETING,
@@ -850,11 +852,12 @@ class Ec2VmInstance(VmInstance):
             REQUEST_UNKNOWN,
             InstanceFact,
             LaunchFacts,
+            with_listing,
         )
         from app.platform.work_node_journal import coerce_requests
 
         live = [r for r in coerce_requests(requests) if r.state != "refused"]
-        if not live:
+        if not live and not inventory:
             return LaunchFacts()
         if self.is_local:
             return LaunchFacts(requests={r.key: REQUEST_UNKNOWN for r in live}, complete=False)
@@ -962,46 +965,77 @@ class Ec2VmInstance(VmInstance):
             )
         owned = {f.request_key for f in facts if f.request_key}
         states = {r.key: (REQUEST_MADE if r.key in owned else REQUEST_UNKNOWN) for r in live}
-        return LaunchFacts(instances=tuple(facts), requests=states, complete=complete)
+        result = LaunchFacts(instances=tuple(facts), requests=states, complete=complete)
+        if not inventory:
+            return result
+        if not complete:
+            return result  # no single recorded Region (or the requests' reads failed): nothing to list it against
+        region = next(iter(regions))
 
-    async def inventory_instances(self) -> list:
-        """Every existing (not terminated) bioAF Work Node instance in the Region, including stopped
-        ones whose volumes remain. Raises InventoryUnavailable."""
+        def list_pages(on_page):
+            return self.inventory_instances({"region": region}, session_id=session_id, on_page=on_page)
+
+        return await with_listing(result, list_pages, session_id=session_id, attempt_id=attempt_id, report=report)
+
+    async def inventory_instances(self, deployment: dict | None = None, *, session_id=None, on_page=None) -> list:
+        """Every existing (not terminated) bioAF Work Node instance in the Region (the recorded ``deployment``'s when
+        given, never then the configured one), including stopped ones whose volumes remain, read one page at a time
+        (see the base contract for ``session_id`` and ``on_page``). Raises InventoryUnavailable."""
         from app.platform.work_node_inventory import InventoryUnavailable, ManagedInstance
 
         if self.is_local:
             return []
+        filters = [
+            {"Name": "tag:bioaf-managed", "Values": ["true"]},
+            {
+                "Name": "instance-state-name",
+                "Values": ["pending", "running", "shutting-down", "stopping", "stopped"],
+            },
+        ]
+        if session_id is not None:
+            filters.append({"Name": "tag:bioaf-session", "Values": [str(session_id)]})
         try:
             await self.load_config()
-            ec2 = self._client("ec2")
-            paginator = ec2.get_paginator("describe_instances")
-            filters = [
-                {"Name": "tag:bioaf-managed", "Values": ["true"]},
-                {
-                    "Name": "instance-state-name",
-                    "Values": ["pending", "running", "shutting-down", "stopping", "stopped"],
-                },
-            ]
-            pages = await asyncio.to_thread(lambda: list(paginator.paginate(Filters=filters)))
+            if deployment is not None and not deployment.get("region"):
+                raise InventoryUnavailable("no recorded Region")
+            ec2 = (
+                self._client("ec2", region=str(deployment["region"])) if deployment is not None else self._client("ec2")
+            )
+            pages = iter(ec2.get_paginator("describe_instances").paginate(Filters=filters))
+        except InventoryUnavailable:
+            raise
         except Exception as exc:
             raise InventoryUnavailable(type(exc).__name__) from exc
         found = []
-        for page in pages:
+        while True:
+            try:
+                page = await asyncio.to_thread(next, pages, None)
+            except Exception as exc:
+                raise InventoryUnavailable(type(exc).__name__) from exc
+            if page is None:
+                return found
+            records = []
             for reservation in page.get("Reservations", []):
                 for inst in reservation.get("Instances", []):
                     tags = {t["Key"]: t["Value"] for t in inst.get("Tags", [])}
                     if tags.get("bioaf-role") == "image-builder":
                         continue  # positively an image builder; anything unclassified stays for the safety checks
-                    found.append(
+                    if session_id is not None and tags.get("bioaf-session") != str(session_id):
+                        continue
+                    iid = str(inst.get("InstanceId") or "")
+                    records.append(
                         ManagedInstance(
-                            name=inst["InstanceId"],
+                            name=iid,
                             session_id=tags.get("bioaf-session"),
                             zone=inst.get("Placement", {}).get("AvailabilityZone") or None,
-                            provider_instance_id=inst["InstanceId"],
+                            provider_instance_id=iid or None,
                             launch_attempt_id=tags.get("bioaf-launch"),
+                            state=inst.get("State", {}).get("Name"),
                         )
                     )
-        return found
+            if on_page is not None:
+                await on_page(records)
+            found.extend(records)
 
     # -- Local mode implementations --
 

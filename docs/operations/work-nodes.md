@@ -178,8 +178,9 @@ deadline (five minutes from the successful create, or from the request's send fo
 never restarted by discovery or a takeover), and never once the node left `starting` or a Stop owns it, and background discovery never writes to a
 node a Stop owns. A launch whose sender or readiness observer ran in a container
 that was replaced is taken over inside its original window: an observer not seen for 30 seconds is replaced, and
-a sender with no recorded activity for 2 minutes is treated as gone; past the window the launch fails as
-unresolved with its keys kept. A VM is made available or released only when exactly one request of its
+a sender is treated as gone only when its container restarted or a replacement backend's startup registration is
+saved (never after any amount of time; only a launch recorded by a release before senders were recorded falls back
+to its placement and readiness window); past the window the launch fails as unresolved with its keys kept. A VM is made available or released only when exactly one request of its
 launch is answered as having made it and every other was refused (a Stop or discovery that finds the VM records
 that answer when it binds it). A row that keeps a VM's immutable ID but neither its name nor its launch
 attempt keeps its key, and a Stop of it ends `stop_failed` with an unknown state.
@@ -221,9 +222,14 @@ container restarts, or when a replacement backend container starts and its start
 records itself as the installation's backend (`work_node_backend_runner` in the platform configuration), which hands
 over every read the container it replaced left open. Until a replacement's registration is saved, a read held by
 another container is treated as still running. The next Stop or check of that node then reads the same VMs again in
-full, including its verification, and also checks the provider's list of the installation's VMs for any other VM of
-that launch (one found only there keeps the node unresolved); the record is cleared only once all of that finishes, and
-an interrupted continuation leaves it for the next one. A read interrupted
+full, including its verification, and also lists every VM labelled for that work node in the project or Region the
+launch recorded (never the configured one), keeping each one as it is listed; a VM found only there is kept attributed
+to no request (`launch_journal.listed`) and keeps the node unresolved until it is proven deleted. The list must be read
+in full and must include every VM the other reads found; a page that cannot be read, a listed VM without an immutable
+ID, or a list missing a VM that exists leaves the record for the next continuation. All of it runs within the one
+settlement time limit, and the record is cleared only once all of it finishes. A read interrupted while it was waiting
+for the cloud's reply to a launch request, with no answer recorded, is never continued automatically: that reply cannot
+be read again, so the node stays unresolved with its keys kept and needs the escalation below. A read interrupted
 before it asked the cloud anything clears its own record. If a node stays `stop_failed` with an unknown state after
 the backend has restarted, escalate to bioAF support with the node ID; never edit the node's record, its launch journal
 or the platform configuration. The first reply to a launch is kept the same way: if saving it fails, the VM it named is

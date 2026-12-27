@@ -30,6 +30,13 @@ seed_session_credentials = lifecycle_tests.seed_session_credentials
 keyed_user = login_tests.keyed_user
 
 
+def evidence_write(kw, *, guarded: bool) -> bool:
+    """Whether a journal write is a read's evidence write (``_evidence_change``): ``guarded`` by the evidence its read
+    read (``expected``), or the independent fallback (session, organization and attempt only). A sender's writes have
+    no binding to guard on, so both of its evidence writes count as independent."""
+    return "_evidence_change" in kw["change"].__qualname__ and (kw.get("expected") is not None) == guarded
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "case",
@@ -1870,7 +1877,7 @@ async def test_page_interruption(
         rejects = []
 
         async def persist(*a, **kw):
-            if case == "save_error" and "_guarded_evidence" in kw["change"].__qualname__:
+            if case == "save_error" and evidence_write(kw, guarded=True):
                 rejects.append(True)
                 raise RuntimeError("journal write unavailable")
             return await commit(*a, **kw)
@@ -2271,11 +2278,13 @@ async def test_delayed_poll(
                     patch.object(lifecycle, "_HELD_READS", set()),
                     patch.object(lifecycle, "_now", return_value=elapsed),
                     patch.object(StopClaim, "store_part", die),
-                    pytest.raises(asyncio.CancelledError),
                 ):
-                    await stop_node(session, comp_bio_user, nid)
+                    # Round 36: the send's reply is unrecorded, so its interrupted read is never taken over (no
+                    # provider read can prove what that reply named): this Stop releases nothing and never reaches
+                    # ``gone``. The later Stop, after the reply is recorded, decides as before.
+                    early = await stop_node(session, comp_bio_user, nid)
                 snapshot = await lifecycle_tests._fresh(nid)
-                assert released_record(snapshot)
+                assert early == "stop_failed" and not released_record(snapshot) and snapshot.sync_private_key
                 if case != "same":
                     vm.id = 9999
                     fake.instances[(zone, name)] = vm
@@ -2299,10 +2308,11 @@ async def test_delayed_poll(
         else:
             eligible = await key_eligible(adapter, comp_bio_user)
         assert str(vm.id) in updated.requests[0].named_ids
+        assert not valid  # nothing was released while the reply was outstanding
         if case == "same":
-            assert valid and result == "stopped" and not final.sync_private_key
+            assert released_record(final) and result == "stopped" and not final.sync_private_key
         else:
-            assert not valid and result == "stop_failed" and final.sync_private_key and not eligible
+            assert not released_record(final) and result == "stop_failed" and final.sync_private_key and not eligible
 
 
 # -- Round 29: the verdict's completeness and its governance of later writes (release-proof commit race, AWS removal
@@ -2379,6 +2389,27 @@ async def test_commit_race(
                     patch.object(lifecycle, "_now", return_value=elapsed),
                     patch.object(lifecycle, "_record_removal", side_effect=complete_poll),
                 ):
+                    # Round 36: while the send's reply is unrecorded its read is never taken over, so no removal is
+                    # recorded under it (the race cannot begin). The reply is then delivered and recorded, and the
+                    # removal and its delivery hook run under the next Stop.
+                    early = await stop_node(session, comp_bio_user, nid)
+                    snapshot = await lifecycle_tests._fresh(nid)
+                    assert early == "stop_failed" and not hits and not released_record(snapshot)
+                    resume.set()
+                    await sending
+                    if case != "same":
+                        vm.id = 9999
+                        fake.instances[(zone, name)] = vm
+                    from sqlalchemy import text
+
+                    async with database.async_session_factory() as db:
+                        await db.execute(
+                            text(
+                                "UPDATE compute_sessions SET stop_claimed_at=now()-interval '17 minutes' WHERE id=:id"
+                            ),
+                            {"id": nid},
+                        )
+                        await db.commit()
                     result = await stop_node(session, comp_bio_user, nid)
             finally:
                 resume.set()
@@ -2386,7 +2417,7 @@ async def test_commit_race(
         final = await lifecycle_tests._fresh(nid)
         valid = bool(released_record(final))
         proof = final.provider_metadata.get("stop", {}).get("gone", {})
-        assert len(hits) == 1
+        assert len(hits) == (1 if case == "same" else 0)
         if case == "same":
             assert valid and result == "stopped" and not final.sync_private_key
         else:
@@ -2649,7 +2680,7 @@ async def test_second_pass_after_failed_write(
         hits = []
 
         async def fail_once(*a, **kw):
-            if "_guarded_evidence" in kw["change"].__qualname__ and not hits:
+            if evidence_write(kw, guarded=True) and not hits:
                 hits.append(True)
                 if case == "interrupted":
                     raise asyncio.CancelledError()
@@ -2750,7 +2781,7 @@ async def test_next_worker(
         hits = []
 
         async def fail_once(*a, **kw):
-            if "_guarded_evidence" in kw["change"].__qualname__ and not hits:
+            if evidence_write(kw, guarded=True) and not hits:
                 hits.append(True)
                 if case == "interrupted":
                     raise asyncio.CancelledError()
@@ -3075,11 +3106,11 @@ async def test_recovery_after_evidence_error(
         async def fail(*a, **kw):
             op = kw["change"].__qualname__
             if (
-                "_guarded_evidence" in op
+                evidence_write(kw, guarded=True)
                 and case == "fallback"
                 and not hits
                 or case.startswith("both_fail")
-                and ("_guarded_evidence" in op or "_independent_evidence" in op)
+                and "_evidence_change" in op
             ):
                 hits.append(op)
                 raise RuntimeError("write unavailable")
@@ -3192,7 +3223,7 @@ async def test_bound_loss(
         failures = []
 
         async def fail(*a, **kw):
-            if other == "loss" and "_guarded_evidence" in kw["change"].__qualname__ and not failures:
+            if other == "loss" and evidence_write(kw, guarded=True) and not failures:
                 failures.append(True)
                 raise RuntimeError("observation write unavailable")
             return await commit(*a, **kw)
@@ -3280,7 +3311,7 @@ async def test_verification_writes(
         failures = []
 
         async def fail(*a, **kw):
-            if observed and any(n in kw["change"].__qualname__ for n in ("_guarded_evidence", "_independent_evidence")):
+            if observed and "_evidence_change" in kw["change"].__qualname__:
                 failures.append(True)
                 raise RuntimeError("verification write failed")
             return await commit(*a, **kw)
@@ -3473,14 +3504,27 @@ async def test_delayed_gce_poll_with_stop(
                     patch.object(lifecycle, "_now", return_value=elapsed),
                     patch.object(lifecycle, "settle_unbound", side_effect=answer),
                 ):
-                    result = await stop_node(session, comp_bio_user, nid)
+                    early = await stop_node(session, comp_bio_user, nid)
             finally:
                 resume.set()
                 await sending
+        # Round 36: the send's reply was unrecorded while this Stop settled, so its read was never taken over and
+        # nothing was decided ("unknown", not "none"); the retry, after the reply is recorded, decides as before.
+        assert early == "stop_failed" and settled == ["unknown"]
+        from sqlalchemy import text
+
+        async with database.async_session_factory() as db:
+            await db.execute(
+                text("UPDATE compute_sessions SET stop_claimed_at=now()-interval '17 minutes' WHERE id=:id"),
+                {"id": nid},
+            )
+            await db.commit()
+        # The sender finished while ``_LAUNCHING`` was patched, so its own discard went to the patched set.
+        work_node_service._LAUNCHING.discard(nid)
+        result = await stop_node(session, comp_bio_user, nid)
         final = await lifecycle_tests._fresh(nid)
         key_kept = bool(final.sync_private_key)
         ids = read_journal(final.provider_metadata).requests[0].named_ids
-        assert settled == ["none"]
         if late:
             assert "9999" in ids
             assert result != "stopped" and key_kept
@@ -4360,7 +4404,7 @@ async def test_dual_failure_handoff(
                 initial.append(next(iter(service._LAUNCHING)))
                 if failure != "ok":
                     raise RuntimeError("answer write unavailable")
-            if failure != "ok" and "_independent_evidence" in kw["change"].__qualname__:
+            if failure != "ok" and evidence_write(kw, guarded=False):
                 raise RuntimeError("fallback unavailable")
             return await orig(*a, **kw)
 
@@ -4505,7 +4549,7 @@ async def test_lost_marker_write(
                 initial.append(next(iter(service._LAUNCHING)))
                 if failure != "ok":
                     raise RuntimeError("answer write unavailable")
-            if failure != "ok" and "_independent_evidence" in kw["change"].__qualname__:
+            if failure != "ok" and evidence_write(kw, guarded=False):
                 raise RuntimeError("fallback unavailable")
             return await orig(*a, **kw)
 
@@ -4977,7 +5021,9 @@ async def test_takeover_verification(
             await lifecycle.advance_launches(adapter, database.async_session_factory)
         row = await lifecycle_tests._fresh(nid)
         journal = read_journal(row.provider_metadata)
-        assert len(calls) == (2 if cloud == "gcp" else 1)
+        # A finished takeover also reconciles (round 36): the launch's facts are read again with the listing, which on
+        # GCE gets the request's VM by name once more. The injected interruption still lands on the verification.
+        assert len(calls) == (2 if cloud == "gcp" else 1) + (1 if interruption == "clean" and cloud == "gcp" else 0)
         if interruption == "clean":
             assert not journal.open_read and row.provider_instance_id
         else:
@@ -5006,7 +5052,7 @@ async def test_registration_to_replacement(
     from app.services import runner_identity, work_node_service
     from tests.support.work_node_clouds import client_error
 
-    fake = lost_cloud(cloud)
+    fake: Any = lost_cloud(cloud)
     if case.endswith("refused"):
         fake = (
             lifecycle_tests.FakeEc2(run_behaviors=[client_error("InstanceLimitExceeded", 400, "RunInstances")])
@@ -5082,7 +5128,7 @@ async def test_inventory_after_write_loss(
     from app.services import work_node_records as records
     from app.services import work_node_service as service
 
-    fake = lifecycle_tests.FakeEc2() if cloud == "aws" else lifecycle_tests.FakeGce()
+    fake: Any = lifecycle_tests.FakeEc2() if cloud == "aws" else lifecycle_tests.FakeGce()
     async with lifecycle_tests._cloud(session, cloud, fake) as adapter, contextlib.AsyncExitStack() as stack:
         from app.services import runner_identity
 
@@ -5101,7 +5147,7 @@ async def test_inventory_after_write_loss(
                 initial.append(next(iter(service._LAUNCHING)))
                 if failure != "ok":
                     raise RuntimeError("answer write unavailable")
-            if failure != "ok" and "_independent_evidence" in kw["change"].__qualname__:
+            if failure != "ok" and evidence_write(kw, guarded=False):
                 raise RuntimeError("fallback unavailable")
             return await orig(*a, **kw)
 
@@ -5284,7 +5330,7 @@ async def test_refusal_with_inventory(
     from app.services import work_node_records as records
     from tests.support.work_node_clouds import client_error
 
-    fake = (
+    fake: Any = (
         lifecycle_tests.FakeEc2(run_behaviors=[client_error("InstanceLimitExceeded", 400, "RunInstances")])
         if cloud == "aws"
         else lifecycle_tests.FakeGce(zone_behaviors={"us-central1-b": "quota"})
@@ -5343,7 +5389,7 @@ async def test_takeover_read_budget(
     """Discovery's settlement timeout must include reconciliation even when the inventory responds late."""
     import asyncio
 
-    fake = lost_cloud(cloud)
+    fake: Any = lost_cloud(cloud)
     async with lifecycle_tests._cloud(session, cloud, fake) as adapter, contextlib.AsyncExitStack() as stack:
         stack.enter_context(patch.object(lifecycle, "start_readiness"))
         nid = await lifecycle_tests._launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
@@ -5354,11 +5400,12 @@ async def test_takeover_read_budget(
         inv = adapter.inventory_instances
         calls = []
 
-        async def slow():
+        async def slow(*a, **kw):
+            # The listing is now read inside the launch's fact collection, in its recorded deployment (arguments).
             calls.append(True)
             if delay:
                 await asyncio.sleep(2.3)
-            return await inv()
+            return await inv(*a, **kw)
 
         with patch.object(adapter, "inventory_instances", side_effect=slow):
             await lifecycle.advance_launches(adapter, database.async_session_factory)
@@ -5381,7 +5428,7 @@ async def test_delete_reply_uses_read_result(
     """If only unguarded cleanup succeeds, deletion must be reconciled before committing a result based on its reply."""
     from app.services import work_node_records as records
 
-    fake = lifecycle_tests.FakeEc2() if cloud == "aws" else lifecycle_tests.FakeGce()
+    fake: Any = lifecycle_tests.FakeEc2() if cloud == "aws" else lifecycle_tests.FakeGce()
     async with lifecycle_tests._cloud(session, cloud, fake):
         nid = await lifecycle_tests._launched_vm(
             session, cloud, fake, comp_bio_user, seed_environment["ready_version"].id, seed_project.id
@@ -5444,3 +5491,110 @@ async def test_delete_reply_uses_read_result(
         else:
             assert faults and results[0][0] is None
             assert reply == [None]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["gcp", "aws"])
+@pytest.mark.parametrize("fault", ["clean", "listed_only", "changed_target", "lag", "missing_identity", "later_page"])
+async def test_takeover_listing(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config, cloud, fault
+):
+    """A settlement takes over an interrupted launch read and reconciles through the listing of the recorded
+    deployment. X carries the launch's own labels but no request lookup finds it: only the listing can name it.
+    Every listing fault keeps the node (nothing deleted, key kept); an X listed once stays recorded, attributed to no
+    request, even when a later listing omits it; the clean control releases."""
+    import copy
+
+    fake: Any = lost_cloud(cloud)
+    async with lifecycle_tests._cloud(session, cloud, fake) as adapter, contextlib.AsyncExitStack() as stack:
+        stack.enter_context(patch.object(lifecycle, "start_readiness"))
+        nid = await lifecycle_tests._launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+        lifecycle_tests._boot(cloud, fake)
+        ((key, vm),) = fake.instances.items()
+        other = "i-00000000000000777" if cloud == "aws" else "7777"
+        if fault != "clean":
+            if cloud == "aws":
+                fake.instances[other] = {**copy.deepcopy(vm), "InstanceId": other, "ClientToken": "unrelated"}
+            else:
+                extra = copy.deepcopy(vm)
+                extra.name, extra.id = key[1] + "-x", int(other)
+                fake.instances[(key[0], extra.name)] = extra
+        await mark(nid, "launch")
+        stack.enter_context(fresh_runner())
+        dropped = []
+        if cloud == "aws":
+            paginator = fake.get_paginator
+            if fault == "changed_target":
+                adapter._aws_config["aws_region"] = "us-east-2"
+                client = adapter._client
+
+                def located(service, region=None):
+                    assert region == "us-west-1", region  # the recorded Region, never the configured one
+                    return client(service, region=region)
+
+                stack.enter_context(patch.object(adapter, "_client", side_effect=located))
+
+            def pages(name):
+                def paginate(**kw):
+                    if not any(f["Name"] == "tag:bioaf-managed" for f in kw.get("Filters", [])):
+                        return paginator(name).paginate(**kw)
+                    if fault == "lag":
+                        return iter([])
+                    if fault == "missing_identity":
+                        return iter([{"Reservations": [{"Instances": [{**fake.instances[other], "InstanceId": ""}]}]}])
+                    if fault == "later_page" and not dropped:
+
+                        def broken():
+                            yield fake.describe_instances(InstanceIds=[other])
+                            raise TimeoutError("next page")
+
+                        return broken()
+                    if fault == "later_page":
+                        return iter([fake.describe_instances(InstanceIds=[str(key)])])  # X omitted from now on
+                    return paginator(name).paginate(**kw)
+
+                return SimpleNamespace(paginate=paginate)
+
+            stack.enter_context(patch.object(fake, "get_paginator", side_effect=pages))
+        else:
+            aggregate = fake.aggregated_list
+            if fault == "changed_target":
+                adapter._gcp_config["gcp_project_id"] = "other-project"
+
+            def listing(request):
+                assert request.project == fake.project, request.project  # the recorded project
+                if fault == "lag":
+                    return iter([])
+                if fault == "missing_identity":
+                    anonymous = SimpleNamespace(labels=vm.labels, id=0, name="unnamed", zone=vm.zone)
+                    return iter([("zone", SimpleNamespace(instances=[vm, anonymous]))])
+                if fault == "later_page" and not dropped:
+
+                    def broken():
+                        yield ("zone", SimpleNamespace(instances=[fake.instances[(key[0], key[1] + "-x")]]))
+                        raise TimeoutError("next page")
+
+                    return broken()
+                if fault == "later_page":
+                    return iter([("zone", SimpleNamespace(instances=[vm]))])  # X omitted from now on
+                return aggregate(request=request)
+
+            stack.enter_context(patch.object(fake, "aggregated_list", side_effect=listing))
+        status = await stop_node(session, comp_bio_user, nid)
+        if fault == "later_page":
+            dropped.append(True)
+            between = read_journal((await lifecycle_tests._fresh(nid)).provider_metadata)
+            assert other in between.listed  # kept as its page arrived, though the next page failed
+            status = await stop_node(session, comp_bio_user, nid)
+        row = await lifecycle_tests._fresh(nid)
+        journal = read_journal(row.provider_metadata)
+        deletes = lifecycle_tests._vm_deletes(cloud, fake)
+        if fault == "clean":
+            assert status == "stopped" and not row.sync_private_key and len(deletes) == 1
+            assert not journal.listed and not journal.open_read
+            return
+        assert status == "stop_failed" and row.sync_private_key and not deletes
+        if fault in ("listed_only", "changed_target", "later_page"):
+            assert other in journal.listed and not any(other in r.named_ids for r in journal.requests)
+        else:
+            assert journal.open_read  # an incomplete listing leaves the obligation for the next read

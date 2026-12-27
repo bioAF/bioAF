@@ -143,6 +143,10 @@ class LaunchJournal:
     # Every immutable ID any read of this launch saw deleted or being deleted (evidence, never shortened): such a VM
     # is never authorized for use, contact or deletion, even when a later read no longer shows the deletion.
     deletions: tuple[str, ...] = ()
+    # Every immutable ID the provider reported for this launch (by its own labels, tags or token) that no live
+    # request's evidence names, attributed to none (evidence, never shortened): such a VM is never authorized and keeps
+    # the launch unresolved until it is proven deleted.
+    listed: tuple[str, ...] = ()
     # A persisting settlement read in progress (its token): written before the read, cleared once nothing it observed
     # can have been lost. One left behind means an observation may never have reached the database: the launch stays
     # unresolved for authorization (only a proven removal resolves it). Bookkeeping, not part of the fingerprint.
@@ -195,6 +199,8 @@ class LaunchJournal:
             doc["removal"] = self.removal.to_dict()
         if self.deletions:
             doc["deletions"] = list(self.deletions)
+        if self.listed:
+            doc["listed"] = list(self.listed)
         if self.open_read:
             doc["open_read"] = self.open_read
         if self.reserved_at:
@@ -212,10 +218,10 @@ class LaunchJournal:
 _REMOVAL_REQUIRED = ("instance_name", "zone", "proven_at")
 
 
-def _deletions(doc: dict) -> tuple[str, ...]:
-    raw = _field(doc, "deletions", list) or []
+def _deletions(doc: dict, name: str = "deletions") -> tuple[str, ...]:
+    raw = _field(doc, name, list) or []
     if not all(isinstance(i, str) and i for i in raw):
-        raise JournalError("malformed launch deletions")
+        raise JournalError(f"malformed launch {name}")
     return tuple(raw)
 
 
@@ -494,6 +500,7 @@ def _read_v1(doc: dict) -> LaunchJournal:
         requests=tuple(requests),
         removal=_removal(_field(doc, "removal", dict), requests),
         deletions=_deletions(doc),
+        listed=_deletions(doc, "listed"),
         **_bookkeeping(doc),
     )
 
@@ -557,6 +564,7 @@ def _read_v2(doc: dict) -> LaunchJournal:
         answer=_field(doc, "answer", dict),
         removal=_removal(_field(doc, "removal", dict), requests),
         deletions=_deletions(doc),
+        listed=_deletions(doc, "listed"),
         sent=sent,
         **_bookkeeping(doc),
     )
@@ -596,14 +604,16 @@ def marker_token(*, scope: str, owner: dict, inherits: bool = False, carried=Non
     if inherits:
         doc["i"] = True
     if carried and (carried[0] or carried[1]):
-        doc["l"] = {"pairs": sorted([list(p) for p in carried[0]]), "deletions": sorted(carried[1])}
+        pairs = sorted(([k, i] for k, i in carried[0]), key=lambda p: (p[0] or "", p[1]))
+        doc["l"] = {"pairs": pairs, "deletions": sorted(carried[1])}
     return json.dumps(doc, sort_keys=True, default=str)
 
 
 def read_marker(token: str | None, journal: "LaunchJournal | None" = None) -> ReadMarker | None:
     """The marker ``token`` names, or None when there is none. A token that is not a marker document is a settlement's
     of an unknown owner (never taken over). Carried observations are validated: every pair a live recorded request's
-    key and a non-empty immutable ID, every deletion a non-empty ID; anything else makes ``carried`` None."""
+    key (or null: attributed to none) and a non-empty immutable ID, every deletion a non-empty ID; anything else makes
+    ``carried`` None."""
     import json
 
     if not token:
@@ -641,9 +651,9 @@ def _carried(doc: dict, journal) -> tuple[frozenset, frozenset] | None:
     live = {r.key for r in journal.requests if r.state != "refused"}
     kept = set()
     for pair in pairs:
-        if not (isinstance(pair, list) and len(pair) == 2 and all(isinstance(v, str) and v for v in pair)):
+        if not (isinstance(pair, list) and len(pair) == 2 and isinstance(pair[1], str) and pair[1]):
             return None
-        if pair[0] not in live:
+        if pair[0] is not None and pair[0] not in live:
             return None
         kept.add((pair[0], pair[1]))
     if not all(isinstance(d, str) and d for d in deletions):

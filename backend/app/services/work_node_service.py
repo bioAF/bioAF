@@ -91,10 +91,17 @@ def _settlement_budget(claim) -> float:
 
 
 def launch_runner() -> dict:
-    """The process running a launch, as recorded in its journal."""
+    """The one runner record of this process, wherever work records its holder (a launch's sender, its readiness
+    observer, a read marker's owner): its container, container start, PID, process token and committed backend
+    registration generation (``work_node_lifecycle.register_backend``), so the one ownership policy
+    (``runner_may_still_run``) reads every record the same way."""
     from app.services.runner_identity import current_runner
+    from app.services.work_node_lifecycle import _REGISTERED_BACKEND
 
-    return {**current_runner(), "process": _PROCESS_TOKEN}
+    runner = {**current_runner(), "process": _PROCESS_TOKEN}
+    if _REGISTERED_BACKEND.get("generation"):
+        runner["generation"] = _REGISTERED_BACKEND["generation"]
+    return runner
 
 
 async def _apply_placement(

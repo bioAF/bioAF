@@ -319,3 +319,10 @@
   one result that every caller uses as is. The separate time-limited settlement lease is gone. Continuing an
   interrupted read now also checks the provider's VM list; GCE keeps every VM ID its failed-create check meets and its
   deletion facts page by page; malformed carried evidence keeps a node unresolved.
+- Continuing an interrupted launch read now lists the project or Region the launch recorded (never the configured
+  one) as part of the same provider read, keeps each listed VM as its page arrives (one no launch request names is kept
+  attributed to none and keeps the node unresolved), and treats a failed page, a listed VM without an ID or a list
+  missing a VM that exists as incomplete. One time limit covers the whole continuation. A launch interrupted while
+  waiting for the cloud's reply, with no answer recorded, is no longer continued automatically. Every runner record
+  carries the backend registration, so a replacement backend can take over an unfinished launch. A Stop's deletion now
+  uses the read's own result.
