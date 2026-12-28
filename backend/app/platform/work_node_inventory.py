@@ -365,6 +365,8 @@ def binding_of(node) -> dict:
         "provider_instance_id": node.provider_instance_id,
         "launch_attempt_id": node.launch_attempt_id,
         "session_id": node.id,
+        # When the session was created: dates a request an earlier release recorded without a send time.
+        "created_at": getattr(node, "created_at", None),
         "organization_id": getattr(node, "organization_id", None),
         "user_id": getattr(node, "user_id", None),
         "sync_route": node.sync_route,

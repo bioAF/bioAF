@@ -6419,7 +6419,7 @@ async def test_old_listed_recovery(
     from tests.support.work_node_clouds import client_error
     from app.platform.work_node_inventory import proves_released
 
-    fake = (
+    fake: Any = (
         nodes.FakeEc2(run_behaviors=[client_error("InstanceLimitExceeded", 400, "RunInstances")])
         if cloud == "aws"
         else nodes.FakeGce(zone_behaviors={"us-central1-b": "quota"})
@@ -6527,6 +6527,7 @@ async def test_first_read_includes_recovered_ids(
         expected = str(next(iter(fake.instances)) if cloud == "aws" else next(iter(fake.instances.values())).id)
         if fail == "both":
             marker = read_marker(j.open_read, j)
+            assert marker is not None and marker.carried is not None
             assert (
                 marker.scope == "send"
                 and (j.requests[0].key, expected) in marker.carried[0]
@@ -6556,3 +6557,56 @@ async def test_first_read_includes_recovered_ids(
         final = await nodes._fresh(nid)
         print("REVIEW recovered", fail, calls, queries, first, retry, bool(final.sync_private_key))
         assert expected in calls and first == "stopped" and not final.sync_private_key
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+async def test_unlocated_listed_without_open_read(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config, cloud
+):
+    """An earlier release kept a refused launch's listed VM as a plain ID and no read is open: nothing is outstanding
+    and nothing was inherited, so only the missing location makes the next Stop list the deployment. After an operator
+    removes the VM, a Stop proves it gone exactly where the listing placed it."""
+    import json
+
+    from sqlalchemy import text
+
+    from tests.support.work_node_clouds import client_error
+
+    fake: Any = (
+        nodes.FakeEc2(run_behaviors=[client_error("InstanceLimitExceeded", 400, "RunInstances")])
+        if cloud == "aws"
+        else nodes.FakeGce(zone_behaviors={"us-central1-b": "quota"})
+    )
+    async with nodes._cloud(session, cloud, fake) as adapter:
+        with patch.object(life, "start_readiness"):
+            nid = await nodes._launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+        if cloud == "aws":
+            kw = fake.requests()[0]
+            fake._make(kw, kw["ClientToken"], kw["NetworkInterfaces"][0]["SubnetId"])
+        else:
+            kw = fake.inserts()[0]
+            fake._make(kw["zone"], kw["instance"])
+        (listed,) = await adapter.inventory_instances()
+        iid = str(listed.provider_instance_id)
+        async with database.async_session_factory() as db:
+            await db.execute(
+                text(
+                    "UPDATE compute_sessions SET provider_metadata = jsonb_set(provider_metadata #- "
+                    "'{launch_journal,open_read}', '{launch_journal,listed}', CAST(:j AS jsonb)) WHERE id = :id"
+                ),
+                {"j": json.dumps([iid]), "id": nid},
+            )
+            await db.commit()
+        journal = read_journal((await nodes._fresh(nid)).provider_metadata)
+        assert journal.listed == (iid,) and not journal.located and not journal.open_read and not journal.outstanding
+        first = len(fake.calls)
+        assert await stop_node(session, comp_bio_user, nid) == "stop_failed"
+        listing = "describe_instances" if cloud == "aws" else "aggregated_list"
+        assert listing in [c[0] for c in fake.calls[first:]]
+        row = await nodes._fresh(nid)
+        assert iid in read_journal(row.provider_metadata).located and row.sync_private_key
+        operator_remove(cloud, fake)
+        assert await stop_node(session, comp_bio_user, nid) == "stopped"
+        final = await nodes._fresh(nid)
+        assert released_record(final) and not final.sync_private_key

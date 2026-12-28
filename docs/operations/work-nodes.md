@@ -231,7 +231,11 @@ deleted (for example after an operator deletes it in the cloud console, the next
 the list shows existing is never treated as deleted, whatever the other reads said. The list must be read in full and
 must include every VM the other reads found; a page that cannot be read, a listed VM without an immutable ID, or a list
 missing a VM that exists leaves the record for the next continuation. All of it runs within the one settlement time
-limit, and the record is cleared only once all of it finishes. A read interrupted while it was waiting for the cloud's
+limit, and the record is cleared only once all of it finishes and the evidence decides the launch: while the reads still
+disagree (for example the VM reads deleted but the list still shows it), every Retry Stop lists the VMs again. A listed
+VM whose zone was never recorded (an earlier release's record, or a list that omitted it) also makes the next Stop list
+the VMs, which is where its zone is learned. A request an earlier release recorded without a send time is dated by the
+node's creation on every path, bound or not. A read interrupted while it was waiting for the cloud's
 reply to a launch request is continued once that request has the VM's ID or the cloud's operation reference recorded
 (in the node's record, or in the read's own record when the database writes failed);
 with neither recorded, the reply cannot be read again, so the node stays unresolved with its keys kept and needs the

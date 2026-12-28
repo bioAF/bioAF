@@ -1222,7 +1222,6 @@ async def settled_outcome(adapter, node, *, timeout: float | None = None, persis
     # No shortcut for a launch with nothing outstanding: the same read and verdict (``nothing_made`` only on complete
     # evidence, after any open read is reconciled) decide it like every other.
     from app.platform.work_node_evidence import (
-        REQUEST_UNKNOWN,
         EvidenceNotPersisted,
         launch_verdict,
         observation_authorizes,
@@ -1238,8 +1237,9 @@ async def settled_outcome(adapter, node, *, timeout: float | None = None, persis
         def decided_on():
             return read.decision_journal() if read is not None else journal
 
-        # Every source first, then the one decision (``_launch_decision``), shared with a bound read's takeover.
-        facts, verdict = await _launch_decision(
+        # Every source first, then the one decision (``_launch_decision``), shared with a bound read's takeover. It also
+        # decides whether this read finished; the steps below only ever lower that.
+        facts, verdict, read_through = await _launch_decision(
             adapter,
             read,
             journal,
@@ -1248,7 +1248,6 @@ async def settled_outcome(adapter, node, *, timeout: float | None = None, persis
             created_at=node.created_at,
             binding_for=lambda instance: _removal_binding(node, instance),
         )
-        read_through = facts.complete and REQUEST_UNKNOWN not in set(facts.requests.values())
         outcome = outcome_of(verdict, facts)
         if verdict.state == "removed":
             proven = await _removal_proven(adapter, node, facts, verdict.ids, read)
@@ -1311,17 +1310,17 @@ async def settled_outcome(adapter, node, *, timeout: float | None = None, persis
     return result.value
 
 
-async def _launch_facts(adapter, session_id, attempt_id, created_at, journal, read):
+async def _launch_facts(adapter, session_id, attempt_id, created_at, journal, read, *, inventory: bool):
     """The provider's facts about a launch's recorded requests, every identity and deletion fact persisted through
-    ``read`` as it arrives and again together before anything is decided (I1). A read that took over an interrupted
-    one (``read.inherited``) also lists the recorded deployment in the same collection (``inventory``)."""
+    ``read`` as it arrives and again together before anything is decided (I1); with ``inventory``, the recorded
+    deployment's listing in the same collection."""
     facts = await adapter.launch_facts(
         _dated_requests(journal, created_at),
         session_id=session_id,
         attempt_id=attempt_id,
         deployment=journal.target,
         report=read.persist if read is not None else None,
-        inventory=read is not None and read.inherited,
+        inventory=inventory,
     )
     if read is not None:
         await read.persist(
@@ -1336,21 +1335,35 @@ async def _launch_facts(adapter, session_id, attempt_id, created_at, journal, re
 async def _launch_decision(adapter, read, journal, *, session_id, attempt_id, created_at, binding_for):
     """The one evidence decision every launch recovery consumes (settlement, and a bound read that took over an
     interrupted one): every source collected and persisted first, then ``launch_verdict`` once on the launch's
-    evidence and all of those facts. Returns ``(facts, verdict)``.
+    evidence and all of those facts, then whether the read finished. Returns ``(facts, verdict, finished)``.
 
-    Sources: the recorded requests' facts, with the recorded deployment's listing when ``read`` took over an interrupted
-    read (``_launch_facts``); then each VM the launch keeps attributed to no request (``listed``) that those lack,
-    observed exactly where it was listed through ``binding_for(instance)`` (the launch's recorded deployment and
-    ownership with that VM's identity) and judged as a bound VM's release is (``observed_fact``). A listed VM with no
-    recorded location, or whose read fails, leaves the facts incomplete. No request ownership is invented for it."""
-    from app.platform.work_node_evidence import LaunchFacts, launch_verdict, observed_fact
+    Evidence is always the journal as persisted (``read.decision_journal()``: after a takeover, with what it carried;
+    ``journal`` only for a read-only check), and requests recorded without a send time are dated by the session's
+    creation (``created_at``, ``_dated_requests``). Sources: the recorded requests' facts, with the recorded
+    deployment's listing (``_launch_facts``) whenever ``read`` took over an interrupted read or a VM the launch keeps
+    attributed to no request (``listed``) has no recorded location (the listing is where one is learned); then each
+    listed VM those facts lack, observed exactly where it was listed through ``binding_for(instance)`` (the launch's
+    recorded deployment and ownership with that VM's identity) and judged as a bound VM's release is
+    (``observed_fact``). A listed VM still without a location, or whose read fails, leaves the facts incomplete. No
+    request ownership is invented for it.
+
+    ``finished``: every source answered, and, for a read that took over an interrupted one, the verdict is not
+    ``unresolved``: the interrupted read's obligation (its marker, so the next read lists the deployment again) stays
+    until the same evidence decides the launch."""
+    from app.platform.work_node_evidence import REQUEST_UNKNOWN, LaunchFacts, launch_verdict, observed_fact
     from app.platform.work_node_inventory import ManagedInstance
 
-    if journal.outstanding or (read is not None and read.inherited):
-        facts = await _launch_facts(adapter, session_id, attempt_id, created_at, journal, read)
+    def persisted():
+        return read.decision_journal() if read is not None else journal
+
+    decided = persisted()
+    inherited = read is not None and read.inherited
+    inventory = inherited or any(iid not in decided.located for iid in decided.listed)
+    if decided.outstanding or inventory:
+        facts = await _launch_facts(adapter, session_id, attempt_id, created_at, decided, read, inventory=inventory)
     else:
-        facts = LaunchFacts()  # nothing outstanding and nothing inherited: no request source to read
-    decided = read.decision_journal() if read is not None else journal
+        facts = LaunchFacts()  # nothing outstanding, inherited or unlocated: no source to read
+    decided = persisted()
     added, complete = [], facts.complete
     for iid in decided.listed:
         if iid in facts.ids():
@@ -1372,8 +1385,9 @@ async def _launch_decision(adapter, read, journal, *, session_id, attempt_id, cr
         else:
             added.append(fact)
     facts = replace(facts, instances=(*facts.instances, *added), complete=complete)
-    decided = read.decision_journal() if read is not None else journal
-    return facts, launch_verdict(decided, facts)
+    verdict = launch_verdict(persisted(), facts)
+    answered = complete and REQUEST_UNKNOWN not in set(facts.requests.values())
+    return facts, verdict, answered and not (inherited and verdict.state == "unresolved")
 
 
 def _dated_requests(journal, created_at) -> list:
@@ -1947,13 +1961,14 @@ async def observe_bound(
             # The interrupted read may have met evidence it never persisted: the same decision as an unbound launch's
             # recovery (``_launch_decision``) on the same sources must hold this VM usable, or proven removed, before
             # anything is observed or decided about it.
-            _facts, verdict = await _launch_decision(
+            # A takeover is always inherited, so an authorized or removed verdict is also a finished one.
+            _facts, verdict, _finished = await _launch_decision(
                 adapter,
                 read,
                 read.decision_journal(),
                 session_id=binding["session_id"],
                 attempt_id=binding.get("launch_attempt_id"),
-                created_at=None,
+                created_at=binding.get("created_at"),
                 binding_for=binding_for,
             )
             usable = verdict.state == "authorized" and verdict.vm is not None and verdict.vm.id == expected
@@ -2072,6 +2087,7 @@ def settlement_binding(node, instance) -> dict:
         gce_project_id=node.gce_project_id or _recorded_location(node),
         provider_instance_id=str(instance.provider_instance_id or "") or None,
         launch_attempt_id=node.launch_attempt_id,
+        created_at=getattr(node, "created_at", None),
         sync_route=getattr(node, "sync_route", None),
         provider_metadata=metadata,
     )
@@ -2096,6 +2112,7 @@ def _removal_binding(node, instance) -> dict:
         gce_project_id=node.gce_project_id or _recorded_location(node),
         provider_instance_id=str(instance.provider_instance_id or "") or None,
         launch_attempt_id=node.launch_attempt_id,
+        created_at=getattr(node, "created_at", None),
         sync_route=getattr(node, "sync_route", None),
         provider_metadata=node.provider_metadata,
     )

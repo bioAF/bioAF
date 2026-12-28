@@ -337,3 +337,6 @@
   launch record unreadable. The GCP VM list no
   longer fetches its first page on the event loop, and a malformed carried request key keeps a node unresolved instead
   of raising.
+- A recovered launch keeps its recovery record until every source agrees, so a Retry Stop never releases a VM the cloud's
+  list still shows; a listed VM without a recorded zone makes the next Stop list the VMs again; a bound recovery dates
+  an earlier release's GCP requests by the node's creation; and recovery always reads what a takeover persisted.
