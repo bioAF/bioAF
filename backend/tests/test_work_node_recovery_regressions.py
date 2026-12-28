@@ -6272,3 +6272,287 @@ async def test_inventory_pending_before_binding(
             assert not after.provider_instance_id and not ready.called and iid in j.deletions
         else:
             assert listing == ["running"] and after.provider_instance_id == iid and ready.called
+
+
+# -- Round 39: retry evidence (independent review of 5c89d206) ----------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+@pytest.mark.parametrize("bound", [True, False])
+@pytest.mark.parametrize("stays_visible", [True, False])
+async def test_same_removal_evidence_on_retry(
+    session,
+    comp_bio_user,
+    seed_environment,
+    seed_project,
+    seed_session_credentials,
+    seed_platform_config,
+    cloud,
+    bound,
+    stays_visible,
+):
+    """A takeover sees the same ID reported deleted in direct reads and still visible in inventory."""
+    fake = make_cloud(cloud)
+    async with nodes._cloud(session, cloud, fake) as adapter, contextlib.AsyncExitStack() as stack:
+        if bound:
+            nid = await nodes._launched_vm(
+                session, cloud, fake, comp_bio_user, seed_environment["ready_version"].id, seed_project.id
+            )
+        else:
+            with contextlib.ExitStack() as s:
+                s.enter_context(patch.object(life, "start_readiness"))
+                init_unbound(s, fake, cloud)
+                nid = await nodes._launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+            nodes._boot(cloud, fake)
+        before = await nodes._fresh(nid)
+        j = read_journal(before.provider_metadata)
+        assert j.requests[0].instance_id and bool(before.provider_instance_id) == bound
+        snapshot = copy.deepcopy(fake.instances)
+        operator_remove(cloud, fake)
+        await mark(nid, "bound" if bound else "launch")
+        stack.enter_context(fresh_runner())
+        listed = adapter.inventory_instances
+        facts = adapter.launch_facts
+        stale = True
+        seen = []
+        listings = []
+
+        async def inv(*a, **kw):
+            listings.append(True)
+            # Only the listing returns the pre-termination snapshot. Other API calls confirm removal.
+            with patch.object(fake, "instances", snapshot if stale else fake.instances):
+                return await listed(*a, **kw)
+
+        async def fact(*a, **kw):
+            result = await facts(*a, **kw)
+            seen.extend((i.id, i.visible, i.deletion) for i in result.instances)
+            return result
+
+        stack.enter_context(patch.object(adapter, "launch_facts", side_effect=fact))
+        stack.enter_context(patch.object(adapter, "inventory_instances", side_effect=inv))
+        status = await stop_node(session, comp_bio_user, nid)
+        after = await nodes._fresh(nid)
+        assert (j.requests[0].instance_id, True, "deleted") in seen
+        assert status == "stop_failed" and after.sync_private_key and not released_record(after)
+        stale = stays_visible
+        retry = await stop_node(session, comp_bio_user, nid)
+        final = await nodes._fresh(nid)
+        print(
+            "REVIEW retry",
+            cloud,
+            bound,
+            stays_visible,
+            seen,
+            len(listings),
+            bool(read_journal(after.provider_metadata).open_read),
+            retry,
+            bool(final.sync_private_key),
+            bool(released_record(final)),
+        )
+        if stays_visible:
+            assert retry == "stop_failed" and final.sync_private_key and not released_record(final)
+        else:
+            assert retry == "stopped" and not final.sync_private_key and released_record(final)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+@pytest.mark.parametrize("case", ["modern", "legacy", "legacy_interrupted"])
+async def test_bound_legacy_recovery(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config, cloud, case
+):
+    """A healthy VM with a complete binding and a version 1 journal. Interrupt only the bound observation."""
+    import json
+    from sqlalchemy import text
+
+    fake = make_cloud(cloud)
+    async with nodes._cloud(session, cloud, fake) as adapter, contextlib.AsyncExitStack() as stack:
+        nid = await nodes._launched_vm(
+            session, cloud, fake, comp_bio_user, seed_environment["ready_version"].id, seed_project.id
+        )
+        before = await nodes._fresh(nid)
+        j = read_journal(before.provider_metadata)
+        r = j.requests[0]
+        if case != "modern":
+            req = {"key": r.key, "state": "created"}
+            if cloud == "gcp":
+                req.update(zone=r.zone, project=fake.project)
+            else:
+                req.update(region=r.region, client_token=r.idempotency)
+            legacy = {"runner": {"process": "gone"}, "requests": [req]}
+            async with database.async_session_factory() as db:
+                await db.execute(
+                    text(
+                        "UPDATE compute_sessions SET provider_metadata = jsonb_set(provider_metadata #- '{allocation}', '{launch_journal}', CAST(:j AS jsonb)) WHERE id=:id"
+                    ),
+                    {"j": json.dumps(legacy), "id": nid},
+                )
+                await db.commit()
+            assert read_journal((await nodes._fresh(nid)).provider_metadata).version == 1
+        if case != "legacy":
+            await mark(nid, "bound")
+            stack.enter_context(fresh_runner())
+        actual = adapter.launch_facts
+        seen = []
+
+        async def fact(*a, **kw):
+            facts = await actual(*a, **kw)
+            seen.append((a[0][0].sent_at, list(facts.requests.values()), [(i.id, i.tied) for i in facts.instances]))
+            return facts
+
+        stack.enter_context(patch.object(adapter, "launch_facts", side_effect=fact))
+        status = await stop_node(session, comp_bio_user, nid)
+        retry = await stop_node(session, comp_bio_user, nid) if status == "stop_failed" else None
+        row = await nodes._fresh(nid)
+        print("REVIEW legacy", cloud, case, before.created_at, seen, status, retry, bool(row.sync_private_key))
+        assert status == "stopped" and not row.sync_private_key and len(nodes._vm_deletes(cloud, fake)) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+@pytest.mark.parametrize("shape", ["located", "strings", "missing_zone"])
+async def test_old_listed_recovery(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config, cloud, shape
+):
+    """Extend test_refusal_with_inventory through external removal and verification by observed ID."""
+    from tests.support.work_node_clouds import client_error
+    from app.platform.work_node_inventory import proves_released
+
+    fake = (
+        nodes.FakeEc2(run_behaviors=[client_error("InstanceLimitExceeded", 400, "RunInstances")])
+        if cloud == "aws"
+        else nodes.FakeGce(zone_behaviors={"us-central1-b": "quota"})
+    )
+    async with nodes._cloud(session, cloud, fake) as adapter:
+        orig = records.set_open_read
+
+        async def marker(*a, **kw):
+            if kw["token"] is None:
+                raise RuntimeError("close unavailable")
+            return await orig(*a, **kw)
+
+        with (
+            patch.object(life, "start_readiness"),
+            patch.object(records, "set_open_read", side_effect=marker),
+            patch.object(
+                runner_identity,
+                "current_runner",
+                return_value={"container_id": "first", "container_start": "past", "pid": 674},
+            ),
+        ):
+            nid = await nodes._launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+        if cloud == "aws":
+            kw = fake.requests()[0]
+            fake._make(kw, kw["ClientToken"], kw["NetworkInterfaces"][0]["SubnetId"])
+        else:
+            kw = fake.inserts()[0]
+            fake._make(kw["zone"], kw["instance"])
+        (listed,) = await adapter.inventory_instances()
+        from sqlalchemy import text
+        import json
+
+        # The first inventory is missing its zone. Restore the full record before the next Stop.
+        partial = copy.deepcopy(fake.instances)
+        if shape == "missing_zone":
+            if cloud == "aws":
+                next(iter(partial.values()))["Placement"].pop("AvailabilityZone")
+            else:
+                next(iter(partial.values())).zone = ""
+        with patch.object(fake, "instances", partial):
+            assert await stop_node(session, comp_bio_user, nid) == "stop_failed"
+        row = await nodes._fresh(nid)
+        journal = read_journal(row.provider_metadata)
+        assert listed.provider_instance_id in journal.listed
+        assert (listed.provider_instance_id in journal.located) == (shape != "missing_zone")
+        if shape == "strings":
+            prior = [listed.provider_instance_id]
+            async with database.async_session_factory() as db:
+                await db.execute(
+                    text(
+                        "UPDATE compute_sessions SET provider_metadata = jsonb_set(provider_metadata,'{launch_journal,listed}',CAST(:j AS jsonb)) WHERE id=:id"
+                    ),
+                    {"j": json.dumps(prior), "id": nid},
+                )
+                await db.commit()
+        first = len(fake.calls)
+        assert await stop_node(session, comp_bio_user, nid) == "stop_failed"
+        row = await nodes._fresh(nid)
+        after = read_journal(row.provider_metadata)
+        checks = [c[0] for c in fake.calls[first:]]
+        operator_remove(cloud, fake)
+        proof = await adapter.observe_instance(life._removal_binding(row, listed))
+        assert proves_released(proof)
+        retry = await stop_node(session, comp_bio_user, nid)
+        final = await nodes._fresh(nid)
+        print("REVIEW old", cloud, shape, checks, after.listed, after.located, retry, bool(final.sync_private_key))
+        assert retry == "stopped" and released_record(final) and not final.sync_private_key
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws"])
+@pytest.mark.parametrize("fail", ["primary", "both"])
+async def test_first_read_includes_recovered_ids(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config, cloud, fail
+):
+    """When token discovery lags but DescribeInstances by ID succeeds, a takeover must read the saved ID."""
+    fake = make_cloud(cloud)
+    async with nodes._cloud(session, cloud, fake), contextlib.AsyncExitStack() as stack:
+        stack.enter_context(patch.object(life, "start_readiness"))
+        stack.enter_context(patch.object(life, "_HELD_READS", set()))
+        with contextlib.ExitStack() as s:
+            s.enter_context(
+                patch.object(
+                    runner_identity,
+                    "current_runner",
+                    return_value={"container_id": "first", "container_start": "past", "pid": 674},
+                )
+            )
+            orig = records.update_journal
+            hits = []
+
+            async def fail_answer(*a, **kw):
+                op = kw["change"].__qualname__
+                if "_record_answer" in op or (fail == "both" and "_evidence_change" in op):
+                    hits.append(op)
+                    raise RuntimeError("answer unavailable")
+                return await orig(*a, **kw)
+
+            s.enter_context(patch.object(records, "update_journal", side_effect=fail_answer))
+            nid = await nodes._launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+        nodes._boot(cloud, fake)
+        before = await nodes._fresh(nid)
+        j = read_journal(before.provider_metadata)
+        assert hits and not before.provider_instance_id and j.requests[0].state == "requested"
+        expected = str(next(iter(fake.instances)) if cloud == "aws" else next(iter(fake.instances.values())).id)
+        if fail == "both":
+            marker = read_marker(j.open_read, j)
+            assert (
+                marker.scope == "send"
+                and (j.requests[0].key, expected) in marker.carried[0]
+                and not j.requests[0].named_ids
+            )
+        else:
+            assert expected in j.requests[0].named_ids
+        stack.enter_context(patch.object(service, "_PROCESS_TOKEN", "other"))
+        stack.enter_context(fresh_runner())
+        stack.enter_context(patch.object(life, "_HELD_READS", set()))
+
+        # No instance returned from EC2's client-token search. The ID-specific query is authoritative.
+        operator_remove(cloud, fake)
+        describe = fake.describe_instances
+        queries = []
+
+        def byid(*a, **kw):
+            if any(f["Name"] == "client-token" for f in kw.get("Filters", [])):
+                return {"Reservations": []}
+            queries.extend(kw.get("InstanceIds", []))
+            return describe(*a, **kw)
+
+        stack.enter_context(patch.object(fake, "describe_instances", side_effect=byid))
+        first = await stop_node(session, comp_bio_user, nid)
+        calls = queries[:]
+        retry = await stop_node(session, comp_bio_user, nid) if first != "stopped" else None
+        final = await nodes._fresh(nid)
+        print("REVIEW recovered", fail, calls, queries, first, retry, bool(final.sync_private_key))
+        assert expected in calls and first == "stopped" and not final.sync_private_key
