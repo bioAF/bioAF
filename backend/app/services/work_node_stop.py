@@ -847,10 +847,10 @@ def _adopt(claim, binding: dict, observation) -> dict:
     return binding
 
 
-async def _confirm_gone(adapter, binding: dict, claim):
-    """Poll after this VM's termination was accepted, until the provider proves it gone
-    (``proves_released``); the proving observation, or None. Each poll observes the binding the previous one left
-    (``_adopt``), and the proving observation carries it (the caller adopts it the same way)."""
+async def _confirm_gone(adapter, binding: dict):
+    """Poll after this VM's termination was accepted, until the provider proves it gone (``proves_released``); the
+    proving observation (the caller adopts it, ``_adopt``), or None. Each poll observes through the one observation
+    boundary, which revalidates the binding against the row (``observe_bound``)."""
     import asyncio
 
     from app.platform.work_node_inventory import proves_released
@@ -864,7 +864,6 @@ async def _confirm_gone(adapter, binding: dict, claim):
             observation = await asyncio.wait_for(
                 observe_bound(adapter, binding, own_deletion=True), timeout=_bounded(60)
             )
-            binding = _adopt(claim, binding, observation)
             if proves_released(observation):
                 return observation
             await asyncio.sleep(_bounded(DELETE_POLL_INTERVAL))
@@ -954,7 +953,7 @@ async def _release(node, *, adapter, storage, working_bucket: str, claim: StopCl
     accepted_at = _termination_accepted_at(state, vm)
     if accepted_at is not None:
         # This VM's deletion may have been accepted and is still outstanding: reconciled before any effect.
-        gone = await _confirm_gone(adapter, binding, claim)
+        gone = await _confirm_gone(adapter, binding)
         binding = _adopt(claim, binding, gone)
         if gone is not None and await _record_release(claim, binding, gone):
             return StopResult(None, files=_files(committed) if committed else (), prefix=prefix)
@@ -1123,7 +1122,7 @@ async def _release(node, *, adapter, storage, working_bucket: str, claim: StopCl
         return StopResult(STOP_DELETE_UNCONFIRMED, prefix=prefix)  # "sent": reconciled before any new effect
     state = {**state, "delete": "accepted", "delete_accepted_at": _now().isoformat()}
     await claim.store(state)  # accepted: until proven gone (or lapsed), nothing else is done to this VM
-    gone = await _confirm_gone(adapter, binding, claim)
+    gone = await _confirm_gone(adapter, binding)
     binding = _adopt(claim, binding, gone)
     if gone is None or not await _record_release(claim, binding, gone):
         return StopResult(STOP_DELETE_UNCONFIRMED, prefix=prefix)

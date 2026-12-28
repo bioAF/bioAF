@@ -343,3 +343,7 @@
 - A Stop requested while an ordinary check of the same VM finishes no longer answers 409 or ends with an unknown state,
   and a Stop that continues an interrupted deletion confirmation records `stopped` once it proves the VM gone; a
   replaced VM or a competing Stop still stops it.
+- Every VM check revalidates the node's record at the one observation boundary, so a Stop or report next to a check that
+  just finished proceeds normally, and a confirmation that cannot prove the deletion still reconciles it. Reports and
+  heartbeats share one guarded write: a late report or heartbeat never overwrites newer policy, never writes to a moved
+  or stopped node, and an older report round never overwrites a newer one.

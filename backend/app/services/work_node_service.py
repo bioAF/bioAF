@@ -1852,38 +1852,32 @@ class WorkNodeService:
         *,
         ssh_policy_status: str | None = None,
     ) -> bool:
-        """Validate heartbeat token and update heartbeat_at. Returns True if valid."""
-        result = await session.execute(
-            select(ComputeSession).where(
-                ComputeSession.id == session_id,
-                ComputeSession.session_type == "ssh",
-                ComputeSession.status.in_(["running", "starting", "stopping", "stop_failed"]),
-            )
-        )
-        compute_session = result.scalar_one_or_none()
-        if not compute_session:
-            return False
+        """Validate the heartbeat token and record the node's report (its liveness and, when known, the login policy
+        it applied) through the one guarded reporting write, re-checked on the row as committed: a heartbeat that
+        waited on a Stop that recorded the node stopped writes nothing. True when recorded."""
+        from app.services.work_node_records import record_node_report
 
-        if not secrets.compare_digest(compute_session.heartbeat_token or "", token):
-            return False
-
-        compute_session.heartbeat_at = datetime.now(timezone.utc)
-        await session.flush()
-        # The node's own report of the login policy it applied (plan 03B); unknown values are ignored.
-        # Merged into the current row so a concurrent journal or report write is never lost.
-        if ssh_policy_status in ("applied", "failed", "failed_closed"):
-            if (compute_session.provider_metadata or {}).get("ssh_policy_status") != ssh_policy_status:
-                from app.services.work_node_records import merge_metadata
-
-                await merge_metadata(
-                    session,
-                    node_id=compute_session.id,
-                    org_id=compute_session.organization_id,
-                    key="ssh_policy_status",
-                    value=ssh_policy_status,
+        statuses = ("running", "starting", "stopping", "stop_failed")
+        row = (
+            await session.execute(
+                select(ComputeSession.organization_id, ComputeSession.heartbeat_token).where(
+                    ComputeSession.id == session_id,
+                    ComputeSession.session_type == "ssh",
+                    ComputeSession.status.in_(statuses),
                 )
-                await session.refresh(compute_session, ["provider_metadata"])
-        return True
+            )
+        ).first()
+        if row is None or not secrets.compare_digest(row.heartbeat_token or "", token):
+            return False
+        return await record_node_report(
+            session,
+            node_id=session_id,
+            org_id=row.organization_id,
+            statuses=statuses,
+            received_at=datetime.now(timezone.utc),
+            policy=ssh_policy_status,
+            record_failure=False,
+        )
 
     @staticmethod
     async def check_heartbeat_timeouts(

@@ -7122,14 +7122,14 @@ async def test_report_handoff(
                     contact, "read_node_report", return_value=NodeReport(ssh_policy_status="failed_closed")
                 ):
                     await reports._report_one(dbf, adapter, target, now + timedelta(minutes=6), 15, set())
-                assert (await nodes._fresh(nid)).provider_metadata["ssh_policy_status"] == "failed_closed"
+                assert ((await nodes._fresh(nid)).provider_metadata or {})["ssh_policy_status"] == "failed_closed"
             if when == "later_policy":
                 async with dbf() as db:
                     assert await service.WorkNodeService.record_heartbeat(
                         db, nid, before.heartbeat_token, ssh_policy_status="failed_closed"
                     )
                     await db.commit()
-                assert (await nodes._fresh(nid)).provider_metadata["ssh_policy_status"] == "failed_closed"
+                assert ((await nodes._fresh(nid)).provider_metadata or {})["ssh_policy_status"] == "failed_closed"
             return NodeReport(ssh_policy_status="applied")
 
         stack.enter_context(patch.object(contact, "read_node_report", side_effect=reply))
@@ -7283,7 +7283,7 @@ async def test_unconfirmed_poll_returns_current_binding(
                 first.enter_context(patch.object(fake, "delete", side_effect=unanswered_delete))
             assert await stop_node(session, comp_bio_user, nid) == "stop_failed"
         first_row = await nodes._fresh(nid)
-        state = first_row.provider_metadata["stop"]
+        state = (first_row.provider_metadata or {})["stop"]
         assert state["delete"] == "sent" and state["save"]["vm"] == first_row.provider_instance_id
         if cloud == "gcp":
             fake.operations[-1].update(status="DONE", error="PERMISSION_DENIED")
@@ -7324,3 +7324,36 @@ async def test_unconfirmed_poll_returns_current_binding(
             )
         else:
             assert result == "stopped" and released_record(final) and len(nodes._vm_deletes(cloud, fake)) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+async def test_older_report_failure_after_newer_report(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config, cloud
+):
+    """An older report round whose claim a newer round replaced fails late: the newer round's successful report stands
+    (no ``report_failure``), because a round's completion requires its own report claim."""
+    from app.adapters.work_nodes.node_ssh import NodeReport
+    from app.services import work_node_contact as contact, work_node_reports as reports
+
+    fake = make_cloud(cloud)
+    async with nodes._cloud(session, cloud, fake) as adapter:
+        with patch.object(life, "start_readiness") as ready:
+            nid = await nodes._launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+        nodes._boot(cloud, fake)
+        assert await life.observe_readiness(*ready.call_args.args, **ready.call_args.kwargs) == "running"
+        dbf = database.async_session_factory
+        older = datetime.now(timezone.utc) - timedelta(minutes=6)
+        target = next(t for t in await reports._candidates(dbf, older) if t.id == nid)
+
+        async def reply(*a, **kw):
+            with patch.object(contact, "read_node_report", return_value=NodeReport(ssh_policy_status="applied")):
+                await reports._report_one(dbf, adapter, target, older + timedelta(minutes=6), 15, set())
+            fresh = await nodes._fresh(nid)
+            assert fresh.heartbeat_at and not fresh.report_failure
+            raise ConnectionError("the older round's reply failed")
+
+        with patch.object(contact, "read_node_report", side_effect=reply):
+            await reports._report_one(dbf, adapter, target, older, 15, set())
+        row = await nodes._fresh(nid)
+        assert not row.report_failure and row.heartbeat_at
