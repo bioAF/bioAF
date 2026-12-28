@@ -1031,6 +1031,7 @@ class Ec2VmInstance(VmInstance):
                             provider_instance_id=iid or None,
                             launch_attempt_id=tags.get("bioaf-launch"),
                             state=inst.get("State", {}).get("Name"),
+                            deletion="deleting" if inst.get("State", {}).get("Name") == "shutting-down" else "none",
                         )
                     )
             if on_page is not None:

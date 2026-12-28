@@ -1202,7 +1202,8 @@ class GceVmInstance(VmInstance):
                 raise InventoryUnavailable("no GCP project recorded or configured")
             client = compute_v1.InstancesClient(credentials=self._get_gcp_credentials())
             request = compute_v1.AggregatedListInstancesRequest(project=project, filter=labels)
-            pages = iter(client.aggregated_list(request=request))
+            # The pager's construction fetches the first page: off the event loop, like every later page.
+            pages = iter(await asyncio.to_thread(client.aggregated_list, request=request))
         except InventoryUnavailable:
             raise
         except Exception as exc:

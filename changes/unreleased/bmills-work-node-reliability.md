@@ -326,3 +326,14 @@
   waiting for the cloud's reply, with no answer recorded, is no longer continued automatically. Every runner record
   carries the backend registration, so a replacement backend can take over an unfinished launch. A Stop's deletion now
   uses the read's own result.
+- Continuing an interrupted launch read is now one provider read (the launch's requests and the VM list together) and
+  one decision on everything it found, for a launch already bound to its VM as for one that is not: a VM the list
+  shows existing is never treated as deleted, a VM the EC2 list shows terminating is recorded as being deleted, and
+  new evidence of an unknown outcome or a pending deletion stops binding, deletion and release. A launch interrupted while waiting for the cloud's reply is
+  continued again once that request has the VM's ID or the cloud's operation reference recorded, including an ID kept
+  only in the read's own record when every database write failed (only one with neither stays unresolved). A VM kept attributed to no request now records its zone and name, and the next Stop confirms its
+  deletion by reading exactly that VM, so a node whose stray VM an operator deleted can be released; the zone and name
+  survive a database write outage, and such a VM recorded earlier without them stays unresolved instead of making the
+  launch record unreadable. The GCP VM list no
+  longer fetches its first page on the event loop, and a malformed carried request key keeps a node unresolved instead
+  of raising.

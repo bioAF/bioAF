@@ -26,6 +26,9 @@ class ManagedInstance:
     # The request-side value the provider itself ties to this VM (normalized evidence, the adapter's to read: the
     # ClientToken the instance reports, the insert operation that names exactly this VM). None: unverified.
     answered_by: str | None = None
+    # The provider's deletion state for it, normalized (``work_node_evidence.DELETION_*``); None when the read did not
+    # say (an inventory record of a VM being terminated reports ``deleting``).
+    deletion: str | None = None
 
 
 @dataclass(frozen=True)

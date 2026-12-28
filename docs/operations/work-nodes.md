@@ -222,14 +222,20 @@ container restarts, or when a replacement backend container starts and its start
 records itself as the installation's backend (`work_node_backend_runner` in the platform configuration), which hands
 over every read the container it replaced left open. Until a replacement's registration is saved, a read held by
 another container is treated as still running. The next Stop or check of that node then reads the same VMs again in
-full, including its verification, and also lists every VM labelled for that work node in the project or Region the
-launch recorded (never the configured one), keeping each one as it is listed; a VM found only there is kept attributed
-to no request (`launch_journal.listed`) and keeps the node unresolved until it is proven deleted. The list must be read
-in full and must include every VM the other reads found; a page that cannot be read, a listed VM without an immutable
-ID, or a list missing a VM that exists leaves the record for the next continuation. All of it runs within the one
-settlement time limit, and the record is cleared only once all of it finishes. A read interrupted while it was waiting
-for the cloud's reply to a launch request, with no answer recorded, is never continued automatically: that reply cannot
-be read again, so the node stays unresolved with its keys kept and needs the escalation below. A read interrupted
+full, together with a list of every VM labelled for that work node in the project or Region the launch recorded (never
+the configured one), and decides once on everything that one read found, including its verification, whether or not
+the node was already bound to its VM. A VM the list shows being terminated is recorded as being deleted. Each listed VM is
+kept as its page arrives; a VM found only there is kept attributed to no request, with its zone and name
+(`launch_journal.listed`), and keeps the node unresolved until a read of exactly that VM where it was listed proves it
+deleted (for example after an operator deletes it in the cloud console, the next Stop confirms it and releases). A VM
+the list shows existing is never treated as deleted, whatever the other reads said. The list must be read in full and
+must include every VM the other reads found; a page that cannot be read, a listed VM without an immutable ID, or a list
+missing a VM that exists leaves the record for the next continuation. All of it runs within the one settlement time
+limit, and the record is cleared only once all of it finishes. A read interrupted while it was waiting for the cloud's
+reply to a launch request is continued once that request has the VM's ID or the cloud's operation reference recorded
+(in the node's record, or in the read's own record when the database writes failed);
+with neither recorded, the reply cannot be read again, so the node stays unresolved with its keys kept and needs the
+escalation below. A read interrupted
 before it asked the cloud anything clears its own record. If a node stays `stop_failed` with an unknown state after
 the backend has restarted, escalate to bioAF support with the node ID; never edit the node's record, its launch journal
 or the platform configuration. The first reply to a launch is kept the same way: if saving it fails, the VM it named is

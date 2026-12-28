@@ -19,7 +19,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
 if TYPE_CHECKING:
     from app.platform.work_node_evidence import Removal
@@ -145,8 +145,11 @@ class LaunchJournal:
     deletions: tuple[str, ...] = ()
     # Every immutable ID the provider reported for this launch (by its own labels, tags or token) that no live
     # request's evidence names, attributed to none (evidence, never shortened): such a VM is never authorized and keeps
-    # the launch unresolved until it is proven deleted.
+    # the launch unresolved until a read of exactly it, where it was listed (``located``), proves it deleted.
     listed: tuple[str, ...] = ()
+    # Where each listed VM was listed: ID -> (zone, name). One without a location cannot be read by itself, so it keeps
+    # the launch unresolved.
+    located: dict = field(default_factory=dict)
     # A persisting settlement read in progress (its token): written before the read, cleared once nothing it observed
     # can have been lost. One left behind means an observation may never have reached the database: the launch stays
     # unresolved for authorization (only a proven removal resolves it). Bookkeeping, not part of the fingerprint.
@@ -200,7 +203,7 @@ class LaunchJournal:
         if self.deletions:
             doc["deletions"] = list(self.deletions)
         if self.listed:
-            doc["listed"] = list(self.listed)
+            doc["listed"] = [_listed_entry(i, self.located.get(i)) for i in self.listed]
         if self.open_read:
             doc["open_read"] = self.open_read
         if self.reserved_at:
@@ -218,23 +221,49 @@ class LaunchJournal:
 _REMOVAL_REQUIRED = ("instance_name", "zone", "proven_at")
 
 
-def _deletions(doc: dict, name: str = "deletions") -> tuple[str, ...]:
-    raw = _field(doc, name, list) or []
+def _deletions(doc: dict) -> tuple[str, ...]:
+    raw = _field(doc, "deletions", list) or []
     if not all(isinstance(i, str) and i for i in raw):
-        raise JournalError(f"malformed launch {name}")
+        raise JournalError("malformed launch deletions")
     return tuple(raw)
 
 
-def validate_removal(raw: dict, requests) -> "Removal":
+def _listed_entry(iid: str, where) -> dict:
+    zone, name = where or (None, None)
+    return {"id": iid, **({"zone": zone, "name": name} if zone and name else {})}
+
+
+def _listed(doc: dict) -> dict:
+    """The listed VMs (``listed``, in order) and where each was listed (``located``), as one validated record."""
+    ids, located = [], {}
+    for entry in _field(doc, "listed", list) or []:
+        if isinstance(entry, str) and entry:
+            ids.append(entry)  # recorded before locations were kept: unresolved until a read of it is possible
+            continue
+        if not (isinstance(entry, dict) and isinstance(entry.get("id"), str) and entry["id"]):
+            raise JournalError("malformed launch listed VM")
+        zone, name = entry.get("zone"), entry.get("name")
+        if (zone is None) != (name is None) or any(
+            v is not None and not (isinstance(v, str) and v) for v in (zone, name)
+        ):
+            raise JournalError("malformed launch listed VM")
+        ids.append(entry["id"])
+        if zone:
+            located[entry["id"]] = (zone, name)
+    return {"listed": tuple(ids), "located": located}
+
+
+def validate_removal(raw: dict, requests, listed: dict | None = None) -> "Removal":
     """A removal record as every reader validates it (``JournalError`` when it does not agree with the launch)."""
-    removal = _removal(raw, requests)
+    removal = _removal(raw, requests, listed)
     assert removal is not None
     return removal
 
 
-def _removal(raw: dict | None, requests) -> "Removal | None":
+def _removal(raw: dict | None, requests, listed: dict | None = None) -> "Removal | None":
     """A recorded removal, validated against the launch it belongs to: every ID it names is one this launch's
-    requests named, its zone is one of theirs, its operation (when recorded) is one of their own references, and
+    requests named or one reported for it and attributed to none (``listed``: ``_listed``'s record), its zone is one of
+    theirs, its operation (when recorded) is one of their own references, and
     its identity fields are all present. Anything else is unreadable evidence, never a removal anyone trusts."""
     if raw is None:
         return None
@@ -246,10 +275,12 @@ def _removal(raw: dict | None, requests) -> "Removal | None":
         raise JournalError("a launch removal is missing its identity")
     _timestamps(raw.get("proven_at"))
     live = [r for r in requests if r.state != "refused"]
-    named = {i for r in live for i in r.named_ids}
+    listed = listed or {"listed": (), "located": {}}
+    named = {i for r in live for i in r.named_ids} | set(listed["listed"])
     if not set(ids) <= named:
         raise JournalError("a launch removal names a VM its launch never named")
-    zones = {str(r.zone).rsplit("/", 1)[-1] for r in live if r.zone}
+    places = [*(r.zone for r in live), *(zone for zone, _name in listed["located"].values())]
+    zones = {str(z).rsplit("/", 1)[-1] for z in places if z}
     if zones and str(raw["zone"]).rsplit("/", 1)[-1] not in zones:
         # A launch that recorded zones: the removal is in one of them (a request recorded by subnet alone, as the
         # earlier release and single-subnet EC2 do, records no zone to compare; the provider's proof checked it).
@@ -498,9 +529,9 @@ def _read_v1(doc: dict) -> LaunchJournal:
     return LaunchJournal(
         version=1,
         requests=tuple(requests),
-        removal=_removal(_field(doc, "removal", dict), requests),
+        removal=_removal(_field(doc, "removal", dict), requests, _listed(doc)),
         deletions=_deletions(doc),
-        listed=_deletions(doc, "listed"),
+        **_listed(doc),
         **_bookkeeping(doc),
     )
 
@@ -562,9 +593,9 @@ def _read_v2(doc: dict) -> LaunchJournal:
         reserved_at=_field(doc, "reserved_at", str),
         reservation=_field(doc, "reservation", dict),
         answer=_field(doc, "answer", dict),
-        removal=_removal(_field(doc, "removal", dict), requests),
+        removal=_removal(_field(doc, "removal", dict), requests, _listed(doc)),
         deletions=_deletions(doc),
-        listed=_deletions(doc, "listed"),
+        **_listed(doc),
         sent=sent,
         **_bookkeeping(doc),
     )
@@ -579,14 +610,29 @@ class ReadMarker:
     evidence it never persisted. ``scope``: what it reads (``launch``, ``bound`` or ``send``). ``owner``: the process
     holding it (a runner record: container, start, PID, process token and backend registration generation), None when
     unknown. ``inherits``: it continues an interrupted read. ``carried``: observations it could not persist as evidence,
-    written into the marker instead (``(pairs, deletions)``), validated against the launch; None when what it carries is
-    malformed or names no live recorded request (then nothing may take it over)."""
+    written into the marker instead (``Carried``), validated against the launch; None when what it carries is malformed
+    or names no live recorded request (then nothing may take it over)."""
 
     token: str
     scope: str
     owner: dict | None
     inherits: bool
-    carried: tuple[frozenset, frozenset] | None
+    carried: "Carried | None"
+
+
+class Carried(NamedTuple):
+    """Evidence a read could not persist, carried in its marker: the same evidence ``persist`` writes. ``pairs``:
+    ``(request key or None, ID)``; ``deletions``: IDs; ``located``: ``(ID, zone, name)`` for VMs attributed to none."""
+
+    pairs: frozenset = frozenset()
+    deletions: frozenset = frozenset()
+    located: frozenset = frozenset()
+
+    def __bool__(self) -> bool:
+        return bool(self.pairs or self.deletions or self.located)
+
+    def where(self) -> dict:
+        return {iid: (zone, name) for iid, zone, name in self.located}
 
 
 def marker_token(*, scope: str, owner: dict, inherits: bool = False, carried=None, unique: str) -> str:
@@ -603,9 +649,11 @@ def marker_token(*, scope: str, owner: dict, inherits: bool = False, carried=Non
         doc["g"] = owner["generation"]
     if inherits:
         doc["i"] = True
-    if carried and (carried[0] or carried[1]):
-        pairs = sorted(([k, i] for k, i in carried[0]), key=lambda p: (p[0] or "", p[1]))
-        doc["l"] = {"pairs": pairs, "deletions": sorted(carried[1])}
+    if carried:
+        pairs = sorted(([k, i] for k, i in carried.pairs), key=lambda p: (p[0] or "", p[1]))
+        doc["l"] = {"pairs": pairs, "deletions": sorted(carried.deletions)}
+        if carried.located:
+            doc["l"]["located"] = sorted([list(entry) for entry in carried.located])
     return json.dumps(doc, sort_keys=True, default=str)
 
 
@@ -639,23 +687,32 @@ def read_marker(token: str | None, journal: "LaunchJournal | None" = None) -> Re
     )
 
 
-def _carried(doc: dict, journal) -> tuple[frozenset, frozenset] | None:
+def _carried(doc: dict, journal) -> Carried | None:
     if "l" not in doc:
-        return frozenset(), frozenset()
+        return Carried()
     lost = doc.get("l")
     if not isinstance(lost, dict) or journal is None:
         return None
-    pairs, deletions = lost.get("pairs", []), lost.get("deletions", [])
-    if not isinstance(pairs, list) or not isinstance(deletions, list):
+    pairs, deletions, located = lost.get("pairs", []), lost.get("deletions", []), lost.get("located", [])
+    if not isinstance(pairs, list) or not isinstance(deletions, list) or not isinstance(located, list):
         return None
     live = {r.key for r in journal.requests if r.state != "refused"}
     kept = set()
     for pair in pairs:
         if not (isinstance(pair, list) and len(pair) == 2 and isinstance(pair[1], str) and pair[1]):
             return None
-        if pair[0] is not None and pair[0] not in live:
+        if pair[0] is not None and (not isinstance(pair[0], str) or pair[0] not in live):
             return None
         kept.add((pair[0], pair[1]))
     if not all(isinstance(d, str) and d for d in deletions):
         return None
-    return frozenset(kept), frozenset(deletions)
+    unattributed = {i for k, i in kept if k is None}
+    places = set()
+    for entry in located:
+        # Only where a carried VM attributed to no request was listed: its ID, zone and name, all text.
+        if not (isinstance(entry, list) and len(entry) == 3 and all(isinstance(v, str) and v for v in entry)):
+            return None
+        if entry[0] not in unattributed:
+            return None
+        places.add(tuple(entry))
+    return Carried(frozenset(kept), frozenset(deletions), frozenset(places))

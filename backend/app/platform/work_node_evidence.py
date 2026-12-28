@@ -83,18 +83,22 @@ async def with_listing(facts: LaunchFacts, list_pages, *, session_id, attempt_id
     records before it reads the next and raises when any page cannot be read).
 
     Each VM listed and not already among ``facts`` is reported as ``(None, ID)`` (attributed to no request, never by
-    position) as its page arrives. The result is incomplete when any page could not be read (what earlier pages showed
-    is already reported), when a record of this launch carries no immutable ID, or when the listing omits a VM the
-    request reads found visible (a listing that lags proves nothing). Only facts: the verdict decides."""
+    position) with where it was listed (``located``) as its page arrives, and every deletion a listing record reports
+    (``ManagedInstance.deletion``, known VMs included) is reported as deletion evidence, so ``report`` is required
+    whenever a listing may report one. A VM the listing shows is visible, whatever the request reads said
+    (contradictory evidence the verdict never resolves in favour of removal). The result is incomplete when any page could not be read (what earlier pages showed is already
+    reported), when a record of this launch carries no immutable ID, or when the listing omits a VM the request reads
+    found visible (a listing that lags proves nothing). Only facts: the verdict decides."""
     from dataclasses import replace
 
     known = {i.id for i in facts.instances}
     listed: set[str] = set()
+    deleting: set[str] = set()  # IDs a listing record reports being deleted (known ones included)
     added: dict[str, InstanceFact] = {}
     anonymous: list[object] = []
 
     async def on_page(page) -> None:
-        new = []
+        new, where, gone = [], {}, set()
         for record in page:
             if str(getattr(record, "session_id", "") or "") != str(session_id):
                 continue
@@ -105,6 +109,9 @@ async def with_listing(facts: LaunchFacts, list_pages, *, session_id, attempt_id
                 anonymous.append(record)
                 continue
             listed.add(iid)
+            if getattr(record, "deletion", None) in (DELETION_DELETING, DELETION_DELETED) and iid not in deleting:
+                deleting.add(iid)
+                gone.add(iid)
             if iid not in known and iid not in added:
                 added[iid] = InstanceFact(
                     id=iid,
@@ -116,8 +123,9 @@ async def with_listing(facts: LaunchFacts, list_pages, *, session_id, attempt_id
                     state=getattr(record, "state", None),
                 )
                 new.append((None, iid))
-        if new and report is not None:
-            await report(frozenset(new), frozenset())  # a failure stops the read
+                where[iid] = (getattr(record, "zone", None), getattr(record, "name", None))
+        if (new or gone) and report is not None:
+            await report(frozenset(new), frozenset(gone), located=where)  # a failure stops the read
 
     complete = facts.complete
     try:
@@ -126,7 +134,31 @@ async def with_listing(facts: LaunchFacts, list_pages, *, session_id, attempt_id
         complete = False
     if anonymous or any(i.visible and i.id not in listed for i in facts.instances):
         complete = False
-    return replace(facts, instances=(*facts.instances, *added.values()), complete=complete)
+
+    # A VM the listing shows exists, whatever the request reads said. Its deletion is already reported as evidence
+    # (above), which the verdict refuses before anything else about that VM.
+    instances = tuple(replace(i, visible=True) if i.id in listed else i for i in (*facts.instances, *added.values()))
+    return replace(facts, instances=instances, complete=complete)
+
+
+def observed_fact(iid: str, zone: str, name: str, observation) -> InstanceFact | None:
+    """The fact an observation of exactly the VM ``iid`` where it was listed (reported for the launch, attributed to
+    no request) establishes, judged as a bound VM's release is (``proves_released``): deleted when it proves this VM
+    gone, otherwise visible unless absent, with the observation's own deletion facts. None when the read failed."""
+    from app.platform.work_node_inventory import proves_released
+
+    if observation.state == "unknown":
+        return None
+    gone = proves_released(observation)
+    absent = observation.state in ("absent", "terminated")
+    return InstanceFact(
+        id=iid,
+        visible=not gone and not absent,
+        deletion=DELETION_DELETED if gone else (DELETION_UNKNOWN if absent else observation.deletion),
+        name=name,
+        zone=zone,
+        state=observation.state,
+    )
 
 
 @dataclass(frozen=True, eq=False)  # compared as the mapping it is stored as

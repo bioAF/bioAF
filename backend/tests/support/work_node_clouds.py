@@ -877,7 +877,7 @@ def launch_facts_mock(outcome=None, *, side_effect=None):
     ``side_effect``, an old-style settle coroutine or an exception, returns or raises)."""
     from unittest.mock import AsyncMock
 
-    async def facts(requests, *, session_id=None, attempt_id=None, deployment=None, report=None):
+    async def facts(requests, *, session_id=None, attempt_id=None, deployment=None, report=None, inventory=False):
         result = outcome
         if isinstance(side_effect, BaseException) or (
             isinstance(side_effect, type) and issubclass(side_effect, BaseException)
