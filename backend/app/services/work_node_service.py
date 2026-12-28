@@ -1855,15 +1855,14 @@ class WorkNodeService:
         """Validate the heartbeat token and record the node's report (its liveness and, when known, the login policy
         it applied) through the one guarded reporting write, re-checked on the row as committed: a heartbeat that
         waited on a Stop that recorded the node stopped writes nothing. True when recorded."""
-        from app.services.work_node_records import record_node_report
+        from app.services.work_node_records import HEARTBEAT_STATUSES, record_node_report
 
-        statuses = ("running", "starting", "stopping", "stop_failed")
         row = (
             await session.execute(
                 select(ComputeSession.organization_id, ComputeSession.heartbeat_token).where(
                     ComputeSession.id == session_id,
                     ComputeSession.session_type == "ssh",
-                    ComputeSession.status.in_(statuses),
+                    ComputeSession.status.in_(HEARTBEAT_STATUSES),
                 )
             )
         ).first()
@@ -1873,10 +1872,8 @@ class WorkNodeService:
             session,
             node_id=session_id,
             org_id=row.organization_id,
-            statuses=statuses,
             received_at=datetime.now(timezone.utc),
             policy=ssh_policy_status,
-            record_failure=False,
         )
 
     @staticmethod

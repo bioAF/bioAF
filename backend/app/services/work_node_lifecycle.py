@@ -1746,6 +1746,21 @@ class _DurableRead:
                 raise
             logger.warning("A launch read could not record its marker; nothing is read")
             return False
+        if written is None and held is not None:
+            # The marker it selected may have been cleared by its own reader finishing since this read was handed its
+            # evidence. Acquisition reconciles that itself: a fresh marker, guarded by the same evidence
+            # (``_BINDING_HELD`` accepts the selected marker cleared with nothing else changed, and the marker
+            # write requires none recorded). A replaced marker, new evidence or another VM still fails.
+            fresh = marker_token(scope=self._scope, owner=launch_runner(), inherits=False, unique=uuid.uuid4().hex)
+            try:
+                written = await self._marker(None, fresh, True)
+            except BaseException as exc:
+                if isinstance(exc, asyncio.CancelledError):
+                    raise
+                written = None
+            if written is not None:
+                held, token = None, fresh
+                doc = {**{k: v for k, v in self._raw.items() if k != "open_read"}, "open_read": token}
         if written is None:
             self._superseded = True  # the evidence or marker it selected is no longer the row's
             return False
@@ -1944,7 +1959,6 @@ async def observe_bound(
     from app.database import async_session_factory
 
     session_factory = session_factory or async_session_factory
-    binding = await revalidated(binding, session_factory)
     readable, journal = _journal_of_binding(binding)
     if not readable:
         return InstanceObservation(state="unknown")
@@ -2044,23 +2058,6 @@ async def delete_bound(adapter, binding: dict, *, on_sent=None, session_factory=
     if result.value is not None:
         return result.value
     return None if started else False
-
-
-async def revalidated(binding: dict, session_factory) -> dict:
-    """``binding`` checked against the row at the one observation boundary (``observe_bound``): when it carries a read
-    marker and the row holds the same binding with only that finished read's marker cleared (``binding_held``), the
-    row's journal replaces its own, so every caller (Stop, reports, readiness) observes and later writes on what is
-    recorded. Anything else is returned unchanged: a real change still fails the read's guarded writes."""
-    from app.services.work_node_records import binding_doc, binding_held
-
-    raw = binding.get("raw_journal")
-    if not (isinstance(raw, dict) and raw.get("open_read")) or not binding.get("session_id"):
-        return binding
-    current = await current_binding(session_factory, binding["session_id"], _org_of(binding))
-    if current is None:
-        return binding
-    candidate = {**binding, "raw_journal": current.get("raw_journal")}
-    return candidate if binding_held(binding_doc(binding), binding_doc(candidate)) else binding
 
 
 def adopt_observed(binding: dict, observation) -> dict:

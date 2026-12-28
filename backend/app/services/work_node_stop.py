@@ -24,7 +24,7 @@ from __future__ import annotations
 import asyncio
 import re
 import logging
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 import contextvars
 from datetime import datetime, timedelta, timezone
 
@@ -848,28 +848,32 @@ def _adopt(claim, binding: dict, observation) -> dict:
 
 
 async def _confirm_gone(adapter, binding: dict):
-    """Poll after this VM's termination was accepted, until the provider proves it gone (``proves_released``); the
-    proving observation (the caller adopts it, ``_adopt``), or None. Each poll observes through the one observation
-    boundary, which revalidates the binding against the row (``observe_bound``)."""
+    """Poll after this VM's termination was accepted, until the provider proves it gone (``proves_released``). Each
+    poll observes on the journal the previous poll's own guarded read left (``adopt_observed``), inconclusive ones
+    included: a poll that took over an interrupted read and kept its marker hands that marker to the next poll, never
+    the binding it started from. The observation the polls ended on (proving or not; the caller adopts it, ``_adopt``,
+    and judges it, ``_record_release``), carrying the journal they left, or None when no poll answered."""
     import asyncio
 
     from app.platform.work_node_inventory import proves_released
+    from app.services.work_node_lifecycle import adopt_observed, observe_bound
 
+    last = None
     try:
         for _ in range(DELETE_POLLS):
-            from app.services.work_node_lifecycle import observe_bound
-
             # Confirming this Stop's own deletion: another VM it reports is kept as evidence; the expected deletion of
             # its own target is not new evidence.
             observation = await asyncio.wait_for(
                 observe_bound(adapter, binding, own_deletion=True), timeout=_bounded(60)
             )
+            binding = adopt_observed(binding, observation)
+            last = replace(observation, evidence_journal=binding.get("raw_journal"))
             if proves_released(observation):
-                return observation
+                return last
             await asyncio.sleep(_bounded(DELETE_POLL_INTERVAL))
     except TimeoutError:
         pass  # the attempt's time ran out: the deletion stays outstanding for the next attempt
-    return None
+    return last
 
 
 async def _record_release(claim, binding: dict, observation, *, evidence_gap: str | None = None) -> bool:

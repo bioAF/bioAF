@@ -9,6 +9,8 @@ SSH policy report can land in any order and all of them survive.
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
+from datetime import datetime
 import logging
 
 from sqlalchemy import text
@@ -573,8 +575,26 @@ def binding_doc(binding: dict) -> dict:
     }
 
 
-# The login-policy states a node may report (plan 03B); anything else is ignored.
-POLICY_STATES = ("applied", "failed", "failed_closed")
+# Who may report, by source (``record_node_report``): a report round contacts running nodes and nodes a failed Stop
+# kept running, only while they hold everything the contact needs; a node's token heartbeat is accepted from
+# launch to Stop. Every reporting query uses these (``work_node_reports._eligible``, ``record_heartbeat``).
+REPORT_STATUSES = ("running", "stop_failed")
+HEARTBEAT_STATUSES = ("starting", "running", "stopping", "stop_failed")
+REPORTABLE = (
+    f"session_type = 'ssh' AND status IN ({', '.join(repr(s) for s in REPORT_STATUSES)}) "
+    "AND node_trust_version IS NOT NULL AND sync_private_key IS NOT NULL AND host_public_key IS NOT NULL "
+    "AND gce_instance_name IS NOT NULL"
+)
+
+
+@dataclass(frozen=True)
+class ReportRound:
+    """What a report round holds when it records its outcome: the launch, the binding it selected (``binding_doc``)
+    and its own report claim (``report_attempted_at``)."""
+
+    attempt: str | None
+    binding: dict
+    claimed_at: datetime
 
 
 async def record_node_report(
@@ -582,62 +602,62 @@ async def record_node_report(
     *,
     node_id: int,
     org_id: int,
-    statuses: tuple[str, ...],
-    received_at,
+    received_at: datetime,
     policy: str | None,
+    report_round: ReportRound | None = None,
     failure: str | None = None,
-    record_failure: bool = True,
-    policy_after=None,
-    held: str = "",
-    params: dict | None = None,
 ) -> bool:
     """The one write of a node's reporting fields (``heartbeat_at``, ``report_failure``, ``ssh_policy_status``), from
-    the backend's report round and the node's token heartbeat alike, as one guarded statement re-evaluated on the row
-    as committed when it waits on another transaction (a Stop's): only this Organization's SSH session, still in one
-    of ``statuses``, and still what the caller holds (``held``, an extra clause over ``params``: the report's binding
-    and its own report claim, or the heartbeat's token).
+    the backend's report round (``report_round``) and the node's token heartbeat (None) alike, as one guarded
+    statement re-evaluated on the row as committed when it waits on another transaction (a Stop's).
 
-    ``failure`` None is a received report: ``heartbeat_at`` moves to ``received_at`` (never backwards) and the policy
-    (only a known state) is kept unless newer liveness evidence was recorded after ``policy_after`` (the report's own
-    claim): a newer report or heartbeat keeps its policy. Otherwise ``failure`` is recorded (``record_failure``) and
-    nothing else changes. True when written. In the caller's transaction."""
-    policy = policy if failure is None and policy in POLICY_STATES else None
+    Eligibility is the source's: a round requires ``REPORTABLE`` and still its launch, binding and claim; a heartbeat
+    requires this Organization's SSH session in ``HEARTBEAT_STATUSES``. Freshness is never optional: the evidence is
+    dated by the round's claim or the heartbeat's receipt, and its policy (only a known state) is written only while
+    no newer liveness was recorded (``heartbeat_at`` after that date): a delayed write never replaces a newer report's
+    or heartbeat's policy. ``failure`` (a round's only) is recorded and nothing else changes; a received report moves
+    ``heartbeat_at`` to ``received_at``, never backwards. True when written. In the caller's transaction."""
+    from app.adapters.work_nodes.node_ssh import REPORTED_POLICY_STATES
+
+    policy = policy if failure is None and policy in REPORTED_POLICY_STATES else None
+    if report_round is None:
+        held, dated, params = f"status IN ({', '.join(repr(s) for s in HEARTBEAT_STATUSES)})", received_at, {}
+    else:
+        held = (
+            f"{REPORTABLE} AND launch_attempt_id IS NOT DISTINCT FROM CAST(:attempt AS text) "
+            f"AND report_attempted_at = CAST(:claimed AS timestamptz) AND {_BINDING_HELD}"
+        )
+        dated = report_round.claimed_at
+        params = {
+            "attempt": report_round.attempt,
+            "claimed": report_round.claimed_at,
+            "binding": _doc(report_round.binding),
+        }
     result = await db.execute(
         text(
             "UPDATE compute_sessions SET "
             "heartbeat_at = CASE WHEN CAST(:failure AS text) IS NULL "
             "THEN GREATEST(COALESCE(heartbeat_at, CAST(:at AS timestamptz)), CAST(:at AS timestamptz)) "
             "ELSE heartbeat_at END, "
-            "report_failure = CASE WHEN CAST(:record_failure AS boolean) THEN CAST(:failure AS text) "
-            "ELSE report_failure END, "
-            "provider_metadata = CASE WHEN CAST(:policy AS text) IS NOT NULL AND (CAST(:after AS timestamptz) IS NULL "
-            "OR heartbeat_at IS NULL OR heartbeat_at <= CAST(:after AS timestamptz)) "
+            "report_failure = CASE WHEN CAST(:is_round AS boolean) THEN CAST(:failure AS text) ELSE report_failure END, "
+            "provider_metadata = CASE WHEN CAST(:policy AS text) IS NOT NULL "
+            "AND (heartbeat_at IS NULL OR heartbeat_at <= CAST(:dated AS timestamptz)) "
             "THEN COALESCE(provider_metadata, '{}'::jsonb) || jsonb_build_object('ssh_policy_status', CAST(:policy AS text)) "
             "ELSE provider_metadata END "
-            f"WHERE {_GUARD} AND status = ANY(CAST(:statuses AS text[])) {held} RETURNING id"
+            f"WHERE {_GUARD} AND {held} RETURNING id"
         ),
         {
-            **(params or {}),
+            **params,
             "failure": failure,
-            "record_failure": record_failure,
+            "is_round": report_round is not None,
             "at": received_at,
             "policy": policy,
-            "after": policy_after,
-            "statuses": list(statuses),
+            "dated": dated,
             "id": node_id,
             "org": org_id,
         },
     )
     return result.first() is not None
-
-
-# What a report round's completion still holds (``record_node_report``): the node still reportable, under the same
-# launch, the binding the round selected (``_BINDING_HELD``) and the round's own report claim, not a later one.
-REPORT_HELD = (
-    "AND node_trust_version IS NOT NULL AND sync_private_key IS NOT NULL AND host_public_key IS NOT NULL "
-    "AND gce_instance_name IS NOT NULL AND launch_attempt_id IS NOT DISTINCT FROM CAST(:attempt AS text) "
-    f"AND report_attempted_at = CAST(:claimed AS timestamptz) AND {_BINDING_HELD}"
-)
 
 
 def binding_held(expected: dict | None, current: dict) -> bool:

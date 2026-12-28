@@ -216,13 +216,15 @@ clears the record only once all of it is saved. While a read is open, nothing ab
 deleted or released, and login-key replacement waits. A read that finishes without finding anything new only clears its record, which
 is not a change to the node: a Stop requested while another check of the same VM was finishing goes ahead instead of
 answering "already stopping" or ending with an unknown state. A Stop that continues an interrupted deletion
-confirmation and proves the VM gone records `stopped` on that proof. Every check of a VM compares the node's record as it now stands, so a check that
-starts just after another one finished reads the VM normally.
+confirmation and proves the VM gone records `stopped` on that proof, even when one of its checks could not list the
+VMs: each later check continues from the last. A check that starts just after another one finished, including a Stop
+of a launch whose VM discovery just finished, reads the VM normally; a check still running elsewhere, a replaced
+record or another VM still stops it.
 
 A node's liveness report and the login policy it applied are recorded only while it is still that Organization's
 running (or Stop-kept) work node with the same VM, and a report round records its result only while no later round has
-replaced it: a slow, older report never overwrites a newer report's or heartbeat's policy (for example `failed_closed`
-with `applied`), and a heartbeat that arrives while a Stop is finishing records nothing once the node is `stopped`. If the database stops accepting writes in the middle of a
+replaced it: a slow, older report or heartbeat never overwrites a newer report's or heartbeat's policy (for example
+`failed_closed` with `applied`), and a heartbeat that arrives while a Stop is finishing records nothing once the node is `stopped`. If the database stops accepting writes in the middle of a
 read, the record stays: the launch keeps its keys and Stop ends `stop_failed` with an unknown state, even if every VM
 you can see is gone, because the app cannot know what that read saw. When the evidence itself cannot be saved, the
 app writes what it saw into that record instead, so whoever continues saves it first. The record names the process that

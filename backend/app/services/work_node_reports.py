@@ -23,12 +23,13 @@ import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import or_, select, update
+from sqlalchemy import or_, select, text, update
 
 from app import runtime
 from app.adapters.registry import get_work_node_adapter
 from app.adapters.work_nodes.node_ssh import REPORT_FAILURES, REPORT_REPORTED, REPORT_UNAVAILABLE, REPORT_UNREACHABLE
 from app.models.notebook_session import ComputeSession
+from app.services.work_node_records import REPORT_STATUSES, REPORTABLE
 from app.platform.work_node_inventory import binding_of
 
 logger = logging.getLogger("bioaf.work_node_reports")
@@ -39,8 +40,8 @@ REPORT_CONCURRENCY = 8
 NODE_DEADLINE_SECONDS = 15
 ROUND_BUDGET_SECONDS = 120
 
-# Running nodes, and nodes a failed Stop kept running.
-ELIGIBLE_STATUSES = ("running", "stop_failed")
+# Running nodes, and nodes a failed Stop kept running (the one definition: ``work_node_records.REPORT_STATUSES``).
+ELIGIBLE_STATUSES = REPORT_STATUSES
 
 
 @dataclass(frozen=True)
@@ -64,14 +65,8 @@ def _binding(target: _Target) -> dict:
 
 
 def _eligible():
-    return (
-        ComputeSession.session_type == "ssh",
-        ComputeSession.status.in_(ELIGIBLE_STATUSES),
-        ComputeSession.node_trust_version.is_not(None),
-        ComputeSession.sync_private_key.is_not(None),
-        ComputeSession.host_public_key.is_not(None),
-        ComputeSession.gce_instance_name.is_not(None),
-    )
+    """A node a report round may contact: the one rule its completion also requires (``REPORTABLE``)."""
+    return (text(REPORTABLE),)
 
 
 def _aware(value: datetime | None) -> datetime | None:
@@ -172,8 +167,7 @@ async def _complete(
 ) -> None:
     """Record a report round's outcome through the one guarded reporting write: a late reply for a node stopped,
     failed, moved, rebound or claimed by a later round changes nothing."""
-    from app.services.work_node_records import REPORT_HELD, binding_doc, record_node_report
-    from app.services.work_node_records import _doc as doc
+    from app.services.work_node_records import ReportRound, binding_doc, record_node_report
 
     failure = None if outcome == REPORT_REPORTED else (outcome if outcome in REPORT_FAILURES else REPORT_UNAVAILABLE)
     async with factory() as session:
@@ -181,17 +175,12 @@ async def _complete(
             session,
             node_id=target.id,
             org_id=target.organization_id,
-            statuses=ELIGIBLE_STATUSES,
             received_at=received_at,
             policy=policy,
             failure=failure,
-            policy_after=claimed_at,
-            held=REPORT_HELD,
-            params={
-                "attempt": target.launch_attempt_id,
-                "claimed": claimed_at,
-                "binding": doc(binding_doc(target.binding)),
-            },
+            report_round=ReportRound(
+                attempt=target.launch_attempt_id, binding=binding_doc(target.binding), claimed_at=claimed_at
+            ),
         )
         await session.commit()
 
