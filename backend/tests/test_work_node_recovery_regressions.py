@@ -6928,3 +6928,399 @@ async def test_keep_actual_conflicts(
             assert row.status == "stopping" and row.stop_claimed_at
         else:
             assert row.provider_instance_id != before.provider_instance_id and not row.stop_claimed_at
+
+
+# -- Round 41: binding handoff and report ownership (independent review of the round 40 state) ---------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+@pytest.mark.parametrize("when", ["control", "before_claim", "after_claim", "at_release", "before_observe"])
+async def test_stop_final_read_handoff(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config, cloud, when
+):
+    """One Stop caller only. Let an in-flight read of the SAME target finish just after selection or claim."""
+    from app.exceptions import ConflictError
+    from app.platform.work_node_inventory import binding_of
+
+    fake = make_cloud(cloud)
+    async with nodes._cloud(session, cloud, fake) as adapter, contextlib.AsyncExitStack() as stack:
+        nid = await nodes._launched_vm(
+            session, cloud, fake, comp_bio_user, seed_environment["ready_version"].id, seed_project.id
+        )
+        before = await nodes._fresh(nid)
+        observed = asyncio.Event()
+        resume = asyncio.Event()
+        original = adapter.observe_instance
+
+        async def held(*a, **kw):
+            answer = await original(*a, **kw)
+            observed.set()
+            await asyncio.wait_for(resume.wait(), 10)
+            return answer
+
+        stack.enter_context(patch.object(adapter, "observe_instance", side_effect=held))
+        reader = asyncio.create_task(life.observe_bound(adapter, binding_of(before)))
+        await asyncio.wait_for(observed.wait(), 10)
+
+        async def finish():
+            resume.set()
+            result = await asyncio.wait_for(reader, 10)
+            assert result.identity_matches and result.state == "running" and not result.evidence_added
+            now = await nodes._fresh(nid)
+            assert not read_journal(now.provider_metadata).open_read
+            assert records.binding_doc(binding_of(now)) == records.binding_doc(binding_of(before))
+
+        claim = service.WorkNodeService._claim_stop
+
+        async def overlap(db, node):
+            if when != "control":
+                assert read_journal(node.provider_metadata).open_read
+            if when == "before_claim":
+                await finish()
+            prior = await claim(db, node)
+            if when == "after_claim":
+                await finish()
+            return prior
+
+        stack.enter_context(patch.object(service.WorkNodeService, "_claim_stop", side_effect=overlap))
+        from app.services import work_node_stop as stop
+
+        release = stop.release
+
+        async def on_release(*a, **kw):
+            await finish()
+            return await release(*a, **kw)
+
+        observe = life.observe_bound
+
+        async def on_observe(*a, **kw):
+            if not resume.is_set():
+                await finish()
+            return await observe(*a, **kw)
+
+        if when == "at_release":
+            stack.enter_context(patch.object(stop, "release", side_effect=on_release))
+        if when == "before_observe":
+            stack.enter_context(patch.object(life, "observe_bound", side_effect=on_observe))
+        if when == "control":
+            await finish()
+        try:
+            outcome = await stop_node(session, comp_bio_user, nid)
+        except ConflictError as e:
+            outcome = "409 " + str(e)
+        finally:
+            resume.set()
+        row = await nodes._fresh(nid)
+        print(
+            "REVIEW read-stop",
+            cloud,
+            when,
+            outcome,
+            row.status,
+            row.stop_failure,
+            row.stop_attempts,
+            bool(row.stop_claimed_at),
+            len(nodes._vm_deletes(cloud, fake)),
+        )
+        assert outcome == "stopped" and not row.sync_private_key and len(nodes._vm_deletes(cloud, fake)) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+@pytest.mark.parametrize(
+    "when",
+    [
+        "clean",
+        "marker",
+        "closed_before_claim",
+        "closed_after_claim",
+        "other_org",
+        "other_type",
+        "later_claim",
+        "later_policy",
+    ],
+)
+async def test_report_handoff(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config, cloud, when
+):
+    """A healthy node reports. Complete a concurrent read at the selected barrier, or change row ownership while the SSH reply is outstanding."""
+    from sqlalchemy import text
+    from app.models.organization import Organization
+    from app.adapters.work_nodes.node_ssh import NodeReport
+    from app.services import work_node_contact as contact, work_node_reports as reports
+    from app.platform.work_node_inventory import binding_of
+
+    fake = make_cloud(cloud)
+    async with nodes._cloud(session, cloud, fake) as adapter, contextlib.AsyncExitStack() as stack:
+        with patch.object(life, "start_readiness") as ready:
+            nid = await nodes._launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+        nodes._boot(cloud, fake)
+        assert await life.observe_readiness(*ready.call_args.args, **ready.call_args.kwargs) == "running"
+        before = await nodes._fresh(nid)
+        dbf = database.async_session_factory
+
+        async def write(sql, **kw):
+            async with dbf() as s:
+                await s.execute(text("UPDATE compute_sessions SET " + sql + " WHERE id=:i"), {"i": nid, **kw})
+                await s.commit()
+
+        if when.startswith("closed_"):
+            original = adapter.observe_instance
+            gate, go = asyncio.Event(), asyncio.Event()
+
+            async def pause(*a, **kw):
+                answer = await original(*a, **kw)
+                gate.set()
+                await asyncio.wait_for(go.wait(), 10)
+                return answer
+
+            stack.enter_context(patch.object(adapter, "observe_instance", side_effect=pause))
+            reader = asyncio.create_task(life.observe_bound(adapter, binding_of(before)))
+            await asyncio.wait_for(gate.wait(), 10)
+
+            async def finish():
+                go.set()
+                assert (await asyncio.wait_for(reader, 10)).identity_matches
+                assert records.binding_doc(binding_of(await nodes._fresh(nid))) == records.binding_doc(
+                    binding_of(before)
+                )
+
+        if when == "marker":
+            await mark(nid, "bound")
+            stack.enter_context(fresh_runner())
+        now = datetime.now(timezone.utc) - (timedelta(minutes=6) if when == "later_claim" else timedelta(0))
+        target = next(t for t in await reports._candidates(dbf, now) if t.id == nid)
+        if when == "closed_before_claim":
+            await finish()
+        if when == "closed_after_claim":
+            old = reports._claim
+
+            async def claim(*a, **kw):
+                got = await old(*a, **kw)
+                await finish()
+                return got
+
+            stack.enter_context(patch.object(reports, "_claim", side_effect=claim))
+        calls = []
+
+        async def reply(*a, **kw):
+            calls.append(True)
+            if when == "other_org":
+                async with dbf() as db:
+                    org = Organization(name="Review org")
+                    db.add(org)
+                    await db.flush()
+                    await db.execute(
+                        text("UPDATE compute_sessions SET organization_id=:org WHERE id=:id"), dict(org=org.id, id=nid)
+                    )
+                    await db.commit()
+            if when == "other_type":
+                await write("session_type='jupyter'")
+            if when == "later_claim":
+                with patch.object(
+                    contact, "read_node_report", return_value=NodeReport(ssh_policy_status="failed_closed")
+                ):
+                    await reports._report_one(dbf, adapter, target, now + timedelta(minutes=6), 15, set())
+                assert (await nodes._fresh(nid)).provider_metadata["ssh_policy_status"] == "failed_closed"
+            if when == "later_policy":
+                async with dbf() as db:
+                    assert await service.WorkNodeService.record_heartbeat(
+                        db, nid, before.heartbeat_token, ssh_policy_status="failed_closed"
+                    )
+                    await db.commit()
+                assert (await nodes._fresh(nid)).provider_metadata["ssh_policy_status"] == "failed_closed"
+            return NodeReport(ssh_policy_status="applied")
+
+        stack.enter_context(patch.object(contact, "read_node_report", side_effect=reply))
+        await reports._report_one(dbf, adapter, target, now, 15, set())
+        row = await nodes._fresh(nid)
+        policy = row.provider_metadata.get("ssh_policy_status")
+        print(
+            "REVIEW report",
+            cloud,
+            when,
+            len(calls),
+            row.report_failure,
+            policy,
+            row.heartbeat_at != before.heartbeat_at,
+            row.report_attempted_at is not None,
+        )
+        if when in ("other_org", "other_type"):
+            assert (
+                calls
+                and row.heartbeat_at == before.heartbeat_at
+                and policy == before.provider_metadata.get("ssh_policy_status")
+            )
+        elif when in ("later_claim", "later_policy"):
+            assert calls and policy == "failed_closed"
+        else:
+            assert calls and policy == "applied" and row.heartbeat_at != before.heartbeat_at and not row.report_failure
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+@pytest.mark.parametrize("timing", ["control", "after_stop", "stop_in_between"])
+async def test_token_receipt_uses_current_row(
+    session,
+    comp_bio_user,
+    seed_environment,
+    seed_project,
+    seed_session_credentials,
+    seed_platform_config,
+    cloud,
+    timing,
+):
+    """An authenticated legacy heartbeat wins or loses to Stop. A heartbeat validated before Stop may finish only while still eligible."""
+    fake = make_cloud(cloud)
+    async with nodes._cloud(session, cloud, fake):
+        with patch.object(life, "start_readiness") as ready:
+            nid = await nodes._launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+        nodes._boot(cloud, fake)
+        assert await life.observe_readiness(*ready.call_args.args, **ready.call_args.kwargs) == "running"
+        start = await nodes._fresh(nid)
+        from sqlalchemy import text
+
+        async def heartbeat(db):
+            accepted = await service.WorkNodeService.record_heartbeat(
+                db, nid, start.heartbeat_token, ssh_policy_status="applied"
+            )
+            await db.commit()
+            return accepted
+
+        async with database.async_session_factory() as db:
+            if timing == "stop_in_between":
+                # Pause Stop only after it has flushed 'stopped' and before it commits. A valid token heartbeat
+                # previously allowed during 'stopping' must recheck once PostgreSQL wakes it on the committed row.
+                pid = await db.scalar(text("SELECT pg_backend_pid()"))
+                audit = service.log_action
+                receipt = []
+
+                async def race(stop_db, *a, **kw):
+                    if kw.get("action") == "stop":
+                        receipt.append(asyncio.create_task(heartbeat(db)))
+                        async with asyncio.timeout(12):
+                            while not receipt[0].done() and not await stop_db.scalar(
+                                text("SELECT pg_backend_pid() = ANY(pg_blocking_pids(:pid))"), dict(pid=pid)
+                            ):
+                                await asyncio.sleep(0.01)
+                    return await audit(stop_db, *a, **kw)
+
+                with patch.object(service, "log_action", side_effect=race):
+                    assert await stop_node(session, comp_bio_user, nid) == "stopped"
+                accepted = await asyncio.wait_for(receipt[0], 12)
+            else:
+                if timing == "after_stop":
+                    assert await stop_node(session, comp_bio_user, nid) == "stopped"
+                accepted = await heartbeat(db)
+        row = await nodes._fresh(nid)
+        print(
+            "REVIEW token",
+            cloud,
+            timing,
+            accepted,
+            row.status,
+            row.provider_metadata.get("ssh_policy_status"),
+            row.heartbeat_at is not None,
+        )
+        if timing == "control":
+            assert accepted and row.heartbeat_at and row.provider_metadata.get("ssh_policy_status") == "applied"
+        else:
+            assert (
+                row.status == "stopped"
+                and not accepted
+                and row.heartbeat_at == start.heartbeat_at
+                and row.provider_metadata.get("ssh_policy_status") == start.provider_metadata.get("ssh_policy_status")
+            )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+@pytest.mark.parametrize("interrupted", [True, False])
+async def test_unconfirmed_poll_returns_current_binding(
+    session,
+    comp_bio_user,
+    seed_environment,
+    seed_project,
+    seed_session_credentials,
+    seed_platform_config,
+    cloud,
+    interrupted,
+):
+    """The confirming polls cannot prove removal. Check that the original operation is still reconciled, including after takeover."""
+    from app.platform.work_node_inventory import binding_of
+    from tests.support.work_node_clouds import FakeGceOperation
+
+    fake = make_cloud(cloud)
+    async with nodes._cloud(session, cloud, fake) as adapter, contextlib.AsyncExitStack() as stack:
+        nid = await nodes._launched_vm(
+            session, cloud, fake, comp_bio_user, seed_environment["ready_version"].id, seed_project.id
+        )
+        with contextlib.ExitStack() as first:
+            if cloud == "aws":
+                first.enter_context(patch.object(fake, "terminate_error", TimeoutError("reply lost")))
+            else:
+
+                def unanswered_delete(project, zone, instance):
+                    fake.calls.append(("delete", dict(project=project, zone=zone, instance=instance)))
+                    op = FakeGceOperation(fake, zone, instance, "running")
+                    op.name = "operation-first-attempt"
+                    fake.operations.append(
+                        dict(
+                            zone=zone,
+                            name=instance,
+                            type="delete",
+                            status="RUNNING",
+                            error=None,
+                            target_id=fake.instances[(zone, instance)].id,
+                            user=fake.caller,
+                            insert_time=datetime.now(timezone.utc).isoformat(),
+                            op_name=op.name,
+                        )
+                    )
+                    return op
+
+                first.enter_context(patch.object(fake, "delete", side_effect=unanswered_delete))
+            assert await stop_node(session, comp_bio_user, nid) == "stop_failed"
+        first_row = await nodes._fresh(nid)
+        state = first_row.provider_metadata["stop"]
+        assert state["delete"] == "sent" and state["save"]["vm"] == first_row.provider_instance_id
+        if cloud == "gcp":
+            fake.operations[-1].update(status="DONE", error="PERMISSION_DENIED")
+        correct = await adapter.settle_deletion(binding_of(first_row), operation=state.get("delete_operation"))
+        assert correct == ("refused" if cloud == "gcp" else "unknown")
+        if interrupted:
+            await mark(nid, "bound")
+        stack.enter_context(fresh_runner())
+        observed = []
+        original = life.observe_bound
+
+        async def see(*a, **kw):
+            answer = await original(*a, **kw)
+            observed.append((answer.state, answer.failure_reason))
+            return answer
+
+        stack.enter_context(patch.object(life, "observe_bound", side_effect=see))
+        query = stack.enter_context(patch.object(adapter, "settle_deletion", wraps=adapter.settle_deletion))
+        result = await stop_node(session, comp_bio_user, nid)
+        final = await nodes._fresh(nid)
+        print(
+            "REVIEW exhausted polls",
+            cloud,
+            interrupted,
+            result,
+            final.stop_failure,
+            len(observed),
+            observed[-1],
+            query.await_count,
+            len(nodes._vm_deletes(cloud, fake)),
+        )
+        assert query.await_count == 1
+        if cloud == "aws":
+            assert (
+                result == "stop_failed"
+                and final.stop_failure == "delete_unconfirmed"
+                and len(nodes._vm_deletes(cloud, fake)) == 1
+            )
+        else:
+            assert result == "stopped" and released_record(final) and len(nodes._vm_deletes(cloud, fake)) == 2
