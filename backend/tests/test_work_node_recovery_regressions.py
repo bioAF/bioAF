@@ -7357,3 +7357,303 @@ async def test_older_report_failure_after_newer_report(
             await reports._report_one(dbf, adapter, target, older, 15, set())
         row = await nodes._fresh(nid)
         assert not row.report_failure and row.heartbeat_at
+
+
+# -- Round 42: observation ownership (independent review of facf7abb) --------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+@pytest.mark.parametrize("mode", ["clean", "fail_one", "fail_all"])
+async def test_confirmation_progress_after_takeover(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config, cloud, mode
+):
+    """An interrupted confirmation. First inventory fails once, or always, or succeeds. A later poll must still reach the provider."""
+    from app.services import work_node_stop as stop
+
+    fake = make_cloud(cloud)
+    async with nodes._cloud(session, cloud, fake), contextlib.AsyncExitStack() as stack:
+        nid = await nodes._launched_vm(
+            session, cloud, fake, comp_bio_user, seed_environment["ready_version"].id, seed_project.id
+        )
+        with patch.object(stop, "_confirm_gone", return_value=None):
+            assert await stop_node(session, comp_bio_user, nid) == "stop_failed"
+        before = await nodes._fresh(nid)
+        assert (before.provider_metadata or {})["stop"]["delete"] == "accepted" and before.stop_attempts == 1
+        await mark(nid, "bound")
+        stack.enter_context(fresh_runner())
+        inventory = []
+        method = "describe_instances" if cloud == "aws" else "aggregated_list"
+        orig = getattr(fake, method)
+
+        def listing(*args, **kw):
+            if cloud == "gcp" or any(f["Name"] == "tag:bioaf-managed" for f in kw.get("Filters", [])):
+                inventory.append(True)
+                if mode == "fail_all" or (mode == "fail_one" and len(inventory) == 1):
+                    raise TimeoutError("inventory temporarily unavailable")
+            return orig(*args, **kw)
+
+        stack.enter_context(patch.object(fake, method, side_effect=listing))
+        observe = life.observe_bound
+        answers = []
+
+        async def check(*a, **kw):
+            o = await observe(*a, **kw)
+            answers.append((o.state, o.failure_reason, bool(o.evidence_journal)))
+            return o
+
+        stack.enter_context(patch.object(life, "observe_bound", side_effect=check))
+        outcome = await stop_node(session, comp_bio_user, nid)
+        after = await nodes._fresh(nid)
+        count = len(inventory)
+        captured = answers[:]
+        retry = await stop_node(session, comp_bio_user, nid) if mode == "fail_one" and outcome != "stopped" else None
+        print(
+            "REVIEW polls",
+            cloud,
+            mode,
+            outcome,
+            after.stop_failure,
+            after.stop_attempts,
+            count,
+            captured[:2],
+            len(captured),
+            retry,
+        )
+        assert count and len(nodes._vm_deletes(cloud, fake)) == 1
+        if mode == "fail_all":
+            assert outcome == "stop_failed" and after.sync_private_key and not released_record(after)
+        else:
+            assert outcome == "stopped" and released_record(after) and not after.sync_private_key
+            if mode == "fail_one":
+                assert count >= 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+@pytest.mark.parametrize("next_writer", ["none", "token", "report"])
+async def test_delayed_token_write(
+    session,
+    comp_bio_user,
+    seed_environment,
+    seed_project,
+    seed_session_credentials,
+    seed_platform_config,
+    cloud,
+    next_writer,
+):
+    """A valid token heartbeat reaches its write, then a newer authenticated receipt commits first."""
+    from app.services import work_node_contact as contact, work_node_reports as reports
+    from app.adapters.work_nodes.node_ssh import NodeReport
+
+    fake = make_cloud(cloud)
+    async with nodes._cloud(session, cloud, fake) as adapter:
+        with patch.object(life, "start_readiness") as ready:
+            nid = await nodes._launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+        nodes._boot(cloud, fake)
+        assert await life.observe_readiness(*ready.call_args.args, **ready.call_args.kwargs) == "running"
+        start = await nodes._fresh(nid)
+        dbf = database.async_session_factory
+
+        async def token(db, policy):
+            ok = await service.WorkNodeService.record_heartbeat(
+                db, nid, start.heartbeat_token, ssh_policy_status=policy
+            )
+            await db.commit()
+            return ok
+
+        async with dbf() as db:
+            waiting, go = asyncio.Event(), asyncio.Event()
+            execute = db.execute
+
+            async def delay(stmt, *args, **kw):
+                if str(stmt).lstrip().upper().startswith("UPDATE"):
+                    waiting.set()
+                    await asyncio.wait_for(go.wait(), 15)
+                return await execute(stmt, *args, **kw)
+
+            with patch.object(db, "execute", side_effect=delay):
+                first = asyncio.create_task(token(db, "applied"))
+                await asyncio.wait_for(waiting.wait(), 10)
+                try:
+                    if next_writer == "token":
+                        async with dbf() as other:
+                            assert await token(other, "failed_closed")
+                    if next_writer == "report":
+                        now = datetime.now(timezone.utc)
+                        target = next(t for t in await reports._candidates(dbf, now) if t.id == nid)
+                        with patch.object(
+                            contact, "read_node_report", return_value=NodeReport(ssh_policy_status="failed_closed")
+                        ) as ssh:
+                            await reports._report_one(dbf, adapter, target, now, 15, set())
+                            ssh.assert_awaited_once()
+                    newer = await nodes._fresh(nid)
+                    if next_writer != "none":
+                        assert (
+                            newer.heartbeat_at
+                            and (newer.provider_metadata or {})["ssh_policy_status"] == "failed_closed"
+                        )
+                finally:
+                    go.set()
+                    accepted = await first
+        final = await nodes._fresh(nid)
+        policy = final.provider_metadata.get("ssh_policy_status")
+        print("REVIEW receipt", cloud, next_writer, accepted, final.heartbeat_at == newer.heartbeat_at, policy)
+        if next_writer == "none":
+            assert accepted and final.heartbeat_at and policy == "applied"
+        else:
+            assert final.heartbeat_at == newer.heartbeat_at and policy == "failed_closed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+@pytest.mark.parametrize("when", ["clean", "finishes_after_claim", "still_reading"])
+async def test_stop_while_unbound_discovery_finishes(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config, cloud, when
+):
+    """An unbound launch with its immutable ID saved. Discovery verifies it. Stop claims it first, then discovery closes its own read and its bind loses as intended."""
+    from app.platform.work_node_inventory import binding_of
+
+    dbf = database.async_session_factory
+    fake = make_cloud(cloud)
+    async with nodes._cloud(session, cloud, fake) as adapter, contextlib.AsyncExitStack() as stack:
+        stack.enter_context(patch.object(life, "start_readiness"))
+        with contextlib.ExitStack() as sending:
+            init_unbound(sending, fake, cloud)
+            nid = await nodes._launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+        nodes._boot(cloud, fake)
+        initial = await nodes._fresh(nid)
+        journal = read_journal(initial.provider_metadata)
+        assert not initial.provider_instance_id and journal.requests[0].named_ids
+        if when != "clean":
+            now = life._now()
+            assert await life._claim_discovery_round(dbf, initial, journal, now)
+            before = await nodes._fresh(nid)
+            observed, resume = asyncio.Event(), asyncio.Event()
+            orig = adapter.observe_instance
+
+            async def held(*a, **kw):
+                answer = await orig(*a, **kw)
+                if not observed.is_set():
+                    assert answer.identity_matches
+                    observed.set()
+                    await asyncio.wait_for(resume.wait(), 15)
+                return answer
+
+            stack.enter_context(patch.object(adapter, "observe_instance", side_effect=held))
+            worker = asyncio.create_task(life._run_round(adapter, dbf, initial, journal, now))
+            await asyncio.wait_for(observed.wait(), 10)
+            claim = service.WorkNodeService._claim_stop
+
+            async def overlap(db, node):
+                assert read_journal(node.provider_metadata).open_read
+                prior = await claim(db, node)
+                assert prior
+                if when == "finishes_after_claim":
+                    resume.set()
+                    await asyncio.wait_for(worker, 10)
+                    closed = await nodes._fresh(nid)
+                    assert not read_journal(closed.provider_metadata).open_read
+                    assert records.binding_doc(binding_of(before)) == records.binding_doc(binding_of(closed))
+                return prior
+
+            stack.enter_context(patch.object(service.WorkNodeService, "_claim_stop", side_effect=overlap))
+        first = len(fake.calls)
+        try:
+            with patch.object(adapter, "launch_facts", wraps=adapter.launch_facts) as facts:
+                status = await stop_node(session, comp_bio_user, nid)
+        finally:
+            if when != "clean":
+                resume.set()
+                await asyncio.wait_for(worker, 10)
+        final = await nodes._fresh(nid)
+        print(
+            "REVIEW unbound",
+            cloud,
+            when,
+            status,
+            final.stop_failure,
+            final.stop_attempts,
+            facts.await_count,
+            len(fake.calls) - first,
+            len(nodes._vm_deletes(cloud, fake)),
+        )
+        if when == "still_reading":
+            assert status == "stop_failed" and final.sync_private_key and not nodes._vm_deletes(cloud, fake)
+        else:
+            assert status == "stopped" and not final.sync_private_key and len(nodes._vm_deletes(cloud, fake)) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+@pytest.mark.parametrize("when", ["clean", "closes", "replacement"])
+async def test_stop_opens_on_committed_marker(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config, cloud, when
+):
+    """One Stop caller only. Let an in-flight read of the SAME target finish just after selection or claim."""
+    from app.exceptions import ConflictError
+    from app.platform.work_node_inventory import binding_of
+
+    fake = make_cloud(cloud)
+    async with nodes._cloud(session, cloud, fake) as adapter, contextlib.AsyncExitStack() as stack:
+        nid = await nodes._launched_vm(
+            session, cloud, fake, comp_bio_user, seed_environment["ready_version"].id, seed_project.id
+        )
+        before = await nodes._fresh(nid)
+        observed = asyncio.Event()
+        resume = asyncio.Event()
+        original = adapter.observe_instance
+
+        async def held(*a, **kw):
+            answer = await original(*a, **kw)
+            observed.set()
+            await asyncio.wait_for(resume.wait(), 10)
+            return answer
+
+        stack.enter_context(patch.object(adapter, "observe_instance", side_effect=held))
+        reader = asyncio.create_task(life.observe_bound(adapter, binding_of(before)))
+        await asyncio.wait_for(observed.wait(), 10)
+
+        async def finish():
+            resume.set()
+            result = await asyncio.wait_for(reader, 10)
+            assert result.identity_matches and result.state == "running" and not result.evidence_added
+            now = await nodes._fresh(nid)
+            assert not read_journal(now.provider_metadata).open_read
+            assert records.binding_doc(binding_of(now)) == records.binding_doc(binding_of(before))
+
+        # Finish the observer after the caller last read its binding, immediately before Stop opens the durable read.
+        if when == "clean":
+            await finish()
+        original_open = life._DurableRead._open
+
+        async def at_open(self):
+            if not resume.is_set():
+                await finish()
+                if when == "replacement":
+                    await nodes._replace_bound_vm(cloud, fake, nid)
+            return await original_open(self)
+
+        stack.enter_context(patch.object(life._DurableRead, "_open", at_open))
+        try:
+            outcome = await stop_node(session, comp_bio_user, nid)
+        except ConflictError as e:
+            outcome = "409 " + str(e)
+        finally:
+            resume.set()
+        row = await nodes._fresh(nid)
+        print(
+            "REVIEW read-stop",
+            cloud,
+            when,
+            outcome,
+            row.status,
+            row.stop_failure,
+            row.stop_attempts,
+            bool(row.stop_claimed_at),
+            len(nodes._vm_deletes(cloud, fake)),
+        )
+        if when == "replacement":
+            assert outcome != "stopped" and row.sync_private_key and not nodes._vm_deletes(cloud, fake)
+            return
+        assert outcome == "stopped" and not row.sync_private_key and len(nodes._vm_deletes(cloud, fake)) == 1
