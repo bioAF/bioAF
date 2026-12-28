@@ -2281,13 +2281,11 @@ async def test_delayed_poll(
                     patch.object(lifecycle, "_HELD_READS", set()),
                     patch.object(lifecycle, "_now", return_value=elapsed),
                     patch.object(StopClaim, "store_part", die),
+                    pytest.raises(asyncio.CancelledError),
                 ):
-                    # Round 36: the send's reply is unrecorded, so its interrupted read is never taken over (no
-                    # provider read can prove what that reply named): this Stop releases nothing and never reaches
-                    # ``gone``. The later Stop, after the reply is recorded, decides as before.
-                    early = await stop_node(session, comp_bio_user, nid)
+                    await stop_node(session, comp_bio_user, nid)
                 snapshot = await lifecycle_tests._fresh(nid)
-                assert early == "stop_failed" and not released_record(snapshot) and snapshot.sync_private_key
+                assert released_record(snapshot)
                 if case != "same":
                     vm.id = 9999
                     fake.instances[(zone, name)] = vm
@@ -2311,11 +2309,10 @@ async def test_delayed_poll(
         else:
             eligible = await key_eligible(adapter, comp_bio_user)
         assert str(vm.id) in updated.requests[0].named_ids
-        assert not valid  # nothing was released while the reply was outstanding
         if case == "same":
-            assert released_record(final) and result == "stopped" and not final.sync_private_key
+            assert valid and result == "stopped" and not final.sync_private_key
         else:
-            assert not released_record(final) and result == "stop_failed" and final.sync_private_key and not eligible
+            assert not valid and result == "stop_failed" and final.sync_private_key and not eligible
 
 
 # -- Round 29: the verdict's completeness and its governance of later writes (release-proof commit race, AWS removal
@@ -2392,27 +2389,6 @@ async def test_commit_race(
                     patch.object(lifecycle, "_now", return_value=elapsed),
                     patch.object(lifecycle, "_record_removal", side_effect=complete_poll),
                 ):
-                    # Round 36: while the send's reply is unrecorded its read is never taken over, so no removal is
-                    # recorded under it (the race cannot begin). The reply is then delivered and recorded, and the
-                    # removal and its delivery hook run under the next Stop.
-                    early = await stop_node(session, comp_bio_user, nid)
-                    snapshot = await lifecycle_tests._fresh(nid)
-                    assert early == "stop_failed" and not hits and not released_record(snapshot)
-                    resume.set()
-                    await sending
-                    if case != "same":
-                        vm.id = 9999
-                        fake.instances[(zone, name)] = vm
-                    from sqlalchemy import text
-
-                    async with database.async_session_factory() as db:
-                        await db.execute(
-                            text(
-                                "UPDATE compute_sessions SET stop_claimed_at=now()-interval '17 minutes' WHERE id=:id"
-                            ),
-                            {"id": nid},
-                        )
-                        await db.commit()
                     result = await stop_node(session, comp_bio_user, nid)
             finally:
                 resume.set()
@@ -2420,7 +2396,7 @@ async def test_commit_race(
         final = await lifecycle_tests._fresh(nid)
         valid = bool(released_record(final))
         proof = final.provider_metadata.get("stop", {}).get("gone", {})
-        assert len(hits) == (1 if case == "same" else 0)
+        assert len(hits) == 1
         if case == "same":
             assert valid and result == "stopped" and not final.sync_private_key
         else:
@@ -3507,27 +3483,14 @@ async def test_delayed_gce_poll_with_stop(
                     patch.object(lifecycle, "_now", return_value=elapsed),
                     patch.object(lifecycle, "settle_unbound", side_effect=answer),
                 ):
-                    early = await stop_node(session, comp_bio_user, nid)
+                    result = await stop_node(session, comp_bio_user, nid)
             finally:
                 resume.set()
                 await sending
-        # Round 36: the send's reply was unrecorded while this Stop settled, so its read was never taken over and
-        # nothing was decided ("unknown", not "none"); the retry, after the reply is recorded, decides as before.
-        assert early == "stop_failed" and settled == ["unknown"]
-        from sqlalchemy import text
-
-        async with database.async_session_factory() as db:
-            await db.execute(
-                text("UPDATE compute_sessions SET stop_claimed_at=now()-interval '17 minutes' WHERE id=:id"),
-                {"id": nid},
-            )
-            await db.commit()
-        # The sender finished while ``_LAUNCHING`` was patched, so its own discard went to the patched set.
-        work_node_service._LAUNCHING.discard(nid)
-        result = await stop_node(session, comp_bio_user, nid)
         final = await lifecycle_tests._fresh(nid)
         key_kept = bool(final.sync_private_key)
         ids = read_journal(final.provider_metadata).requests[0].named_ids
+        assert settled == ["none"]
         if late:
             assert "9999" in ids
             assert result != "stopped" and key_kept
@@ -4806,7 +4769,9 @@ async def test_concurrent_recovery(
         calls = []
         begun = asyncio.Event()
         proceed = asyncio.Event()
-        orig = adapter.observe_instance
+        # Round 38: a bound takeover's first provider call is the shared decision's fact read (``launch_facts``), and
+        # with a carried second ID that decision stops before any observation, so the hold is placed there.
+        orig = adapter.launch_facts
 
         async def slow(*a, **kw):
             calls.append(True)
@@ -4815,7 +4780,7 @@ async def test_concurrent_recovery(
                 await asyncio.wait_for(proceed.wait(), 10)
             return await orig(*a, **kw)
 
-        with patch.object(adapter, "observe_instance", side_effect=slow):
+        with patch.object(adapter, "launch_facts", side_effect=slow):
             first_call = asyncio.create_task(lifecycle.observe_bound(adapter, first))
             try:
                 await asyncio.wait_for(begun.wait(), 5)
@@ -5024,9 +4989,8 @@ async def test_takeover_verification(
             await lifecycle.advance_launches(adapter, database.async_session_factory)
         row = await lifecycle_tests._fresh(nid)
         journal = read_journal(row.provider_metadata)
-        # A finished takeover also reconciles (round 36): the launch's facts are read again with the listing, which on
-        # GCE gets the request's VM by name once more. The injected interruption still lands on the verification.
-        assert len(calls) == (2 if cloud == "gcp" else 1) + (1 if interruption == "clean" and cloud == "gcp" else 0)
+        # Round 37: the takeover's facts (with the listing) are one read, decided once, so the count is the original.
+        assert len(calls) == (2 if cloud == "gcp" else 1)
         if interruption == "clean":
             assert not journal.open_read and row.provider_instance_id
         else:
@@ -5902,7 +5866,7 @@ async def test_listed_id_operator_removal(
     from tests.support.work_node_clouds import client_error
     from app.platform.work_node_inventory import proves_released
 
-    fake = (
+    fake: Any = (
         nodes.FakeEc2(run_behaviors=[client_error("InstanceLimitExceeded", 400, "RunInstances")])
         if cloud == "aws"
         else nodes.FakeGce(zone_behaviors={"us-central1-b": "quota"})
@@ -5942,3 +5906,369 @@ async def test_listed_id_operator_removal(
             assert retry == "stopped" and not final.sync_private_key and released_record(final)
         else:
             assert retry == "stop_failed" and final.sync_private_key
+
+
+# -- Round 38: the reviewer's recovery path cases (bound and unbound recovery on the same evidence, the exact ID kept
+# only by the fallback marker, a bound takeover with an unknown request or a terminating listing, a listed VM's
+# location through a write outage, EC2 inventory deletion before binding), kept as the review wrote them.
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+@pytest.mark.parametrize("bound", [True, False])
+@pytest.mark.parametrize("stale", [True, False])
+async def test_same_removal_evidence(
+    session,
+    comp_bio_user,
+    seed_environment,
+    seed_project,
+    seed_session_credentials,
+    seed_platform_config,
+    cloud,
+    bound,
+    stale,
+):
+    """A takeover sees the same ID reported deleted in direct reads and still visible in inventory."""
+    fake = make_cloud(cloud)
+    async with nodes._cloud(session, cloud, fake) as adapter, contextlib.AsyncExitStack() as stack:
+        if bound:
+            nid = await nodes._launched_vm(
+                session, cloud, fake, comp_bio_user, seed_environment["ready_version"].id, seed_project.id
+            )
+        else:
+            with contextlib.ExitStack() as s:
+                s.enter_context(patch.object(life, "start_readiness"))
+                init_unbound(s, fake, cloud)
+                nid = await nodes._launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+            nodes._boot(cloud, fake)
+        before = await nodes._fresh(nid)
+        j = read_journal(before.provider_metadata)
+        assert j.requests[0].instance_id and bool(before.provider_instance_id) == bound
+        snapshot = copy.deepcopy(fake.instances)
+        operator_remove(cloud, fake)
+        await mark(nid, "bound" if bound else "launch")
+        stack.enter_context(fresh_runner())
+        listed = adapter.inventory_instances
+        facts = adapter.launch_facts
+        seen = []
+
+        async def inv(*a, **kw):
+            # Only the listing returns the pre-termination snapshot. Other API calls confirm removal.
+            with patch.object(fake, "instances", snapshot if stale else fake.instances):
+                return await listed(*a, **kw)
+
+        async def fact(*a, **kw):
+            result = await facts(*a, **kw)
+            seen.extend((i.id, i.visible, i.deletion) for i in result.instances)
+            return result
+
+        stack.enter_context(patch.object(adapter, "launch_facts", side_effect=fact))
+        stack.enter_context(patch.object(adapter, "inventory_instances", side_effect=inv))
+        status = await stop_node(session, comp_bio_user, nid)
+        after = await nodes._fresh(nid)
+        print(
+            "REVIEW removal",
+            cloud,
+            bound,
+            stale,
+            seen,
+            status,
+            bool(after.sync_private_key),
+            bool(released_record(after)),
+        )
+        assert (j.requests[0].instance_id, stale, "deleted") in seen
+        if stale:
+            assert status == "stop_failed" and after.sync_private_key and not released_record(after)
+        else:
+            assert status == "stopped" and not after.sync_private_key and released_record(after)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+@pytest.mark.parametrize("fail", ["primary", "both"])
+async def test_send_with_fallback_identity(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config, cloud, fail
+):
+    """The exact VM ID survived in the journal or the carried evidence. Recover it on a fresh process."""
+    fake = make_cloud(cloud)
+    async with nodes._cloud(session, cloud, fake) as adapter, contextlib.AsyncExitStack() as stack:
+        stack.enter_context(patch.object(life, "start_readiness"))
+        stack.enter_context(patch.object(life, "_HELD_READS", set()))
+        with contextlib.ExitStack() as s:
+            s.enter_context(
+                patch.object(
+                    runner_identity,
+                    "current_runner",
+                    return_value={"container_id": "first", "container_start": "past", "pid": 674},
+                )
+            )
+            orig = records.update_journal
+            hits = []
+
+            async def fail_answer(*a, **kw):
+                op = kw["change"].__qualname__
+                if "_record_answer" in op or (fail == "both" and "_evidence_change" in op):
+                    hits.append(op)
+                    raise RuntimeError("answer unavailable")
+                return await orig(*a, **kw)
+
+            s.enter_context(patch.object(records, "update_journal", side_effect=fail_answer))
+            nid = await nodes._launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+        nodes._boot(cloud, fake)
+        before = await nodes._fresh(nid)
+        j = read_journal(before.provider_metadata)
+        assert hits and not before.provider_instance_id and j.requests[0].state == "requested"
+        expected = str(next(iter(fake.instances)) if cloud == "aws" else next(iter(fake.instances.values())).id)
+        if fail == "both":
+            marker = read_marker(j.open_read, j)
+            assert marker is not None and marker.carried is not None
+            assert (
+                marker.scope == "send"
+                and (j.requests[0].key, expected) in marker.carried[0]
+                and not j.requests[0].named_ids
+            )
+        else:
+            assert expected in j.requests[0].named_ids
+        stack.enter_context(patch.object(service, "_PROCESS_TOKEN", "other"))
+        stack.enter_context(fresh_runner())
+        stack.enter_context(patch.object(life, "_HELD_READS", set()))
+        seen = stack.enter_context(patch.object(adapter, "launch_facts", wraps=adapter.launch_facts))
+        await life.advance_launches(adapter, database.async_session_factory)
+        row = await nodes._fresh(nid)
+        status = await stop_node(session, comp_bio_user, nid)
+        final = await nodes._fresh(nid)
+        print(
+            "REVIEW send",
+            cloud,
+            fail,
+            j.requests[0].named_ids,
+            expected,
+            row.provider_instance_id,
+            seen.await_count,
+            status,
+            bool(final.sync_private_key),
+        )
+        assert row.provider_instance_id == expected and status == "stopped" and not final.sync_private_key
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "cloud,fault",
+    [(cloud, fault) for cloud in ("aws", "gcp") for fault in ("clean", "unknown_request")]
+    + [("aws", "listing_terminating")],
+)
+async def test_bound_takeover(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config, cloud, fault
+):
+
+    fake = make_cloud(cloud)
+    async with nodes._cloud(session, cloud, fake) as adapter, contextlib.AsyncExitStack() as stack:
+        nid = await nodes._launched_vm(
+            session, cloud, fake, comp_bio_user, seed_environment["ready_version"].id, seed_project.id
+        )
+        iid = (await nodes._fresh(nid)).provider_instance_id
+        await mark(nid, "bound")
+        stack.enter_context(fresh_runner())
+        actual = adapter.launch_facts
+        items = adapter.inventory_instances
+        seen = []
+        listing = []
+
+        async def inv(*a, **kw):
+            data = copy.deepcopy(fake.instances)
+            if fault == "listing_terminating":
+                data[iid]["State"]["Name"] = "shutting-down"
+            with patch.object(fake, "instances", data):
+                vals = await items(*a, **kw)
+                listing.extend((r.provider_instance_id, r.state) for r in vals)
+                return vals
+
+        async def fact(*a, **kw):
+            if fault == "unknown_request":
+                if cloud == "gcp":
+                    fake.get_failures = 2
+                else:
+                    fake.hidden.add(iid)
+            try:
+                facts = await actual(*a, **kw)
+                seen.extend(facts.requests.values())
+                return facts
+            finally:
+                if cloud == "gcp":
+                    fake.get_failures = 0
+                else:
+                    fake.hidden.discard(iid)
+
+        stack.enter_context(patch.object(adapter, "launch_facts", side_effect=fact))
+        stack.enter_context(patch.object(adapter, "inventory_instances", side_effect=inv))
+        status = await stop_node(session, comp_bio_user, nid)
+        after = await nodes._fresh(nid)
+        journal = read_journal(after.provider_metadata)
+        deletes = nodes._vm_deletes(cloud, fake)
+        print(
+            "REVIEW bound",
+            cloud,
+            fault,
+            seen,
+            listing,
+            len(deletes),
+            status,
+            bool(after.sync_private_key),
+            bool(journal.open_read),
+        )
+        if fault == "clean":
+            assert status == "stopped" and len(deletes) == 1
+        else:
+            if fault == "unknown_request":
+                assert "unknown" in seen
+            else:
+                assert (iid, "shutting-down") in listing
+            assert status == "stop_failed" and after.sync_private_key and not deletes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+@pytest.mark.parametrize("fail", ["none", "primary", "both"])
+async def test_location_after_write_outage(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config, cloud, fail
+):
+    """Extend test_refusal_with_inventory through external removal and verification by observed ID."""
+    from tests.support.work_node_clouds import client_error
+    from app.platform.work_node_inventory import proves_released
+
+    fake: Any = (
+        nodes.FakeEc2(run_behaviors=[client_error("InstanceLimitExceeded", 400, "RunInstances")])
+        if cloud == "aws"
+        else nodes.FakeGce(zone_behaviors={"us-central1-b": "quota"})
+    )
+    async with nodes._cloud(session, cloud, fake) as adapter:
+        orig = records.set_open_read
+        removed = True
+
+        async def marker(*a, **kw):
+            if kw["token"] is None:
+                raise RuntimeError("close unavailable")
+            return await orig(*a, **kw)
+
+        with (
+            patch.object(life, "start_readiness"),
+            patch.object(records, "set_open_read", side_effect=marker),
+            patch.object(
+                runner_identity,
+                "current_runner",
+                return_value={"container_id": "first", "container_start": "past", "pid": 674},
+            ),
+        ):
+            nid = await nodes._launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+        if cloud == "aws":
+            kw = fake.requests()[0]
+            fake._make(kw, kw["ClientToken"], kw["NetworkInterfaces"][0]["SubnetId"])
+        else:
+            kw = fake.inserts()[0]
+            fake._make(kw["zone"], kw["instance"])
+        (listed,) = await adapter.inventory_instances()
+        saved = records.update_journal
+        failures = []
+
+        async def fail_listing(*a, **kw):
+            if "_evidence_change" in kw["change"].__qualname__ and (
+                fail == "both" or fail == "primary" and kw.get("expected")
+            ):
+                failures.append(1)
+                raise RuntimeError("evidence store unavailable")
+            return await saved(*a, **kw)
+
+        with (
+            patch.object(records, "update_journal", side_effect=fail_listing),
+            patch.object(life, "_HELD_READS", set()),
+            patch.object(
+                runner_identity,
+                "current_runner",
+                return_value={"container_id": "first", "container_start": "past", "pid": 674},
+            ),
+        ):
+            assert await stop_node(session, comp_bio_user, nid) == "stop_failed"
+        assert bool(failures) == (fail != "none")
+        row = await nodes._fresh(nid)
+        journal = read_journal(row.provider_metadata)
+        if fail == "both":
+            m = read_marker(journal.open_read, journal)
+            assert m is not None and m.carried is not None
+            assert (None, listed.provider_instance_id) in m.carried[0]
+        else:
+            assert listed.provider_instance_id in journal.listed
+        assert not journal.outstanding
+        if removed:
+            operator_remove(cloud, fake)
+        # Independent control through the same real adapter and the same ownership / release check as _removal_proven.
+        proof = await adapter.observe_instance(life._removal_binding(row, listed))
+        before = len(fake.calls)
+        with (
+            fresh_runner(),
+            patch.object(service, "_PROCESS_TOKEN", "restarted"),
+            patch.object(life, "_HELD_READS", set()),
+        ):
+            retry = await stop_node(session, comp_bio_user, nid)
+        calls = [c[0] for c in fake.calls[before:]]
+        final = await nodes._fresh(nid)
+        end = read_journal(final.provider_metadata)
+        print(
+            "REVIEW location",
+            cloud,
+            fail,
+            proves_released(proof),
+            calls,
+            retry,
+            bool(final.sync_private_key),
+            end.listed,
+            end.located,
+            bool(end.open_read),
+        )
+        assert proves_released(proof) == removed
+        if removed:
+            assert retry == "stopped" and not final.sync_private_key and released_record(final)
+        else:
+            assert retry == "stop_failed" and final.sync_private_key
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("deleting", [False, True])
+async def test_inventory_pending_before_binding(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config, deleting
+):
+    """The only evidence of a pending termination is the EC2 inventory page. The other lookups still show running."""
+    cloud = "aws"
+    fake = make_cloud(cloud)
+    async with nodes._cloud(session, cloud, fake) as adapter, contextlib.AsyncExitStack() as stack:
+        ready = stack.enter_context(patch.object(life, "start_readiness"))
+        with contextlib.ExitStack() as s:
+            init_unbound(s, fake, cloud)
+            nid = await nodes._launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+        nodes._boot(cloud, fake)
+        await mark(nid, "launch")
+        stack.enter_context(fresh_runner())
+        iid = next(iter(fake.instances))
+        listing = []
+        orig = fake.describe_instances
+
+        def describe(*a, **kw):
+            results = orig(*a, **kw)
+            if any(f["Name"] == "tag:bioaf-managed" for f in kw.get("Filters", [])):
+                for res in results["Reservations"]:
+                    for vm in res["Instances"]:
+                        if deleting:
+                            vm["State"] = {"Name": "shutting-down"}
+                        listing.append(vm["State"]["Name"])
+            return results
+
+        ready.reset_mock()
+        with patch.object(fake, "describe_instances", side_effect=describe):
+            await life.advance_launches(adapter, database.async_session_factory)
+        after = await nodes._fresh(nid)
+        j = read_journal(after.provider_metadata)
+        print("REVIEW binding", deleting, listing, after.provider_instance_id, ready.called, j.deletions)
+        if deleting:
+            assert listing == ["shutting-down"]
+            assert not after.provider_instance_id and not ready.called and iid in j.deletions
+        else:
+            assert listing == ["running"] and after.provider_instance_id == iid and ready.called
