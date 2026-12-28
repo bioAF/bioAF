@@ -340,3 +340,6 @@
 - A recovered launch keeps its recovery record until every source agrees, so a Retry Stop never releases a VM the cloud's
   list still shows; a listed VM without a recorded zone makes the next Stop list the VMs again; a bound recovery dates
   an earlier release's GCP requests by the node's creation; and recovery always reads what a takeover persisted.
+- A Stop requested while an ordinary check of the same VM finishes no longer answers 409 or ends with an unknown state,
+  and a Stop that continues an interrupted deletion confirmation records `stopped` once it proves the VM gone; a
+  replaced VM or a competing Stop still stops it.

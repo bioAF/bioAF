@@ -147,7 +147,11 @@ async def _apply_placement(
             # exactly the binding this bind recorded, and only while the binding owner accepts it (its contract,
             # its recorded answer and correlation).
             decided_on = await lifecycle.current_binding(session_factory, node_id, org_id)
-            if decided_on is None or decided_on.get("conflict") or records.binding_doc(decided_on) != bound:
+            if (
+                decided_on is None
+                or decided_on.get("conflict")
+                or not records.binding_held(bound, records.binding_doc(decided_on))
+            ):
                 logger.warning("Work node %s: its binding changed or conflicts; not made available", node_id)
                 return
             await records.transition(
@@ -1087,7 +1091,7 @@ class WorkNodeService:
         from app.database import async_session_factory
         from app.services.work_node_lifecycle import NothingMade, coordinated_settlement, settle_unbound
         from app.platform.work_node_inventory import binding_of
-        from app.services.work_node_records import binding_doc
+        from app.services.work_node_records import binding_doc, binding_held
 
         adapter = get_work_node_adapter()
         settled = await coordinated_settlement(
@@ -1102,7 +1106,7 @@ class WorkNodeService:
         if settled == "removed":
             return None, {"removed": True}  # accounted for by the caller, never as "nothing was made"
         if isinstance(settled, NothingMade):
-            if binding_doc(binding_of(node)) != settled.evidence:
+            if not binding_held(settled.evidence, binding_doc(binding_of(node))):
                 # Evidence arrived after the verdict was reached (a late reply, another read): that verdict no longer
                 # stands, and the launch is reconciled again before anything is released.
                 logger.warning(
@@ -1274,14 +1278,16 @@ class WorkNodeService:
                 try:
                     await session.refresh(node)
                     from app.platform.work_node_inventory import binding_of as _binding_of
-                    from app.services.work_node_records import binding_doc
+                    from app.services.work_node_records import binding_doc, binding_held
 
                     # The binding this Stop may release: the one it began on, or exactly the one its own verified
-                    # settlement recorded. Every write through the release requires it unchanged (``claim.binding``).
+                    # settlement recorded, still held (``binding_held``). From here every write through the release
+                    # requires the row as it now stands (``claim.binding``), and the release acts on that row.
                     expected = settled if settled is not None else claim.binding
-                    if binding_doc(_binding_of(node)) != expected:
+                    current = binding_doc(_binding_of(node))
+                    if not binding_held(expected, current):
                         raise work_node_stop.ClaimLost()  # changed since: handled as a changed binding
-                    claim.binding = expected
+                    claim.binding = current
                     claim.vm = node.provider_instance_id or None
                     outcome = await work_node_stop.release(
                         node,

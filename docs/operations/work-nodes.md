@@ -213,7 +213,10 @@ too: the next Retry stop extends the recorded removal to cover both and then rec
 Every read the app makes of a launch's VMs (settling a launch, readiness, contact, Stop's checks, confirming a
 deletion) first records that a read is open on the launch, keeps everything the cloud reports as it reports it, and
 clears the record only once all of it is saved. While a read is open, nothing about that launch is made available,
-deleted or released, and login-key replacement waits. If the database stops accepting writes in the middle of a
+deleted or released, and login-key replacement waits. A read that finishes without finding anything new only clears its record, which
+is not a change to the node: a Stop requested while another check of the same VM was finishing goes ahead instead of
+answering "already stopping" or ending with an unknown state. A Stop that continues an interrupted deletion
+confirmation and proves the VM gone records `stopped` on that proof. If the database stops accepting writes in the middle of a
 read, the record stays: the launch keeps its keys and Stop ends `stop_failed` with an unknown state, even if every VM
 you can see is gone, because the app cannot know what that read saw. When the evidence itself cannot be saved, the
 app writes what it saw into that record instead, so whoever continues saves it first. The record names the process that

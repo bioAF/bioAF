@@ -6713,7 +6713,7 @@ async def test_recover_completed_deletion(
         with patch.object(stop, "_confirm_gone", return_value=None):
             assert await stop_node(session, comp_bio_user, nid) == "stop_failed"
         before = await nodes._fresh(nid)
-        assert before.provider_metadata["stop"]["delete"] == "accepted" and before.stop_attempts == 1
+        assert (before.provider_metadata or {})["stop"]["delete"] == "accepted" and before.stop_attempts == 1
         if interrupted:
             await mark(nid, "bound")
         stack.enter_context(fresh_runner())
@@ -6816,7 +6816,7 @@ async def test_crash_after_delete(
             with pytest.raises(asyncio.CancelledError):
                 await stop_node(session, comp_bio_user, nid)
         before = await nodes._fresh(nid)
-        state = before.provider_metadata["stop"]
+        state = (before.provider_metadata or {})["stop"]
         assert (
             before.status == "stopping"
             and before.stop_attempts == prior

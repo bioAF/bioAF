@@ -499,7 +499,15 @@ _BINDING_DOC = (
     "'id', provider_instance_id, 'attempt', launch_attempt_id, 'user', user_id, 'route', sync_route, "
     f"'journal', {_JOURNAL_EVIDENCE}, 'allocation', provider_metadata -> 'allocation')"
 )
-_BINDING_HELD = f"(CAST(:binding AS jsonb) IS NULL OR {_BINDING_DOC} = CAST(:binding AS jsonb))"
+# Still the binding read (``binding_held``): exactly it, or it with only a finished read's marker cleared. A read
+# persists everything it saw before it clears its marker, so a cleared marker with nothing else changed is no new
+# evidence; a marker added, replaced or kept with any other change still fails.
+_BINDING_HELD = (
+    f"(CAST(:binding AS jsonb) IS NULL OR {_BINDING_DOC} = CAST(:binding AS jsonb) "
+    "OR (jsonb_typeof(CAST(:binding AS jsonb) -> 'journal') = 'object' "
+    f"AND {_BINDING_DOC} = jsonb_set(CAST(:binding AS jsonb), '{{journal}}', "
+    "(CAST(:binding AS jsonb) -> 'journal') - 'open_read')))"
+)
 # No Stop owns the row: background discovery (and every write it makes) never works on a node a Stop claimed.
 _UNCLAIMED = "(stop_claimed_at IS NULL AND status <> 'stopping')"
 # The launch's complete contract: attempt, owner, route, the whole recorded target (deployment, image, storage),
@@ -563,6 +571,17 @@ def binding_doc(binding: dict) -> dict:
         "journal": journal_evidence(binding.get("raw_journal")),
         "allocation": binding.get("raw_allocation"),
     }
+
+
+def binding_held(expected: dict | None, current: dict) -> bool:
+    """Whether the row's binding ``current`` (``binding_doc``) is still the binding ``expected`` a worker read: the
+    one comparison ``_BINDING_HELD`` makes, in Python."""
+    if expected is None or current == expected:
+        return True
+    journal = expected.get("journal")
+    if not isinstance(journal, dict) or "open_read" not in journal:
+        return False
+    return current == {**expected, "journal": {k: v for k, v in journal.items() if k != "open_read"}}
 
 
 def journal_evidence(raw):
