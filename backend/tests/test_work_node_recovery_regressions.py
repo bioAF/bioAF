@@ -8707,3 +8707,282 @@ async def test_journal_lock_budget_is_transaction_local(session):
             records.SETTLEMENT_DEADLINE.reset(deadline)
         after = (await db.execute(text("SHOW lock_timeout"))).scalar_one()
     assert bounded != default and after == default
+
+
+# Round 49: every _DurableRead caller's deadline bounds its journal row lock waits.
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+@pytest.mark.parametrize("phase", ["first_contact", "recheck", "delete", "confirm"])
+@pytest.mark.parametrize("locked", [False, True])
+async def test_bound_journal_budget(
+    session,
+    comp_bio_user,
+    seed_environment,
+    seed_project,
+    seed_session_credentials,
+    seed_platform_config,
+    cloud,
+    phase,
+    locked,
+):
+    """Bound Stop must leave release within its phase budget even if another transaction holds its journal row.
+    Release the row only afterwards so the final status write itself can proceed."""
+    import contextlib
+    from datetime import timedelta
+    from sqlalchemy import text
+    from app import database
+    from app.services import work_node_stop as stop
+
+    nodes = lifecycle_tests
+    fake = nodes.FakeEc2() if cloud == "aws" else nodes.FakeGce()
+    async with nodes._cloud(session, cloud, fake), contextlib.AsyncExitStack() as stack:
+        nid = await nodes._launched_vm(
+            session, cloud, fake, comp_bio_user, seed_environment["ready_version"].id, seed_project.id
+        )
+        enter = asyncio.Event()
+        finished = asyncio.Event()
+        original_marker = records.set_open_read
+        original_release = stop.release
+        starts = []
+        deadline = []
+
+        async def release(*a, **kw):
+            try:
+                return await original_release(*a, **kw)
+            finally:
+                finished.set()
+
+        budget = 0.6 if locked else 5.0
+        stack.enter_context(patch.object(stop, "FINAL_RECORD_RESERVE", stop.ATTEMPT_BUDGET - timedelta(seconds=budget)))
+        stack.enter_context(patch.object(stop, "release", side_effect=release))
+        async with database.async_session_factory() as blocker:
+
+            async def marker(*a, **kw):
+                if kw["held"] is None and kw["token"] and json.loads(kw["token"])["s"] == "bound":
+                    starts.append(kw["token"])
+                    if len(starts) == ["first_contact", "recheck", "delete", "confirm"].index(phase) + 1:
+                        if locked:
+                            row = await blocker.execute(
+                                text("SELECT id FROM compute_sessions WHERE id=:nid FOR UPDATE"), {"nid": nid}
+                            )
+                            assert row.scalar_one() == nid
+                        deadline.append((records.SETTLEMENT_DEADLINE.get(), stop._bounded(120)))
+                        enter.set()
+                return await original_marker(*a, **kw)
+
+            stack.enter_context(patch.object(records, "set_open_read", side_effect=marker))
+            task = asyncio.create_task(stop_node(session, comp_bio_user, nid))
+            try:
+                await asyncio.wait_for(enter.wait(), 4)
+                done, _ = await asyncio.wait([asyncio.create_task(finished.wait())], timeout=budget + 0.45)
+            finally:
+                await blocker.rollback()
+                result = await asyncio.wait_for(task, 5)
+        end = await nodes._fresh(nid)
+        deletes = len(nodes._vm_deletes(cloud, fake))
+        print(
+            "CHECK bound",
+            cloud,
+            phase,
+            locked,
+            "deadlines",
+            deadline,
+            "within budget",
+            bool(done),
+            result,
+            "deletes",
+            deletes,
+            "key",
+            bool(end.sync_private_key),
+        )
+        if locked:
+            assert deletes == int(phase == "confirm")
+            assert result == "stop_failed" and end.sync_private_key
+            assert done, "Bound Stop still inside release after the phase deadline, waiting for the journal row"
+        else:
+            assert done and result == "stopped" and deletes == 1 and not end.sync_private_key
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+@pytest.mark.parametrize("phase", ["discovery", "report"])
+@pytest.mark.parametrize("locked", [False, True])
+async def test_other_journal_budget(
+    session,
+    comp_bio_user,
+    seed_environment,
+    seed_project,
+    seed_session_credentials,
+    seed_platform_config,
+    cloud,
+    phase,
+    locked,
+):
+    """The deadline includes opening the read, before the cloud is called. Exclude final recording from timing."""
+    import contextlib
+    from sqlalchemy import text
+    from app import database
+    from app.services import work_node_contact as contact, work_node_reports as reports
+    from app.adapters.work_nodes.node_ssh import NodeReport
+
+    nodes = lifecycle_tests
+    dbf = database.async_session_factory
+    fake = lost_cloud(cloud) if phase == "discovery" else make_cloud(cloud)
+    async with nodes._cloud(session, cloud, fake) as adapter, contextlib.AsyncExitStack() as stack:
+        ready = stack.enter_context(patch.object(life, "start_readiness"))
+        nid = await nodes._launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+        nodes._boot(cloud, fake)
+        enter, finished = asyncio.Event(), asyncio.Event()
+        budget = 0.40 if locked else 5.0
+        if phase == "discovery":
+            await mark(nid, "launch")
+            stack.enter_context(fresh_runner())
+            stack.enter_context(patch.object(life, "SETTLE_READ_TIMEOUT", budget))
+            settle = lifecycle.settled_outcome
+
+            async def watch(*a, **kw):
+                try:
+                    return await settle(*a, **kw)
+                finally:
+                    finished.set()
+
+            stack.enter_context(patch.object(life, "settled_outcome", side_effect=watch))
+            work = lifecycle.advance_launches(adapter, dbf)
+        else:
+            assert await lifecycle.observe_readiness(*ready.call_args.args, **ready.call_args.kwargs) == "running"
+            now = lifecycle._now()
+            target = next(t for t in await reports._candidates(dbf, now) if t.id == nid)
+            report = stack.enter_context(
+                patch.object(contact, "read_node_report", return_value=NodeReport(ssh_policy_status="applied"))
+            )
+            complete = reports._complete
+
+            async def recording(*a, **kw):
+                finished.set()
+                return await complete(*a, **kw)
+
+            stack.enter_context(patch.object(reports, "_complete", side_effect=recording))
+            work = reports._report_one(dbf, adapter, target, now, budget, set())
+        original = records.set_open_read
+        deadline = []
+        async with dbf() as blocker:
+
+            async def marker(*a, **kw):
+                if not enter.is_set() and kw["token"]:
+                    if locked:
+                        row = await blocker.execute(
+                            text("SELECT id FROM compute_sessions WHERE id=:nid FOR UPDATE"), {"nid": nid}
+                        )
+                        assert row.scalar_one() == nid
+                    deadline.append(records.SETTLEMENT_DEADLINE.get())
+                    enter.set()
+                return await original(*a, **kw)
+
+            stack.enter_context(patch.object(records, "set_open_read", side_effect=marker))
+            task = asyncio.create_task(work)
+            try:
+                await asyncio.wait_for(enter.wait(), 3)
+                done, _ = await asyncio.wait([asyncio.create_task(finished.wait())], timeout=budget + 0.45)
+            finally:
+                await blocker.rollback()
+                await asyncio.wait_for(task, 5)
+        end = await nodes._fresh(nid)
+        action = bool(end.provider_instance_id) if phase == "discovery" else report.called
+        print("CHECK other", cloud, phase, locked, "deadlines", deadline, "within budget", bool(done), "action", action)
+        assert done, "The journal wait exceeds the read deadline"
+        assert action != locked
+        assert not nodes._vm_deletes(cloud, fake)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+@pytest.mark.parametrize("phase", ["placement", "readiness"])
+@pytest.mark.parametrize("locked", [False, True])
+async def test_start_journal_budget(
+    session,
+    comp_bio_user,
+    seed_environment,
+    seed_project,
+    seed_session_credentials,
+    seed_platform_config,
+    cloud,
+    phase,
+    locked,
+):
+    """Hold the journal row during initial send admission or readiness. Observe when the shared read returns,
+    excluding later state recording. Do not initiate a send after placement expires."""
+    import contextlib
+    from datetime import timedelta
+    from sqlalchemy import text
+    from app import database
+
+    nodes = lifecycle_tests
+    dbf = database.async_session_factory
+    fake = make_cloud(cloud)
+    async with nodes._cloud(session, cloud, fake), contextlib.AsyncExitStack() as stack:
+        ready = stack.enter_context(patch.object(life, "start_readiness"))
+        enter, finished = asyncio.Event(), asyncio.Event()
+        budget = 0.45 if locked else 5.0
+        if phase == "readiness":
+            await nodes._launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+            nodes._boot(cloud, fake)
+            args = dict(ready.call_args.kwargs)
+            args["deadline"] = lifecycle._now() + timedelta(seconds=budget)
+            work = lifecycle.observe_readiness(*ready.call_args.args, **args)
+        else:
+            stack.enter_context(patch.object(life, "PLACEMENT_DEADLINE", timedelta(seconds=budget)))
+            work = nodes._launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+        original = records.set_open_read
+        run = lifecycle._DurableRead.run
+
+        async def watch(self, *a, **kw):
+            try:
+                return await run(self, *a, **kw)
+            finally:
+                finished.set()
+
+        stack.enter_context(patch.object(lifecycle._DurableRead, "run", watch))
+        deadline = []
+        async with dbf() as blocker:
+
+            async def marker(*a, **kw):
+                if not enter.is_set() and kw["token"]:
+                    if locked:
+                        row = await blocker.execute(
+                            text("SELECT id FROM compute_sessions WHERE id=:nid FOR UPDATE"), {"nid": kw["node_id"]}
+                        )
+                        assert row.scalar_one() == kw["node_id"]
+                    deadline.append(records.SETTLEMENT_DEADLINE.get())
+                    enter.set()
+                return await original(*a, **kw)
+
+            stack.enter_context(patch.object(records, "set_open_read", side_effect=marker))
+            task = asyncio.create_task(work)
+            try:
+                await asyncio.wait_for(enter.wait(), 4)
+                done, _ = await asyncio.wait([asyncio.create_task(finished.wait())], timeout=budget + 0.45)
+                before = len(fake.instances)
+            finally:
+                await blocker.rollback()
+                result = await asyncio.wait_for(task, 6)
+        print(
+            "CHECK start",
+            cloud,
+            phase,
+            locked,
+            "deadline",
+            deadline,
+            "within budget",
+            bool(done),
+            "instances",
+            before,
+            len(fake.instances),
+            result,
+        )
+        if phase == "placement":
+            assert len(fake.instances) == int(not locked), "placement sent after its deadline"
+        else:
+            assert (result == "running") == (not locked)
+        assert done, "journal wait still blocks the read past its deadline"
