@@ -8179,3 +8179,138 @@ async def test_live_reader_publication(
             assert pending and not deletes and row.sync_private_key and not released_record(row)
             assert (await stop_node(session, comp_bio_user, nid)) == "stopped"
             assert len(nodes._vm_deletes(cloud, fake)) == 1
+
+
+# -- Round 45: ambiguous marker commit (independent review of 4d0af1c7) ---------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "clean",
+        "confirmed",
+        "before_commit",
+        "lost_reply",
+        "cancel_reply",
+        "confirmed_restart",
+        "lost_reply_restart",
+        "cancel_reply_restart",
+    ],
+)
+async def test_ambiguous_marker_commit(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config, cloud, fault
+):
+    """Extends test_takeover_listing with a DB write outage. First the request lookup reports the VM, then a listing reports X. The marker write carrying the first identity commits but its acknowledgement is lost. Omit X from the next listing. Stop cannot lose X and release the launch."""
+    restart = fault.endswith("_restart")
+    fault = fault.removesuffix("_restart")
+    fake = lost_cloud(cloud)
+    async with nodes._cloud(session, cloud, fake), contextlib.AsyncExitStack() as stack:
+        stack.enter_context(patch.object(life, "start_readiness"))
+        stack.enter_context(patch.object(life, "_HELD_READS", set()))
+        with patch.object(
+            runner_identity, "current_runner", return_value=dict(container_id="first", container_start="next", pid=675)
+        ):
+            nid = await nodes._launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+        nodes._boot(cloud, fake)
+        ((key, vm),) = fake.instances.items()
+        x = "i-00000000000000777" if cloud == "aws" else "7777"
+        if fault != "clean":
+            if cloud == "aws":
+                fake.instances[x] = {**copy.deepcopy(vm), "InstanceId": x, "ClientToken": "unrelated"}
+            else:
+                extra = copy.deepcopy(vm)
+                extra.name, extra.id = key[1] + "-x", int(x)
+                fake.instances[(key[0], extra.name)] = extra
+        await mark(nid, "launch")
+        stack.enter_context(fresh_runner())
+        writes = records.update_journal
+        markers = records.set_open_read
+        passed = []
+        commits = []
+
+        async def outage(*a, **kw):
+            if fault != "clean" and "_evidence_change" in kw["change"].__qualname__:
+                raise RuntimeError("journal write unavailable")
+            return await writes(*a, **kw)
+
+        async def reply(*a, **kw):
+            import json
+
+            token = kw["token"]
+            if not token or "l" not in json.loads(token):
+                return await markers(*a, **kw)
+            passed.append([iid for _, iid in json.loads(token)["l"]["pairs"]])
+            if fault == "before_commit":
+                raise RuntimeError("marker write failed before commit")
+            result = await markers(*a, **kw)
+            if result is not None:
+                commits.append(token)
+                if len(commits) == 1:
+                    if fault == "lost_reply":
+                        raise ConnectionError("commit acknowledgement lost")
+                    if fault == "cancel_reply":
+                        raise asyncio.CancelledError()
+            return result
+
+        with (
+            patch.object(records, "update_journal", side_effect=outage),
+            patch.object(records, "set_open_read", side_effect=reply),
+        ):
+            first = await stop_node(session, comp_bio_user, nid)
+        row = await nodes._fresh(nid)
+        if fault == "clean":
+            assert first == "stopped" and len(nodes._vm_deletes(cloud, fake)) == 1 and not row.sync_private_key
+            return
+        j = read_journal(row.provider_metadata)
+        assert first == "stop_failed" and j.open_read and row.sync_private_key
+        m = read_marker(j.open_read, j)
+        owned = life.marker_owner_running(j.open_read, journal=j)
+        kept = x in j.listed or any(x in r.named_ids for r in j.requests) or (None, x) in m.carried.pairs
+        if cloud == "aws":
+            fake.hidden.add(x)
+        else:
+            stack.enter_context(
+                patch.object(
+                    fake,
+                    "aggregated_list",
+                    side_effect=lambda request: iter([("zone", SimpleNamespace(instances=[vm]))]),
+                )
+            )
+        if restart:
+            stack.enter_context(patch.object(service, "_PROCESS_TOKEN", "next-process"))
+            stack.enter_context(patch.object(life, "_HELD_READS", set()))
+            stack.enter_context(
+                patch.object(
+                    runner_identity,
+                    "current_runner",
+                    return_value=dict(container_id="first", container_start="third", pid=676),
+                )
+            )
+        second = await stop_node(session, comp_bio_user, nid)
+        end = await nodes._fresh(nid)
+        deletes = nodes._vm_deletes(cloud, fake)
+        print(
+            "CHECK",
+            cloud,
+            fault,
+            restart,
+            len(commits),
+            owned,
+            kept,
+            first,
+            second,
+            bool(end.sync_private_key),
+            len(deletes),
+            bool(released_record(end)),
+        )
+        assert passed and any(x in ids for ids in passed)
+        if fault in ("lost_reply", "cancel_reply"):
+            assert commits
+        if cloud == "aws":
+            assert fake.instances[x]["State"]["Name"] == "running"
+        else:
+            assert fake.instances[(key[0], extra.name)].status == "RUNNING"
+        assert second == "stop_failed" and end.sync_private_key and not deletes and not released_record(end)
+        assert kept or owned
