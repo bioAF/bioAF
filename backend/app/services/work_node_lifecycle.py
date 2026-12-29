@@ -1766,48 +1766,82 @@ class _DurableRead:
         self._token = token
         self._wrote(written, doc)
 
-    async def _publish(self, write, token: str, *, fresh: bool = False, previous: str | None = None):
+    async def _publish(self, write, token: str, *, fresh: bool = False, replaces: tuple[str, ...] = ()):
         """The one marker publication (a fresh read, a takeover, carried observations): ``token`` is registered as
         held in this process before its write is awaited, so no task here ever judges a committed marker of a live
         read abandoned. The write's result: None when its guard refused it (the token is released).
 
-        A write that fails or is cancelled may still have committed (its acknowledgment lost), so the outcome is
-        established on the row itself: whether its marker is exactly ``token`` (``set_open_read`` with that marker
-        held and kept). Committed, it is this read's, whatever its reply said: returned as written (a cancelled fresh
-        read or takeover clears or leaves it as below). Not committed: the token is released and the failure raised
-        (a fresh read's marker is cleared; a takeover leaves the obligation it selected). Unknown: a running read
-        (``previous``, the token it replaces) keeps both tokens held and decides nothing (``_failure`` lost: its
-        marker, and everything it carries, stays for whoever establishes the outcome; the token is kept unresolved, so
-        the read's next replacement is written over it first, see ``_carry``); otherwise as not committed.
-        ``previous`` is released once its replacement is written."""
+        The write runs as owned work that cancelling its waiter does not interrupt, and nothing is decided until it
+        has finished: a cancelled waiter waits for it. Its reply, when it has one, is its outcome. A write that
+        failed may still have committed (its acknowledgment lost), so that outcome is established on the row itself:
+        whether its marker is exactly ``token`` (``set_open_read`` with that marker held and kept). Committed, it is
+        this read's: returned as written (a cancelled fresh read or takeover clears or leaves it as below). Not
+        committed: the token is released and the failure raised (a fresh read's marker is cleared; a takeover leaves
+        the obligation it selected). Unknown: a running read (``replaces``, the tokens the row's marker may be) keeps
+        every token held and decides nothing (``_failure`` lost: its marker, and everything it carries, stays for
+        whoever establishes the outcome; the token is kept unresolved, so the read's next replacement is written over
+        it first, see ``_carry``); otherwise as not committed. Once a replacement is written, every token it replaces
+        is retired."""
         from app.runtime import shielded
 
         _HELD_READS.add(token)
-        try:
-            written = await write()
-        except BaseException as exc:
+        outcome = asyncio.get_running_loop().create_future()
+
+        async def writing() -> None:
             try:
-                committed = await shielded(self._marker(token, token, False), role="work-node-evidence")
-                known = True
-            except BaseException:
-                committed, known = None, False
-            running = previous is not None
-            if committed is not None and (running or not isinstance(exc, asyncio.CancelledError)):
+                result = await write()
+            except BaseException as failure:
+                outcome.set_exception(failure)
+            else:
+                outcome.set_result(result)
+
+        cancelled: asyncio.CancelledError | None = None
+        try:
+            await shielded(writing(), role="work-node-evidence")
+        except asyncio.CancelledError as exc:
+            cancelled = exc
+        except BaseException as exc:  # the write never ran
+            if not outcome.done():
+                outcome.set_exception(exc)
+        while not outcome.done():  # a cancelled waiter decides nothing while the write may still commit
+            try:
+                await asyncio.shield(outcome)
+            except asyncio.CancelledError as exc:
+                cancelled = exc
+        failure = outcome.exception()
+        if failure is None and cancelled is None:
+            written = outcome.result()
+        else:
+            if failure is None:
+                committed, known = outcome.result(), True
+            else:
+                try:
+                    committed = await shielded(self._marker(token, token, False), role="work-node-evidence")
+                    known = True
+                except BaseException:
+                    committed, known = None, False
+            interrupted = cancelled is not None or isinstance(failure, asyncio.CancelledError)
+            raised = failure if failure is not None else cancelled
+            assert raised is not None
+            running = bool(replaces)
+            if committed is not None and (running or not interrupted):
                 written = committed
             elif not known and running:
                 self._failure = "lost"
                 self._unresolved.insert(0, token)
-                raise
+                raise raised
             else:
                 _HELD_READS.discard(token)
                 if fresh:
                     with contextlib.suppress(BaseException):
                         await shielded(self._marker(token, None, False), role="work-node-evidence")
-                raise
+                raise raised
         if written is None:
             _HELD_READS.discard(token)
-        elif previous is not None:
-            _HELD_READS.discard(previous)
+        else:
+            for replaced in replaces:
+                _HELD_READS.discard(replaced)
+            self._unresolved = []
         return written
 
     # -- the one evidence write ----------------------------------------------------------------------------------
@@ -1895,19 +1929,15 @@ class _DurableRead:
             ),
             unique=uuid.uuid4().hex,
         )
-        from app.runtime import shielded
-
         for held in candidates:
             try:
                 written = await self._publish(
-                    lambda held=held: shielded(self._marker(held, token, False), role="work-node-evidence"),
-                    token,
-                    previous=held,
+                    lambda held=held: self._marker(held, token, False), token, replaces=tuple(candidates)
                 )
             except BaseException:
                 return
             if written is not None:
-                self._unresolved, self._token = [], token
+                self._token = token
                 return
 
     # -- close ---------------------------------------------------------------------------------------------------
