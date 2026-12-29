@@ -2584,10 +2584,13 @@ async def coordinated_settlement(session_factory, node, settle, *, budget: float
     not finish (unresolved). One read at a time is the read marker's (``_DurableRead``), never a separate lease."""
     if budget <= 0:
         return None
+    deadline = records.SETTLEMENT_DEADLINE.set(asyncio.get_running_loop().time() + budget)
     try:
         return await asyncio.wait_for(settle(budget), timeout=budget)
     except TimeoutError:
         return None
+    finally:
+        records.SETTLEMENT_DEADLINE.reset(deadline)
 
 
 async def _claim_discovery_round(session_factory, node, journal, now: datetime) -> bool:

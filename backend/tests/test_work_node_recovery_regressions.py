@@ -8686,3 +8686,24 @@ async def test_journal_lock_budget(
                     assert result in (None, "unknown")
                 else:
                     assert done and isinstance(result, dict)
+
+
+@pytest.mark.asyncio
+async def test_journal_lock_budget_is_transaction_local(session):
+    """The settlement's lock timeout bounds only its own transaction: the pooled connection it ran on keeps the
+    server's default afterwards."""
+    from sqlalchemy import text
+
+    loop = asyncio.get_running_loop()
+    async with database.async_session_factory() as db:
+        default = (await db.execute(text("SHOW lock_timeout"))).scalar_one()
+        await db.commit()
+        deadline = records.SETTLEMENT_DEADLINE.set(loop.time() + 5)
+        try:
+            await records._locked_journal(db, node_id=-1, org_id=-1, attempt_id="none")
+            bounded = (await db.execute(text("SHOW lock_timeout"))).scalar_one()
+            await db.commit()
+        finally:
+            records.SETTLEMENT_DEADLINE.reset(deadline)
+        after = (await db.execute(text("SHOW lock_timeout"))).scalar_one()
+    assert bounded != default and after == default

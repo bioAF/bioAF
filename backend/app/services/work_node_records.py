@@ -8,7 +8,9 @@ SSH policy report can land in any order and all of them survive.
 
 from __future__ import annotations
 
+import asyncio
 import json
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
 import logging
@@ -85,6 +87,11 @@ async def write_file_work(db: AsyncSession, *, node_id: int, org_id: int, pass_i
     return bool(result.rowcount)
 
 
+# The event-loop time by which the settlement this task's database work serves must end (``coordinated_settlement``);
+# None outside one. Work it spawns (the runtime's owned writes) inherits it.
+SETTLEMENT_DEADLINE: ContextVar[float | None] = ContextVar("work_node_settlement_deadline", default=None)
+
+
 async def _locked_journal(
     db: AsyncSession,
     *,
@@ -97,7 +104,13 @@ async def _locked_journal(
 ):
     """The row's status, stop claim and journal, locked for a read-merge-write; None when not this attempt (or,
     with ``expected``, when its complete binding is no longer exactly that one; with ``starting``, when the node
-    is no longer starting)."""
+    is no longer starting). Within a settlement's deadline (``SETTLEMENT_DEADLINE``) the wait for the row lock is
+    bounded by what remains of it (a transaction-local ``lock_timeout``): a lock not granted in time fails the
+    write, so nothing waits past the deadline and every attempt shares the one budget."""
+    deadline = SETTLEMENT_DEADLINE.get()
+    if deadline is not None:
+        remaining = deadline - asyncio.get_running_loop().time()
+        await db.execute(text(f"SET LOCAL lock_timeout = {max(1, int(remaining * 1000))}"))
     row = (
         await db.execute(
             text(
