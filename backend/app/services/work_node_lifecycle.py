@@ -1703,46 +1703,36 @@ class _DurableRead:
         from app.services.work_node_service import launch_runner
 
         held = read_marker(getattr(self.journal, "open_read", None) if self.journal is not None else None, self.journal)
-        if held is not None:
-            # First, whether the marker it was handed still exists: a reader that finished cleared it, whether or not
-            # its process still runs. A fresh marker under the same evidence guard (``_BINDING_HELD`` accepts the
-            # selected marker cleared with nothing else changed; the marker write requires none recorded) reconciles
-            # that. A marker still recorded, new evidence or another VM writes nothing, and takeover eligibility is
-            # then decided on the marker as it stands.
-            fresh = marker_token(scope=self._scope, owner=launch_runner(), inherits=False, unique=uuid.uuid4().hex)
-            try:
-                reconciled = await self._marker(None, fresh, True)
-            except BaseException as exc:
-                from app.runtime import shielded
-
-                with contextlib.suppress(BaseException):
-                    await shielded(self._marker(fresh, None, False), role="work-node-evidence")
-                if isinstance(exc, asyncio.CancelledError):
-                    raise
-                logger.warning("A launch read could not record its marker; nothing is read")
-                return False
-            if reconciled is not None:
-                _HELD_READS.add(fresh)
-                self._token = fresh
-                self._wrote(
-                    reconciled, {**{k: v for k, v in self._raw.items() if k != "open_read"}, "open_read": fresh}
-                )
-                return True
-            if (
-                not self._takeover
-                or not _covers(self._scope, held, self.journal)
-                or marker_owner_running(held.token, journal=self.journal)
-            ):
-                self._superseded = True
-                return False
-            if held.carried is None:
-                logger.warning("An interrupted read carries observations that do not match its launch; it stays open")
-                return False
-            logger.warning("A launch read takes over an interrupted %s read and reads its sources again", held.scope)
-        token = marker_token(
-            scope=self._scope, owner=launch_runner(), inherits=held is not None, unique=uuid.uuid4().hex
-        )
         try:
+            if held is not None:
+                # First, whether the marker it was handed still exists: a reader that finished cleared it, whether or
+                # not its process still runs. A fresh marker under the same evidence guard (``_BINDING_HELD`` accepts
+                # the selected marker cleared with nothing else changed; the marker write requires none recorded)
+                # reconciles that. A marker still recorded, new evidence or another VM writes nothing, and takeover
+                # eligibility is then decided on the marker as it stands.
+                token = marker_token(scope=self._scope, owner=launch_runner(), inherits=False, unique=uuid.uuid4().hex)
+                written = await self._publish(lambda: self._marker(None, token, True), token, fresh=True)
+                if written is not None:
+                    self._opened(token, written, {**_without_marker(self._raw), "open_read": token}, inherited=False)
+                    return True
+                if (
+                    not self._takeover
+                    or not _covers(self._scope, held, self.journal)
+                    or marker_owner_running(held.token, journal=self.journal)
+                ):
+                    self._superseded = True
+                    return False
+                if held.carried is None:
+                    logger.warning(
+                        "An interrupted read carries observations that do not match its launch; it stays open"
+                    )
+                    return False
+                logger.warning(
+                    "A launch read takes over an interrupted %s read and reads its sources again", held.scope
+                )
+            token = marker_token(
+                scope=self._scope, owner=launch_runner(), inherits=held is not None, unique=uuid.uuid4().hex
+            )
             carried = held.carried if held is not None and held.carried is not None else Carried()
             if carried:
 
@@ -1753,19 +1743,13 @@ class _DurableRead:
                     updated = _with_evidence(journal, carried.pairs, carried.deletions, carried.where())
                     return replace(updated, open_read=token)
 
-                written = await self._target(take_over, True)
+                written = await self._publish(lambda: self._target(take_over, True), token, fresh=False)
                 doc = written.to_dict() if written is not None else None
             else:
-                written = await self._marker(held.token if held is not None else None, token, True)
+                previous = held.token if held is not None else None
+                written = await self._publish(lambda: self._marker(previous, token, True), token, fresh=held is None)
                 doc = {**self._raw, "open_read": token}
         except BaseException as exc:
-            # Nothing has been read: a fresh read's own marker (by its token) is cleared; a takeover leaves the
-            # obligation it selected in place.
-            from app.runtime import shielded
-
-            if held is None:
-                with contextlib.suppress(BaseException):
-                    await shielded(self._marker(token, None, False), role="work-node-evidence")
             if isinstance(exc, asyncio.CancelledError):
                 raise
             logger.warning("A launch read could not record its marker; nothing is read")
@@ -1773,11 +1757,38 @@ class _DurableRead:
         if written is None:
             self._superseded = True  # the evidence or marker it selected is no longer the row's
             return False
-        _HELD_READS.add(token)
-        self._inherited = held is not None
+        self._opened(token, written, doc, inherited=held is not None)
+        return True
+
+    def _opened(self, token: str, written, doc, *, inherited: bool) -> None:
+        self._inherited = inherited
         self._token = token
         self._wrote(written, doc)
-        return True
+
+    async def _publish(self, write, token: str, *, fresh: bool = False, previous: str | None = None):
+        """The one marker publication (a fresh read, a takeover, carried observations): ``token`` is registered as
+        held in this process before its write is awaited, so no task here ever judges a committed marker of a live
+        read abandoned. The write's result: None when its guard refused it (the token is released). When the write
+        fails or is cancelled it raises, after releasing a token no read continues under (a fresh read's own marker,
+        possibly committed, is cleared; a takeover leaves the obligation it selected). ``previous``: the token a
+        running read replaces, released once the replacement is written (when the write failed the read continues
+        under ``previous``, the one token it can still clear)."""
+        _HELD_READS.add(token)
+        try:
+            written = await write()
+        except BaseException:
+            _HELD_READS.discard(token)
+            if fresh:
+                from app.runtime import shielded
+
+                with contextlib.suppress(BaseException):
+                    await shielded(self._marker(token, None, False), role="work-node-evidence")
+            raise
+        if written is None:
+            _HELD_READS.discard(token)
+        elif previous is not None:
+            _HELD_READS.discard(previous)
+        return written
 
     # -- the one evidence write ----------------------------------------------------------------------------------
 
@@ -1860,15 +1871,18 @@ class _DurableRead:
             ),
             unique=uuid.uuid4().hex,
         )
-        try:
-            from app.runtime import shielded
+        from app.runtime import shielded
 
-            written = await shielded(self._marker(self._token, token, False), role="work-node-evidence")
+        current = self._token
+        try:
+            written = await self._publish(
+                lambda: shielded(self._marker(current, token, False), role="work-node-evidence"),
+                token,
+                previous=current,
+            )
         except BaseException:
             return
         if written is not None:
-            _HELD_READS.discard(self._token)
-            _HELD_READS.add(token)
             self._token = token
 
     # -- close ---------------------------------------------------------------------------------------------------
@@ -1880,7 +1894,14 @@ class _DurableRead:
             return ReadResult(superseded=self._superseded)
         if self._failure == "lost":
             return ReadResult(journal_doc=own_doc)  # owed: kept in ``_HELD_READS`` while this process runs
-        _HELD_READS.discard(token)
+        try:
+            return await self._release(token, finished=finished, own_doc=own_doc)
+        finally:
+            # Released only once its marker is cleared or left for the next read: until then it is still this live
+            # read's, and no task here may judge it abandoned.
+            _HELD_READS.discard(token)
+
+    async def _release(self, token: str, *, finished: bool, own_doc) -> ReadResult:
         if self._inherited and not finished:
             logger.warning("A read that took over an interrupted one did not finish it; its marker stays")
             return ReadResult(journal_doc=own_doc)
@@ -1892,7 +1913,7 @@ class _DurableRead:
             except BaseException:
                 written = None
             if written is not None:
-                doc = {k: v for k, v in self._raw.items() if k != "open_read"}
+                doc = _without_marker(self._raw)
                 self._wrote(replace(self.journal if self.journal is not None else written, open_read=None), doc)
                 complete = finished and self._failure is None
                 return ReadResult(
@@ -1909,6 +1930,10 @@ class _DurableRead:
             return ReadResult(journal_doc=own_doc)
         logger.warning("A launch read was superseded by evidence written while it read; nothing decided from it")
         return ReadResult(superseded=True)
+
+
+def _without_marker(doc: dict) -> dict:
+    return {k: v for k, v in doc.items() if k != "open_read"}
 
 
 _COMPLETE = object()  # ``_close``'s mark that the sequence's value may be returned
