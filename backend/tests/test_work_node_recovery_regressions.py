@@ -8997,8 +8997,319 @@ async def test_journal_lock_deadline_keeps_the_earliest():
         with records.within(60):
             assert records.SETTLEMENT_DEADLINE.get() == outer
         with records.within(0.1):
-            assert records.SETTLEMENT_DEADLINE.get() < outer
+            inner = records.SETTLEMENT_DEADLINE.get()
+            assert inner is not None and outer is not None and inner < outer
         with records.within(None):
             assert records.SETTLEMENT_DEADLINE.get() == outer
         assert records.SETTLEMENT_DEADLINE.get() == outer
     assert records.SETTLEMENT_DEADLINE.get() is None
+
+
+# Round 50: the earliest deadline is authoritative for every effect, provider call and write of an operation.
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+@pytest.mark.parametrize("phase", ["marker", "request"])
+@pytest.mark.parametrize("late", [False, True])
+async def test_placement_admission_deadline(
+    session,
+    comp_bio_user,
+    seed_environment,
+    seed_project,
+    seed_session_credentials,
+    seed_platform_config,
+    cloud,
+    phase,
+    late,
+):
+    """The guarded write commits, but its result reaches the worker after placement ran out of time."""
+    import contextlib
+    from datetime import timedelta
+
+    nodes = lifecycle_tests
+    fake = make_cloud(cloud)
+    async with nodes._cloud(session, cloud, fake) as adapter, contextlib.AsyncExitStack() as stack:
+        stack.enter_context(patch.object(life, "start_readiness"))
+        stack.enter_context(patch.object(life, "PLACEMENT_DEADLINE", timedelta(seconds=0.35 if late else 4)))
+        name = "set_open_read" if phase == "marker" else "open_request"
+        original = getattr(records, name)
+        observed = []
+
+        async def delay(*a, **kw):
+            result = await original(*a, **kw)
+            if (
+                result
+                and not observed
+                and (phase == "request" or (kw["token"] and json.loads(kw["token"])["s"] == "send"))
+            ):
+                if late:
+                    await asyncio.sleep(0.55)
+                observed.append(True)
+            return result
+
+        stack.enter_context(patch.object(records, name, side_effect=delay))
+        send = stack.enter_context(patch.object(adapter, "send_request", wraps=adapter.send_request))
+        nid = await nodes._launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+        end = await nodes._fresh(nid)
+        print("CHECK launch", cloud, phase, late, observed, send.await_count, len(fake.instances), end.status)
+        assert observed
+        assert send.await_count == int(not late) and len(fake.instances) == int(not late)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+@pytest.mark.parametrize("phase", ["renew", "check_page", "range_page", "save_commit"])
+@pytest.mark.parametrize("locked", [False, True])
+async def test_save_commit_deadline(
+    session,
+    comp_bio_user,
+    seed_environment,
+    seed_project,
+    seed_session_credentials,
+    seed_platform_config,
+    cloud,
+    phase,
+    locked,
+):
+    """Keep release time available. Hold the session row past the shorter save deadline at one real guarded write."""
+    import contextlib
+    from datetime import timedelta
+    from sqlalchemy import text
+    from app import database
+    from app.services import work_node_stop as stop
+
+    nodes = lifecycle_tests
+    fake = make_cloud(cloud)
+    async with nodes._cloud(session, cloud, fake), contextlib.AsyncExitStack() as stack:
+        nid = await nodes._launched_vm(
+            session, cloud, fake, comp_bio_user, seed_environment["ready_version"].id, seed_project.id
+        )
+        for p in nodes._saved_then():
+            stack.enter_context(p)
+        budget = 0.45 if locked else 4
+        stack.enter_context(patch.object(stop, "SAVE_BUDGET", timedelta(seconds=budget)))
+        stack.enter_context(patch.object(stop, "RENEW_INTERVAL", timedelta(seconds=0)))
+        target = {
+            "renew": "renew_stop_claim",
+            "check_page": "write_stop_part",
+            "range_page": "append_stop_ranges",
+            "save_commit": "write_stop_state",
+        }[phase]
+        origin = getattr(records, target)
+        attempted = asyncio.Event()
+        settled = asyncio.Event()
+
+        async def save(**kw):
+            progress = kw["progress"]
+            if phase == "renew":
+                await progress.tick()
+            elif phase in ("check_page", "range_page"):
+                check = {"size": 1, "ident": "source"}
+                if phase == "range_page":
+                    check["ranges"] = [[0, 1, "a" * 64]]
+                await progress.save({"test.bin": check}, force=True)
+            return stop.SaveResult(True)
+
+        if phase != "save_commit":
+            stack.enter_context(patch.object(stop, "save_with_recovery", side_effect=save))
+        async with database.async_session_factory() as blocker:
+
+            async def contend(*a, **kw):
+                if attempted.is_set() or (phase == "save_commit" and kw["state"].get("delete") != "requested"):
+                    return await origin(*a, **kw)
+                if locked:
+                    row = await blocker.execute(
+                        text("SELECT id FROM compute_sessions WHERE id=:nid FOR UPDATE"), {"nid": nid}
+                    )
+                    assert row.scalar_one() == nid
+                attempted.set()
+                try:
+                    return await origin(*a, **kw)
+                finally:
+                    settled.set()
+
+            stack.enter_context(patch.object(records, target, side_effect=contend))
+            task = asyncio.create_task(nodes._stop(comp_bio_user, nid))
+            try:
+                await asyncio.wait_for(attempted.wait(), 4)
+                try:
+                    await asyncio.wait_for(settled.wait(), budget + 0.35)
+                except TimeoutError:
+                    pass
+                ontime = settled.is_set()
+            finally:
+                await blocker.rollback()
+                result = await asyncio.wait_for(task, 5)
+        end = await nodes._fresh(nid)
+        deletes = len(nodes._vm_deletes(cloud, fake))
+        print("CHECK save", cloud, phase, locked, ontime, result, end.stop_failure, deletes, bool(end.sync_private_key))
+        if locked:
+            assert result == "stop_failed" and deletes == 0 and end.sync_private_key
+            assert end.stop_failure == "save_failed" and end.stop_attempts == 1
+            assert ontime
+        else:
+            assert result == "stopped" and deletes == 1 and not end.sync_private_key
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+@pytest.mark.parametrize("phase", ["first_contact", "recheck", "delete", "confirm"])
+@pytest.mark.parametrize("locked", [False, True])
+async def test_shorter_call_budget(
+    session,
+    comp_bio_user,
+    seed_environment,
+    seed_project,
+    seed_session_credentials,
+    seed_platform_config,
+    cloud,
+    phase,
+    locked,
+):
+    """Make only the per-call timeout short. Keep the longer release deadline available."""
+    import contextlib
+    from sqlalchemy import text
+    from app import database
+    from app.services import work_node_stop as stop
+
+    nodes = lifecycle_tests
+    fake = nodes.FakeEc2() if cloud == "aws" else nodes.FakeGce()
+    async with nodes._cloud(session, cloud, fake), contextlib.AsyncExitStack() as stack:
+        nid = await nodes._launched_vm(
+            session, cloud, fake, comp_bio_user, seed_environment["ready_version"].id, seed_project.id
+        )
+        enter = asyncio.Event()
+        finished = asyncio.Event()
+        original_marker = records.set_open_read
+        original_read = lifecycle._DurableRead.run
+        starts = []
+        deadline = []
+
+        async def watch(self, *a, **kw):
+            try:
+                return await original_read(self, *a, **kw)
+            finally:
+                if enter.is_set():
+                    finished.set()
+
+        budget = 0.6 if locked else 5.0
+        bounded = stop._bounded
+
+        def limited(seconds):
+            return min(budget, bounded(seconds)) if seconds in (60, 120) else bounded(seconds)
+
+        stack.enter_context(patch.object(stop, "_bounded", side_effect=limited))
+        stack.enter_context(patch.object(lifecycle._DurableRead, "run", watch))
+        async with database.async_session_factory() as blocker:
+
+            async def marker(*a, **kw):
+                if kw["held"] is None and kw["token"] and json.loads(kw["token"])["s"] == "bound":
+                    starts.append(kw["token"])
+                    if len(starts) == ["first_contact", "recheck", "delete", "confirm"].index(phase) + 1:
+                        if locked:
+                            row = await blocker.execute(
+                                text("SELECT id FROM compute_sessions WHERE id=:nid FOR UPDATE"), {"nid": nid}
+                            )
+                            assert row.scalar_one() == nid
+                        deadline.append((records.SETTLEMENT_DEADLINE.get(), stop._bounded(120)))
+                        enter.set()
+                return await original_marker(*a, **kw)
+
+            stack.enter_context(patch.object(records, "set_open_read", side_effect=marker))
+            task = asyncio.create_task(stop_node(session, comp_bio_user, nid))
+            try:
+                await asyncio.wait_for(enter.wait(), 4)
+                try:
+                    await asyncio.wait_for(finished.wait(), timeout=budget + 0.45)
+                except TimeoutError:
+                    pass
+                done = finished.is_set()
+            finally:
+                await blocker.rollback()
+                result = await asyncio.wait_for(task, 5)
+        end = await nodes._fresh(nid)
+        deletes = len(nodes._vm_deletes(cloud, fake))
+        print(
+            "CHECK call",
+            cloud,
+            phase,
+            locked,
+            "deadlines",
+            deadline,
+            "within budget",
+            bool(done),
+            result,
+            "deletes",
+            deletes,
+            "key",
+            bool(end.sync_private_key),
+        )
+        if locked:
+            assert deletes == int(phase == "confirm")
+            if phase == "confirm" and result == "stopped":
+                from app.platform.work_node_inventory import released_record
+
+                assert released_record(end) and not end.sync_private_key
+            else:
+                assert result == "stop_failed" and end.sync_private_key
+            assert done, "Bound Stop still inside its read after the shorter call timeout, waiting for the journal row"
+        else:
+            assert done and result == "stopped" and deletes == 1 and not end.sync_private_key
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+@pytest.mark.parametrize("delayed", [False, True])
+async def test_discovery_does_not_restart_budget(
+    session,
+    comp_bio_user,
+    seed_environment,
+    seed_project,
+    seed_session_credentials,
+    seed_platform_config,
+    cloud,
+    delayed,
+):
+    """Both steps individually fit. Together they exceed the read deadline."""
+    import contextlib
+    from app import database
+
+    nodes = lifecycle_tests
+    fake = lost_cloud(cloud)
+    async with nodes._cloud(session, cloud, fake) as adapter, contextlib.AsyncExitStack() as stack:
+        stack.enter_context(patch.object(life, "start_readiness"))
+        nid = await nodes._launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+        nodes._boot(cloud, fake)
+        await mark(nid, "launch")
+        stack.enter_context(fresh_runner())
+        stack.enter_context(patch.object(life, "SETTLE_READ_TIMEOUT", 0.65))
+        orig = records.set_open_read
+        listing = adapter.inventory_instances
+        calls = []
+
+        async def pause(*a, **kw):
+            value = await orig(*a, **kw)
+            if kw["token"] and value and not calls:
+                calls.append("opened")
+                if delayed:
+                    await asyncio.sleep(0.43)
+            return value
+
+        async def slow(*a, **kw):
+            calls.append("inventory")
+            await asyncio.sleep(0.38)
+            return await listing(*a, **kw)
+
+        with (
+            patch.object(records, "set_open_read", side_effect=pause),
+            patch.object(adapter, "inventory_instances", side_effect=slow),
+        ):
+            await lifecycle.advance_launches(adapter, database.async_session_factory)
+        end = await nodes._fresh(nid)
+        print("CHECK discovery", cloud, delayed, calls, bool(end.provider_instance_id))
+        assert "opened" in calls
+        if not delayed:
+            assert "inventory" in calls and end.provider_instance_id
+        else:
+            assert not end.provider_instance_id
