@@ -1530,6 +1530,7 @@ class _DurableRead:
         self._binding = binding  # a bound read's binding, as its own writes left it
         self._token: str | None = None
         self._failure: str | None = None  # None, "degraded" (a fallback wrote it) or "lost" (nothing wrote it)
+        self._unresolved: list[str] = []  # replacements of ``_token`` whose commit is unknown, newest first
         self._inherited = False
         self._added = False
         self._own = True  # the stored document is exactly what this read's guarded writes left
@@ -1776,7 +1777,8 @@ class _DurableRead:
         read or takeover clears or leaves it as below). Not committed: the token is released and the failure raised
         (a fresh read's marker is cleared; a takeover leaves the obligation it selected). Unknown: a running read
         (``previous``, the token it replaces) keeps both tokens held and decides nothing (``_failure`` lost: its
-        marker, and everything it carries, stays for whoever establishes the outcome); otherwise as not committed.
+        marker, and everything it carries, stays for whoever establishes the outcome; the token is kept unresolved, so
+        the read's next replacement is written over it first, see ``_carry``); otherwise as not committed.
         ``previous`` is released once its replacement is written."""
         from app.runtime import shielded
 
@@ -1794,6 +1796,7 @@ class _DurableRead:
                 written = committed
             elif not known and running:
                 self._failure = "lost"
+                self._unresolved.insert(0, token)
                 raise
             else:
                 _HELD_READS.discard(token)
@@ -1875,7 +1878,11 @@ class _DurableRead:
 
         if self._token is None:
             return
-        mine = read_marker(self._token, self.journal)
+        # The row's marker is this read's token or one of its replacements whose commit is unknown (newest first,
+        # each carrying everything before it): the next replacement is written over exactly one of them, newest
+        # first, so its write establishes which committed and carries everything any of them carried.
+        candidates = [*self._unresolved, self._token]
+        mine = read_marker(candidates[0], self.journal)
         before = mine.carried if mine is not None and mine.carried is not None else Carried()
         unattributed = {i for k, i in pairs if k is None}
         places = {(i, z, n) for i, (z, n) in (located or {}).items() if i in unattributed and z and n}
@@ -1890,17 +1897,18 @@ class _DurableRead:
         )
         from app.runtime import shielded
 
-        current = self._token
-        try:
-            written = await self._publish(
-                lambda: shielded(self._marker(current, token, False), role="work-node-evidence"),
-                token,
-                previous=current,
-            )
-        except BaseException:
-            return
-        if written is not None:
-            self._token = token
+        for held in candidates:
+            try:
+                written = await self._publish(
+                    lambda held=held: shielded(self._marker(held, token, False), role="work-node-evidence"),
+                    token,
+                    previous=held,
+                )
+            except BaseException:
+                return
+            if written is not None:
+                self._unresolved, self._token = [], token
+                return
 
     # -- close ---------------------------------------------------------------------------------------------------
 
