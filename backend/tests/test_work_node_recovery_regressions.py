@@ -8343,3 +8343,96 @@ async def test_ambiguous_marker_commit_unconfirmable(
             cloud,
             fault,
         )
+
+
+# Round 46: an ambiguous marker replacement whose first confirmation fails, across a restart.
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+@pytest.mark.parametrize("failure", ["lost_reply", "cancel_reply"])
+@pytest.mark.parametrize("check", ["confirmed", "once", "unavailable"])
+@pytest.mark.parametrize("restart", [False, True])
+async def test_marker_confirmation_restart(
+    session,
+    comp_bio_user,
+    seed_environment,
+    seed_project,
+    seed_session_credentials,
+    seed_platform_config,
+    cloud,
+    failure,
+    check,
+    restart,
+):
+    """Combine the two existing fault dimensions. Each case executes the branch's actual test code."""
+    fault = failure + ("_restart" if restart else "")
+    args = (
+        session,
+        comp_bio_user,
+        seed_environment,
+        seed_project,
+        seed_session_credentials,
+        seed_platform_config,
+        cloud,
+        fault,
+    )
+    if check == "unavailable":
+        await test_ambiguous_marker_commit_unconfirmable(*args)
+        return
+    if check == "confirmed":
+        await test_ambiguous_marker_commit(*args)
+        return
+    markers = records.set_open_read
+    missed = []
+
+    async def unavailable_once(*a, **kw):
+        if not missed and kw["token"] and kw["held"] == kw["token"]:
+            missed.append(True)
+            raise ConnectionError("the initial confirmation failed, the database is reachable again")
+        result = await markers(*a, **kw)
+        if missed and kw["held"] and kw["token"]:
+            print("AFTER CONFIRMATION", cloud, fault, "held still matches", result is not None)
+        return result
+
+    with patch.object(records, "set_open_read", side_effect=unavailable_once):
+        await test_ambiguous_marker_commit(*args)
+    assert missed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+@pytest.mark.parametrize("fault", ["lost_reply", "cancel_reply"])
+async def test_unresolved_marker_carries_forward(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config, cloud, fault
+):
+    """The ambiguous commit above, its first confirmation failing: the read's next replacement is written over the
+    marker that committed and carries everything it carried, so no observation the row held is dropped."""
+    import json
+
+    markers = records.set_open_read
+    missed, written = [], []
+
+    async def unavailable_once(*a, **kw):
+        if not missed and kw["token"] and kw["held"] == kw["token"]:
+            missed.append(True)
+            raise ConnectionError("the initial confirmation failed")
+        result = await markers(*a, **kw)
+        token = kw["token"]
+        if result is not None and token and kw["held"] != token and "l" in json.loads(token):
+            written.append({tuple(p) for p in json.loads(token)["l"]["pairs"]})
+        return result
+
+    with patch.object(records, "set_open_read", side_effect=unavailable_once):
+        await test_ambiguous_marker_commit(
+            session,
+            comp_bio_user,
+            seed_environment,
+            seed_project,
+            seed_session_credentials,
+            seed_platform_config,
+            cloud,
+            fault,
+        )
+    assert missed and len(written) >= 2
+    assert all(earlier <= later for earlier, later in zip(written, written[1:]))
