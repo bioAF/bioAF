@@ -8033,3 +8033,149 @@ async def test_delayed_heartbeat_auth(
             assert accepted and final.heartbeat_at and policy == "applied"
         else:
             assert final.heartbeat_at == newer.heartbeat_at and policy == "failed_closed"
+
+
+# -- Round 44: marker publication (independent review of 923ceb1c) ------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+@pytest.mark.parametrize("origin", ["discovery", "report", "report_after_close"])
+@pytest.mark.parametrize("pause", ["after_commit", "in_provider", "done"])
+async def test_live_reader_publication(
+    session,
+    comp_bio_user,
+    seed_environment,
+    seed_project,
+    seed_session_credentials,
+    seed_platform_config,
+    cloud,
+    origin,
+    pause,
+):
+    """A live reader, same backend as Stop. PostgreSQL commits its marker. Pause delivery of that commit to the reader.
+    If a second worker decides to replace this live read, let the first enter its provider call before that write.
+    Compare a pause during the call and an already finished read."""
+    from app.services import work_node_contact as contact, work_node_reports as reports
+    from app.adapters.work_nodes.node_ssh import NodeReport
+    from app.platform.work_node_inventory import binding_of
+
+    dbf = database.async_session_factory
+    fake = make_cloud(cloud)
+    async with nodes._cloud(session, cloud, fake) as adapter, contextlib.AsyncExitStack() as stack:
+        ready = stack.enter_context(patch.object(life, "start_readiness"))
+        with contextlib.ExitStack() as sending:
+            if origin == "discovery":
+                init_unbound(sending, fake, cloud)
+            nid = await nodes._launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+        nodes._boot(cloud, fake)
+        now = life._now()
+        if origin == "discovery":
+            initial = await nodes._fresh(nid)
+            journal = read_journal(initial.provider_metadata)
+            assert not initial.provider_instance_id and journal.requests[0].named_ids
+            assert await life._claim_discovery_round(dbf, initial, journal, now)
+            original_work = life._run_round(adapter, dbf, initial, journal, now)
+        else:
+            assert await life.observe_readiness(*ready.call_args.args, **ready.call_args.kwargs) == "running"
+            before = await nodes._fresh(nid)
+            if origin == "report_after_close":
+                # The report selected an earlier marker, then the earlier observer finished normally.
+                with patch.object(adapter, "observe_instance", wraps=adapter.observe_instance):
+                    original = adapter.observe_instance
+                    started, finish = asyncio.Event(), asyncio.Event()
+
+                    async def wait_for_claim(*a, **kw):
+                        answer = await original(*a, **kw)
+                        started.set()
+                        await asyncio.wait_for(finish.wait(), 10)
+                        return answer
+
+                    with patch.object(adapter, "observe_instance", side_effect=wait_for_claim):
+                        previous = asyncio.create_task(life.observe_bound(adapter, binding_of(before)))
+                        await asyncio.wait_for(started.wait(), 10)
+                        target = next(t for t in await reports._candidates(dbf, now) if t.id == nid)
+                        finish.set()
+                        assert (await previous).identity_matches
+                assert target.binding["raw_journal"]["open_read"]
+            else:
+                target = next(t for t in await reports._candidates(dbf, now) if t.id == nid)
+            stack.enter_context(
+                patch.object(contact, "read_node_report", return_value=NodeReport(ssh_policy_status="applied"))
+            )
+            original_work = reports._report_one(dbf, adapter, target, now, 15, set())
+        stored, deliver, in_provider, finish_read = (asyncio.Event() for _ in range(4))
+        original_marker = records.set_open_read
+        original_observe = adapter.observe_instance
+        first = None
+
+        async def write_marker(*args, **kw):
+            nonlocal first
+            if (
+                first is not None
+                and kw["held"] == first
+                and kw["token"]
+                and pause == "after_commit"
+                and not deliver.is_set()
+            ):
+                # The second worker has judged the first dead. Let the live worker process its commit now.
+                deliver.set()
+                await asyncio.wait_for(in_provider.wait(), 10)
+            result = await original_marker(*args, **kw)
+            if first is None and result is not None and kw["token"] and kw["held"] is None:
+                first = kw["token"]
+                stored.set()
+                if pause == "after_commit":
+                    await asyncio.wait_for(deliver.wait(), 15)
+            return result
+
+        async def observe(*a, **kw):
+            answer = await original_observe(*a, **kw)
+            if asyncio.current_task() is reader:
+                assert answer.identity_matches
+                in_provider.set()
+                if pause != "done":
+                    await asyncio.wait_for(finish_read.wait(), 15)
+            return answer
+
+        stack.enter_context(patch.object(records, "set_open_read", side_effect=write_marker))
+        stack.enter_context(patch.object(adapter, "observe_instance", side_effect=observe))
+        reader = asyncio.create_task(original_work)
+        await asyncio.wait_for(stored.wait(), 10)
+        if pause == "in_provider":
+            await asyncio.wait_for(in_provider.wait(), 10)
+        if pause == "done":
+            await asyncio.wait_for(reader, 10)
+        else:
+            row = await nodes._fresh(nid)
+            assert read_journal(row.provider_metadata).open_read == first
+        calls = len(fake.calls)
+        try:
+            status = await stop_node(session, comp_bio_user, nid)
+            pending = not reader.done()
+            row = await nodes._fresh(nid)
+            delta = len(fake.calls) - calls
+            deletes = len(nodes._vm_deletes(cloud, fake))
+            print(
+                "CHECK",
+                origin,
+                cloud,
+                pause,
+                status,
+                pending,
+                in_provider.is_set(),
+                bool(row.sync_private_key),
+                deletes,
+                delta,
+                bool(released_record(row)),
+            )
+        finally:
+            deliver.set()
+            finish_read.set()
+            await asyncio.wait_for(reader, 10)
+        if pause == "done":
+            assert status == "stopped" and deletes == 1 and not row.sync_private_key
+        else:
+            assert pending and not deletes and row.sync_private_key and not released_record(row)
+            assert (await stop_node(session, comp_bio_user, nid)) == "stopped"
+            assert len(nodes._vm_deletes(cloud, fake)) == 1
