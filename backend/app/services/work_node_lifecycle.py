@@ -1704,6 +1704,30 @@ class _DurableRead:
 
         held = read_marker(getattr(self.journal, "open_read", None) if self.journal is not None else None, self.journal)
         if held is not None:
+            # First, whether the marker it was handed still exists: a reader that finished cleared it, whether or not
+            # its process still runs. A fresh marker under the same evidence guard (``_BINDING_HELD`` accepts the
+            # selected marker cleared with nothing else changed; the marker write requires none recorded) reconciles
+            # that. A marker still recorded, new evidence or another VM writes nothing, and takeover eligibility is
+            # then decided on the marker as it stands.
+            fresh = marker_token(scope=self._scope, owner=launch_runner(), inherits=False, unique=uuid.uuid4().hex)
+            try:
+                reconciled = await self._marker(None, fresh, True)
+            except BaseException as exc:
+                from app.runtime import shielded
+
+                with contextlib.suppress(BaseException):
+                    await shielded(self._marker(fresh, None, False), role="work-node-evidence")
+                if isinstance(exc, asyncio.CancelledError):
+                    raise
+                logger.warning("A launch read could not record its marker; nothing is read")
+                return False
+            if reconciled is not None:
+                _HELD_READS.add(fresh)
+                self._token = fresh
+                self._wrote(
+                    reconciled, {**{k: v for k, v in self._raw.items() if k != "open_read"}, "open_read": fresh}
+                )
+                return True
             if (
                 not self._takeover
                 or not _covers(self._scope, held, self.journal)
@@ -1746,21 +1770,6 @@ class _DurableRead:
                 raise
             logger.warning("A launch read could not record its marker; nothing is read")
             return False
-        if written is None and held is not None:
-            # The marker it selected may have been cleared by its own reader finishing since this read was handed its
-            # evidence. Acquisition reconciles that itself: a fresh marker, guarded by the same evidence
-            # (``_BINDING_HELD`` accepts the selected marker cleared with nothing else changed, and the marker
-            # write requires none recorded). A replaced marker, new evidence or another VM still fails.
-            fresh = marker_token(scope=self._scope, owner=launch_runner(), inherits=False, unique=uuid.uuid4().hex)
-            try:
-                written = await self._marker(None, fresh, True)
-            except BaseException as exc:
-                if isinstance(exc, asyncio.CancelledError):
-                    raise
-                written = None
-            if written is not None:
-                held, token = None, fresh
-                doc = {**{k: v for k, v in self._raw.items() if k != "open_read"}, "open_read": token}
         if written is None:
             self._superseded = True  # the evidence or marker it selected is no longer the row's
             return False

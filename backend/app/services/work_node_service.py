@@ -1857,6 +1857,7 @@ class WorkNodeService:
         waited on a Stop that recorded the node stopped writes nothing. True when recorded."""
         from app.services.work_node_records import HEARTBEAT_STATUSES, record_node_report
 
+        received_at = datetime.now(timezone.utc)  # the receipt, before any wait: it dates this heartbeat's policy
         row = (
             await session.execute(
                 select(ComputeSession.organization_id, ComputeSession.heartbeat_token).where(
@@ -1872,7 +1873,7 @@ class WorkNodeService:
             session,
             node_id=session_id,
             org_id=row.organization_id,
-            received_at=datetime.now(timezone.utc),
+            received_at=received_at,
             policy=ssh_policy_status,
         )
 
