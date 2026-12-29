@@ -1768,22 +1768,39 @@ class _DurableRead:
     async def _publish(self, write, token: str, *, fresh: bool = False, previous: str | None = None):
         """The one marker publication (a fresh read, a takeover, carried observations): ``token`` is registered as
         held in this process before its write is awaited, so no task here ever judges a committed marker of a live
-        read abandoned. The write's result: None when its guard refused it (the token is released). When the write
-        fails or is cancelled it raises, after releasing a token no read continues under (a fresh read's own marker,
-        possibly committed, is cleared; a takeover leaves the obligation it selected). ``previous``: the token a
-        running read replaces, released once the replacement is written (when the write failed the read continues
-        under ``previous``, the one token it can still clear)."""
+        read abandoned. The write's result: None when its guard refused it (the token is released).
+
+        A write that fails or is cancelled may still have committed (its acknowledgment lost), so the outcome is
+        established on the row itself: whether its marker is exactly ``token`` (``set_open_read`` with that marker
+        held and kept). Committed, it is this read's, whatever its reply said: returned as written (a cancelled fresh
+        read or takeover clears or leaves it as below). Not committed: the token is released and the failure raised
+        (a fresh read's marker is cleared; a takeover leaves the obligation it selected). Unknown: a running read
+        (``previous``, the token it replaces) keeps both tokens held and decides nothing (``_failure`` lost: its
+        marker, and everything it carries, stays for whoever establishes the outcome); otherwise as not committed.
+        ``previous`` is released once its replacement is written."""
+        from app.runtime import shielded
+
         _HELD_READS.add(token)
         try:
             written = await write()
-        except BaseException:
-            _HELD_READS.discard(token)
-            if fresh:
-                from app.runtime import shielded
-
-                with contextlib.suppress(BaseException):
-                    await shielded(self._marker(token, None, False), role="work-node-evidence")
-            raise
+        except BaseException as exc:
+            try:
+                committed = await shielded(self._marker(token, token, False), role="work-node-evidence")
+                known = True
+            except BaseException:
+                committed, known = None, False
+            running = previous is not None
+            if committed is not None and (running or not isinstance(exc, asyncio.CancelledError)):
+                written = committed
+            elif not known and running:
+                self._failure = "lost"
+                raise
+            else:
+                _HELD_READS.discard(token)
+                if fresh:
+                    with contextlib.suppress(BaseException):
+                        await shielded(self._marker(token, None, False), role="work-node-evidence")
+                raise
         if written is None:
             _HELD_READS.discard(token)
         elif previous is not None:

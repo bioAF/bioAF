@@ -8314,3 +8314,32 @@ async def test_ambiguous_marker_commit(
             assert fake.instances[(key[0], extra.name)].status == "RUNNING"
         assert second == "stop_failed" and end.sync_private_key and not deletes and not released_record(end)
         assert kept or owned
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+@pytest.mark.parametrize("fault", ["lost_reply", "cancel_reply"])
+async def test_ambiguous_marker_commit_unconfirmable(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config, cloud, fault
+):
+    """The ambiguous commit above, with the check of what committed failing too: the outcome stays unknown, so the
+    running read keeps every token it may own and decides nothing; the VM it met but could not record is never
+    released by a later Stop."""
+    markers = records.set_open_read
+
+    async def unconfirmable(*a, **kw):
+        if kw["token"] and kw["held"] == kw["token"]:
+            raise ConnectionError("database unavailable")
+        return await markers(*a, **kw)
+
+    with patch.object(records, "set_open_read", side_effect=unconfirmable):
+        await test_ambiguous_marker_commit(
+            session,
+            comp_bio_user,
+            seed_environment,
+            seed_project,
+            seed_session_credentials,
+            seed_platform_config,
+            cloud,
+            fault,
+        )
