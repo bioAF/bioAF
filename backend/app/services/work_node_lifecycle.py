@@ -1894,14 +1894,7 @@ class _DurableRead:
             return ReadResult(superseded=self._superseded)
         if self._failure == "lost":
             return ReadResult(journal_doc=own_doc)  # owed: kept in ``_HELD_READS`` while this process runs
-        try:
-            return await self._release(token, finished=finished, own_doc=own_doc)
-        finally:
-            # Released only once its marker is cleared or left for the next read: until then it is still this live
-            # read's, and no task here may judge it abandoned.
-            _HELD_READS.discard(token)
-
-    async def _release(self, token: str, *, finished: bool, own_doc) -> ReadResult:
+        _HELD_READS.discard(token)
         if self._inherited and not finished:
             logger.warning("A read that took over an interrupted one did not finish it; its marker stays")
             return ReadResult(journal_doc=own_doc)
