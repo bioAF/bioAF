@@ -1805,7 +1805,7 @@ class _DurableRead:
                 outcome.set_exception(exc)
         while not outcome.done():  # a cancelled waiter decides nothing while the write may still commit
             try:
-                await asyncio.shield(outcome)
+                await asyncio.wait({outcome})  # waiting never cancels the write's outcome
             except asyncio.CancelledError as exc:
                 cancelled = exc
         failure = outcome.exception()
