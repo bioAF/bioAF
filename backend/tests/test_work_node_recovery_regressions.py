@@ -8562,3 +8562,127 @@ async def test_token_cleanup(
         print("CHECK cleanup", cloud, check, len(active), due in active)
         assert due in active
         assert len(active) == 1
+
+
+# Round 48: the settlement deadline bounds waiting for the journal row lock.
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+@pytest.mark.parametrize("phase", ["initial", "carried", "confirm", "close", "evidence"])
+@pytest.mark.parametrize("locked", [False, True])
+async def test_journal_lock_budget(
+    session,
+    comp_bio_user,
+    seed_environment,
+    seed_project,
+    seed_session_credentials,
+    seed_platform_config,
+    cloud,
+    locked,
+    phase,
+):
+    """The Stop settlement deadline includes waiting for an interrupted reader's marker to be replaced."""
+    from sqlalchemy import text
+    from app import database
+    import contextlib
+
+    nodes = lifecycle_tests
+    dbf = database.async_session_factory
+    fake = lost_cloud(cloud)
+    async with nodes._cloud(session, cloud, fake) as adapter, contextlib.AsyncExitStack() as stack:
+        stack.enter_context(patch.object(life, "start_readiness"))
+        nid = await nodes._launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+        nodes._boot(cloud, fake)
+        if phase == "carried":
+            from app.platform.work_node_journal import read_journal
+
+            row = await nodes._fresh(nid)
+            request = read_journal(row.provider_metadata).requests[0]
+            vm = next(iter(fake.instances.values()))
+            iid = str(vm["InstanceId"] if cloud == "aws" else vm.id)
+            token = json.loads(dead_token("launch"))
+            token["l"] = {"pairs": [[request.key, iid]], "deletions": []}
+            assert await records.set_open_read(
+                dbf,
+                node_id=nid,
+                org_id=row.organization_id,
+                attempt_id=row.launch_attempt_id,
+                held=None,
+                token=json.dumps(token),
+            )
+        else:
+            await mark(nid, "launch")
+        stack.enter_context(fresh_runner())
+        node = await nodes._fresh(nid)
+        marker = records.set_open_read
+        takeover = asyncio.Event()
+        async with dbf() as blocker:
+
+            async def contend():
+                if not takeover.is_set():
+                    if locked:
+                        row = await blocker.execute(
+                            text("SELECT id FROM compute_sessions WHERE id=:nid FOR UPDATE"), {"nid": nid}
+                        )
+                        assert row.scalar_one() == nid
+                    takeover.set()
+
+            update = records.update_journal
+
+            async def journal(*a, **kw):
+                if (phase == "carried" and kw["change"].__name__ == "take_over") or (
+                    phase == "evidence" and "_evidence_change" in kw["change"].__qualname__
+                ):
+                    await contend()
+                return await update(*a, **kw)
+
+            async def write(*a, **kw):
+                held, token = kw["held"], kw["token"]
+                if phase == "initial" and held is None and token:
+                    await contend()
+                if phase == "confirm" and held and token:
+                    if held != token and not takeover.is_set():
+                        assert await marker(*a, **kw) is not None
+                        raise ConnectionError("takeover reply lost")
+                    if held == token:
+                        await contend()
+                if phase == "close" and held and token is None:
+                    await contend()
+                return await marker(*a, **kw)
+
+            with (
+                patch.object(records, "set_open_read", side_effect=write),
+                patch.object(records, "update_journal", side_effect=journal),
+            ):
+                budget = 0.35 if locked else 3
+                task = asyncio.create_task(
+                    lifecycle.coordinated_settlement(
+                        dbf,
+                        node,
+                        lambda timeout: lifecycle.settle_unbound(adapter, dbf, node, timeout=timeout),
+                        budget=budget,
+                    )
+                )
+                try:
+                    await asyncio.wait_for(takeover.wait(), 3)
+                    done, pending = await asyncio.wait([task], timeout=budget + 0.55)
+                finally:
+                    await blocker.rollback()
+                    result = await asyncio.wait_for(task, 4)
+                print(
+                    "CHECK lock",
+                    cloud,
+                    phase,
+                    locked,
+                    "settled before releasing lock",
+                    bool(done),
+                    "result",
+                    type(result).__name__,
+                )
+                if locked:
+                    assert not nodes._vm_deletes(cloud, fake)
+                    assert done, "Stop settlement is waiting past its budget for the marker lock"
+                    assert result in (None, "unknown")
+                else:
+                    assert done and isinstance(result, dict)
