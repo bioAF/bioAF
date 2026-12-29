@@ -29,6 +29,7 @@ from app import runtime
 from app.adapters.registry import get_work_node_adapter
 from app.adapters.work_nodes.node_ssh import REPORT_FAILURES, REPORT_REPORTED, REPORT_UNAVAILABLE, REPORT_UNREACHABLE
 from app.models.notebook_session import ComputeSession
+from app.services import work_node_records as records
 from app.services.work_node_records import REPORT_STATUSES, REPORTABLE
 from app.platform.work_node_inventory import binding_of
 
@@ -193,16 +194,17 @@ async def _report_one(factory, adapter, target: _Target, now: datetime, node_dea
     try:
         from app.services.work_node_contact import read_report
 
-        result = await asyncio.wait_for(
-            read_report(
-                adapter,
-                _binding(target),
-                sync_private_key=target.sync_private_key,
-                host_public_key=target.host_public_key,
+        with records.within(node_deadline):
+            result = await asyncio.wait_for(
+                read_report(
+                    adapter,
+                    _binding(target),
+                    sync_private_key=target.sync_private_key,
+                    host_public_key=target.host_public_key,
+                    timeout=node_deadline,
+                ),
                 timeout=node_deadline,
-            ),
-            timeout=node_deadline,
-        )
+            )
         outcome, policy = result.outcome, result.ssh_policy_status
     except asyncio.TimeoutError:
         outcome = REPORT_UNREACHABLE

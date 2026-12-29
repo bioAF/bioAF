@@ -179,7 +179,8 @@ async def place(
             opened.append(True)
             return placed, True
 
-        result = await read.run(sequence)
+        with records.within((deadline - _now()).total_seconds()):  # the placement deadline
+            result = await read.run(sequence)
         if not opened:
             return Placed("stopped", sent=sent)
         sent += 1
@@ -560,9 +561,10 @@ async def _observe(
         if mine is not None and not await _renew_observer(session_factory, node_id, org_id, attempt_id, binding):
             logger.warning("Work node %s: its readiness was taken over; this observer stops", node_id)
             return "superseded"
-        observation = await observe_bound(
-            adapter, {**binding, "organization_id": org_id}, session_factory=session_factory
-        )
+        with records.within((deadline - _now()).total_seconds()):  # the readiness deadline
+            observation = await observe_bound(
+                adapter, {**binding, "organization_id": org_id}, session_factory=session_factory
+            )
         if observation.evidence_journal is not None and not observation.evidence_added:
             # The observation only reconciled an interrupted read (took its marker over and finished it): the binding
             # as that read left it is the one this observer's writes now require. New evidence is never adopted here:
@@ -1678,19 +1680,22 @@ class _DurableRead:
     async def run(self, sequence, *, budget: float | None = None) -> ReadResult:
         """Open, run ``sequence(read)`` (returns ``(value, finished)``) within one deadline (``budget`` seconds; None:
         only the provider calls' own limits), then close. A read the deadline cuts short finishes nothing: its marker,
-        and any obligation it took over, stays."""
-        if not await self._open():
-            return await self._close(finished=False)
-        try:
-            async with asyncio.timeout(budget):
-                value, finished = await sequence(self)
-        except TimeoutError:
-            logger.warning("A launch read did not finish within its deadline; it stays unresolved")
-            value, finished = None, False
-        except BaseException:
-            await self._close(finished=False)
-            raise
-        result = await self._close(finished=finished)
+        and any obligation it took over, stays. Every journal write the read makes, opening, persisting evidence and
+        closing included, waits for the row's lock no longer than the earliest deadline it runs within: ``budget``,
+        or its caller's (``records.within``)."""
+        with records.within(budget):
+            if not await self._open():
+                return await self._close(finished=False)
+            try:
+                async with asyncio.timeout(budget):
+                    value, finished = await sequence(self)
+            except TimeoutError:
+                logger.warning("A launch read did not finish within its deadline; it stays unresolved")
+                value, finished = None, False
+            except BaseException:
+                await self._close(finished=False)
+                raise
+            result = await self._close(finished=finished)
         return replace(result, value=value) if result.value is _COMPLETE else result
 
     def _wrote(self, written, doc: dict | None = None, *, own: bool = True) -> None:
@@ -2584,13 +2589,11 @@ async def coordinated_settlement(session_factory, node, settle, *, budget: float
     not finish (unresolved). One read at a time is the read marker's (``_DurableRead``), never a separate lease."""
     if budget <= 0:
         return None
-    deadline = records.SETTLEMENT_DEADLINE.set(asyncio.get_running_loop().time() + budget)
     try:
-        return await asyncio.wait_for(settle(budget), timeout=budget)
+        with records.within(budget):
+            return await asyncio.wait_for(settle(budget), timeout=budget)
     except TimeoutError:
         return None
-    finally:
-        records.SETTLEMENT_DEADLINE.reset(deadline)
 
 
 async def _claim_discovery_round(session_factory, node, journal, now: datetime) -> bool:

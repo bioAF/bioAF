@@ -913,9 +913,13 @@ async def release(node, *, adapter, storage, working_bucket: str, claim: StopCla
     wait bounded by the attempt's remaining time."""
     # The release ends FINAL_RECORD_RESERVE before the attempt does, so its outcome is always recorded under
     # a live claim (an attempt never runs out of time between its effects and their record).
-    token = _PHASE_DEADLINE.set(claim.started_at + ATTEMPT_BUDGET - FINAL_RECORD_RESERVE)
+    from app.services import work_node_records as records
+
+    ends = claim.started_at + ATTEMPT_BUDGET - FINAL_RECORD_RESERVE
+    token = _PHASE_DEADLINE.set(ends)
     try:
-        return await _release(node, adapter=adapter, storage=storage, working_bucket=working_bucket, claim=claim)
+        with records.within((ends - _now()).total_seconds()):  # its database waits too
+            return await _release(node, adapter=adapter, storage=storage, working_bucket=working_bucket, claim=claim)
     except TimeoutError:
         logger.warning("Work node %s: the Stop attempt ran out of time; kept for the next attempt", node.id)
         return StopResult(STOP_SAVE_FAILED)

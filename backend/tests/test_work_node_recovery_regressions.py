@@ -8986,3 +8986,19 @@ async def test_start_journal_budget(
         else:
             assert (result == "running") == (not locked)
         assert done, "journal wait still blocks the read past its deadline"
+
+
+@pytest.mark.asyncio
+async def test_journal_lock_deadline_keeps_the_earliest():
+    """A read run within its caller's deadline (a Stop phase, a settlement) waits no longer than the earlier of the
+    two: its own longer budget never extends the caller's, and a shorter one still applies."""
+    with records.within(0.5):
+        outer = records.SETTLEMENT_DEADLINE.get()
+        with records.within(60):
+            assert records.SETTLEMENT_DEADLINE.get() == outer
+        with records.within(0.1):
+            assert records.SETTLEMENT_DEADLINE.get() < outer
+        with records.within(None):
+            assert records.SETTLEMENT_DEADLINE.get() == outer
+        assert records.SETTLEMENT_DEADLINE.get() == outer
+    assert records.SETTLEMENT_DEADLINE.get() is None

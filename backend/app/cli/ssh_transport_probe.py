@@ -239,15 +239,17 @@ async def _report_with_observation(obs: dict, organization_id: int, session_id: 
     observer = ssh_transport.KexObserver()
     with observer.active():
         from app.platform.work_node_inventory import binding_of
+        from app.services import work_node_records as records
         from app.services.work_node_contact import read_report
 
-        result = await read_report(
-            adapter,
-            binding_of(node),
-            sync_private_key=node.sync_private_key,
-            host_public_key=node.host_public_key,
-            timeout=remaining,
-        )
+        with records.within(remaining):
+            result = await read_report(
+                adapter,
+                binding_of(node),
+                sync_private_key=node.sync_private_key,
+                host_public_key=node.host_public_key,
+                timeout=remaining,
+            )
     obs["report"] = result.outcome
     if result.outcome == node_ssh.REPORT_REPORTED:
         transport = result.transport or {}

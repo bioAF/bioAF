@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
@@ -87,9 +88,35 @@ async def write_file_work(db: AsyncSession, *, node_id: int, org_id: int, pass_i
     return bool(result.rowcount)
 
 
-# The event-loop time by which the settlement this task's database work serves must end (``coordinated_settlement``);
-# None outside one. Work it spawns (the runtime's owned writes) inherits it.
+# The event-loop time by which the Work Node operation this task's database work serves must end (``within``); None
+# outside one. Work it spawns (the runtime's owned writes) inherits it.
 SETTLEMENT_DEADLINE: ContextVar[float | None] = ContextVar("work_node_settlement_deadline", default=None)
+
+
+@contextmanager
+def within(seconds: float | None):
+    """Bound every row-lock wait of the Work Node writes in this context by the operation's deadline, ``seconds``
+    from now (None: no deadline of its own), keeping any earlier deadline it runs within."""
+    if seconds is None:
+        yield
+        return
+    at = asyncio.get_running_loop().time() + seconds
+    current = SETTLEMENT_DEADLINE.get()
+    token = SETTLEMENT_DEADLINE.set(at if current is None else min(current, at))
+    try:
+        yield
+    finally:
+        SETTLEMENT_DEADLINE.reset(token)
+
+
+async def _bound_lock_wait(db: AsyncSession) -> None:
+    """Within an operation's deadline, the transaction's row-lock waits end with it (a transaction-local
+    ``lock_timeout`` from what remains): a lock not granted in time fails the write, so nothing waits past the
+    deadline and every attempt shares the one budget."""
+    deadline = SETTLEMENT_DEADLINE.get()
+    if deadline is not None:
+        remaining = deadline - asyncio.get_running_loop().time()
+        await db.execute(text(f"SET LOCAL lock_timeout = {max(1, int(remaining * 1000))}"))
 
 
 async def _locked_journal(
@@ -104,13 +131,8 @@ async def _locked_journal(
 ):
     """The row's status, stop claim and journal, locked for a read-merge-write; None when not this attempt (or,
     with ``expected``, when its complete binding is no longer exactly that one; with ``starting``, when the node
-    is no longer starting). Within a settlement's deadline (``SETTLEMENT_DEADLINE``) the wait for the row lock is
-    bounded by what remains of it (a transaction-local ``lock_timeout``): a lock not granted in time fails the
-    write, so nothing waits past the deadline and every attempt shares the one budget."""
-    deadline = SETTLEMENT_DEADLINE.get()
-    if deadline is not None:
-        remaining = deadline - asyncio.get_running_loop().time()
-        await db.execute(text(f"SET LOCAL lock_timeout = {max(1, int(remaining * 1000))}"))
+    is no longer starting). The wait for the row lock ends with the operation's deadline (``_bound_lock_wait``)."""
+    await _bound_lock_wait(db)
     row = (
         await db.execute(
             text(
@@ -935,6 +957,7 @@ async def write_stop_state(
     so a full write from a state read earlier never drops or restores pages appended since."""
     doc = {k: v for k, v in state.items() if k != "ranges"}
     async with session_factory() as db:
+        await _bound_lock_wait(db)
         result = await db.execute(
             text(
                 "UPDATE compute_sessions SET provider_metadata = "
