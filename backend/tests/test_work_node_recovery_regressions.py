@@ -8,6 +8,7 @@ cases stub output saving, so the assertions concern authorization and release on
 import asyncio
 import contextlib
 import copy
+import json
 import threading
 from datetime import datetime, timezone, timedelta
 from types import SimpleNamespace as NS
@@ -8436,3 +8437,128 @@ async def test_unresolved_marker_carries_forward(
         )
     assert missed and len(written) >= 2
     assert all(earlier <= later for earlier, later in zip(written, written[1:]))
+
+
+# Round 47: a cancelled waiter whose shielded marker write is still running; superseded tokens retired.
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+@pytest.mark.parametrize("timing", ["no_cancel", "after_commit", "before_commit"])
+@pytest.mark.parametrize("restart", [False, True])
+async def test_cancel_during_shielded_write(
+    session,
+    comp_bio_user,
+    seed_environment,
+    seed_project,
+    seed_session_credentials,
+    seed_platform_config,
+    cloud,
+    timing,
+    restart,
+):
+    """Run the branch's two-VM case. Cancel the actual task awaiting the first shielded evidence write.
+    Its inner task can still succeed after the confirmation reads the old row."""
+    markers = records.set_open_read
+    carry = lifecycle._DurableRead._carry
+    first = None
+    parent = None
+    confirmed = asyncio.Event()
+    committed = asyncio.Event()
+    events = []
+
+    async def enter(self, *a, **kw):
+        nonlocal parent
+        if parent is None:
+            parent = asyncio.current_task()
+        return await carry(self, *a, **kw)
+
+    async def delay(*a, **kw):
+        nonlocal first
+        token = kw["token"]
+        if not token or "l" not in json.loads(token):
+            return await markers(*a, **kw)
+        if first is None:
+            first = token
+            if timing == "before_commit":
+                assert parent is not asyncio.current_task()
+                assert parent.cancel()
+                events.append("cancelled waiter")
+                # Release on the pre-commit check, or naturally finish if the owner waits for the write itself.
+                try:
+                    await asyncio.wait_for(confirmed.wait(), 0.5)
+                except TimeoutError:
+                    events.append("writer finishes first")
+            result = await markers(*a, **kw)
+            assert result is not None
+            events.append("commit")
+            committed.set()
+            if timing == "after_commit":
+                assert parent is not asyncio.current_task()
+                assert parent.cancel()
+            return result
+        if kw["held"] == token and token == first:
+            result = await markers(*a, **kw)
+            events.append("confirmed" if result is not None else "absent")
+            confirmed.set()
+            return result
+        await asyncio.wait_for(committed.wait(), 5)
+        result = await markers(*a, **kw)
+        events.append("updated" if result is not None else "stale")
+        return result
+
+    try:
+        with (
+            patch.object(lifecycle._DurableRead, "_carry", enter),
+            patch.object(records, "set_open_read", side_effect=delay),
+        ):
+            await test_ambiguous_marker_commit(
+                session,
+                comp_bio_user,
+                seed_environment,
+                seed_project,
+                seed_session_credentials,
+                seed_platform_config,
+                cloud,
+                "confirmed_restart" if restart else "confirmed",
+            )
+    finally:
+        print("CHECK cancellation", cloud, timing, restart, events)
+    assert committed.is_set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+@pytest.mark.parametrize("check", ["confirmed", "once", "unavailable"])
+async def test_token_cleanup(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config, cloud, check
+):
+    """A confirmed replacement ends uncertainty. Only the marker still owed by this read may remain in the process set."""
+    close = lifecycle._DurableRead._close
+    captured = []
+
+    async def end(self, *a, **kw):
+        held = self._token
+        result = await close(self, *a, **kw)
+        if self._failure == "lost" and held and not self._unresolved:
+            captured.append((held, set(lifecycle._HELD_READS)))
+        return result
+
+    with patch.object(lifecycle._DurableRead, "_close", end):
+        await test_marker_confirmation_restart(
+            session,
+            comp_bio_user,
+            seed_environment,
+            seed_project,
+            seed_session_credentials,
+            seed_platform_config,
+            cloud,
+            "lost_reply",
+            check,
+            False,
+        )
+    assert captured
+    for due, active in captured:
+        print("CHECK cleanup", cloud, check, len(active), due in active)
+        assert due in active
+        assert len(active) == 1
