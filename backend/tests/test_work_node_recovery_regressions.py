@@ -9948,3 +9948,194 @@ async def test_final_retry_reason(
                 assert end.stop_failure == "delete_unconfirmed"
             else:
                 assert end.stop_failure == "save_failed"
+
+
+# Round 54: takeover decisions on the facts read under the lock.
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+@pytest.mark.parametrize("age_seconds", [35 * 60, 50 * 60 - 1, 51 * 60])
+async def test_claim_lock_clock(
+    session,
+    comp_bio_user,
+    seed_environment,
+    seed_project,
+    seed_session_credentials,
+    seed_platform_config,
+    cloud,
+    age_seconds,
+):
+    """Take the row lock first, then let the claimant wait across minute 50. Only the clock is advanced."""
+    import asyncio
+    import contextlib
+    from datetime import datetime, timedelta
+    from app import database
+    from sqlalchemy import text
+    from app.services import work_node_stop as stop, work_node_service as service
+
+    nodes = lifecycle_tests
+    fake = make_cloud(cloud)
+    async with nodes._cloud(session, cloud, fake), contextlib.AsyncExitStack() as stack:
+        nid = await nodes._launched_vm(
+            session,
+            cloud,
+            fake,
+            comp_bio_user,
+            seed_environment["ready_version"].id,
+            seed_project.id,
+        )
+        await nodes._competing_attempt(nid, started_ago=timedelta(seconds=age_seconds), attempts=2)
+        prior = await nodes._fresh(nid)
+        started = datetime.fromisoformat((prior.provider_metadata or {})["stop"]["attempt"]["started_at"])
+        current = started + timedelta(seconds=age_seconds)
+
+        class TestClock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return current
+
+        for p in nodes._saved_then():
+            stack.enter_context(p)
+        stack.enter_context(patch.object(service, "datetime", TestClock))
+        stack.enter_context(patch.object(stop, "datetime", TestClock))
+        async with database.async_session_factory() as blocker:
+            await blocker.execute(
+                text("SELECT id FROM compute_sessions WHERE id=:id FOR UPDATE"),
+                {"id": nid},
+            )
+            task = asyncio.create_task(service.WorkNodeService._background_stop(nid, prior.organization_id, "stopping"))
+            try:
+                async with asyncio.timeout(5):
+                    while not (
+                        await blocker.execute(
+                            text(
+                                "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE pg_backend_pid()=ANY(pg_blocking_pids(pid)))"
+                            )
+                        )
+                    ).scalar():
+                        await blocker.execute(text("SELECT pg_stat_clear_snapshot()"))
+                        await asyncio.sleep(0.01)
+                current += timedelta(seconds=2)
+            finally:
+                await blocker.rollback()
+                await asyncio.wait_for(task, timeout=10)
+        after = await nodes._fresh(nid)
+        deletes = len(nodes._vm_deletes(cloud, fake))
+        print(
+            "CHECK lock",
+            cloud,
+            age_seconds,
+            after.status,
+            after.stop_attempts,
+            after.stop_failure,
+            bool(after.stop_claimed_at),
+            deletes,
+        )
+        if age_seconds + 2 >= 50 * 60:
+            assert (
+                after.status == "stop_failed"
+                and after.stop_attempts == 3
+                and after.stop_failure == "save_failed"
+                and after.sync_private_key
+                and not deletes
+            )
+        else:
+            assert (
+                after.status == "stopped" and after.stop_attempts == 2 and not after.sync_private_key and deletes == 1
+            )
+        assert not after.stop_claimed_at
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+@pytest.mark.parametrize("case", ["resumed", "expired", "exhausted", "unbound"])
+async def test_stop_takeover_evidence(
+    session,
+    comp_bio_user,
+    seed_environment,
+    seed_project,
+    seed_session_credentials,
+    seed_platform_config,
+    cloud,
+    case,
+):
+    """The same expired attempt in the audit, retry and final outcome, checked on a fresh session."""
+    import contextlib
+    from datetime import timedelta
+    from sqlalchemy import select
+    from app import database
+    from app.models.audit_log import AuditLog
+    from app.services.work_node_service import WorkNodeService
+    from app.platform.work_node_inventory import vm_evidence
+
+    nodes = lifecycle_tests
+    fake = make_cloud(cloud)
+    async with nodes._cloud(session, cloud, fake), contextlib.AsyncExitStack() as stack:
+        if case == "unbound":
+            with contextlib.ExitStack() as s:
+                s.enter_context(patch.object(lifecycle, "start_readiness"))
+                if cloud == "gcp":
+                    s.enter_context(initial_timeout(fake, 4242))
+                else:
+                    fake.run_behaviors = [("lost", TimeoutError("no launch response"))]
+                nid = await nodes._launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+        else:
+            nid = await nodes._launched_vm(
+                session,
+                cloud,
+                fake,
+                comp_bio_user,
+                seed_environment["ready_version"].id,
+                seed_project.id,
+            )
+        prior = 2 if case in ("exhausted", "unbound") else 0
+        await nodes._competing_attempt(
+            nid,
+            started_ago=timedelta(minutes=35 if case == "resumed" else 51),
+            attempts=prior,
+        )
+        before = await nodes._fresh(nid)
+        assert vm_evidence(before) == ("unbound_launch" if case == "unbound" else "bound")
+        old = (before.provider_metadata or {})["stop"]["attempt"]["id"]
+        for p in nodes._saved_then():
+            stack.enter_context(p)
+        await WorkNodeService._background_stop(nid, before.organization_id, "stopping")
+        after = await nodes._fresh(nid)
+        async with database.async_session_factory() as db:
+            actions = (
+                (
+                    await db.execute(
+                        select(AuditLog.details_json).where(
+                            AuditLog.entity_type == "work_node",
+                            AuditLog.entity_id == nid,
+                            AuditLog.action == "stop_failed",
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+        expired = [row["attempt_id"] for row in actions if row.get("reason") == "attempt_expired"]
+        new = (after.provider_metadata or {})["stop"]["attempt"]["id"]
+        deletes = len(nodes._vm_deletes(cloud, fake))
+        print(
+            "CHECK expiry",
+            cloud,
+            case,
+            after.status,
+            after.stop_failure,
+            after.stop_attempts,
+            expired,
+            old,
+            new,
+            deletes,
+        )
+        assert after.stop_attempts == prior + int(case != "resumed") and not after.stop_claimed_at
+        if prior == 2:
+            assert after.status == "stop_failed" and not deletes and after.sync_private_key
+            assert after.stop_failure == ("state_unknown" if case == "unbound" else "save_failed")
+        else:
+            assert after.status == "stopped" and deletes == 1 and not after.sync_private_key
+        assert (new != old) == (case == "expired")
+        assert expired == ([] if case == "resumed" else [old])
