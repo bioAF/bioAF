@@ -30,6 +30,7 @@ import logging
 from typing import Any
 
 from app.adapters.image_build.base import (
+    CONDA_ENV_PROVISIONER,
     PlatformSpec,
     VmImageFacts,
     CAPABILITY_FILE,
@@ -144,7 +145,8 @@ def _timeout_minutes(timeout: str) -> int:
 #     runs from the work-node startup script in the EC2 launch provider, 8b-launch).
 #   - Each submission names its own AMI, so the template never deregisters or deletes an image.
 # Packer reads its inputs from PKR_VAR_* env vars the CodeBuild build sets.
-PACKER_VM_TEMPLATE_AWS = """\
+PACKER_VM_TEMPLATE_AWS = (
+    """\
 packer {
   required_plugins {
     amazon = {
@@ -268,17 +270,9 @@ build {
     destination = "/tmp/environment.yml"
   }
 
-  provisioner "shell" {
-    inline = [
-      # As root into the shared install (an unprivileged create falls back to the build user's own home, which no
-      # node user can read), then readable by every user.
-      "sudo env CONDA_ENVS_PATH=/opt/conda/envs /opt/conda/bin/conda env create -f /tmp/environment.yml",
-      "sudo /opt/conda/bin/conda clean -afy",
-      "sudo chmod -R a+rX /opt/conda/envs",
-      "rm /tmp/environment.yml",
-    ]
-  }
-
+"""
+    + CONDA_ENV_PROVISIONER
+    + """
   # bioaf directories
   provisioner "shell" {
     inline = [
@@ -295,6 +289,7 @@ build {
   }
 }
 """
+)
 
 
 class CodeBuildImageBuildProvider(ImageBuildProvider):

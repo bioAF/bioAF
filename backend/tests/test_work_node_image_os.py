@@ -82,16 +82,28 @@ def test_each_new_image_records_its_base_os():
 
 
 @pytest.mark.parametrize("template", ["PACKER_VM_TEMPLATE", "PACKER_VM_TEMPLATE_AWS"])
-def test_the_template_environment_is_built_where_every_node_user_can_use_it(template):
-    """Live (both clouds): an unprivileged ``conda env create`` on the builder fell back to the build user's own
-    home (/home/ubuntu or /home/packer/.conda/envs), which a scientist cannot read, so a node had only the base
-    install. The environment is created as root under the shared install and made readable by every user."""
+def test_both_templates_build_the_environment_with_the_one_shared_provisioner(template):
+    """Live (both clouds): an unprivileged create fell back to the build user's home, which no node user can read.
+    Both clouds use one provisioner (no per-cloud copy) that builds into the shared install."""
+    from app.adapters.image_build.base import CONDA_ENV_PROVISIONER
+
     text = getattr(ebs, template)
-    lines = [line.strip().strip('",') for line in text.splitlines()]
-    creates = [line for line in lines if "conda env create" in line]
-    assert creates == [
-        "sudo env CONDA_ENVS_PATH=/opt/conda/envs /opt/conda/bin/conda env create -f /tmp/environment.yml"
-    ]
-    assert "sudo chmod -R a+rX /opt/conda/envs" in lines
-    assert lines.index("sudo chmod -R a+rX /opt/conda/envs") > lines.index(creates[0])
-    assert not any(line.startswith("conda ") for line in lines)  # nothing conda-managed runs as the build user
+    assert text.count(CONDA_ENV_PROVISIONER) == 1
+    assert text.count("conda env create") == 1
+
+
+def test_the_environment_packages_install_without_root_and_finish_root_owned_and_readable():
+    """Conda packages may run their own scripts, so the template's packages install as a dedicated account with no
+    sudo (never root, never the sudo-capable build user); the result is then root-owned, readable by every user and
+    writable by none, and the account is removed."""
+    from app.adapters.image_build.base import CONDA_BUILD_USER, CONDA_ENV_COMMANDS
+
+    creates = [c for c in CONDA_ENV_COMMANDS if "conda env create" in c]
+    assert len(creates) == 1
+    assert creates[0].startswith(f"sudo -u {CONDA_BUILD_USER} ")
+    assert "CONDA_ENVS_PATH=/opt/conda/envs" in creates[0]
+    assert all(f"-u {CONDA_BUILD_USER} " in c for c in CONDA_ENV_COMMANDS if "bin/conda " in c)
+    after = CONDA_ENV_COMMANDS[CONDA_ENV_COMMANDS.index(creates[0]) + 1 :]
+    assert "sudo chown -R root:root /opt/conda/envs" in after
+    assert "sudo chmod -R a+rX,go-w /opt/conda/envs" in after
+    assert any(c.startswith(f"sudo userdel --remove {CONDA_BUILD_USER}") for c in after)

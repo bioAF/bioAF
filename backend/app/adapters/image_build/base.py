@@ -48,6 +48,29 @@ CAPABILITY_FILE = "/etc/bioaf/notebook-capability.json"
 # The most evidence a build may return (Cloud Build keeps the first 4 KB of a step's output).
 MAX_EVIDENCE_BYTES = 4096
 
+# The Work Node template's conda environment, built the same way on every cloud. Conda packages may run their own
+# install scripts, so the template's packages install as a dedicated account with no sudo (never root, never the
+# sudo-capable build user) into the shared install; the result is then root-owned and readable, but not writable,
+# by every node user, and the account and its package cache are removed.
+CONDA_BUILD_USER = "bioaf-conda-build"
+_CONDA_BUILD_HOME = f"/var/tmp/{CONDA_BUILD_USER}"
+CONDA_ENV_COMMANDS = (
+    f"sudo useradd --system --create-home --home-dir {_CONDA_BUILD_HOME} --shell /usr/sbin/nologin {CONDA_BUILD_USER}",
+    f"sudo install -d -o {CONDA_BUILD_USER} -g {CONDA_BUILD_USER} -m 0755 /opt/conda/envs",
+    f"sudo install -o {CONDA_BUILD_USER} -g {CONDA_BUILD_USER} -m 0644 /tmp/environment.yml {_CONDA_BUILD_HOME}/environment.yml",
+    f"sudo -u {CONDA_BUILD_USER} -H env CONDA_ENVS_PATH=/opt/conda/envs CONDA_PKGS_DIRS={_CONDA_BUILD_HOME}/pkgs"
+    f" /opt/conda/bin/conda env create -f {_CONDA_BUILD_HOME}/environment.yml",
+    "sudo chown -R root:root /opt/conda/envs",
+    "sudo chmod -R a+rX,go-w /opt/conda/envs",
+    f"sudo userdel --remove {CONDA_BUILD_USER}",
+    "rm /tmp/environment.yml",
+)
+CONDA_ENV_PROVISIONER = (
+    '  provisioner "shell" {\n    inline = [\n'
+    + "".join(f'      "{command}",\n' for command in CONDA_ENV_COMMANDS)
+    + "    ]\n  }\n"
+)
+
 
 @dataclass(frozen=True)
 class BuildResult:

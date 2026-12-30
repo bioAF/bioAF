@@ -15,6 +15,7 @@ import shlex
 from typing import Any
 
 from app.adapters.image_build.base import (
+    CONDA_ENV_PROVISIONER,
     PlatformSpec,
     VmImageFacts,
     CAPABILITY_FILE,
@@ -104,7 +105,8 @@ def _parse_gs_uri(uri: str) -> tuple[str, str]:
 
 # Packer template for building GCE VM images with conda environments (ADR-043).
 # Stored as a string constant; written to the build context at build time.
-PACKER_VM_TEMPLATE = """\
+PACKER_VM_TEMPLATE = (
+    """\
 packer {
   required_plugins {
     googlecompute = {
@@ -210,17 +212,9 @@ build {
     destination = "/tmp/environment.yml"
   }
 
-  provisioner "shell" {
-    inline = [
-      # As root into the shared install (an unprivileged create falls back to the build user's own home, which no
-      # node user can read), then readable by every user.
-      "sudo env CONDA_ENVS_PATH=/opt/conda/envs /opt/conda/bin/conda env create -f /tmp/environment.yml",
-      "sudo /opt/conda/bin/conda clean -afy",
-      "sudo chmod -R a+rX /opt/conda/envs",
-      "rm /tmp/environment.yml",
-    ]
-  }
-
+"""
+    + CONDA_ENV_PROVISIONER
+    + """
   # Install bioaf heartbeat agent
   provisioner "shell" {
     inline = [
@@ -238,6 +232,7 @@ build {
   }
 }
 """
+)
 
 
 class GcpCloudBuildProvider(ImageBuildProvider):
