@@ -530,7 +530,15 @@ def patch_gce(gce: FakeGce, provider) -> list:
     """Context managers that route the GCE adapter's clients and credentials to ``gce``."""
     from unittest.mock import MagicMock, patch
 
+    from types import SimpleNamespace
+
+    # RegionsClient.get: the region has every zone a launch may try (the established candidates).
+    regions = MagicMock()
+    regions.get.side_effect = lambda project, region, **_kw: SimpleNamespace(
+        zones=[f"https://www.googleapis.com/compute/v1/projects/{project}/zones/{region}-{s}" for s in "bcfa"]
+    )
     return [
+        patch("google.cloud.compute_v1.RegionsClient", return_value=regions),
         patch("google.cloud.compute_v1.InstancesClient", return_value=gce),
         patch("google.cloud.compute_v1.ZoneOperationsClient", return_value=gce),
         patch("google.cloud.compute_v1.DisksClient", return_value=gce),

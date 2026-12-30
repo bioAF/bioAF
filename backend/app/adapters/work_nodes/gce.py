@@ -291,7 +291,14 @@ class GceVmInstance(VmInstance):
         if not project or not configured_zone:
             raise ValidationError("GCP project or zone not configured")
         region = configured_zone.rsplit("-", 1)[0]
-        zones = tuple(Placement(zone=f"{region}-{suffix}") for suffix in GCE_ZONE_SUFFIXES)
+        candidates = [f"{region}-{suffix}" for suffix in GCE_ZONE_SUFFIXES]
+        existing = await self._region_zones(project, region)
+        if existing is not None:
+            # Only zones the region has: a suffix it lacks (us-east1 has no -f or -a) is never read or sent to.
+            candidates = [z for z in candidates if z in existing]
+            if not candidates:
+                raise ValidationError(f"The region {region} has none of the zones Work Nodes launch in")
+        zones = tuple(Placement(zone=z) for z in candidates)
         return LaunchTarget(
             "gce",
             project,
@@ -301,6 +308,23 @@ class GceVmInstance(VmInstance):
             answer_correlation="operation",  # an insert reply names its operation
             answered_by_field="operation",  # verified: the insert operation names exactly the VM
         )
+
+    async def _region_zones(self, project: str, region: str) -> set[str] | None:
+        """The region's current zones, as GCE lists them (one bounded read); None when they cannot be read, so
+        the established candidate order stands and each zone's own answer decides."""
+
+        def read() -> set[str]:
+            from google.cloud import compute_v1
+
+            client = compute_v1.RegionsClient(credentials=self._get_gcp_credentials())
+            found = client.get(project=project, region=region, timeout=30)
+            return {str(url).rstrip("/").rsplit("/", 1)[-1] for url in found.zones or []}
+
+        try:
+            return await asyncio.to_thread(read)
+        except Exception as exc:
+            logger.warning("Could not read the zones of %s: %s", region, type(exc).__name__)
+            return None
 
     async def inspect_image(self, reference: dict) -> list | None:
         """The GCE image a launch reference names, as neutral facts (see ``vm_image_policy``).

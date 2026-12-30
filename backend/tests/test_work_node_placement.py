@@ -218,11 +218,35 @@ async def test_each_launch_reads_a_fresh_snapshot_not_the_cached_configuration()
     assert target.placements[0].subnet_id == "subnet-new"
 
 
+def _regions_client(*zones: str, fails: bool = False):
+    """A RegionsClient double: the region's current zones, as GCE lists them (zone URLs)."""
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    client = MagicMock()
+    if fails:
+        client.get.side_effect = RuntimeError("regions.get unavailable")
+    else:
+        client.get.return_value = SimpleNamespace(
+            zones=[f"https://www.googleapis.com/compute/v1/projects/proj/zones/{z}" for z in zones]
+        )
+    return client
+
+
+async def _gce_target(regions, zone: str = "europe-west4-a"):
+    provider = _gce_provider()
+    with (
+        patch.object(provider, "load_gcp_config", new=AsyncMock(return_value=provider._gcp_config)),
+        patch.object(provider, "_get_gcp_credentials", return_value=object()),
+        patch("google.cloud.compute_v1.RegionsClient", return_value=regions),
+    ):
+        return await provider.launch_target(_spec(gcp_zone=zone))
+
+
 @pytest.mark.asyncio
 async def test_gce_candidates_are_the_configured_regions_zones_in_the_existing_order():
-    provider = _gce_provider()
-    with patch.object(provider, "load_gcp_config", new=AsyncMock(return_value=provider._gcp_config)):
-        target = await provider.launch_target(_spec(gcp_zone="europe-west4-a"))
+    regions = _regions_client("europe-west4-a", "europe-west4-b", "europe-west4-c", "europe-west4-f")
+    target = await _gce_target(regions)
     assert [p.zone for p in target.placements] == [
         "europe-west4-b",
         "europe-west4-c",
@@ -230,6 +254,34 @@ async def test_gce_candidates_are_the_configured_regions_zones_in_the_existing_o
         "europe-west4-a",
     ]
     assert (target.provider, target.location, target.region) == ("gce", "proj", "europe-west4")
+    assert (regions.get.call_args.kwargs["project"], regions.get.call_args.kwargs["region"]) == ("proj", "europe-west4")
+
+
+@pytest.mark.asyncio
+async def test_gce_candidates_leave_out_zones_the_region_does_not_have():
+    """Live (us-east1 has b, c and d): a suffix the region lacks is no candidate, so no read or insert is
+    judged against a zone that does not exist; the established order is kept and no zone is added."""
+    target = await _gce_target(_regions_client("us-east1-b", "us-east1-c", "us-east1-d"), zone="us-east1-b")
+    assert [p.zone for p in target.placements] == ["us-east1-b", "us-east1-c"]
+
+
+@pytest.mark.asyncio
+async def test_gce_candidates_keep_the_established_order_when_the_region_cannot_be_read():
+    target = await _gce_target(_regions_client(fails=True))
+    assert [p.zone for p in target.placements] == [
+        "europe-west4-b",
+        "europe-west4-c",
+        "europe-west4-f",
+        "europe-west4-a",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_gce_refuses_a_region_with_none_of_the_established_zones():
+    from app.exceptions import ValidationError
+
+    with pytest.raises(ValidationError):
+        await _gce_target(_regions_client("europe-west4-d", "europe-west4-e"))
 
 
 # -- One candidate request, one typed outcome (stage 4) --------------------------------------------
