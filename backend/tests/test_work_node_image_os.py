@@ -89,7 +89,9 @@ def test_the_template_environment_is_built_where_every_node_user_can_use_it(temp
     text = getattr(ebs, template)
     lines = [line.strip().strip('",') for line in text.splitlines()]
     creates = [line for line in lines if "conda env create" in line]
-    assert creates == ["sudo env CONDA_ENVS_PATH=/opt/conda/envs /opt/conda/bin/conda env create -f /tmp/environment.yml"]
+    assert creates == [
+        "sudo env CONDA_ENVS_PATH=/opt/conda/envs /opt/conda/bin/conda env create -f /tmp/environment.yml"
+    ]
     assert "sudo chmod -R a+rX /opt/conda/envs" in lines
     assert lines.index("sudo chmod -R a+rX /opt/conda/envs") > lines.index(creates[0])
     assert not any(line.startswith("conda ") for line in lines)  # nothing conda-managed runs as the build user
