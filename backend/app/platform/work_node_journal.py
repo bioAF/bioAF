@@ -38,7 +38,17 @@ REFUSAL_QUOTA = "quota"
 REFUSAL_PERMISSION = "permission"
 REFUSAL_INVALID = "invalid_configuration"
 REFUSAL_OTHER = "rejected"
-REFUSAL_REASONS = (REFUSAL_CAPACITY, REFUSAL_QUOTA, REFUSAL_PERMISSION, REFUSAL_INVALID, REFUSAL_OTHER)
+# Not the provider's: the request was opened but never sent (placement's deadline passed first), so nothing can exist
+# for it and it says nothing about the cloud.
+REFUSAL_NOT_SENT = "not_sent"
+REFUSAL_REASONS = (
+    REFUSAL_CAPACITY,
+    REFUSAL_QUOTA,
+    REFUSAL_PERMISSION,
+    REFUSAL_INVALID,
+    REFUSAL_OTHER,
+    REFUSAL_NOT_SENT,
+)
 
 
 class JournalError(ValueError):

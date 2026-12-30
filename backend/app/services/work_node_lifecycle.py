@@ -29,7 +29,7 @@ from app.platform.work_node_inventory import LaunchTarget, ManagedInstance, Plac
 from app.platform.work_node_journal import (
     CONFLICTING_EVIDENCE,
     REFUSAL_CAPACITY,
-    REFUSAL_OTHER,
+    REFUSAL_NOT_SENT,
     REFUSAL_QUOTA,
     SETTLED_CREATED,
     LaunchRequest,
@@ -135,6 +135,7 @@ async def place(
         return Placed("refused", reason="invalid_configuration")
     deadline = _now() + PLACEMENT_DEADLINE
     sent = 0
+    refusals: list[str] = []  # each earlier request's refusal (only capacity lets placement go on)
     for index, placement in enumerate(target.placements):
         if placement not in candidates:
             continue
@@ -214,9 +215,11 @@ async def place(
                 local=outcome.detail == "local",
                 request=records.request_doc(answered),
             )
-        if outcome.detail == NOT_SENT_DEADLINE:
-            return Placed("exhausted", sent=sent)  # as when the deadline passes between requests
+        if outcome.kind == "refused" and outcome.reason == REFUSAL_NOT_SENT:
+            # Placement's deadline passed before this request was sent: classified as its recovery classifies it.
+            return _placed_from_refusals([*refusals, REFUSAL_NOT_SENT])
         if outcome.kind == "refused" and outcome.reason == REFUSAL_CAPACITY:
+            refusals.append(REFUSAL_CAPACITY)
             logger.info("Work node %s: no capacity in %s, trying the next zone", node_id, key)
             continue
         if outcome.kind == "refused":
@@ -234,10 +237,6 @@ def _outcome_ids(outcome: RequestOutcome) -> tuple[str, ...]:
         else []
     )
     return tuple(dict.fromkeys([*first, *outcome.reported]))
-
-
-# A request opened but never sent because placement's deadline passed first.
-NOT_SENT_DEADLINE = "not_sent_deadline"
 
 
 async def _send_one(
@@ -282,7 +281,7 @@ async def _send_one(
         if records.expired():
             # Placement ran out of time after this request was opened (a late acknowledgment): it is never sent, so
             # nothing can exist for it.
-            outcome = RequestOutcome("refused", reason=REFUSAL_OTHER, detail=NOT_SENT_DEADLINE)
+            outcome = RequestOutcome("refused", reason=REFUSAL_NOT_SENT)
         else:
             outcome = await adapter.send_request(vm_spec, placement, idempotency=idempotency, report=report)
     except ValidationError as exc:
@@ -1173,11 +1172,19 @@ def sender_bound(node, journal) -> datetime:
 
 def _placed_without_vm(journal) -> Placed:
     """What a launch with nothing outstanding settled to, from its journal alone."""
-    if not journal.requests:
+    return _placed_from_refusals([r.reason for r in journal.requests])
+
+
+def _placed_from_refusals(reasons) -> Placed:
+    """The one classification of a placement whose every request was refused (``reasons``, in order), live or
+    recovered: a request never sent (``REFUSAL_NOT_SENT``) proves nothing about the cloud, so with nothing sent the
+    launch was interrupted before the cloud was asked; otherwise what the sent requests' refusals say."""
+    sent = [r for r in reasons if r != REFUSAL_NOT_SENT]
+    if not sent:
         return Placed("refused", reason=None, message=INTERRUPTED_MESSAGE)
-    if all(r.reason == REFUSAL_CAPACITY for r in journal.requests):
-        return Placed("exhausted", sent=len(journal.requests))
-    return Placed("refused", reason=journal.requests[-1].reason, sent=len(journal.requests))
+    if all(r == REFUSAL_CAPACITY for r in sent):
+        return Placed("exhausted", sent=len(sent))
+    return Placed("refused", reason=sent[-1], sent=len(sent))
 
 
 async def _settle_without_vm(session_factory, node, journal) -> None:

@@ -9524,3 +9524,31 @@ async def test_after_delete_timeout_reason(
             assert end.stop_failure == "delete_unconfirmed" and end.stop_attempts == 1
         else:
             assert result == "stopped" and not end.sync_private_key
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+async def test_late_save_result_is_not_committed(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config, cloud
+):
+    """A save proven only after its cutoff is checked before it is committed: no save is recorded as committed for
+    deletion."""
+    write = records.write_stop_state
+    written: list[dict] = []
+
+    async def recording(*a, **kw):
+        written.append(dict(kw["state"]))
+        return await write(*a, **kw)
+
+    with patch.object(records, "write_stop_state", side_effect=recording):
+        await test_save_cutoff_without_lock(
+            session,
+            comp_bio_user,
+            seed_environment,
+            seed_project,
+            seed_session_credentials,
+            seed_platform_config,
+            cloud,
+            "save_result",
+        )
+    assert not any(state.get("delete") == "requested" for state in written)

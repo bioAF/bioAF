@@ -923,7 +923,24 @@ async def release(node, *, adapter, storage, working_bucket: str, claim: StopCla
             return await _release(node, adapter=adapter, storage=storage, working_bucket=working_bucket, claim=claim)
     except TimeoutError:
         logger.warning("Work node %s: the Stop attempt ran out of time; kept for the next attempt", node.id)
-        return StopResult(STOP_SAVE_FAILED)
+        return await _expired(claim)
+
+
+async def _expired(claim, *, prefix: str | None = None) -> StopResult:
+    """The one decision for a Stop attempt whose deadline passed (the attempt's, or the save's before deletion is
+    authorized): it authorizes nothing more, keeps the VM and its keys, and records why from the Stop's durable
+    state as committed. A deletion that may have been sent (``sent`` or ``accepted``) stays unconfirmed, reconciled
+    before any later effect; otherwise this attempt did not establish a save it may delete on."""
+    from app.services import work_node_records as records
+
+    try:
+        state = await records.read_stop_state(claim.session_factory, node_id=claim.node_id, org_id=claim.org_id)
+    except Exception:
+        state = None
+        logger.warning("Work node %s: its Stop state could not be read after the deadline", claim.node_id)
+    if (state or {}).get("delete") in ("sent", "accepted"):
+        return StopResult(STOP_DELETE_UNCONFIRMED, prefix=prefix)
+    return StopResult(STOP_SAVE_FAILED, prefix=prefix)
 
 
 async def _release(node, *, adapter, storage, working_bucket: str, claim: StopClaim) -> StopResult:
@@ -1050,7 +1067,9 @@ async def _release(node, *, adapter, storage, working_bucket: str, claim: StopCl
             previous=assembled_checks(state),
             progress=progress,
         )
-        if result.ok:
+        # A save proven only after its cutoff is not timely: it authorizes no deletion this attempt.
+        late = result.ok and records.expired()
+        if result.ok and not late:
             save = {
                 "vm": node.provider_instance_id or node.gce_instance_name,
                 "prefix": prefix,
@@ -1062,8 +1081,14 @@ async def _release(node, *, adapter, storage, working_bucket: str, claim: StopCl
             }
             state = {**state, "save": save, "checks": verified_checks(result), "delete": "requested"}
             await claim.store(state)  # committed before deletion is authorized
-    if not result.ok:
-        logger.warning("Work node %s: save not proven (%s); keeping the VM", node.id, result.detail)
+            if records.expired():
+                # Its commitment came back after the cutoff: not confirmed timely, so no deletion this attempt (the
+                # next one saves again from the progress it keeps).
+                return await _expired(claim, prefix=prefix)
+    if late or not result.ok:
+        logger.warning(
+            "Work node %s: save not proven (%s); keeping the VM", node.id, result.detail or "past its cutoff"
+        )
         if result.checks:
             await claim.store({**state, "checks": result.checks})  # progress kept for the next attempt
         return StopResult(STOP_SAVE_FAILED, prefix=prefix)
