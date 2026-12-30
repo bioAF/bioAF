@@ -10262,3 +10262,112 @@ async def test_stop_identity_at_exhaustion(
         assert not nodes._vm_deletes(cloud, fake)
         assert save.await_count == int(identity == "bound" and not expired)
         assert resp.stop_failure == ("save_failed" if identity == "bound" else "state_unknown")
+
+
+# Round 56: one complete identity decision (row reading and persisted evidence together).
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+@pytest.mark.parametrize(
+    "identity",
+    [
+        "bound",
+        "no_name",
+        "zone",
+        "location",
+        "missing_answer",
+        *sorted(lifecycle_tests._CONTRACT_CHANGES),
+        *sorted(lifecycle_tests._REQUEST_CHANGES),
+    ],
+)
+@pytest.mark.parametrize("expired", [False, True])
+async def test_stop_contract_at_exhaustion(
+    session,
+    comp_bio_user,
+    seed_environment,
+    seed_project,
+    seed_session_credentials,
+    seed_platform_config,
+    cloud,
+    identity,
+    expired,
+):
+    """Compare the current worker and the successor at the retry limit, using the existing launch contract"""
+    from datetime import timedelta
+    from sqlalchemy import text
+    from app import database
+    from app.services.work_node_service import WorkNodeService
+    from app.services import work_node_stop as stop
+    from app.api.work_nodes import _work_node_response
+    from app.platform.work_node_inventory import vm_evidence, binding_of
+
+    nodes = lifecycle_tests
+    fake = make_cloud(cloud)
+    async with nodes._cloud(session, cloud, fake):
+        with patch.object(lifecycle, "start_readiness") as ready:
+            nid = await nodes._launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+        nodes._boot(cloud, fake)
+        assert await lifecycle.observe_readiness(*ready.call_args.args, **ready.call_args.kwargs) == "running"
+        await nodes._seed(session, working_bucket_name="bioaf-working")
+        row = await nodes._fresh(nid)
+        assert row.access_url and row.gce_instance_name and row.provider_instance_id
+        if identity in nodes._CONTRACT_CHANGES:
+            await nodes._change_contract(nid, identity)
+        elif identity in nodes._REQUEST_CHANGES:
+            await nodes._change_requests(nid, identity)
+        elif identity != "bound":
+            change = {
+                "no_name": "gce_instance_name=NULL",
+                "zone": "gce_zone='other-zone'",
+                "location": "gce_project_id='other-location'",
+                "missing_answer": "provider_metadata=provider_metadata #- '{launch_journal,answer}'",
+            }[identity]
+            async with database.async_session_factory() as db:
+                await db.execute(
+                    text(f"UPDATE compute_sessions SET {change} WHERE id=:id"),
+                    {"id": nid},
+                )
+                await db.commit()
+            if identity == "no_name":
+                # The provider cannot currently refill the missing binding.
+                fake.instances.clear()
+                if cloud == "gcp":
+                    fake.operations.clear()
+        await nodes._competing_attempt(nid, started_ago=timedelta(minutes=51 if expired else 35), attempts=2)
+        before = await nodes._fresh(nid)
+        evidence = vm_evidence(before)
+        assert evidence == (
+            "bound" if identity == "bound" else "unbound_launch" if identity == "no_name" else "unresolved"
+        )
+        with patch.object(stop, "save_with_recovery", return_value=stop.SaveResult(False)) as save:
+            await WorkNodeService._background_stop(nid, row.organization_id, "stopping")
+        async with database.async_session_factory() as db:
+            after = await WorkNodeService.get_work_node(db, nid, org_id=row.organization_id)
+            resp = _work_node_response(after)
+        print(
+            "CHECK takeover",
+            cloud,
+            identity,
+            expired,
+            resp.status,
+            resp.stop_failure,
+            "attempts",
+            after.stop_attempts,
+            "url",
+            bool(resp.access_url),
+            "saves",
+            save.await_count,
+            "binding",
+            evidence,
+            binding_of(before).get("conflict"),
+        )
+        assert (
+            after.sync_private_key
+            and resp.status == "stop_failed"
+            and not after.stop_claimed_at
+            and after.stop_attempts == 3
+        )
+        assert not nodes._vm_deletes(cloud, fake)
+        assert save.await_count == int(identity == "bound" and not expired)
+        assert resp.stop_failure == ("save_failed" if identity == "bound" else "state_unknown")
