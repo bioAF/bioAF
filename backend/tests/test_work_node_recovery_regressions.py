@@ -10139,3 +10139,126 @@ async def test_stop_takeover_evidence(
             assert after.status == "stopped" and deletes == 1 and not after.sync_private_key
         assert (new != old) == (case == "expired")
         assert expired == ([] if case == "resumed" else [old])
+
+
+# Round 55: an expired Stop's outcome uses the shared VM identity authorization.
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+@pytest.mark.parametrize("identity", ["bound", "partial", "second", "open", "deleted"])
+@pytest.mark.parametrize("expired", [False, True])
+async def test_stop_identity_at_exhaustion(
+    session,
+    comp_bio_user,
+    seed_environment,
+    seed_project,
+    seed_session_credentials,
+    seed_platform_config,
+    cloud,
+    identity,
+    expired,
+):
+    """Same evidence on the last allowed attempt in a live Stop and after takeover. Inspect the API's actual message and SSH fields."""
+    from datetime import timedelta
+    from sqlalchemy import text
+    from app import database
+    from app.services.work_node_service import WorkNodeService
+    from app.services import work_node_stop as stop
+    from app.api.work_nodes import _work_node_response
+    from app.platform.work_node_inventory import vm_evidence
+    from app.platform.work_node_evidence import covers_bound
+    from app.platform.work_node_journal import read_journal
+
+    nodes = lifecycle_tests
+    fake = make_cloud(cloud)
+    async with nodes._cloud(session, cloud, fake):
+        with patch.object(lifecycle, "start_readiness") as ready:
+            nid = await nodes._launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+        nodes._boot(cloud, fake)
+        if identity != "partial":
+            assert await lifecycle.observe_readiness(*ready.call_args.args, **ready.call_args.kwargs) == "running"
+        await nodes._seed(session, working_bucket_name="bioaf-working")
+        row = await nodes._fresh(nid)
+        if identity == "partial":
+            # Existing installations can have only the name. No provider read can recover the ID here.
+            async with database.async_session_factory() as db:
+                await db.execute(
+                    text("UPDATE compute_sessions SET provider_instance_id=NULL WHERE id=:id"),
+                    {"id": nid},
+                )
+                await db.commit()
+            fake.instances.clear()
+            if cloud == "gcp":
+                fake.operations.clear()
+        if identity == "second":
+            other = "9999" if cloud == "gcp" else "i-00000000000009999"
+            key = read_journal(row.provider_metadata).requests[0].key
+            assert await records.update_journal(
+                database.async_session_factory,
+                node_id=nid,
+                org_id=row.organization_id,
+                attempt_id=row.launch_attempt_id,
+                change=lifecycle._evidence_change([(key, other)], []),
+            )
+        if identity == "deleted":
+            assert await records.update_journal(
+                database.async_session_factory,
+                node_id=nid,
+                org_id=row.organization_id,
+                attempt_id=row.launch_attempt_id,
+                change=lifecycle._evidence_change([], [row.provider_instance_id]),
+            )
+        if identity == "open":
+            assert await records.set_open_read(
+                database.async_session_factory,
+                node_id=nid,
+                org_id=row.organization_id,
+                attempt_id=row.launch_attempt_id,
+                held=None,
+                token=nodes._foreign_marker("bound"),
+            )
+        await nodes._competing_attempt(nid, started_ago=timedelta(minutes=51 if expired else 35), attempts=2)
+        before = await nodes._fresh(nid)
+        assert vm_evidence(before) == ("partial" if identity == "partial" else "bound")
+        assert covers_bound(
+            read_journal(before.provider_metadata),
+            str(before.provider_instance_id or ""),
+        ) == (identity in ("bound", "deleted"))
+        import contextlib
+
+        with (
+            patch.object(stop, "save_with_recovery", return_value=stop.SaveResult(False)) as save,
+            (
+                patch.object(lifecycle, "runner_may_still_run", return_value=True)
+                if identity == "open"
+                else contextlib.nullcontext()
+            ),
+        ):
+            await WorkNodeService._background_stop(nid, row.organization_id, "stopping")
+        async with database.async_session_factory() as db:
+            after = await WorkNodeService.get_work_node(db, nid, org_id=row.organization_id)
+            resp = _work_node_response(after)
+        print(
+            "CHECK takeover",
+            cloud,
+            identity,
+            expired,
+            resp.status,
+            resp.stop_failure,
+            "attempts",
+            after.stop_attempts,
+            "url",
+            bool(resp.access_url),
+            "saves",
+            save.await_count,
+        )
+        assert (
+            after.sync_private_key
+            and resp.status == "stop_failed"
+            and not after.stop_claimed_at
+            and after.stop_attempts == 3
+        )
+        assert not nodes._vm_deletes(cloud, fake)
+        assert save.await_count == int(identity == "bound" and not expired)
+        assert resp.stop_failure == ("save_failed" if identity == "bound" else "state_unknown")
