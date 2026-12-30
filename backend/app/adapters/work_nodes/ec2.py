@@ -28,7 +28,7 @@ import uuid
 from app.platform.aws_installation import installation_id, ownership_tags
 from app.config import compute_mode_for
 from app.settings_contract import ComputeMode, is_simulated
-from app.adapters.base import VmInstance, WorkNodeProvider
+from app.adapters.base import NOT_DISCOVERED, VmInstance, WorkNodeProvider
 from app.adapters.capabilities import ProviderCapabilities
 from app.adapters.models import (
     TerminationResult,
@@ -289,7 +289,7 @@ class Ec2VmInstance(VmInstance):
     def _clean(self, value) -> str:
         return value if value and value != "null" else ""
 
-    async def launch_target(self, vm_spec: dict, discovery=None):
+    async def launch_target(self, vm_spec: dict, discovery=NOT_DISCOVERED):
         """The deployed subnets a new launch may use, from a fresh read of this deployment's configuration.
 
         ``aws_work_node_subnets`` (versioned JSON) lists every candidate in index order; index zero must be

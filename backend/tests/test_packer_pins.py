@@ -89,7 +89,7 @@ async def test_the_gcp_cloud_build_uses_the_pinned_packer_image_and_verifies_the
 
     with (
         patch("app.adapters.registry.get_storage_adapter", return_value=storage),
-        patch.object(ebs, "_get_credentials", AsyncMock(return_value=MagicMock())),
+        patch.object(ebs, "resolve_image_credentials", AsyncMock(return_value=MagicMock())),
         patch("app.adapters.image_build.gcp.authorized_request", side_effect=fake_request),
     ):
         await ebs.EnvironmentBuildService.build_version(

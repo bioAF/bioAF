@@ -5,6 +5,7 @@ must share: advance to another zone only after a verified capacity refusal of th
 uncertain answer keeps the outstanding request and is reconciled, never replayed.
 """
 
+import contextlib
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -418,7 +419,9 @@ async def test_ec2_a_created_reply_carries_the_instance_its_zone_type_and_image(
 async def _gce_send(gce, zone="us-central1-b"):
     provider = _gce_provider()
     patches = patch_gce(gce, provider)
-    with patches[0], patches[1], patches[2]:
+    with contextlib.ExitStack() as stack:
+        for applied in patches:
+            stack.enter_context(applied)
         return await provider.send_request(_spec(), _placement(zone), idempotency="attempt-1-" + zone)
 
 
@@ -561,7 +564,9 @@ async def test_gce_observation_reports_state_addresses_type_gpu_and_identity():
     provider = _gce_provider()
     real_id = str(gce.instances[("us-central1-b", "bioaf-worknode-7")].id)
     patches = patch_gce(gce, provider)
-    with patches[0], patches[1], patches[2]:
+    with contextlib.ExitStack() as stack:
+        for applied in patches:
+            stack.enter_context(applied)
         pending = await provider.observe_instance(_binding("bioaf-worknode-7", "us-central1-b"))
         gce.boot("us-central1-b", "bioaf-worknode-7", "34.1.2.3")
         running = await provider.observe_instance(
@@ -624,7 +629,9 @@ async def test_gce_settlement_never_takes_another_attempts_vm_under_the_fixed_na
     provider = _gce_provider()
     requests = [{"key": "us-central1-b", "zone": "us-central1-b", "project": "proj", "state": "requested"}]
     patches = patch_gce(gce, provider)
-    with patches[0], patches[1], patches[2]:
+    with contextlib.ExitStack() as stack:
+        for applied in patches:
+            stack.enter_context(applied)
         outcome = await provider.settle_launch(requests, session_id=7, attempt_id="attempt-1")
     assert outcome.state == "unknown"
 

@@ -73,6 +73,11 @@ from app.adapters.models import (
 )
 
 
+# ``launch_target``'s ``discovery`` when the caller took none (it may then read the cloud itself). A launch always
+# passes what its own pre-lock ``launch_discovery`` returned, even None, so admission never reads the cloud.
+NOT_DISCOVERED: object = object()
+
+
 class ComputeProvider(ABC):
     """Abstract interface for compute backends (Kubernetes)."""
 
@@ -1301,10 +1306,10 @@ class WorkNodeProvider(ABC):
 
     async def launch_discovery(self, vm_spec: dict):
         """Any cloud read ``launch_target`` needs, made by the launch before it locks anything and passed back to
-        ``launch_target`` as ``discovery``; None when the provider needs none."""
+        ``launch_target`` as ``discovery``; None when the provider needs none or found nothing to read."""
         return None
 
-    async def launch_target(self, vm_spec: dict, discovery=None):
+    async def launch_target(self, vm_spec: dict, discovery=NOT_DISCOVERED):
         """Where a new launch may place its VM (LaunchTarget), from one fresh deployment snapshot.
 
         Raises ValidationError when the deployment is missing, malformed or mixed: no fallback.

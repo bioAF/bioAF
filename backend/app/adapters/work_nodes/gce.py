@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 
 from app.config import compute_mode_for
 from app.settings_contract import ComputeMode, is_simulated
-from app.adapters.base import VmInstance, WorkNodeProvider
+from app.adapters.base import NOT_DISCOVERED, VmInstance, WorkNodeProvider
 from app.adapters.capabilities import ProviderCapabilities
 from app.adapters.models import (
     StoredObject,
@@ -290,12 +290,13 @@ class GceVmInstance(VmInstance):
         region = configured_zone.rsplit("-", 1)[0]
         return (project, region, await self._region_zones(project, region))
 
-    async def launch_target(self, vm_spec: dict, discovery=None):
+    async def launch_target(self, vm_spec: dict, discovery=NOT_DISCOVERED):
         """The zones a new launch may use: the configured region's zones, in the established order.
 
-        ``discovery`` is the launch's own earlier ``launch_discovery`` read (taken before any lock), so this makes
-        no cloud request; without one (a caller holding no lock) it reads the region itself. Only zones the region
-        is known to have are candidates: when its zones are unknown, only the configured zone is."""
+        ``discovery`` is what the launch's own earlier ``launch_discovery`` returned (taken before any lock, even
+        when it found nothing), so this makes no cloud request; only a caller that took none (``NOT_DISCOVERED``,
+        holding no lock) has it read the region. Only zones the region is known to have are candidates: when its
+        zones are unknown, only the configured zone is."""
         from app.platform.work_node_inventory import LaunchTarget, Placement
 
         if self.is_local:
@@ -308,9 +309,9 @@ class GceVmInstance(VmInstance):
         if not project or not configured_zone:
             raise ValidationError("GCP project or zone not configured")
         region = configured_zone.rsplit("-", 1)[0]
-        if discovery is None:
+        if discovery is NOT_DISCOVERED:
             discovery = await self.launch_discovery(vm_spec)
-        existing = discovery[2] if discovery and tuple(discovery[:2]) == (project, region) else None
+        existing = discovery[2] if isinstance(discovery, tuple) and discovery[:2] == (project, region) else None
         if existing is None:
             # The configured zone is the one zone this deployment is known to have; a guessed suffix (us-east1
             # has no -f or -a) is never read or sent to.

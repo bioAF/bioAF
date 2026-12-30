@@ -5563,8 +5563,9 @@ def test_the_backend_registers_before_any_work_node_work():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("restore", [False, True])
 async def test_the_launch_reads_the_region_before_it_locks_the_credential_row(
-    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config
+    restore, session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config
 ):
     """A cloud read never runs while the launch holds the user's credential row: the region read happens before
     admission locks it, so a key replacement is never blocked behind GCE."""
@@ -5591,7 +5592,19 @@ async def test_the_launch_reads_the_region_before_it_locks_the_credential_row(
                 await other.rollback()
 
     inside, unblock = threading.Event(), threading.Event()
-    async with _cloud(session, "gcp", fake):
+    async with _cloud(session, "gcp", fake) as adapter:
+        if restore:
+            # The zone is missing when the launch reads the region (nothing to read), then configured before
+            # admission: launch_target must not read the region under the lock.
+            await _seed(session, gcp_zone="")
+            discovery = adapter.launch_discovery
+
+            async def restore_during_admission(spec):
+                result = await discovery(spec)
+                await _seed(session, gcp_zone="us-central1-b")
+                return result
+
+            adapter.launch_discovery = restore_during_admission
         client = compute_v1.RegionsClient.return_value
         get = client.get.side_effect
 
@@ -5603,10 +5616,13 @@ async def test_the_launch_reads_the_region_before_it_locks_the_credential_row(
         client.get.side_effect = hold
         task = asyncio.create_task(_launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id))
         try:
-            assert await asyncio.to_thread(inside.wait, 6)
+            for _ in range(600):
+                if inside.is_set() or task.done():
+                    break
+                await asyncio.sleep(0.01)
             during = await lock()
         finally:
             unblock.set()
             await task
         assert during == "free"
-        assert client.get.call_count == 1
+        assert client.get.call_count == (0 if restore else 1)
