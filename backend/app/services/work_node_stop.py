@@ -721,6 +721,9 @@ class StopResult:
     files: tuple[SavedFile, ...] = ()
     prefix: str = ""
     evidence_gap: str | None = None
+    # The attempt's deadline (or the save's, before deletion was authorized) passed: why the VM is kept is decided on
+    # the freshly locked row (``decided_on_row``).
+    expired: bool = False
 
 
 @dataclass
@@ -923,24 +926,25 @@ async def release(node, *, adapter, storage, working_bucket: str, claim: StopCla
             return await _release(node, adapter=adapter, storage=storage, working_bucket=working_bucket, claim=claim)
     except TimeoutError:
         logger.warning("Work node %s: the Stop attempt ran out of time; kept for the next attempt", node.id)
-        return await _expired(claim)
+        return StopResult(STOP_SAVE_FAILED, expired=True)
 
 
-async def _expired(claim, *, prefix: str | None = None) -> StopResult:
-    """The one decision for a Stop attempt whose deadline passed (the attempt's, or the save's before deletion is
-    authorized): it authorizes nothing more, keeps the VM and its keys, and records why from the Stop's durable
-    state as committed. A deletion that may have been sent (``sent`` or ``accepted``) stays unconfirmed, reconciled
-    before any later effect; otherwise this attempt did not establish a save it may delete on."""
-    from app.services import work_node_records as records
-
-    try:
-        state = await records.read_stop_state(claim.session_factory, node_id=claim.node_id, org_id=claim.org_id)
-    except Exception:
-        state = None
-        logger.warning("Work node %s: its Stop state could not be read after the deadline", claim.node_id)
-    if (state or {}).get("delete") in ("sent", "accepted"):
-        return StopResult(STOP_DELETE_UNCONFIRMED, prefix=prefix)
-    return StopResult(STOP_SAVE_FAILED, prefix=prefix)
+def decided_on_row(node, outcome: StopResult, *, prefix: str) -> StopResult:
+    """The one final decision of a Stop, made on its freshly locked row: a valid recorded release proof
+    (``recorded_release``, the one validator, against the row's binding now) is a finished release whatever this
+    worker's own result said (a proof whose acknowledgment was lost); a missing or mismatched one never is. An attempt
+    whose deadline passed authorizes nothing more and keeps the VM; why is the committed Stop state's: a deletion that
+    may have been sent (``sent`` or ``accepted``) stays unconfirmed, reconciled before any later effect, otherwise
+    this attempt established no save it may delete on. Otherwise the worker's result."""
+    if outcome.stop_failure:
+        released = recorded_release(node, prefix=outcome.prefix or prefix)
+        if released is not None:
+            return released
+    if outcome.expired:
+        state = (node.provider_metadata or {}).get("stop") or {}
+        unconfirmed = state.get("delete") in ("sent", "accepted")
+        return StopResult(STOP_DELETE_UNCONFIRMED if unconfirmed else STOP_SAVE_FAILED, prefix=outcome.prefix)
+    return outcome
 
 
 async def _release(node, *, adapter, storage, working_bucket: str, claim: StopClaim) -> StopResult:
@@ -1084,7 +1088,7 @@ async def _release(node, *, adapter, storage, working_bucket: str, claim: StopCl
             if records.expired():
                 # Its commitment came back after the cutoff: not confirmed timely, so no deletion this attempt (the
                 # next one saves again from the progress it keeps).
-                return await _expired(claim, prefix=prefix)
+                return StopResult(STOP_SAVE_FAILED, prefix=prefix, expired=True)
     if late or not result.ok:
         logger.warning(
             "Work node %s: save not proven (%s); keeping the VM", node.id, result.detail or "past its cutoff"

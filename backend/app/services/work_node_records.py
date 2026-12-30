@@ -206,18 +206,6 @@ def launch_doc_of(node) -> dict:
     return launch_doc(node)
 
 
-async def read_stop_state(session_factory, *, node_id: int, org_id: int) -> dict | None:
-    """The Stop's durable state (``provider_metadata["stop"]``) as committed now; None when there is none."""
-    async with session_factory() as db:
-        row = (
-            await db.execute(
-                text(f"SELECT provider_metadata -> 'stop' AS stop FROM compute_sessions WHERE {_GUARD}"),
-                {"id": node_id, "org": org_id},
-            )
-        ).first()
-        return dict(row.stop) if row is not None and isinstance(row.stop, dict) else None
-
-
 async def read_launch_doc(session_factory, *, node_id: int, org_id: int) -> dict | None:
     """The launch's complete recorded evidence (``_LAUNCH_DOC``) as it stands now: what a placement decides on,
     and every send and bind of that placement requires unchanged."""

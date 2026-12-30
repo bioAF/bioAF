@@ -1345,6 +1345,9 @@ class WorkNodeService:
                 return False
             logger.warning("Work node %d: its binding changed before the Stop's outcome was recorded", node_id)
             outcome = work_node_stop.StopResult(STOP_STATE_UNKNOWN)
+        # Decided on the row just locked and refreshed: its committed release proof and Stop state, not this worker's
+        # replies alone.
+        outcome = work_node_stop.decided_on_row(node, outcome, prefix=prefix)
 
         if attempt is not None:
             await work_node_stop.finish_attempt(session, node, attempt)
