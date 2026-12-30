@@ -331,9 +331,15 @@ export function FileBrowser({
       a.click();
       document.body.removeChild(a);
       return true;
-    } catch {
+    } catch (e) {
+      logError("downloading a file", e);
       return false;
     }
+  };
+
+  // One file's Download: a refusal (for example a stored copy that changed since registration) is said plainly.
+  const downloadOne = async (fileId: number) => {
+    if (!(await triggerDownload(fileId))) toast.error("This file could not be downloaded.");
   };
 
   const stuckCount = files.filter((f) => f.experiment_id != null && f.storage_uri.includes("/uploads/")).length;
@@ -774,7 +780,7 @@ export function FileBrowser({
                     <td className="px-4 py-3" onClick={(e) => e.stopPropagation()}>
                       {!file.storage_deleted && (
                         <button
-                          onClick={() => triggerDownload(file.id)}
+                          onClick={() => void downloadOne(file.id)}
                           title="Download"
                           className="text-gray-500 hover:text-bioaf-600"
                         >
@@ -998,7 +1004,7 @@ export function FileBrowser({
             <div className="px-4 pb-4 flex gap-3">
               {canDownload && !viewingFile.storage_deleted && (
                 <button
-                  onClick={() => triggerDownload(viewingFile.id)}
+                  onClick={() => void downloadOne(viewingFile.id)}
                   className="flex-1 px-4 py-2 bg-green-600 text-white rounded-md text-sm font-medium hover:bg-green-700 flex items-center justify-center gap-2"
                 >
                   <svg xmlns="http://www.w3.org/2000/svg" className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
