@@ -9309,3 +9309,218 @@ async def test_discovery_does_not_restart_budget(
             assert "inventory" in calls and end.provider_instance_id
         else:
             assert not end.provider_instance_id
+
+
+# Round 51: what an expired operation authorizes and the failure reason it records.
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+@pytest.mark.parametrize("phase", ["marker", "request"])
+@pytest.mark.parametrize("late", [False, True])
+async def test_placement_deadline_reason(
+    session,
+    comp_bio_user,
+    seed_environment,
+    seed_project,
+    seed_session_credentials,
+    seed_platform_config,
+    cloud,
+    phase,
+    late,
+):
+    """The guarded write commits, but its result reaches the worker after placement ran out of time."""
+    import contextlib
+    from datetime import timedelta
+
+    nodes = lifecycle_tests
+    fake = make_cloud(cloud)
+    async with nodes._cloud(session, cloud, fake) as adapter, contextlib.AsyncExitStack() as stack:
+        stack.enter_context(patch.object(life, "start_readiness"))
+        stack.enter_context(patch.object(life, "PLACEMENT_DEADLINE", timedelta(seconds=0.35 if late else 4)))
+        name = "set_open_read" if phase == "marker" else "open_request"
+        original = getattr(records, name)
+        observed = []
+
+        async def delay(*a, **kw):
+            result = await original(*a, **kw)
+            if (
+                result
+                and not observed
+                and (phase == "request" or (kw["token"] and json.loads(kw["token"])["s"] == "send"))
+            ):
+                if late:
+                    await asyncio.sleep(0.55)
+                observed.append(True)
+            return result
+
+        stack.enter_context(patch.object(records, name, side_effect=delay))
+        send = stack.enter_context(patch.object(adapter, "send_request", wraps=adapter.send_request))
+        nid = await nodes._launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+        end = await nodes._fresh(nid)
+        print(
+            "CHECK launch",
+            cloud,
+            phase,
+            late,
+            observed,
+            send.await_count,
+            len(fake.instances),
+            end.status,
+            end.failure_reason,
+            end.failure_message,
+        )
+        if late:
+            from app.platform.work_node_journal import read_journal
+
+            journal = read_journal(end.provider_metadata)
+            recovered = lifecycle.failure_for(
+                lifecycle._placed_without_vm(journal), machine_type=end.machine_type, region="region"
+            )
+            print("CHECK recovery", cloud, phase, recovered, [r.reason for r in journal.requests])
+        assert observed
+        assert send.await_count == int(not late) and len(fake.instances) == int(not late)
+
+        if late:
+            assert end.status == "failed" and end.failure_reason == "unknown"
+            assert "capacity" not in end.failure_message.lower()
+            assert recovered is not None and recovered[0] == end.failure_reason
+            assert "cloud refused" not in recovered[1].lower()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+@pytest.mark.parametrize("delay", ["none", "save_result", "before_commit"])
+async def test_save_cutoff_without_lock(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config, cloud, delay
+):
+    """The storage reply or the DB commit can cross the cutoff without waiting for any row lock.
+    A late save must not authorize a delete during this attempt."""
+    import contextlib
+    from datetime import timedelta
+    from sqlalchemy.ext.asyncio import AsyncSession
+    from app.services import work_node_stop as stop
+
+    nodes = lifecycle_tests
+    fake = make_cloud(cloud)
+    async with nodes._cloud(session, cloud, fake), contextlib.AsyncExitStack() as stack:
+        nid = await nodes._launched_vm(
+            session, cloud, fake, comp_bio_user, seed_environment["ready_version"].id, seed_project.id
+        )
+        events = []
+
+        async def verified():
+            events.append("verified")
+            if delay == "save_result":
+                await asyncio.sleep(0.6)
+
+        for p in nodes._saved_then(verified):
+            stack.enter_context(p)
+        stack.enter_context(patch.object(stop, "SAVE_BUDGET", timedelta(seconds=4 if delay == "none" else 0.4)))
+        write = records.write_stop_state
+        commit = AsyncSession.commit
+
+        async def before_commit(db):
+            events.append("wrote")
+            if delay == "before_commit":
+                await asyncio.sleep(0.6)
+            events.append("past cutoff" if records.expired() else "in time")
+            return await commit(db)
+
+        async def save(*a, **kw):
+            if kw["state"].get("delete") == "requested":
+                with patch.object(AsyncSession, "commit", new=before_commit):
+                    return await write(*a, **kw)
+            return await write(*a, **kw)
+
+        stack.enter_context(patch.object(records, "write_stop_state", side_effect=save))
+        result = await nodes._stop(comp_bio_user, nid)
+        end = await nodes._fresh(nid)
+        deletes = len(nodes._vm_deletes(cloud, fake))
+        print("CHECK save", cloud, delay, events, result, end.stop_failure, deletes, bool(end.sync_private_key))
+        assert "verified" in events
+        if delay == "none":
+            assert "in time" in events and result == "stopped" and deletes == 1 and not end.sync_private_key
+        else:
+            if delay == "before_commit":
+                assert "wrote" in events
+            assert result == "stop_failed" and deletes == 0 and end.sync_private_key
+            assert end.stop_failure == "save_failed" and end.stop_attempts == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+@pytest.mark.parametrize("phase", ["accepted", "gone"])
+@pytest.mark.parametrize("locked", [False, True])
+async def test_after_delete_timeout_reason(
+    session,
+    comp_bio_user,
+    seed_environment,
+    seed_project,
+    seed_session_credentials,
+    seed_platform_config,
+    cloud,
+    phase,
+    locked,
+):
+    """After a committed save and actual delete request, block the acceptance record or release proof."""
+    import contextlib
+    from datetime import timedelta
+    from app.services import work_node_stop as stop
+    from app import database
+    from sqlalchemy import text
+
+    nodes = lifecycle_tests
+    fake = make_cloud(cloud)
+    async with nodes._cloud(session, cloud, fake), contextlib.AsyncExitStack() as stack:
+        nid = await nodes._launched_vm(
+            session, cloud, fake, comp_bio_user, seed_environment["ready_version"].id, seed_project.id
+        )
+        for p in nodes._saved_then():
+            stack.enter_context(p)
+        budget = 0.7 if locked else 5
+        stack.enter_context(patch.object(stop, "FINAL_RECORD_RESERVE", stop.ATTEMPT_BUDGET - timedelta(seconds=budget)))
+        target = "write_stop_state" if phase == "accepted" else "write_stop_part"
+        origin = getattr(records, target)
+        observed = []
+        async with database.async_session_factory() as blocker:
+
+            async def contend(*a, **kw):
+                matching = kw["state"].get("delete") == "accepted" if phase == "accepted" else kw["key"] == "gone"
+                if not matching or observed:
+                    return await origin(*a, **kw)
+                observed.append(True)
+                if locked:
+                    row = await blocker.execute(
+                        text("SELECT id FROM compute_sessions WHERE id=:nid FOR UPDATE"), {"nid": nid}
+                    )
+                    assert row.scalar_one() == nid
+                try:
+                    return await asyncio.wait_for(origin(*a, **kw), budget + 1.0)
+                finally:
+                    await blocker.rollback()
+
+            stack.enter_context(patch.object(records, target, side_effect=contend))
+            result = await nodes._stop(comp_bio_user, nid)
+        end = await nodes._fresh(nid)
+        deletes = len(nodes._vm_deletes(cloud, fake))
+        state = end.provider_metadata.get("stop", {})
+        print(
+            "CHECK delete",
+            cloud,
+            phase,
+            locked,
+            result,
+            end.stop_failure,
+            deletes,
+            bool(end.sync_private_key),
+            bool(state.get("save")),
+            state.get("delete"),
+            bool(state.get("gone")),
+        )
+        assert observed and deletes == 1 and state.get("save")
+        if locked:
+            assert result == "stop_failed" and end.sync_private_key and not state.get("gone")
+            assert end.stop_failure == "delete_unconfirmed" and end.stop_attempts == 1
+        else:
+            assert result == "stopped" and not end.sync_private_key
