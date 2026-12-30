@@ -9634,3 +9634,317 @@ async def test_release_proof_ack(
         else:
             assert result == "stop_failed" and end.sync_private_key
             assert end.stop_attempts == 1 and end.stop_failure == "delete_unconfirmed"
+
+
+# Round 53: one owner for the Stop attempt lifecycle (claim with attempt, external removal, retry exhaustion).
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+@pytest.mark.parametrize("phase", ["claim", "save"])
+@pytest.mark.parametrize("previous", [0, 1, 2])
+@pytest.mark.parametrize("minutes", [17, 51])
+async def test_attempt_origin(
+    session,
+    comp_bio_user,
+    seed_environment,
+    seed_project,
+    seed_session_credentials,
+    seed_platform_config,
+    cloud,
+    phase,
+    previous,
+    minutes,
+):
+    """Lose the worker right after it commits the claim, or after it reaches the save. Age the same attempt and resume through the background job."""
+    import asyncio
+    import contextlib
+    from app import database
+    from app.services import work_node_stop as stop
+    from app.services.work_node_service import WorkNodeService
+    from sqlalchemy import text
+
+    nodes = lifecycle_tests
+    fake = make_cloud(cloud)
+    async with nodes._cloud(session, cloud, fake):
+        nid = await nodes._launched_vm(
+            session,
+            cloud,
+            fake,
+            comp_bio_user,
+            seed_environment["ready_version"].id,
+            seed_project.id,
+        )
+        if previous:
+            with patch.object(stop, "save_with_recovery", return_value=stop.SaveResult(False)):
+                for _ in range(previous):
+                    assert await nodes._stop(comp_bio_user, nid) == "stop_failed"
+        prior = await nodes._fresh(nid)
+        old_id = prior.provider_metadata.get("stop", {}).get("attempt", {}).get("id")
+        cut = (
+            patch.object(WorkNodeService, "_finish_stop", side_effect=asyncio.CancelledError)
+            if phase == "claim"
+            else patch.object(stop, "save_with_recovery", side_effect=asyncio.CancelledError)
+        )
+        with cut, pytest.raises(asyncio.CancelledError):
+            await nodes._stop(comp_bio_user, nid)
+        abandoned = await nodes._fresh(nid)
+        assert abandoned.status == "stopping" and abandoned.stop_claimed_at and not nodes._vm_deletes(cloud, fake)
+        at_claim = abandoned.provider_metadata.get("stop", {}).get("attempt", {})
+        active = bool(
+            at_claim.get("id")
+            and at_claim["id"] != old_id
+            and at_claim.get("started_at")
+            and not at_claim.get("finished")
+        )
+        async with database.async_session_factory() as db:
+            # Advance just the clocks, leaving the actual committed attempt untouched if it is absent.
+            await db.execute(
+                text("""UPDATE compute_sessions
+              SET stop_claimed_at=stop_claimed_at-:elapsed * interval '1 minute',
+                  provider_metadata=CASE WHEN :active THEN jsonb_set(provider_metadata,'{stop,attempt,started_at}', to_jsonb(CAST(provider_metadata#>>'{stop,attempt,started_at}' AS timestamptz)-:elapsed * interval '1 minute')) ELSE provider_metadata END
+              WHERE id=:nid"""),
+                {"nid": nid, "elapsed": minutes, "active": active},
+            )
+            await db.commit()
+        with contextlib.ExitStack() as s:
+            for p in nodes._saved_then():
+                s.enter_context(p)
+            await WorkNodeService._background_stop(nid, prior.organization_id, "stopping")
+        end = await nodes._fresh(nid)
+        latest = (end.provider_metadata or {})["stop"]["attempt"]
+        resumed = latest["id"] == at_claim.get("id") and bool(latest.get("resumed"))
+        print(
+            "CHECK origin",
+            cloud,
+            minutes,
+            phase,
+            previous,
+            "active",
+            active,
+            "resumed",
+            resumed,
+            end.status,
+            end.stop_attempts,
+            len(nodes._vm_deletes(cloud, fake)),
+        )
+        if previous == 2 and minutes >= 50:
+            assert end.status == "stop_failed" and not nodes._vm_deletes(cloud, fake) and end.sync_private_key
+        else:
+            assert end.status == "stopped" and len(nodes._vm_deletes(cloud, fake)) == 1
+        assert (end.stop_attempts or 0) == previous + int(minutes >= 50)
+        assert active and resumed == (minutes < 50)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+@pytest.mark.parametrize("bound", [True, False])
+@pytest.mark.parametrize("receipt", ["ok", "timeout", "lost", "before"])
+async def test_removed_release_ack(
+    session,
+    comp_bio_user,
+    seed_environment,
+    seed_project,
+    seed_session_credentials,
+    seed_platform_config,
+    cloud,
+    bound,
+    receipt,
+):
+    """Same removal and PostgreSQL commit, with and without a binding. Only the acknowledgment varies."""
+    import contextlib
+    from app.platform.work_node_inventory import released_record
+
+    nodes = lifecycle_tests
+    fake = make_cloud(cloud)
+    async with nodes._cloud(session, cloud, fake):
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(patch.object(lifecycle, "start_readiness"))
+            if not bound:
+                if cloud == "gcp":
+                    stack.enter_context(initial_timeout(fake, 4242))
+                else:
+                    fake.run_behaviors = [("lost", TimeoutError("launch reply lost"))]
+            nid = await nodes._launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+        assert bool((await nodes._fresh(nid)).provider_instance_id) == bound
+        operator_remove(cloud, fake)
+        count = len(nodes._vm_deletes(cloud, fake))
+        write = records.write_stop_part
+        writes = []
+
+        async def receipt_at_gone(*a, **kw):
+            if kw["key"] != "gone":
+                return await write(*a, **kw)
+            writes.append(True)
+            if receipt == "before":
+                raise TimeoutError("never committed")
+            committed = await write(*a, **kw)
+            assert committed
+            if receipt == "timeout":
+                raise TimeoutError("reply timed out after commit")
+            if receipt == "lost":
+                raise ConnectionError("reply lost after commit")
+            return committed
+
+        with patch.object(records, "write_stop_part", side_effect=receipt_at_gone):
+            try:
+                status = await stop_node(session, comp_bio_user, nid)
+            except (ConnectionError, TimeoutError) as exc:
+                status = type(exc).__name__
+        end = await nodes._fresh(nid)
+        gap = end.provider_metadata.get("file_work", {}).get("evidence_gap")
+        valid = released_record(end) is not None
+        print(
+            "CHECK removal",
+            cloud,
+            bound,
+            receipt,
+            status,
+            end.status,
+            "valid",
+            valid,
+            "held",
+            bool(end.stop_claimed_at),
+            "key",
+            bool(end.sync_private_key),
+            "gap",
+            gap,
+        )
+        assert writes == [True] and len(nodes._vm_deletes(cloud, fake)) == count
+        assert valid == (receipt != "before")
+        if valid:
+            assert (
+                status == end.status == "stopped"
+                and gap == "vm_removed_before_save"
+                and not end.sync_private_key
+                and not end.stop_attempts
+            )
+        else:
+            assert status == end.status == "stop_failed" and end.sync_private_key and end.stop_attempts == 1
+        assert not end.stop_claimed_at
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+@pytest.mark.parametrize("phase", ["during_save", "before_gone", "after_gone"])
+@pytest.mark.parametrize("restart", [False, True])
+async def test_final_retry_reason(
+    session,
+    comp_bio_user,
+    seed_environment,
+    seed_project,
+    seed_session_credentials,
+    seed_platform_config,
+    cloud,
+    phase,
+    restart,
+):
+    """After two save failures, compare a timeout with a crash at exactly the same point and an expired handoff."""
+    import asyncio
+    import contextlib
+    from app import database
+    from app.services import work_node_stop as stop
+    from app.services.work_node_service import (
+        WorkNodeService,
+        MAX_BACKGROUND_STOP_ATTEMPTS,
+    )
+    from app.platform.work_node_inventory import released_record
+    from sqlalchemy import text
+
+    nodes = lifecycle_tests
+    fake = make_cloud(cloud)
+    async with nodes._cloud(session, cloud, fake), contextlib.AsyncExitStack() as stack:
+        nid = await nodes._launched_vm(
+            session,
+            cloud,
+            fake,
+            comp_bio_user,
+            seed_environment["ready_version"].id,
+            seed_project.id,
+        )
+        with patch.object(stop, "save_with_recovery", return_value=stop.SaveResult(False)):
+            for _ in range(MAX_BACKGROUND_STOP_ATTEMPTS - 1):
+                assert await nodes._stop(comp_bio_user, nid) == "stop_failed"
+        prior = await nodes._fresh(nid)
+        assert prior.stop_failure == "save_failed" and prior.stop_attempts == MAX_BACKGROUND_STOP_ATTEMPTS - 1
+        hits = []
+
+        def interrupt():
+            hits.append(True)
+            if restart:
+                raise asyncio.CancelledError
+            raise TimeoutError("timed out")
+
+        async def save():
+            if phase == "during_save":
+                interrupt()
+
+        for p in nodes._saved_then(save):
+            stack.enter_context(p)
+        orig = records.write_stop_part
+
+        async def at_gone(*a, **kw):
+            if kw["key"] != "gone":
+                return await orig(*a, **kw)
+            if phase == "before_gone":
+                interrupt()
+            success = await orig(*a, **kw)
+            assert success
+            if phase == "after_gone":
+                interrupt()
+            return success
+
+        with patch.object(records, "write_stop_part", side_effect=at_gone):
+            if restart:
+                with pytest.raises(asyncio.CancelledError):
+                    await WorkNodeService._background_stop(nid, prior.organization_id, "stop_failed")
+            else:
+                await WorkNodeService._background_stop(nid, prior.organization_id, "stop_failed")
+        assert hits == [True]
+        if restart:
+            snapshot = await nodes._fresh(nid)
+            assert snapshot.status == "stopping"
+            async with database.async_session_factory() as db:
+                await db.execute(
+                    text("""UPDATE compute_sessions
+                  SET stop_claimed_at=now()-interval '17 minutes',
+                      provider_metadata=jsonb_set(provider_metadata,'{stop,attempt,started_at}', to_jsonb(now()-interval '51 minutes'))
+                  WHERE id=:nid"""),
+                    {"nid": nid},
+                )
+                await db.commit()
+            await WorkNodeService._background_stop(nid, prior.organization_id, "stopping")
+        end = await nodes._fresh(nid)
+        state = (end.provider_metadata or {})["stop"]
+        deletes = len(nodes._vm_deletes(cloud, fake))
+        print(
+            "CHECK final",
+            cloud,
+            phase,
+            restart,
+            end.status,
+            end.stop_failure,
+            end.stop_attempts,
+            state.get("delete"),
+            bool(released_record(end)),
+            deletes,
+        )
+        assert deletes == int(phase != "during_save")
+        if phase == "after_gone":
+            assert (
+                released_record(end)
+                and end.status == "stopped"
+                and end.stop_attempts == MAX_BACKGROUND_STOP_ATTEMPTS - 1
+                and not end.sync_private_key
+            )
+        else:
+            assert (
+                end.status == "stop_failed"
+                and end.stop_attempts == MAX_BACKGROUND_STOP_ATTEMPTS
+                and end.sync_private_key
+            )
+            if phase == "before_gone":
+                assert state["save"] and state["delete"] == "accepted" and not state.get("gone")
+                assert end.stop_failure == "delete_unconfirmed"
+            else:
+                assert end.stop_failure == "save_failed"
