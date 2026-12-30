@@ -183,3 +183,117 @@ async def test_apply_updates_launches_valid_modules(client, admin_token, session
 async def test_apply_updates_rejects_no_valid_modules(client, admin_token):
     r = await client.post(APPLY, json={"modules": ["bogus"]}, headers={"Authorization": f"Bearer {admin_token}"})
     assert r.status_code == 400
+
+
+# -- Output-only changes (a release that adds a Terraform output, e.g. AWS work_node_subnets) ---------------
+
+
+def test_the_plan_parser_records_output_changes():
+    from app.services.plan_parser import TerraformPlanParser
+
+    parsed = TerraformPlanParser.parse(
+        {
+            "resource_changes": [],
+            "output_changes": {
+                "work_node_subnets": {"actions": ["create"]},
+                "cluster_name": {"actions": ["no-op"]},
+                "old_output": {"actions": ["delete"]},
+            },
+        }
+    )
+    assert parsed["total"] == 0
+    assert parsed["output_changes"] == ["old_output", "work_node_subnets"]
+
+
+def _outputs_only(*names: str) -> dict:
+    return {**_plan([]), "output_changes": list(names)}
+
+
+async def _run_check(session, admin_user, monkeypatch, plans: list[dict], apply_status: str = "completed"):
+    """Run the confirmed update with the compute module planned as ``plans`` in turn (the check's plan, then each
+    re-plan); returns (operation, applied target lists, modules whose outputs were persisted after an apply)."""
+    from app.services import infrastructure_operations as ops
+
+    await _seed(session, terraform_initialized="true", compute_deployed="true")
+    persisted: list = []
+
+    async def persist(_s, module):
+        persisted.append(module)
+
+    monkeypatch.setattr(infra_update_service, "_persist_module_outputs", persist)
+    queue = list(plans)
+
+    async def run_plan(s, user_id, module_name, targets=None, **_kw):
+        plan = queue.pop(0) if len(queue) > 1 else queue[0]
+        run = TerraformRun(
+            triggered_by_user_id=user_id,
+            action="plan",
+            module_name=module_name,
+            status="awaiting_confirmation",
+            plan_json=plan,
+            resources_planned=plan["total"],
+        )
+        s.add(run)
+        await s.flush()
+        return run
+
+    monkeypatch.setattr(TerraformExecutor, "run_plan", run_plan)
+    applied: list = []
+
+    async def run_apply(s, run_id, user_id, targets=None):
+        applied.append(targets)
+        run = await s.get(TerraformRun, run_id)
+        run.status = apply_status
+        await s.flush()
+        if False:  # pragma: no cover - makes this an async generator
+            yield
+
+    monkeypatch.setattr(TerraformExecutor, "run_apply", run_apply)
+    persisted.clear()
+    op_id, _ = await ops.accept(action="infrastructure_update", principal=ops.Principal(admin_user.id))
+    await ops.run_operation(op_id, lambda h: infra_update_service.run_update_check(h, admin_user.id))
+    op = await ops.get_operation(session, op_id)
+    await session.refresh(op)
+    return op, applied, persisted
+
+
+@pytest.mark.asyncio
+async def test_an_update_whose_only_change_is_a_new_output_applies_it_and_records_it(session, admin_user, monkeypatch):
+    """Live (AWS throwaway): a release that only adds an output was reported up to date and the output never
+    reached state, so the app never learned it. The module is applied untargeted (its plan changes no resource)
+    and its outputs are recorded."""
+    op, applied, persisted = await _run_check(session, admin_user, monkeypatch, [_outputs_only("work_node_subnets")])
+    assert op.status == "succeeded"
+    assert applied == [None]
+    assert persisted.count("compute") >= 2  # recorded before the plan (as today) and again after the apply
+    assert op.message == "Infrastructure updated."
+
+
+@pytest.mark.asyncio
+async def test_an_output_only_module_whose_replan_changes_a_resource_is_not_applied(session, admin_user, monkeypatch):
+    """The untargeted apply runs only on a re-plan that still changes no resource: anything else waits for the
+    next check (a resource change is applied only through the additive, targeted path)."""
+    later = _plan([_resource("module.compute.aws_subnet.public[1]", "aws_subnet", "update")])
+    op, applied, _ = await _run_check(
+        session, admin_user, monkeypatch, [_outputs_only("work_node_subnets"), {**later, "output_changes": []}]
+    )
+    assert op.status == "succeeded"
+    assert applied == []
+    assert op.message == "Your infrastructure is up to date."
+
+
+@pytest.mark.asyncio
+async def test_an_update_with_no_output_changes_applies_nothing(session, admin_user, monkeypatch):
+    op, applied, _ = await _run_check(session, admin_user, monkeypatch, [_outputs_only()])
+    assert applied == []
+    assert op.message == "Your infrastructure is up to date."
+
+
+@pytest.mark.asyncio
+async def test_a_failed_output_apply_fails_the_update_instead_of_reporting_up_to_date(session, admin_user, monkeypatch):
+    op, applied, _ = await _run_check(
+        session, admin_user, monkeypatch, [_outputs_only("work_node_subnets")], apply_status="failed"
+    )
+    assert applied == [None]
+    assert op.status == "failed"
+    assert op.message == "Recording compute outputs failed. Nothing else was applied."

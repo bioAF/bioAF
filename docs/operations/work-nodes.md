@@ -191,8 +191,10 @@ attempt keeps its key, and a Stop of it ends `stop_failed` with an unknown state
   before the upgrade keep working; an interrupted Stop resumes on a fresh prefix. Nothing is rewritten,
   rebuilt or rotated.
 - AWS: run the installer's IAM reconciliation (identity tags fixed at launch, no bulk tag deletion), then
-  refresh the compute deployment to publish every subnet as a placement candidate. Until then the one
-  existing subnet stays the only candidate; to roll placement back, deploy the earlier compute output.
+  run **Check for Infrastructure Updates** (Infrastructure > Components). It records the compute module's new
+  `work_node_subnets` output (a plan that changes only outputs is applied, with no resource changes), which
+  publishes every subnet as a placement candidate. Until then the one existing subnet stays the only candidate;
+  to roll placement back, deploy the earlier compute output.
 - Do not roll back to code older than this release while a node is `starting` with an unresolved request,
   a Stop is running, or File work is owed: older code cannot read the version 2 journal or the Stop state
   and could treat an unresolved launch as settled. Finish or settle those first. A rollback never deletes

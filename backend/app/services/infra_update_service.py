@@ -240,6 +240,7 @@ async def check_for_updates(session: AsyncSession, user_id: int) -> dict:
 
     module_results: list[dict] = []
     modules_with_additive: list[str] = []
+    modules_with_outputs: list[str] = []
     additive: list[dict] = []
     destructive: list[dict] = []
     stateful_destructive_present = False
@@ -262,6 +263,8 @@ async def check_for_updates(session: AsyncSession, user_id: int) -> dict:
                 "has_changes": total > 0,
             }
         )
+        if plan.get("output_changes"):
+            modules_with_outputs.append(module)
         if mod_additive:
             modules_with_additive.append(module)
             additive.extend(mod_additive)
@@ -284,6 +287,7 @@ async def check_for_updates(session: AsyncSession, user_id: int) -> dict:
         "requires_approval": stateful_destructive_present,
         "modules": module_results,
         "modules_with_additive": modules_with_additive,
+        "modules_with_outputs": modules_with_outputs,
         "additive_resources": additive,
         "destructive_resources": destructive,
     }
@@ -543,6 +547,50 @@ async def _apply_one_target(module: str, target: str, user_id: int, allowed: set
             raise TargetApplyFailed(module, target) from exc
 
 
+async def _apply_outputs_only(module: str, user_id: int, handle=None) -> str:
+    """Re-plan ``module`` and, only when the plan still changes no resource but changes outputs, apply it (untargeted:
+    the apply itself refuses any change outside this reviewed plan), then record its outputs. Returns "applied",
+    "skipped" (nothing to apply, or the plan now changes a resource: left for the next check's additive path) or
+    "failed" (the plan or the apply failed)."""
+    from app.database import async_session_factory
+
+    if async_session_factory is None:  # pragma: no cover - app not initialized
+        return "skipped"
+    async with async_session_factory() as s:  # type: ignore[misc]
+        run = await TerraformExecutor.run_plan(s, user_id, module_name=module)
+        plan = run.plan_json or {}
+        if run.status != "awaiting_confirmation":
+            await s.commit()
+            return "failed"
+        if plan.get("total", 0) or not plan.get("output_changes"):
+            run.status = "cancelled"
+            run.completed_at = datetime.now(timezone.utc)
+            await s.commit()
+            return "skipped"
+        if handle is not None:
+            await handle.step(f"outputs:{module}", f"Recording {module} outputs", "running")
+        run.status = "applying"
+        await s.flush()
+        interrupted = False
+        try:
+            async with aclosing(TerraformExecutor.run_apply(s, run.id, user_id)) as events:
+                async for event in events:
+                    interrupted = interrupted or event.event_type == INTERRUPTED_EVENT
+            if interrupted:
+                raise asyncio.CancelledError
+        except asyncio.CancelledError:
+            await commit_interruption(s)
+            raise
+        applied = run.status == "completed"
+        await s.commit()
+        if applied:
+            await _persist_module_outputs(s, module)
+            await s.commit()
+        if handle is not None:
+            await handle.step(f"outputs:{module}", state="done" if applied else "failed")
+        return "applied" if applied else "failed"
+
+
 def check_summary(applied: int, destructive: list[dict]) -> str:
     """The finished-update line signed off in mockup M1."""
     skipped = len(destructive)
@@ -595,6 +643,20 @@ async def run_update_check(handle, user_id: int):
                 {**(applied.partial_effects or {}), "destructive": destructive},
             )
         applied_count = (applied.partial_effects or {}).get("applied", 0)
+    for module in result.get("modules_with_outputs") or []:
+        # An output exists only in state: a module whose plan still changes nothing but its outputs is applied
+        # (no resource changes) so a release's new outputs reach state and are recorded.
+        outcome = await _apply_outputs_only(module, user_id, handle)
+        if outcome == "failed":
+            from app.services.infrastructure_operations import failed
+
+            return failed(
+                f"Recording {module} outputs failed. Nothing else was applied.",
+                "apply_failed",
+                applied=applied_count,
+                destructive=destructive,
+            )
+        applied_count += 1 if outcome == "applied" else 0
     # Every planned module is now reconciled: its additive changes applied, and any remaining
     # delete/replace changes recorded as pending rather than marked current.
     async with async_session_factory() as s:  # type: ignore[misc]
