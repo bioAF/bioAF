@@ -9552,3 +9552,85 @@ async def test_late_save_result_is_not_committed(
             "save_result",
         )
     assert not any(state.get("delete") == "requested" for state in written)
+
+
+# Round 52: the final Stop decision is made on the freshly locked row.
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+@pytest.mark.parametrize(
+    "case", ["normal", "before", "wrong_vm", "after", "lost_reply", "after_no_lookup", "before_no_lookup"]
+)
+async def test_release_proof_ack(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config, cloud, case
+):
+    """Use a real PostgreSQL commit and lose its acknowledgment. The same claimant can still read the row.
+    Controls cover missing proof, mismatched VM and a normal reply."""
+    import contextlib
+    from app.platform.work_node_inventory import released_record
+
+    nodes = lifecycle_tests
+    fake = make_cloud(cloud)
+    async with nodes._cloud(session, cloud, fake), contextlib.AsyncExitStack() as stack:
+        nid = await nodes._launched_vm(
+            session, cloud, fake, comp_bio_user, seed_environment["ready_version"].id, seed_project.id
+        )
+        for p in nodes._saved_then():
+            stack.enter_context(p)
+        orig = records.write_stop_part
+        writes = []
+
+        async def receipt(*a, **kw):
+            if kw["key"] != "gone":
+                return await orig(*a, **kw)
+            writes.append(True)
+            if case.startswith("before"):
+                raise TimeoutError("proof write never committed")
+            if case == "wrong_vm":
+                kw["value"] = {**kw["value"], "instance_id": "other-instance"}
+            committed = await orig(*a, **kw)
+            assert committed
+            if case == "normal":
+                return committed
+            if case == "lost_reply":
+                raise ConnectionError("lost reply after commit")
+            raise TimeoutError("timeout after commit")
+
+        if case.endswith("no_lookup"):
+            stack.enter_context(
+                patch.object(
+                    records, "read_stop_state", side_effect=ConnectionError("transient lookup outage"), create=True
+                )
+            )
+        stack.enter_context(patch.object(records, "write_stop_part", side_effect=receipt))
+        result = await nodes._stop(comp_bio_user, nid)
+        end = await nodes._fresh(nid)
+        deletes = len(nodes._vm_deletes(cloud, fake))
+        state = end.provider_metadata.get("stop", {})
+        valid = released_record(end) is not None
+        work = bool(end.provider_metadata.get("file_work"))
+        print(
+            "CHECK receipt",
+            cloud,
+            case,
+            "valid",
+            valid,
+            result,
+            end.stop_failure,
+            end.stop_attempts,
+            "key",
+            bool(end.sync_private_key),
+            "work",
+            work,
+            "deletes",
+            deletes,
+        )
+        assert writes == [True] and deletes == 1 and state.get("save")
+        assert valid == (case in ("normal", "after", "lost_reply", "after_no_lookup"))
+        if valid:
+            assert result == "stopped" and end.status == "stopped" and not end.stop_failure
+            assert not end.stop_attempts and not end.sync_private_key and end.stopped_at and work
+        else:
+            assert result == "stop_failed" and end.sync_private_key
+            assert end.stop_attempts == 1 and end.stop_failure == "delete_unconfirmed"
