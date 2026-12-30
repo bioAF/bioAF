@@ -8,9 +8,17 @@ from datetime import datetime, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import asyncssh
+from dataclasses import replace
+
 import pytest
+
+from tests.support.work_node_clouds import launch_facts_mock
+
+from tests.support.work_node_clouds import adapter_double, reserve
+
+from app.platform.work_node_journal import coerce_requests
 import pytest_asyncio
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 
 from app.models.audit_log import AuditLog
 from app.models.notebook_session import ComputeSession
@@ -42,15 +50,17 @@ async def keyed_user(session, comp_bio_user):
 
 
 def _node(user, status, **extra):
-    return ComputeSession(
-        user_id=user.id,
-        organization_id=user.organization_id,
-        session_type="ssh",
-        resource_profile="custom",
-        cpu_cores=2,
-        memory_gb=4,
-        status=status,
-        **extra,
+    return reserve(
+        ComputeSession(
+            user_id=user.id,
+            organization_id=user.organization_id,
+            session_type="ssh",
+            resource_profile="custom",
+            cpu_cores=2,
+            memory_gb=4,
+            status=status,
+            **extra,
+        )
     )
 
 
@@ -124,7 +134,7 @@ async def test_a_misleading_stopped_record_with_a_live_instance_still_blocks_rep
     node = _node(comp_bio_user, "stopped", gce_instance_name="bioaf-worknode-2")
     session.add(node)
     await session.commit()
-    adapter = MagicMock()
+    adapter = adapter_double()
     adapter.inventory_instances = AsyncMock(
         return_value=[ManagedInstance(name="bioaf-worknode-2", session_id=str(node.id))]
     )
@@ -139,7 +149,7 @@ async def test_an_unavailable_inventory_blocks_replacement(client, session, comp
 
     session.add(_node(comp_bio_user, "stopped", gce_instance_name="bioaf-worknode-3"))
     await session.commit()
-    adapter = MagicMock()
+    adapter = adapter_double()
     adapter.inventory_instances = AsyncMock(side_effect=InventoryUnavailable("denied"))
     with patch("app.services.session_credential_service.get_work_node_adapter", return_value=adapter):
         response = await client.post("/api/auth/me/ssh-key/generate", headers=_bearer(comp_bio_token))
@@ -152,9 +162,13 @@ async def test_replacement_succeeds_once_affected_nodes_are_confirmed_gone(
 ):
     session.add(_node(comp_bio_user, "stopped", gce_instance_name="bioaf-worknode-4"))
     await session.commit()
+    from app.platform.work_node_inventory import InstanceObservation
+
     before = keyed_user.ssh_public_key
-    adapter = MagicMock()
+    adapter = adapter_double()
     adapter.inventory_instances = AsyncMock(return_value=[])
+    # Review round 2: confirmed gone is the provider's answer for the exact instance, not an empty listing.
+    adapter.observe_instance = AsyncMock(return_value=InstanceObservation(state="terminated", identity_matches=True))
     with patch("app.services.session_credential_service.get_work_node_adapter", return_value=adapter):
         response = await client.post("/api/auth/me/ssh-key/generate", headers=_bearer(comp_bio_token))
     assert response.status_code == 200
@@ -282,7 +296,7 @@ async def test_launch_records_the_login_key_fingerprint(client, session, comp_bi
     await session.commit()
     from app.adapters.models import ServiceState, VmInfo
 
-    adapter = MagicMock()
+    adapter = adapter_double()
     adapter.launch_vm = AsyncMock(
         return_value=VmInfo(instance_name="bioaf-worknode-x", zone="z", status=ServiceState.STARTING)
     )
@@ -319,11 +333,11 @@ async def test_a_failed_launch_without_a_recorded_instance_is_checked_before_rep
     )
     session.add(node)
     await session.commit()
-    adapter = MagicMock()
+    adapter = adapter_double()
     adapter.inventory_instances = AsyncMock(return_value=[])
 
     async def generate(state):
-        adapter.settle_launch = AsyncMock(return_value=LaunchOutcome(state))
+        adapter.launch_facts = launch_facts_mock(LaunchOutcome(state))
         with (
             patch("app.services.session_credential_service.get_work_node_adapter", return_value=adapter),
             patch("app.services.work_node_service.get_work_node_adapter", return_value=adapter),
@@ -332,5 +346,478 @@ async def test_a_failed_launch_without_a_recorded_instance_is_checked_before_rep
 
     assert (await generate("unknown")).status_code == 409
     assert (await generate("created")).status_code == 409
-    assert adapter.settle_launch.await_args.args[0] == requests
+    # Exactly the recorded requests; one recorded without a send time carries the session's creation (plan 4.6).
+    sent = [r.sent_at for r in adapter.launch_facts.await_args.args[0]]
+    assert [replace(r, sent_at=None) for r in adapter.launch_facts.await_args.args[0]] == [
+        replace(r, sent_at=None) for r in coerce_requests(requests)
+    ]
+    assert all(sent) and all(r.sent_at in (None, t) for r, t in zip(coerce_requests(requests), sent))
     assert (await generate("none")).status_code == 200
+
+
+# -- Review round 2: an empty listing is not proof; the exact instance is read ---------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "observed,code",
+    [
+        ({"state": "running"}, 409),
+        ({"state": "unknown"}, 409),
+        ({"state": "absent", "absence_proven": False}, 409),
+        ({"state": "terminated", "identity_matches": True}, 200),
+        ({"state": "terminated"}, 409),  # another VM under the name: never proof
+        ({"state": "absent", "absence_proven": True}, 200),
+    ],
+)
+async def test_replacement_needs_the_exact_instance_proved_gone_not_only_an_empty_listing(
+    client, session, comp_bio_token, comp_bio_user, keyed_user, observed, code
+):
+    from app.platform.work_node_inventory import InstanceObservation
+
+    session.add(_node(comp_bio_user, "stopped", gce_instance_name="bioaf-worknode-5", provider_instance_id="i-5"))
+    await session.commit()
+    adapter = adapter_double()
+    adapter.inventory_instances = AsyncMock(return_value=[])  # lists lag: an empty page proves nothing alone
+    adapter.observe_instance = AsyncMock(return_value=InstanceObservation(**observed))
+    with patch("app.services.session_credential_service.get_work_node_adapter", return_value=adapter):
+        response = await client.post("/api/auth/me/ssh-key/generate", headers=_bearer(comp_bio_token))
+    assert response.status_code == code
+    assert adapter.observe_instance.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_replacement_accepts_the_release_proof_a_stop_recorded_without_asking_again(
+    client, session, comp_bio_token, comp_bio_user, keyed_user
+):
+    """Review round 3: Stop and key replacement share one judgment; a recorded proof stands for both."""
+    from app.platform.work_node_inventory import InstanceObservation, binding_of, release_proof
+
+    node = _node(comp_bio_user, "stopped", gce_instance_name="i-6", provider_instance_id="i-6")
+    # The proof exactly as a Stop records it (``release_proof``).
+    proof = release_proof(
+        binding_of(node), InstanceObservation(state="terminated", identity_matches=True), at="2026-12-22T00:00:00+00:00"
+    )
+    node.provider_metadata = {"stop": {"gone": proof}}
+    session.add(node)
+    await session.commit()
+    adapter = adapter_double()
+    adapter.inventory_instances = AsyncMock(return_value=[])
+    adapter.observe_instance = AsyncMock(return_value=InstanceObservation(state="absent", absence_proven=False))
+    with patch("app.services.session_credential_service.get_work_node_adapter", return_value=adapter):
+        response = await client.post("/api/auth/me/ssh-key/generate", headers=_bearer(comp_bio_token))
+    assert response.status_code == 200
+    adapter.observe_instance.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_key_replacement_works_after_a_simulated_stop(client, session, comp_bio_token, comp_bio_user, keyed_user):
+    """Review round 5: a simulated Stop records the release proof key replacement relies on."""
+    from app.database import async_session_factory
+    from app.services.work_node_stop import StopClaim, release
+
+    node = _node(comp_bio_user, "stopping", gce_instance_name="local-vm", provider_instance_id="local-vm")
+    node.provider_metadata = {
+        "launch_journal": {"version": 2, "requests": [], "target": {"provider": "gce", "simulated": True}}
+    }
+    node.stop_claimed_at = datetime.now(timezone.utc)
+    session.add(reserve(node))
+    await session.commit()
+    local = MagicMock()
+    local.is_local = True
+    claim = StopClaim(async_session_factory, node.id, node.organization_id, held=node.stop_claimed_at)
+    result = await release(
+        node, adapter=local, storage=MagicMock(build_uri=lambda b, k: f"gs://{b}/{k}"), working_bucket="w", claim=claim
+    )
+    assert result.stop_failure is None
+    await session.execute(text("UPDATE compute_sessions SET status = 'stopped' WHERE id = :id"), {"id": node.id})
+    await session.commit()
+    adapter = adapter_double()
+    adapter.inventory_instances = AsyncMock(return_value=[])
+    adapter.observe_instance = AsyncMock(side_effect=AssertionError("asked the provider"))
+    with patch("app.services.session_credential_service.get_work_node_adapter", return_value=adapter):
+        response = await client.post("/api/auth/me/ssh-key/generate", headers=_bearer(comp_bio_token))
+    assert response.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_key_replacement_reads_the_provider_with_no_credential_lock_held(
+    client, session, comp_bio_token, comp_bio_user, keyed_user
+):
+    """Review round 5: no database lock spans the inventory; the decision is rechecked under the lock."""
+    from app.database import async_session_factory
+    from app.platform.work_node_inventory import InstanceObservation
+
+    session.add(_node(comp_bio_user, "stopped", gce_instance_name="i-8", provider_instance_id="i-8"))
+    await session.commit()
+    unlocked = []
+
+    async def inventory():
+        async with async_session_factory() as other:
+            await other.execute(
+                text("SELECT id FROM session_credentials WHERE user_id = :u FOR UPDATE NOWAIT"), {"u": comp_bio_user.id}
+            )
+            unlocked.append(True)
+            await other.rollback()
+        return []
+
+    adapter = adapter_double()
+    adapter.inventory_instances = AsyncMock(side_effect=inventory)
+    adapter.observe_instance = AsyncMock(return_value=InstanceObservation(state="terminated", identity_matches=True))
+    with patch("app.services.session_credential_service.get_work_node_adapter", return_value=adapter):
+        response = await client.post("/api/auth/me/ssh-key/generate", headers=_bearer(comp_bio_token))
+    assert response.status_code == 200 and unlocked
+
+
+@pytest.mark.asyncio
+async def test_a_launch_committed_during_the_provider_check_refuses_the_replacement(
+    client, session, comp_bio_token, comp_bio_user, keyed_user
+):
+    """Review round 6: the snapshot is taken before the provider is read and compared under the lock."""
+    from app.database import async_session_factory
+    from app.platform.work_node_inventory import InstanceObservation
+
+    session.add(_node(comp_bio_user, "stopped", gce_instance_name="i-9", provider_instance_id="i-9"))
+    await session.commit()
+
+    async def inventory_while_a_launch_commits():
+        async with async_session_factory() as other:
+            other.add(_node(comp_bio_user, "starting"))
+            await other.commit()
+        return []
+
+    adapter = adapter_double()
+    adapter.inventory_instances = AsyncMock(side_effect=inventory_while_a_launch_commits)
+    adapter.observe_instance = AsyncMock(return_value=InstanceObservation(state="terminated", identity_matches=True))
+    before = keyed_user.ssh_public_key
+    with patch("app.services.session_credential_service.get_work_node_adapter", return_value=adapter):
+        response = await client.post("/api/auth/me/ssh-key/generate", headers=_bearer(comp_bio_token))
+    assert response.status_code == 409
+    await session.refresh(keyed_user)
+    assert keyed_user.ssh_public_key == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", [None, "running", "simulated", "terminated"])
+async def test_replacement_never_trusts_an_invalid_recorded_release(
+    client, session, comp_bio_token, comp_bio_user, keyed_user, state
+):
+    """Round 8 item 2: key replacement reads a recorded proof through the same check a Stop does; an invalid
+    one (no state, a live state, simulated for a real VM, terminated without identity evidence) asks again."""
+    from app.platform.work_node_inventory import InstanceObservation
+
+    record = {"vm": "i-6", "at": "2026-12-22T00:00:00+00:00", **({"state": state} if state else {})}
+    session.add(
+        _node(
+            comp_bio_user,
+            "stopped",
+            gce_instance_name="i-6",
+            provider_instance_id="i-6",
+            provider_metadata={"stop": {"gone": record}},
+        )
+    )
+    await session.commit()
+    adapter = adapter_double()
+    adapter.inventory_instances = AsyncMock(return_value=[])
+    adapter.observe_instance = AsyncMock(return_value=InstanceObservation(state="running", identity_matches=True))
+    with patch("app.services.session_credential_service.get_work_node_adapter", return_value=adapter):
+        response = await client.post("/api/auth/me/ssh-key/generate", headers=_bearer(comp_bio_token))
+    assert response.status_code == 409
+    adapter.observe_instance.assert_awaited()
+
+
+@pytest.mark.asyncio
+async def test_replacement_never_settles_a_launch_while_another_read_is_in_flight(
+    client, session, comp_bio_token, comp_bio_user, keyed_user
+):
+    """Round 8: key replacement settles an unbound launch only when no other read is in flight; another read in
+    flight (its marker on the launch journal) leaves it unknown, and the key is kept."""
+    import json
+
+    in_flight = json.dumps({"t": "someone", "s": "launch", "p": "another", "r": {"container_id": "c"}})
+    session.add(
+        _node(
+            comp_bio_user,
+            "failed",
+            launch_attempt_id="attempt-1",
+            provider_metadata={
+                "launch_journal": {
+                    "version": 2,
+                    "runner": {"process": "gone"},
+                    "requests": [{"key": "z", "state": "requested", "zone": "z"}],
+                    "open_read": in_flight,
+                },
+            },
+        )
+    )
+    await session.commit()
+    adapter = adapter_double()
+    adapter.inventory_instances = AsyncMock(return_value=[])
+    adapter.launch_facts = launch_facts_mock(side_effect=AssertionError("a second read"))
+    with (
+        patch("app.services.session_credential_service.get_work_node_adapter", return_value=adapter),
+        patch("app.services.work_node_service.get_work_node_adapter", return_value=adapter),
+        patch("app.services.work_node_lifecycle.runner_may_still_run", return_value=False),
+    ):
+        response = await client.post("/api/auth/me/ssh-key/generate", headers=_bearer(comp_bio_token))
+    assert response.status_code == 409
+    adapter.launch_facts.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_refused_replacement_never_rewrites_a_legacy_launch_journal(
+    client, session, comp_bio_token, comp_bio_user, keyed_user
+):
+    """Round 9 item 5: key replacement is a read-only safety check; coordinating its settlement read never
+    rewrites launch evidence (a version 1 journal stays exactly as recorded)."""
+    from sqlalchemy import select
+
+    from app.models.notebook_session import ComputeSession
+    from app.platform.work_node_inventory import LaunchOutcome
+
+    legacy = {
+        "requests": [{"key": "z", "state": "requested", "zone": "z", "project": "p"}],
+        "runner": {"process": "gone"},
+    }
+    node = _node(comp_bio_user, "failed", launch_attempt_id="attempt-1", provider_metadata={"launch_journal": legacy})
+    session.add(node)
+    await session.commit()
+    adapter = adapter_double()
+    adapter.inventory_instances = AsyncMock(return_value=[])
+    adapter.launch_facts = launch_facts_mock(LaunchOutcome("unknown"))
+    with (
+        patch("app.services.session_credential_service.get_work_node_adapter", return_value=adapter),
+        patch("app.services.work_node_service.get_work_node_adapter", return_value=adapter),
+        patch("app.services.work_node_lifecycle.runner_may_still_run", return_value=False),
+    ):
+        response = await client.post("/api/auth/me/ssh-key/generate", headers=_bearer(comp_bio_token))
+    assert response.status_code == 409
+    from app.database import async_session_factory
+
+    async with async_session_factory() as db:
+        stored = (await db.execute(select(ComputeSession).where(ComputeSession.id == node.id))).scalar_one()
+    metadata = stored.provider_metadata or {}
+    assert metadata["launch_journal"] == legacy
+    assert "settlement_read" not in metadata
+
+
+@pytest.mark.asyncio
+async def test_a_request_answered_created_during_the_provider_check_refuses_the_replacement(
+    client, session, comp_bio_token, comp_bio_user, keyed_user
+):
+    """Round 14 item 4: the replacement decision compares, under the credential lock, the same complete evidence
+    settlement decides on: an unresolved request recorded `created` while the provider was read is a change,
+    and the key is kept."""
+    from app.database import async_session_factory
+    from app.platform.work_node_inventory import LaunchOutcome
+
+    node = _node(
+        comp_bio_user,
+        "failed",
+        launch_attempt_id="attempt-1",
+        provider_metadata={
+            "launch_journal": {
+                "version": 2,
+                "runner": {"process": "gone"},
+                "requests": [{"key": "z", "state": "requested", "zone": "z"}],
+            }
+        },
+    )
+    session.add(node)
+    await session.commit()
+
+    async def settle_while_the_request_is_answered(*args, **kwargs):
+        async with async_session_factory() as other:
+            await other.execute(
+                text(
+                    "UPDATE compute_sessions SET provider_metadata = jsonb_set(jsonb_set(provider_metadata, "
+                    "'{launch_journal,requests,0,state}', '\"created\"'), '{launch_journal,requests,0,instance_id}', "
+                    "'\"i-made\"') WHERE id = :id"
+                ),
+                {"id": node.id},
+            )
+            await other.commit()
+        return LaunchOutcome("none")
+
+    adapter = adapter_double()
+    adapter.inventory_instances = AsyncMock(return_value=[])
+    adapter.launch_facts = launch_facts_mock(side_effect=settle_while_the_request_is_answered)
+    before = keyed_user.ssh_public_key
+    with (
+        patch("app.services.session_credential_service.get_work_node_adapter", return_value=adapter),
+        patch("app.services.work_node_service.get_work_node_adapter", return_value=adapter),
+        patch("app.services.work_node_lifecycle.runner_may_still_run", return_value=False),
+    ):
+        response = await client.post("/api/auth/me/ssh-key/generate", headers=_bearer(comp_bio_token))
+    adapter.launch_facts.assert_awaited()
+    assert response.status_code == 409
+    await session.refresh(keyed_user)
+    assert keyed_user.ssh_public_key == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "which",
+    [
+        "unchanged",
+        "reservation",
+        "runner",
+        "no_target",
+        "no_version",
+        "no_journal",
+        "allocation_removed",
+        "allocation_changed",
+        "no_attempt",
+        "bad_time",
+    ],
+)
+async def test_an_unsent_launch_lets_the_key_change_only_while_its_contract_holds(
+    client, session, comp_bio_token, comp_bio_user, keyed_user, which
+):
+    """Round 15 item 4: a launch that never sent settles to "no VM", which lets the key change, only while its
+    recorded contract holds. A conflicting reservation, sender record, target or version is unresolved: 409,
+    and the key is kept (the unchanged launch is replaced, so the path is real)."""
+    node = _node(
+        comp_bio_user,
+        "failed",
+        launch_attempt_id="attempt-1",
+        sync_route="public",
+        provider_metadata={
+            "allocation": {"native_type": "m5.xlarge"},
+            "launch_journal": {
+                "version": 2,
+                "runner": {"process": "gone"},
+                "requests": [],
+                "target": {"provider": "ec2"},
+                "reserved_at": "2026-12-24T00:00:00+00:00",
+            },
+        },
+    )
+    session.add(node)
+    await session.commit()
+    change = {
+        "unchanged": None,
+        "reservation": "jsonb_set(provider_metadata, '{launch_journal,reservation,route}', '\"elsewhere\"')",
+        "runner": "jsonb_set(provider_metadata, '{launch_journal,runner}', '{\"process\": \"another\"}')",
+        "no_target": "provider_metadata #- '{launch_journal,target}'",
+        "no_version": "provider_metadata #- '{launch_journal,version}'",
+        "no_journal": "provider_metadata #- '{launch_journal}'",
+        "allocation_removed": "provider_metadata #- '{allocation}'",
+        "allocation_changed": "jsonb_set(provider_metadata, '{allocation,native_type}', '\"another\"')",
+        "no_attempt": "provider_metadata",
+        "bad_time": "jsonb_set(provider_metadata, '{launch_journal,reserved_at}', '\"not a time\"')",
+    }[which]
+    if change:
+        attempt = ", launch_attempt_id = NULL" if which == "no_attempt" else ""
+        await session.execute(
+            text(f"UPDATE compute_sessions SET provider_metadata = {change}{attempt} WHERE id = :id"), {"id": node.id}
+        )
+        await session.commit()
+    adapter = adapter_double()
+    adapter.inventory_instances = AsyncMock(return_value=[])
+    before = keyed_user.ssh_public_key
+    with (
+        patch("app.services.session_credential_service.get_work_node_adapter", return_value=adapter),
+        patch("app.services.work_node_service.get_work_node_adapter", return_value=adapter),
+        patch("app.services.work_node_lifecycle.runner_may_still_run", return_value=False),
+    ):
+        response = await client.post("/api/auth/me/ssh-key/generate", headers=_bearer(comp_bio_token))
+    await session.refresh(keyed_user)
+    if which == "unchanged":
+        assert response.status_code == 200, response.text
+        assert keyed_user.ssh_public_key != before
+    else:
+        assert response.status_code == 409, response.text
+        assert keyed_user.ssh_public_key == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("attempt", [None, "attempt-1"], ids=["no_attempt", "attempt"])
+async def test_a_stopped_row_keeping_only_its_vms_immutable_id_keeps_the_key(
+    client, session, comp_bio_token, comp_bio_user, keyed_user, attempt
+):
+    """Round 16 item 1: the same unresolved-evidence decision the Stop makes: a row with its VM's immutable ID but
+    not the name it was bound with may still have a VM using the key, so the key is kept (409)."""
+    node = _node(
+        comp_bio_user,
+        "stopped",
+        launch_attempt_id=attempt,
+        provider_instance_id="i-0123456789abcdef0",
+        provider_metadata={
+            "launch_journal": {
+                "version": 2,
+                "runner": {"process": "gone"},
+                "requests": [{"key": "k", "state": "created", "zone": "z", "instance_id": "i-0123456789abcdef0"}],
+                "target": {"provider": "ec2"},
+            }
+        },
+    )
+    session.add(node)
+    await session.commit()
+    adapter = adapter_double()
+    adapter.inventory_instances = AsyncMock(return_value=[])
+    before = keyed_user.ssh_public_key
+    with (
+        patch("app.services.session_credential_service.get_work_node_adapter", return_value=adapter),
+        patch("app.services.work_node_service.get_work_node_adapter", return_value=adapter),
+        patch("app.services.work_node_lifecycle.runner_may_still_run", return_value=False),
+    ):
+        response = await client.post("/api/auth/me/ssh-key/generate", headers=_bearer(comp_bio_token))
+    await session.refresh(keyed_user)
+    assert response.status_code == 409, response.text
+    assert keyed_user.ssh_public_key == before
+
+
+@pytest.mark.asyncio
+async def test_an_allocation_changed_during_the_provider_check_refuses_the_replacement(
+    client, session, comp_bio_token, comp_bio_user, keyed_user
+):
+    """Round 17 item 2: the requested allocation is part of the complete evidence the replacement decision
+    compares under the credential lock: changed while the provider was read, the key is kept (409)."""
+    from app.database import async_session_factory
+    from app.platform.work_node_inventory import LaunchOutcome
+
+    node = _node(
+        comp_bio_user,
+        "failed",
+        launch_attempt_id="attempt-1",
+        sync_route="public",
+        provider_metadata={
+            "allocation": {"native_type": "m5.xlarge"},
+            "launch_journal": {
+                "version": 2,
+                "runner": {"process": "gone"},
+                "requests": [{"key": "z", "state": "requested", "zone": "z"}],
+                "target": {"provider": "ec2"},
+            },
+        },
+    )
+    session.add(node)
+    await session.commit()
+
+    async def settle_while_the_allocation_changes(*args, **kwargs):
+        async with async_session_factory() as other:
+            await other.execute(
+                text(
+                    "UPDATE compute_sessions SET provider_metadata = jsonb_set(provider_metadata, "
+                    "'{allocation,native_type}', '\"m5.24xlarge\"') WHERE id = :id"
+                ),
+                {"id": node.id},
+            )
+            await other.commit()
+        return LaunchOutcome("none")
+
+    adapter = adapter_double()
+    adapter.inventory_instances = AsyncMock(return_value=[])
+    adapter.launch_facts = launch_facts_mock(side_effect=settle_while_the_allocation_changes)
+    before = keyed_user.ssh_public_key
+    with (
+        patch("app.services.session_credential_service.get_work_node_adapter", return_value=adapter),
+        patch("app.services.work_node_service.get_work_node_adapter", return_value=adapter),
+        patch("app.services.work_node_lifecycle.runner_may_still_run", return_value=False),
+    ):
+        response = await client.post("/api/auth/me/ssh-key/generate", headers=_bearer(comp_bio_token))
+    adapter.launch_facts.assert_awaited()
+    assert response.status_code == 409
+    await session.refresh(keyed_user)
+    assert keyed_user.ssh_public_key == before

@@ -380,8 +380,8 @@ class S3StorageProvider(StorageProvider):
     def cli_copy_in_version(self, uri: str, local_path: str, version: str) -> str:
         # Exactly the recorded version: its VersionId, or (unversioned bucket) only while its ETag matches.
         bucket, key = self._parse_uri(self._remote(uri))
-        if version.startswith("versionid:") and version != "versionid:null":
-            pin = ["--version-id", version.removeprefix("versionid:")]
+        if version.startswith("versionid:"):
+            pin = ["--version-id", version.removeprefix("versionid:")]  # a pinned identity (``pinned_identity``)
         elif version.startswith("etag:"):
             pin = ["--if-match", version.removeprefix("etag:")]
         else:
@@ -395,6 +395,10 @@ class S3StorageProvider(StorageProvider):
 
     def cli_copy_out(self, local_path: str, uri: str) -> str:
         return shell_join(["aws", "s3", "cp", "--recursive", absolute_path(local_path), self._remote(uri)])
+
+    def cli_upload_stdin(self, uri: str, size_bytes: int) -> str:
+        # The expected size lets the CLI pick multipart parts for a stream above 50 GB.
+        return shell_join(["aws", "s3", "cp", "-", self._remote(uri), "--expected-size", str(int(size_bytes))])
 
     def cli_copy_out_file(self, local_path: str, uri: str) -> str:
         return shell_join(["aws", "s3", "cp", absolute_path(local_path), self._remote(uri)])
@@ -822,6 +826,58 @@ class S3StorageProvider(StorageProvider):
             on_progress=on_progress,
         )
 
+    async def open_relay(self, uri: str, size: int, resume: dict | None = None):
+        from app.adapters.storage.relay import open_local_relay, open_s3_relay
+
+        if self.is_local:
+            return await asyncio.to_thread(open_local_relay, self._local_fs(), uri, size, resume)
+        creds = await self._get_credentials()
+        bucket, key = self._parse_uri(uri)
+        return await open_s3_relay(self._get_s3_client(creds), bucket, key, uri, size, resume)
+
+    async def abort_incomplete_uploads(self, prefix_uri: str) -> int:
+        if self.is_local:
+            return 0
+        creds = await self._get_credentials()
+        bucket, prefix = self._parse_uri(prefix_uri)
+        client = self._get_s3_client(creds)
+
+        def abort_all() -> int:
+            ended = 0
+            paginator = client.get_paginator("list_multipart_uploads")
+            for page in paginator.paginate(Bucket=bucket, Prefix=prefix):
+                for upload in page.get("Uploads", []) or []:
+                    client.abort_multipart_upload(Bucket=bucket, Key=upload["Key"], UploadId=upload["UploadId"])
+                    ended += 1
+            return ended
+
+        return await asyncio.to_thread(abort_all)
+
+    async def abandon_relay(self, uri: str, resume: dict) -> None:
+        from app.adapters.storage.relay import abandon_local_relay, abandon_s3_relay
+
+        if self.is_local:
+            await asyncio.to_thread(abandon_local_relay, self._local_fs(), resume)
+            return
+        creds = await self._get_credentials()
+        bucket, key = self._parse_uri(uri)
+        await abandon_s3_relay(self._get_s3_client(creds), bucket, key, resume)
+
+    async def range_sha256(self, identity: ObjectIdentity, offset: int, length: int) -> str:
+        from app.adapters.storage.digest import ordered_range_sha256
+
+        if offset < 0 or length < 0 or offset + length > identity.size_bytes:
+            raise ValueError("range outside the object")
+        if self.is_local:
+            read, close = await asyncio.to_thread(
+                self._local_fs().open_version_at, identity.uri, identity.version, offset
+            )
+        else:
+            creds = await self._get_credentials()
+            body = await asyncio.to_thread(self._s3_open_version, identity, creds, byte_range=(offset, length))
+            read, close = body.read, body.close
+        return await ordered_range_sha256(read, close, uri=identity.uri, length=length)
+
     async def read_version(self, identity: ObjectIdentity, *, max_bytes: int) -> bytes:
         if identity.size_bytes > max_bytes:
             raise ValueError(f"{identity.uri} is larger than {max_bytes} bytes")
@@ -877,6 +933,120 @@ class S3StorageProvider(StorageProvider):
         creds = await self._get_credentials()
         return await asyncio.to_thread(self._s3_generate_signed_url, uri, method, expiry_seconds, content_type, creds)
 
+    def normalized_read_error(self, exc: Exception, uri: str) -> Exception:
+        from botocore.exceptions import ClientError
+
+        from app.adapters.models import StorageAccessDenied, StorageObjectNotFound, StorageUnavailable
+
+        if isinstance(exc, ClientError):
+            code = str(exc.response.get("Error", {}).get("Code", ""))
+            status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+            if code in ("404", "NoSuchKey", "NotFound", "NoSuchVersion") or status == 404:
+                return StorageObjectNotFound(uri)
+            if code in ("AccessDenied", "403") or status == 403:
+                return StorageAccessDenied(uri, code or "403")
+            return StorageUnavailable(uri, code or str(status))
+        return super().normalized_read_error(exc, uri)
+
+    async def is_current_version(self, identity: ObjectIdentity) -> bool:
+        kind, _, value = identity.version.partition(":")
+        if self.is_local or kind not in ("versionid", "etag") or not value:
+            return await super().is_current_version(identity)
+        creds = await self._get_credentials()
+
+        def head() -> bool:
+            bucket, key = self._parse_uri(identity.uri)
+            found = self._get_s3_client(creds).head_object(Bucket=bucket, Key=key)
+            if kind == "versionid":
+                return str(found.get("VersionId") or "") == value
+            return str(found.get("ETag") or "").strip('"') == value.strip('"')
+
+        try:
+            return await asyncio.to_thread(head)
+        except Exception as exc:
+            raise self.normalized_read_error(exc, identity.uri) from exc
+
+    async def require_kept_versions(self, uri: str) -> None:
+        """An S3 bucket keeps versions only while its versioning is Enabled: a suspended or never-versioned bucket
+        is unsupported storage (``UnpinnableVersion``). Read errors leave as the BAL's normalized errors."""
+        from app.adapters.models import UnpinnableVersion
+
+        if self.is_local:
+            return
+        creds = await self._get_credentials()
+
+        def check() -> None:
+            bucket, _ = self._parse_uri(uri)
+            _require_versioning_enabled(self._get_s3_client(creds), bucket)
+
+        try:
+            await asyncio.to_thread(check)
+        except UnpinnableVersion:
+            raise
+        except Exception as exc:
+            raise self.normalized_read_error(exc, uri) from exc
+
+    async def pinned_identity(self, identity: ObjectIdentity) -> ObjectIdentity:
+        """The immutable S3 version ``identity`` names: its version ID, or (recorded as an ETag) the object's
+        current version ID while its ETag is exactly the recorded one. Only a bucket whose versioning is
+        Enabled is supported: a suspended or never-versioned bucket is ``UnpinnableVersion`` for every pin
+        (null or real version ID), never a read by name. SDK read errors leave as the BAL's normalized errors."""
+        from app.adapters.models import UnpinnableVersion
+
+        if self.is_local and identity.version.startswith("local:"):
+            return identity
+        kind, _, value = identity.version.partition(":")
+        if kind not in ("versionid", "etag") or not value:
+            raise UnpinnableVersion("only an S3 version ID or ETag can be pinned")
+        creds = await self._get_credentials()
+
+        def resolve() -> str:
+            from botocore.exceptions import ClientError
+
+            bucket, key = self._parse_uri(identity.uri)
+            client = self._get_s3_client(creds)
+            if kind == "versionid":
+                current = value
+            else:
+                try:
+                    head = client.head_object(Bucket=bucket, Key=key, IfMatch=value)
+                except ClientError as exc:
+                    if str(exc.response.get("Error", {}).get("Code", "")) in ("PreconditionFailed", "412"):
+                        raise UnpinnableVersion("the object at the name is no longer the recorded one") from exc
+                    raise
+                current = str(head.get("VersionId") or "")
+                if not current or str(head.get("ETag") or "").strip('"') != value.strip('"'):
+                    raise UnpinnableVersion("the recorded ETag has no immutable version to sign")
+            _require_versioning_enabled(client, bucket)
+            return current
+
+        try:
+            pinned = await asyncio.to_thread(resolve)
+        except UnpinnableVersion:
+            raise
+        except Exception as exc:
+            raise self.normalized_read_error(exc, identity.uri) from exc
+        return identity.model_copy(update={"version": f"versionid:{pinned}"})
+
+    async def sign_version_read(self, identity: ObjectIdentity, *, expiry_seconds: int = 3600) -> str:
+        if self.is_local and identity.version.startswith("local:"):
+            # The local store's own version stamp, already compared with the object by the caller.
+            return await self.generate_signed_url(identity.uri, method="GET", expiry_seconds=expiry_seconds)
+        # A version ID is already pinned, by the one decision that pinned it (``servable_version`` through
+        # ``pinned_identity``, which enforced the support decision): signed as it is, never decided again. An ETag
+        # is pinned here first.
+        pinned = identity if identity.version.startswith("versionid:") else await self.pinned_identity(identity)
+        creds = await self._get_credentials()
+
+        def sign() -> str:
+            bucket, key = self._parse_uri(identity.uri)
+            params = {"Bucket": bucket, "Key": key, "VersionId": pinned.version.removeprefix("versionid:")}
+            return self._get_s3_client(creds).generate_presigned_url(
+                "get_object", Params=params, ExpiresIn=expiry_seconds
+            )
+
+        return await asyncio.to_thread(sign)
+
     async def sign_download(self, uri: str, *, max_ttl_seconds: int, min_ttl_seconds: int) -> SignedDownload:
         await self._get_credentials()  # resolves the region the client factory signs for
         return await asyncio.to_thread(self._s3_sign_download, uri, max_ttl_seconds, min_ttl_seconds)
@@ -898,6 +1068,7 @@ class S3StorageProvider(StorageProvider):
         content_type: str = "application/octet-stream",
         size_bytes: int | None = None,
         origin: str | None = None,
+        create_only: bool = False,
     ) -> str:
         # S3 has no direct analog to a GCS resumable upload session. A presigned PUT
         # satisfies the single-URL seam contract for client-direct uploads up to the
@@ -1829,13 +2000,16 @@ class S3StorageProvider(StorageProvider):
             uri=uri, size_bytes=resp.get("ContentLength") or 0, version=version, native_md5=_trusted_md5(resp)
         )
 
-    def _s3_open_version(self, identity: ObjectIdentity, creds):
-        """One ordered GET of exactly the identified version: by VersionId, else conditional on the ETag."""
+    def _s3_open_version(self, identity: ObjectIdentity, creds, *, byte_range: tuple[int, int] | None = None):
+        """One ordered GET of exactly the identified version (optionally one byte range): by VersionId, else
+        conditional on the ETag."""
         from botocore.exceptions import ClientError
 
         bucket, key = self._parse_uri(identity.uri)
         kind, _, value = identity.version.partition(":")
         kwargs = {"VersionId": value} if kind == "versionid" else {"IfMatch": value}
+        if byte_range is not None and byte_range[1] > 0:
+            kwargs["Range"] = f"bytes={byte_range[0]}-{byte_range[0] + byte_range[1] - 1}"
         try:
             resp = self._get_s3_client(creds).get_object(Bucket=bucket, Key=key, **kwargs)
         except ClientError as e:
@@ -2087,3 +2261,12 @@ class S3StorageProvider(StorageProvider):
                 }
             )
         return results
+
+
+def _require_versioning_enabled(client, bucket: str) -> None:
+    """The one S3 statement of the documented support decision: a bucket keeps versions only while its
+    versioning is Enabled; a suspended or never-versioned bucket is unsupported storage (``UnpinnableVersion``)."""
+    from app.adapters.models import UnpinnableVersion
+
+    if str(client.get_bucket_versioning(Bucket=bucket).get("Status") or "") != "Enabled":
+        raise UnpinnableVersion("the bucket does not keep versions (unsupported storage)")

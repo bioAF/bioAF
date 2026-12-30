@@ -52,3 +52,81 @@ def reconcile_gcp_sync_rule(client, project: str, wanted) -> None:
         or list(current.target_tags) != list(wanted.target_tags)
     ):
         client.patch(project=project, firewall=wanted.name, firewall_resource=wanted).result(timeout=120)
+
+
+# -- Preparing the private route (provider mechanics; app.services.backend_sync_route owns the policy) --------
+
+from dataclasses import dataclass  # noqa: E402
+
+
+@dataclass(frozen=True)
+class SyncRouteNames:
+    """The names the shared policy gives the route: the Work Node tag, the rule, its priority, and the route
+    labels a launch records."""
+
+    tag: str
+    rule: str
+    priority: int
+    private: str
+    public: str
+
+
+class RouteUnavailable(Exception):
+    """The private route could not be prepared; the launch stops (it never falls back to the public route)."""
+
+
+async def gcp_firewalls(session):
+    """A firewalls client for the installation's project, with its configured credentials."""
+    from app.platform.platform_config_service import PlatformConfigService
+
+    cfg = await PlatformConfigService.get_many(
+        session,
+        [
+            "gcp_project_id",
+            "gcp_credential_source",
+            "gcp_service_account_key",
+            "gcp_service_account_email",
+            "gcp_bootstrap_sa_email",
+        ],
+    )
+    return gcp_firewalls_client(cfg)
+
+
+async def _ec2_route(session, identity, names: SyncRouteNames) -> dict:
+    """AWS: the private route is the Terraform-made backend sync security group, when it exists."""
+    from app.platform.platform_config_service import PlatformConfigService
+
+    group = (await PlatformConfigService.get(session, "aws_backend_sync_security_group_id") or "").strip()
+    if group and group != "null":
+        return {"route": names.private, "security_group": group}
+    return {"route": names.public}
+
+
+async def _gce_route(session, identity, names: SyncRouteNames) -> dict:
+    """GCP: the private route is a firewall rule bioAF reconciles for the backend host."""
+    import asyncio
+    import logging
+
+    try:
+        client = await gcp_firewalls(session)
+        rule = gcp_sync_rule(identity, name=names.rule, tag=names.tag, priority=names.priority)
+        # Runs in a worker thread: a firewall operation can wait up to two minutes.
+        await asyncio.to_thread(reconcile_gcp_sync_rule, client, identity.account, rule)
+    except Exception as exc:
+        logging.getLogger("bioaf.backend_sync_route").warning(
+            "Private backend sync route could not be prepared: %s", type(exc).__name__
+        )
+        raise RouteUnavailable() from None
+    return {"route": names.private, "network": identity.network or "default", "tag": names.tag}
+
+
+async def prepare_private_route(session, identity, names: SyncRouteNames) -> dict:
+    """The private route for the backend host ``identity``, prepared by the host's own Work Node backend (from
+    the one policy, ``cloud_provider.POLICY``). Raises RouteUnavailable when it cannot be prepared."""
+    from app.platform.cloud_provider import seam_backend
+
+    prepare = _ec2_route if seam_backend(identity.provider, "work_node") == _EC2 else _gce_route
+    return await prepare(session, identity, names)
+
+
+_EC2 = "ec2"

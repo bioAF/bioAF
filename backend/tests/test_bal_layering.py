@@ -839,3 +839,194 @@ def test_no_service_imports_a_provider_implementation():
         if found:
             leaks[str(path.relative_to(_BACKEND_APP))] = sorted(found)
     assert leaks == {}
+
+
+# -- Provider-independent decision owners (ADR-065; step 11 addendum) -----------------------------------------
+#
+# Every owner in the step 11 decision map (build, machine choice, deployment and VM, launch lifecycle, contact,
+# session state, outputs) decides on normalized evidence the adapters supply, never on which provider recorded
+# it: no comparison against a cloud or backend name. The names are the policy's own (every cloud and every
+# backend ``cloud_provider.POLICY`` knows, so a new provider is covered the day it is added), and the owners are
+# matched by pattern (a new owner module is covered the day it is added).
+
+_DECISION_OWNER_PATTERNS = (
+    "app/platform/work_node_*.py",
+    "app/services/work_node_*.py",
+    "app/services/session_credential_service.py",
+    "app/services/session_output_service.py",
+    "app/services/backend_sync_route.py",
+    "app/services/machine_types.py",
+    "app/services/cluster_catalog.py",
+    "app/services/environment_build_service.py",
+    "app/services/environment_service.py",
+    "app/services/image_build_platform.py",
+    "app/api/work_nodes.py",
+    "app/api/environments.py",
+)
+
+
+def _provider_names() -> frozenset[str]:
+    from app.platform.cloud_provider import POLICY
+
+    return frozenset(POLICY) | frozenset(backend for seams in POLICY.values() for backend in seams.values())
+
+
+def _decision_owner_files() -> list:
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    return sorted({path for pattern in _DECISION_OWNER_PATTERNS for path in root.glob(pattern)})
+
+
+# The only provider names a decision owner may carry: catalog data, never a selection. Each entry is a file, the
+# constructor call and its keyword whose constant value is the record's own provider tag; any other occurrence in
+# that file (a comparison, a mapping key, a default, an argument) fails like it would anywhere else.
+#   cluster_catalog: the step 06 cluster catalogs are records tagged with their cloud; which one applies is chosen
+#   from the tag and the policy's default, never by naming a provider.
+DECISION_OWNER_PROVIDER_DATA: dict[str, tuple[str, str]] = {
+    "app/services/cluster_catalog.py": ("ClusterCatalog", "provider"),
+}
+
+
+def _provider_names_in(source: str, names=None, *, data: tuple[str, str] | None = None) -> list[int]:
+    """Lines where ``source`` names a provider in code, in any form: a comparison, a mapping key or value, an
+    argument, a constant. Docstrings are prose and do not count; with ``data`` (a constructor and keyword), neither
+    does a constant that is exactly that keyword's value in a call to that constructor."""
+    import ast
+
+    names = _provider_names() if names is None else names
+    tree = ast.parse(source)
+    skipped = {
+        id(node.body[0].value)
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
+        and node.body
+        and isinstance(node.body[0], ast.Expr)
+        and isinstance(node.body[0].value, ast.Constant)
+    }
+    if data is not None:
+        constructor, keyword = data
+        skipped |= {
+            id(kw.value)
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == constructor
+            for kw in node.keywords
+            if kw.arg == keyword and isinstance(kw.value, ast.Constant)
+        }
+    return sorted(
+        {
+            node.lineno
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Constant) and node.value in names and id(node) not in skipped
+        }
+    )
+
+
+def test_the_provider_names_are_the_policys_own():
+    names = _provider_names()
+    assert {"gcp", "aws", "gce", "ec2", "gcs", "s3", "cloud_build", "codebuild"} <= names
+
+
+def test_the_provider_name_detector_is_independent_of_syntax():
+    assert _provider_names_in('if provider == "gce":\n    pass\n') == [1]
+    assert _provider_names_in('ok = "ec2" != backend\n') == [1]
+    assert _provider_names_in('ok = provider in ("codebuild", "other")\n') == [1]
+    assert _provider_names_in('ROUTES = {"aws": a, "gcp": b}\n') == [1]  # dispatch through a mapping
+    assert _provider_names_in('x = catalog_for("aws")\n') == [1]  # an argument
+    assert _provider_names_in('KIND = "gce"\n') == [1]  # a constant
+    assert _provider_names_in('def f():\n    """gce and ec2 differ."""\n    return field\n') == []
+    data = ("ClusterCatalog", "provider")
+    assert _provider_names_in('A = ClusterCatalog(provider="aws", x=1)\n', data=data) == []  # the record's own tag
+    # Anything else in an exempt file still counts: a selection by name, a default, a mapping key, another keyword.
+    assert _provider_names_in('A = ClusterCatalog(provider="aws")\nB = {"aws": A}\n', data=data) == [2]
+    assert _provider_names_in('def f(p):\n    return C.get(p or "gcp")\n', data=data) == [2]
+    assert _provider_names_in('if p == "aws":\n    pass\n', data=data) == [1]
+    assert _provider_names_in('A = ClusterCatalog(kind="aws")\n', data=data) == [1]
+    assert _provider_names_in('A = Other(provider="aws")\n', data=data) == [1]
+
+
+def test_the_decision_map_is_scanned_in_full():
+    names = {path.name for path in _decision_owner_files()}
+    for owner in (
+        "work_node_inventory.py",
+        "work_node_lifecycle.py",
+        "work_node_service.py",
+        "machine_types.py",
+        "environment_build_service.py",
+        "backend_sync_route.py",
+        "image_build_platform.py",
+        "work_node_images.py",
+    ):
+        assert owner in names
+
+
+def test_no_decision_owner_names_a_provider():
+    root = __import__("pathlib").Path(__file__).resolve().parents[1]
+    found = {
+        rel: lines
+        for path in _decision_owner_files()
+        if (
+            lines := _provider_names_in(
+                path.read_text(), data=DECISION_OWNER_PROVIDER_DATA.get(rel := str(path.relative_to(root)))
+            )
+        )
+    }
+    assert not found, f"a decision owner names a provider (move the mechanics behind the BAL): {found}"
+
+
+def test_the_catalog_data_exemption_is_exactly_one_tag_per_cloud():
+    """The exemption carries data only: each cloud's record is tagged once, and the file is a decision owner."""
+    import ast
+
+    from app.platform.cloud_provider import POLICY
+
+    root = __import__("pathlib").Path(__file__).resolve().parents[1]
+    assert set(DECISION_OWNER_PROVIDER_DATA) == {"app/services/cluster_catalog.py"}
+    owners = {str(p.relative_to(root)) for p in _decision_owner_files()}
+    for rel, (constructor, keyword) in DECISION_OWNER_PROVIDER_DATA.items():
+        assert rel in owners
+        tags = [
+            kw.value.value
+            for node in ast.walk(ast.parse((root / rel).read_text()))
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == constructor
+            for kw in node.keywords
+            if kw.arg == keyword and isinstance(kw.value, ast.Constant)
+        ]
+        assert sorted(str(t) for t in tags) == sorted(POLICY), tags
+
+
+@pytest.mark.parametrize("adapter", ["gce", "ec2"])
+def test_no_work_node_adapter_decides_a_launch_outcome(adapter):
+    """Providers collect facts only: the launch outcome is the shared verdict's (``settle_launch`` is the BAL's own
+    template over ``launch_facts`` and ``work_node_evidence.launch_verdict``), never a provider's override."""
+    from app.adapters.base import WorkNodeProvider
+    from app.adapters.work_nodes.ec2 import Ec2WorkNodeProvider
+    from app.adapters.work_nodes.gce import GCEWorkNodeProvider
+
+    impl = {"gce": GCEWorkNodeProvider, "ec2": Ec2WorkNodeProvider}[adapter]
+    assert impl.settle_launch is WorkNodeProvider.settle_launch
+
+
+@pytest.mark.parametrize("method", ["send_request", "launch_facts"])
+@pytest.mark.parametrize("adapter", ["gce", "ec2"])
+def test_both_work_node_adapters_implement_the_declared_launch_evidence_contract(adapter, method):
+    """Rule 1: the BAL declares the typed launch evidence contract (typed requests in, a reporting callback, typed
+    outcomes out) and both production adapters implement exactly that signature, names, kinds, defaults and
+    annotations alike."""
+    import inspect
+
+    from app.adapters.base import WorkNodeProvider
+    from app.adapters.work_nodes.ec2 import Ec2WorkNodeProvider
+    from app.adapters.work_nodes.gce import GCEWorkNodeProvider
+
+    impl = {"gce": GCEWorkNodeProvider, "ec2": Ec2WorkNodeProvider}[adapter]
+    declared = inspect.signature(getattr(WorkNodeProvider, method))
+    implemented = inspect.signature(getattr(impl, method))
+    assert getattr(impl, method) is not getattr(WorkNodeProvider, method), "implemented, not inherited"
+
+    def shape(sig):
+        return [(p.name, p.kind, p.default, str(p.annotation).replace("'", "")) for p in sig.parameters.values()], str(
+            sig.return_annotation
+        ).replace("'", "")
+
+    assert shape(implemented) == shape(declared)

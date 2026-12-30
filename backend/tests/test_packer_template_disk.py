@@ -13,7 +13,7 @@ usable for pd-ssd work-node boot disks at launch time -- only the
 
 import re
 
-from app.services.environment_build_service import PACKER_VM_TEMPLATE
+from app.adapters.image_build.gcp import PACKER_VM_TEMPLATE
 
 
 def test_packer_build_disk_uses_pd_standard_not_pd_ssd():

@@ -9,6 +9,8 @@ work_nodes:configure and grants nothing on the application host.
 from typing import Any
 
 import pytest
+
+from tests.support.work_node_clouds import adapter_double
 import pytest_asyncio
 from sqlalchemy import select
 
@@ -199,7 +201,7 @@ async def test_a_range_enabled_launch_generates_the_missing_key_before_the_provi
     seed_session_credentials,
     seed_platform_config,
 ):
-    from unittest.mock import AsyncMock, MagicMock, patch
+    from unittest.mock import AsyncMock, patch
 
     from app.adapters.models import ServiceState, VmInfo
     from app.database import async_session_factory
@@ -219,7 +221,7 @@ async def test_a_range_enabled_launch_generates_the_missing_key_before_the_provi
         seen["spec"] = spec
         return VmInfo(instance_name="bioaf-worknode-1", zone="z", status=ServiceState.STARTING)
 
-    adapter = MagicMock()
+    adapter = adapter_double()
     adapter.launch_vm = AsyncMock(side_effect=fake_launch)
     with patch("app.services.work_node_service.get_work_node_adapter", return_value=adapter):
         response = await client.post(
@@ -248,11 +250,11 @@ async def test_without_a_range_a_user_without_a_key_keeps_password_login(
     seed_session_credentials,
     seed_platform_config,
 ):
-    from unittest.mock import AsyncMock, MagicMock, patch
+    from unittest.mock import AsyncMock, patch
 
     from app.adapters.models import ServiceState, VmInfo
 
-    adapter = MagicMock()
+    adapter = adapter_double()
     adapter.launch_vm = AsyncMock(return_value=VmInfo(instance_name="n", zone="z", status=ServiceState.STARTING))
     with patch("app.services.work_node_service.get_work_node_adapter", return_value=adapter):
         response = await client.post(

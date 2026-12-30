@@ -53,7 +53,7 @@ async def test_gcp_private_route_allows_only_the_app_internal_address_to_the_syn
     with (
         patch("app.services.backend_sync_route._simulated", return_value=False),
         patch("app.services.ssh_recovery.current_host_identity", AsyncMock(return_value=GCP)),
-        patch("app.services.backend_sync_route._gcp_firewalls", AsyncMock(return_value=fw)),
+        patch("app.adapters.host_network.sync_route.gcp_firewalls", AsyncMock(return_value=fw)),
     ):
         route = await ensure_backend_sync_route(session)
     assert route == {"route": "private-v1", "network": "default", "tag": SYNC_TAG}
@@ -74,7 +74,7 @@ async def test_a_replacement_app_vm_moves_the_rule_to_its_new_address(session):
     fw = Firewalls()
     with (
         patch("app.services.backend_sync_route._simulated", return_value=False),
-        patch("app.services.backend_sync_route._gcp_firewalls", AsyncMock(return_value=fw)),
+        patch("app.adapters.host_network.sync_route.gcp_firewalls", AsyncMock(return_value=fw)),
     ):
         with patch("app.services.ssh_recovery.current_host_identity", AsyncMock(return_value=GCP)):
             await ensure_backend_sync_route(session)
@@ -96,7 +96,7 @@ async def test_a_failed_private_route_stops_the_launch_instead_of_using_public_s
     with (
         patch("app.services.backend_sync_route._simulated", return_value=False),
         patch("app.services.ssh_recovery.current_host_identity", AsyncMock(return_value=GCP)),
-        patch("app.services.backend_sync_route._gcp_firewalls", AsyncMock(return_value=broken)),
+        patch("app.adapters.host_network.sync_route.gcp_firewalls", AsyncMock(return_value=broken)),
         pytest.raises(ValidationError, match="private connection"),
     ):
         await ensure_backend_sync_route(session)
@@ -138,7 +138,9 @@ async def test_simulated_installations_keep_the_public_route(session):
 
 @pytest.mark.asyncio
 async def test_gce_private_route_nodes_get_the_sync_tag_and_sync_over_the_internal_address():
-    from tests.test_gce_adapter import _gce_delete, _gce_instance, _launch_provider, _launch_vm_spec, _not_found
+    from tests.test_gce_adapter import _launch_provider, _launch_vm_spec
+
+    from app.platform.work_node_inventory import Placement
 
     provider = _launch_provider()
     client = MagicMock()
@@ -146,49 +148,39 @@ async def test_gce_private_route_nodes_get_the_sync_tag_and_sync_over_the_intern
     with (
         patch("google.cloud.compute_v1.InstancesClient", return_value=client),
         patch.object(provider, "_get_gcp_credentials", return_value=MagicMock()),
-        patch.object(provider, "_poll_vm_ready", new=MagicMock()),
-        patch("app.adapters.work_nodes.gce.runtime.spawn"),
     ):
-        await provider._gce_launch_vm(
-            {**_launch_vm_spec(), "sync_route": "private-v1", "network": "lab-net", "sync_tag": "bioaf-backend-sync"}
+        await provider.send_request(
+            {**_launch_vm_spec(), "sync_route": "private-v1", "network": "lab-net", "sync_tag": "bioaf-backend-sync"},
+            Placement(zone="us-central1-b"),
+            idempotency="a-0",
         )
     instance = client.insert.call_args.kwargs["instance_resource"]
     assert "bioaf-backend-sync" in instance.tags.items
     assert instance.network_interfaces[0].network == "global/networks/lab-net"
 
-    delete_client = MagicMock()
-    delete_client.get.side_effect = [_gce_instance(), _not_found()]
-    result, sync = await _gce_delete(delete_client, sync_route="private-v1")
-    assert sync.call_args.args[0] == "10.128.0.5"
-    assert result.stop_failure is None
+    # The save over the internal address is decided by the shared Stop owner
+    # (test_work_node_release.py::test_a_private_route_node_is_saved_over_its_internal_address).
 
 
 @pytest.mark.asyncio
 async def test_ec2_private_route_nodes_join_the_sync_group_and_sync_over_the_private_address():
-    from tests.test_work_node_ec2 import _aws_provider, _delete, _instance, _vm_spec
+    from tests.test_work_node_ec2 import _aws_provider, _vm_spec
 
     provider = _aws_provider()
     ec2 = MagicMock()
     ec2.describe_images.return_value = {"Images": [{"ImageId": "ami-1", "CreationDate": "2026"}]}
     ec2.run_instances.return_value = {"OwnerId": "1", "Instances": [{"InstanceId": "i-0new", "Placement": {}}]}
-    with (
-        patch.object(provider, "_client", return_value=ec2),
-        patch.object(provider, "_poll_vm_ready", new=MagicMock()),
-        patch("app.adapters.work_nodes.ec2.runtime.spawn"),
-    ):
-        await provider.provision(_vm_spec(sync_route="private-v1", backend_sync_security_group="sg-0sync"))
-    groups = ec2.run_instances.call_args.kwargs["NetworkInterfaces"][0]["Groups"]
-    assert groups == ["sg-xyz", "sg-0sync"]
+    from app.platform.work_node_inventory import Placement
 
-    p = _aws_provider()
-    ec2 = MagicMock()
-    inst = _instance()
-    inst["Reservations"][0]["Instances"][0]["PrivateIpAddress"] = "10.0.1.7"
-    term = _instance(state="terminated")
-    ec2.describe_instances.side_effect = [inst, term]
-    sync = AsyncMock(return_value=0)
-    await _delete(p, ec2, sync, sync_route="private-v1")
-    assert sync.call_args.args[0] == "10.0.1.7"
+    with patch.object(provider, "_client", return_value=ec2):
+        await provider.send_request(
+            _vm_spec(sync_route="private-v1", backend_sync_security_group="sg-0sync"),
+            Placement(zone="us-west-1a", subnet_id="subnet-abc"),
+            idempotency="a-0",
+        )
+    groups = ec2.run_instances.call_args.kwargs["NetworkInterfaces"][0]["Groups"]
+    assert groups == ["sg-xyz", "sg-0sync"]  # the Work Node group first, then the sync group, each once
+    # The save over the private address: test_work_node_release.py (both adapters).
 
 
 from tests import test_work_nodes as _work_node_suite  # noqa: E402
@@ -216,8 +208,14 @@ async def test_a_launch_whose_private_route_fails_is_refused_before_anything_is_
     from app.models.notebook_session import ComputeSession
     from app.services.backend_sync_route import ROUTE_FAILED
 
+    from app.platform.vm_image_policy import VmImageFacts
+
     adapter = MagicMock()
     adapter.launch_vm = AsyncMock()
+    # The image is pinned (a read only) before the route is checked; nothing is recorded or sent either way.
+    adapter.inspect_image = AsyncMock(
+        return_value=[VmImageFacts(image_id="image-1", name="image", owned=True, private=True, available=True)]
+    )
     with (
         patch("app.services.work_node_service.get_work_node_adapter", return_value=adapter),
         patch(
@@ -259,7 +257,7 @@ async def test_the_gcp_route_waits_for_the_provider_off_the_event_loop(session):
     with (
         patch("app.services.backend_sync_route._simulated", return_value=False),
         patch("app.services.ssh_recovery.current_host_identity", AsyncMock(return_value=GCP)),
-        patch("app.services.backend_sync_route._gcp_firewalls", AsyncMock(return_value=fw)),
+        patch("app.adapters.host_network.sync_route.gcp_firewalls", AsyncMock(return_value=fw)),
     ):
         await ensure_backend_sync_route(session)
     assert seen == [False]

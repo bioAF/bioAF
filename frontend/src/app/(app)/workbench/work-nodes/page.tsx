@@ -16,6 +16,7 @@ import { formatLinkedTo } from "@/lib/sessionStatus";
 import { prefillFromWorkNode, type WorkNodeRecreatePrefill } from "@/lib/sessionRecreate";
 import type { GitHubRepoListResponse, WorkNode, WorkNodeLaunchRequest, WorkNodeListResponse } from "@/lib/types";
 import { statusBadgeClass } from "@/lib/statusStyles";
+import { memoryLabel } from "@/lib/workNodeProfiles";
 import { clickableRow } from "@/lib/a11y";
 import { Button } from "@/components/ui/Button";
 import { formatRecordedTime } from "@/lib/recordedTime";
@@ -278,7 +279,7 @@ export default function WorkNodesPage() {
                   <td className="px-4 py-3 text-sm">{node.user?.name || node.user?.email || NOT_SET}</td>
                   <td className="px-4 py-3 text-sm text-gray-700">{formatLinkedTo({ experiment: node.experiment, project: node.project }) ?? NOT_SET}</td>
                   <td className="px-4 py-3 text-sm text-gray-900">{node.machine_type || NOT_SET}</td>
-                  <td className="px-4 py-3 text-sm text-gray-600">{node.cpu_cores} CPU / {node.memory_gb} GB</td>
+                  <td className="px-4 py-3 text-sm text-gray-600">{node.cpu_cores} CPU / {memoryLabel(node.memory_gb, node.allocation?.memory_unit)}</td>
                   <td className="px-4 py-3">
                     {stoppingNodes.has(node.id) ? (
                       <span className="flex items-center gap-1 text-xs text-orange-700">

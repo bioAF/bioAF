@@ -1,5 +1,3 @@
-import base64
-import hashlib
 import logging
 import re
 
@@ -157,13 +155,9 @@ class SessionCredentialService:
     @staticmethod
     def key_fingerprint(public_key: str | None) -> str | None:
         """OpenSSH SHA256 fingerprint of a public key line, or None."""
-        if not public_key:
-            return None
-        try:
-            blob = base64.b64decode(public_key.split()[1])
-        except (IndexError, ValueError):
-            return None
-        return "SHA256:" + base64.b64encode(hashlib.sha256(blob).digest()).decode().rstrip("=")
+        from app.platform.ssh_fingerprint import key_fingerprint
+
+        return key_fingerprint(public_key)
 
     @staticmethod
     def _key_is_complete(cred: SessionCredential) -> bool:
@@ -215,6 +209,45 @@ class SessionCredentialService:
         return False
 
     @staticmethod
+    async def key_state(session: AsyncSession, user_id: int, org_id: int) -> tuple:
+        """What the replacement decision was made on, from the database alone: every Work Node row of the user
+        with its status, its complete binding evidence (``binding_doc(binding_of(row))``: the fingerprint every
+        settlement and Stop write is guarded by, the launch journal's target, requests, version and discovery
+        included) and its recorded release proof. Compared under the credential lock after the provider was read
+        without it, so nothing that changed meanwhile is decided on stale evidence."""
+        import json
+
+        from app.models.notebook_session import ComputeSession
+        from app.platform.work_node_inventory import binding_of
+        from app.services.work_node_records import binding_doc
+
+        rows = (
+            (
+                await session.execute(
+                    select(ComputeSession)
+                    .where(
+                        ComputeSession.user_id == user_id,
+                        ComputeSession.organization_id == org_id,
+                        ComputeSession.session_type == "ssh",
+                    )
+                    .order_by(ComputeSession.id)
+                    .execution_options(populate_existing=True)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        return tuple(
+            (
+                row.id,
+                row.status,
+                json.dumps(binding_doc(binding_of(row)), sort_keys=True, default=str),
+                json.dumps(((row.provider_metadata or {}).get("stop") or {}).get("gone"), sort_keys=True, default=str),
+            )
+            for row in rows
+        )
+
+    @staticmethod
     async def assert_key_replaceable(session: AsyncSession, user_id: int, org_id: int) -> None:
         """Refuse replacement while any of the user's Work Nodes may still need the current key.
 
@@ -225,25 +258,38 @@ class SessionCredentialService:
         """
         from app.models.notebook_session import ComputeSession
 
+        from app.platform.work_node_inventory import vm_evidence
+
         rows = (
-            await session.execute(
-                select(
-                    ComputeSession.id,
-                    ComputeSession.status,
-                    ComputeSession.gce_instance_name,
-                    ComputeSession.launch_attempt_id,
-                ).where(
-                    ComputeSession.user_id == user_id,
-                    ComputeSession.organization_id == org_id,
-                    ComputeSession.session_type == "ssh",
+            (
+                await session.execute(
+                    select(ComputeSession).where(
+                        ComputeSession.user_id == user_id,
+                        ComputeSession.organization_id == org_id,
+                        ComputeSession.session_type == "ssh",
+                    )
                 )
             )
-        ).all()
+            .scalars()
+            .all()
+        )
         if any(r.status in _ACTIVE_NODE_STATUSES for r in rows):
+            raise ConflictError(KEY_REPLACEMENT_REFUSAL)
+        # The same reading of each row's VM evidence a Stop decides on (``vm_evidence``): evidence it cannot act
+        # on keeps the key.
+        if any(vm_evidence(r) == "unresolved" for r in rows):
             raise ConflictError(KEY_REPLACEMENT_REFUSAL)
         # A launch attempt with no recorded instance may still have created one: only its settled
         # outcome (no VM made) lets the key change.
-        unresolved_ids = [r.id for r in rows if not r.gce_instance_name and r.launch_attempt_id]
+        # A recorded removal is not release proof on its own: unless the Stop committed one (``released_record``),
+        # it is confirmed by the same read-only settlement as an unbound launch (a VM seen again keeps the key).
+        from app.platform.work_node_inventory import released_record
+
+        unresolved_ids = [
+            r.id
+            for r in rows
+            if vm_evidence(r) == "unbound_launch" or (vm_evidence(r) == "removed" and released_record(r) is None)
+        ]
         if unresolved_ids:
             from app.services.work_node_service import WorkNodeService
 
@@ -253,15 +299,56 @@ class SessionCredentialService:
                 .all()
             )
             for node in nodes:
-                if (await WorkNodeService.launch_outcome(node)).state != "none":
+                # Nothing made, or every VM it made proven deleted: the key may change.
+                if (await WorkNodeService.launch_outcome(node)).state not in ("none", "removed"):
                     raise ConflictError(KEY_REPLACEMENT_REFUSAL)
         with_instances = {str(r.id) for r in rows if r.gce_instance_name}
-        if not with_instances:
+        # Every launched row, bound or not (a VM proven removed included): any VM the provider still lists for it
+        # keeps the key, whatever the row's own evidence says.
+        launched = {str(r.id) for r in rows if r.gce_instance_name or r.launch_attempt_id}
+        if not launched:
             return
         try:
             instances = await get_work_node_adapter().inventory_instances()
         except Exception:
             logger.warning("Work node inventory unavailable; keeping the current SSH key for user %s", user_id)
             raise ConflictError(KEY_REPLACEMENT_REFUSAL) from None
-        if any(i.session_id in with_instances for i in instances):
+        if any(i.session_id in launched for i in instances):
             raise ConflictError(KEY_REPLACEMENT_REFUSAL)
+        if not with_instances:
+            return
+        # Not listed is not proof (a listing lags, and one page can be empty): each recorded instance is read
+        # by itself, and only the provider's own answer that it is terminated or proven absent lets go.
+        from app.platform.work_node_inventory import binding_of, released_record
+
+        adapter = get_work_node_adapter()
+        recorded = (
+            (
+                await session.execute(
+                    select(ComputeSession).where(ComputeSession.id.in_([int(i) for i in with_instances]))
+                )
+            )
+            .scalars()
+            .all()
+        )
+        from app.platform.work_node_evidence import observation_releases
+        from app.services.work_node_service import WorkNodeService, _names_other_identities
+
+        for node in recorded:
+            # The same judgment a Stop releases on, and the proof it recorded: they never disagree.
+            if released_record(node) is not None:
+                continue
+            if _names_other_identities(node):
+                # The launch names another VM than the bound one, or a read on it is open: exactly as Stop does, the
+                # whole launch is settled together (read-only), and only every identity proven deleted lets go.
+                if (await WorkNodeService.launch_outcome(node)).state != "removed":
+                    raise ConflictError(KEY_REPLACEMENT_REFUSAL)
+                continue
+            from app.services.work_node_lifecycle import observe_bound
+
+            observation = await observe_bound(adapter, binding_of(node), persist=False)  # a read-only check
+            if not observation_releases(binding_of(node), observation):
+                logger.info(
+                    "Work node %s may still exist (%s); keeping the current SSH key", node.id, observation.state
+                )
+                raise ConflictError(KEY_REPLACEMENT_REFUSAL)

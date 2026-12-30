@@ -469,6 +469,13 @@ def test_the_build_role_cleans_up_only_owned_images_and_never_shares(build_role)
         ("bioaf-role-image-build", "ec2:DeleteSnapshot", "snapshot/snap-1", OWNED),
         ("bioaf-role-image-build", "ec2:CreateKeyPair", "key-pair/packer_1", {}),
         ("bioaf-role-s3-readwrite", "s3:PutObject", "bioaf-results-x/a", {"aws:ResourceAccount": A}),
+        # A Work Node stages each input as its exact recorded version (owner decision, round 11).
+        (
+            "bioaf-role-s3-readwrite",
+            "s3:GetObjectVersion",
+            "bioaf-raw-x/a",
+            {"aws:ResourceAccount": A, "aws:PrincipalArn": f"arn:aws:iam::{A}:role/bioaf/bioaf-work-node-124abc"},
+        ),
         ("bioaf-role-s3-readonly", "s3:GetObject", "bioaf-results-x/a", {"aws:ResourceAccount": A}),
         # The viewer downloads exactly the published object version (dec-aws step 10).
         ("bioaf-role-s3-readonly", "s3:GetObjectVersion", "bioaf-results-x/a", {"aws:ResourceAccount": A}),
@@ -745,3 +752,111 @@ def test_the_app_reads_usage_metrics_only_in_its_own_region(app):
 def test_observing_quota_grants_no_change_or_increase(app, action):
     assert not allowed(app, Request(action, "*"))
     assert not allowed(app, Request(action, _quota_arn("ec2", "L-34B43A08")))
+
+
+# --- Work Node identity tags (step 11): the host key fingerprint and launch tags are set at creation only ---
+
+WORK_NODE_IDENTITY_TAGS = ["bioaf-host-key-sha256", "bioaf-session", "bioaf-user", "bioaf-launch"]
+
+
+@pytest.mark.parametrize("key", WORK_NODE_IDENTITY_TAGS)
+def test_work_node_identity_tags_cannot_be_changed_or_removed_after_creation(app, boundary, build_role, key):
+    instance = f"{EC2}:instance/i-1"
+    change = {**OWNED, "aws:TagKeys": [key], f"aws:RequestTag/{key}": "forged"}
+    remove = {**OWNED, "aws:TagKeys": [key]}
+    for policies in (app, [boundary], build_role):
+        assert decide(policies, Request("ec2:CreateTags", instance, change)) == "explicit_deny"
+        assert decide(policies, Request("ec2:DeleteTags", instance, remove)) == "explicit_deny"
+
+
+def test_a_bulk_tag_deletion_without_named_keys_is_refused(app, boundary, build_role):
+    """DeleteTags without Tags removes every tag (ownership and identity included); no key list is sent."""
+    for policies in (app, [boundary], build_role):
+        assert decide(policies, Request("ec2:DeleteTags", f"{EC2}:instance/i-1", OWNED)) == "explicit_deny"
+
+
+def test_work_node_identity_tags_are_still_set_at_launch(app):
+    at_launch = {
+        **TAGGED,
+        "ec2:CreateAction": "RunInstances",
+        "aws:TagKeys": [*WORK_NODE_IDENTITY_TAGS, "bioaf:installation"],
+    }
+    assert allowed(app, Request("ec2:CreateTags", f"{EC2}:instance/i-new", at_launch))
+
+
+def test_the_app_never_reads_cloudtrail_history(app):
+    """Owner decision (round 8): no account-wide management-event history; an unanswered EC2 termination
+    stays delete_unconfirmed for the operator instead."""
+    for action in ("cloudtrail:LookupEvents", "cloudtrail:StopLogging", "cloudtrail:DeleteTrail"):
+        assert not allowed(app, Request(action, "*"))
+
+
+def test_the_work_node_role_reads_object_versions_only_where_it_reads_objects():
+    """Round 11 item 3: GetObjectVersion is granted with exactly GetObject's scope: this account's bioaf
+    buckets, never another account's or another bucket."""
+    doc = [_doc("bioaf-role-s3-readwrite")]
+    own = {"aws:ResourceAccount": A, "aws:PrincipalArn": f"arn:aws:iam::{A}:role/bioaf/bioaf-work-node-124abc"}
+    assert allowed(doc, Request("s3:GetObjectVersion", "arn:aws:s3:::bioaf-raw-x/a", own))
+    assert not allowed(doc, Request("s3:GetObjectVersion", "arn:aws:s3:::other-bucket/a", own))
+    assert not allowed(
+        doc,
+        Request("s3:GetObjectVersion", "arn:aws:s3:::bioaf-raw-x/a", {**own, "aws:ResourceAccount": "999999999999"}),
+    )
+    # Round 14 item 6: a tag the application may write is never the authority: a role tagged like a Work Node
+    # (an EKS node or runner role) gains nothing from the tag.
+    for other in (
+        f"arn:aws:iam::{A}:role/bioaf/bioaf-work-node-124abc-node",
+        f"arn:aws:iam::{A}:role/bioaf/bioaf-writable-runner-124abc",
+    ):
+        context = {"aws:ResourceAccount": A, "aws:PrincipalArn": other, "aws:PrincipalTag/purpose": "work-node"}
+        assert not allowed(doc, Request("s3:GetObjectVersion", "arn:aws:s3:::bioaf-raw-x/a", context))
+        assert allowed(doc, Request("s3:GetObject", "arn:aws:s3:::bioaf-raw-x/a", context))  # unchanged
+
+
+def _terraform_role_names(slug: str, uid: str) -> dict[str, str]:
+    """Every IAM role name the AWS Terraform modules create, rendered for one organization slug and stack uid
+    (``secrets.token_hex(3)``: six lowercase hex). An expression this does not know fails the test."""
+    import re
+
+    names: dict[str, str] = {}
+    for module in ("compute", "image_build"):
+        main = (REPO / f"backend/terraform/aws/modules/{module}/main.tf").read_text()
+        local_names = dict(re.findall(r'^\s+(\w+)\s*=\s*"([^"$]*)"\s*$', main, re.M))
+        for resource, body in re.findall(r'resource "aws_iam_role" "(\w+)" \{(.*?)\n\}', main, re.S):
+            expression = re.search(r"^  name\s+=\s+(.+)$", body, re.M).group(1).strip()
+            if expression.startswith("local."):
+                rendered = local_names[expression.removeprefix("local.")]
+                names[resource] = rendered
+                continue
+            rendered = expression.strip('"')
+            rendered = (
+                rendered.replace("${local.cluster_name}", f"bioaf-{slug}-{uid}")
+                .replace("${var.stack_uid}", uid)
+                .replace("${var.org_slug}", slug)
+            )
+            if "${each.key}" in rendered:
+                # The runner roles, one per runner kind: any key, including one spelled like a Work Node.
+                for key in ("writable", "readonly", "work-node", "work"):
+                    names[f"{resource}[{key}]"] = rendered.replace("${each.key}", key)
+                continue
+            assert "${" not in rendered, (resource, rendered)
+            names[resource] = rendered
+    return names
+
+
+@pytest.mark.parametrize("slug", ["acme", "work", "work-node", "work-node-1", "node"])
+@pytest.mark.parametrize("uid", ["124abc", "000000", "ffffff"])
+def test_only_the_terraform_work_node_role_reads_object_versions_for_any_organization(slug, uid):
+    """Round 13/14 item 6: the version grant names the Work Node role by its Terraform name
+    (``bioaf-work-node-<six hex>``, at either role path), never by a tag the application can write. Rendered
+    for organization slugs spelled like it (``work-node`` gives an EKS node role ``bioaf-work-node-<uid>-node``),
+    every other role Terraform creates is denied and keeps its object reads."""
+    doc = [_doc("bioaf-role-s3-readwrite")]
+    names = _terraform_role_names(slug, uid)
+    assert names["work_node"] == f"bioaf-work-node-{uid}"
+    for resource, name in names.items():
+        for path in ("", "bioaf/"):
+            context = {"aws:ResourceAccount": A, "aws:PrincipalArn": f"arn:aws:iam::{A}:role/{path}{name}"}
+            versions = allowed(doc, Request("s3:GetObjectVersion", "arn:aws:s3:::bioaf-raw-x/a", context))
+            assert versions == (resource == "work_node"), (resource, name)
+            assert allowed(doc, Request("s3:GetObject", "arn:aws:s3:::bioaf-raw-x/a", context))

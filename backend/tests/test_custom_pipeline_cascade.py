@@ -984,3 +984,61 @@ async def test_cascade_attributes_the_version_to_the_environment_builder(session
     assert _details(audit)["source_version_id"] == source_id
     assert _details(audit)["environment_version_id"] == v2_id
     assert _details(audit)["custom_pipeline_id"] == pipeline_id
+
+
+@pytest.mark.asyncio
+async def test_a_build_completed_before_polling_is_interrupted_keeps_its_completion_event(session, admin_user):
+    """Round 9 item 4: each build's state and its completion event commit together; polling interrupted on a
+    later build never leaves an earlier one ready without its event."""
+    versions = []
+    for name, build in (("First Env", "build-first"), ("Second Env", "build-second")):
+        env = Environment(
+            name=name,
+            organization_id=admin_user.organization_id,
+            created_by_user_id=admin_user.id,
+            environment_type="pipeline",
+        )
+        session.add(env)
+        await session.flush()
+        version = EnvironmentVersion(
+            environment_id=env.id,
+            version_number=1,
+            status="building",
+            build_id=build,
+            definition_format="conda",
+            definition_content="name: pipeline\nchannels: [conda-forge]\ndependencies: [python=3.11]\n",
+            created_by_user_id=admin_user.id,
+        )
+        session.add(version)
+        await session.flush()
+        versions.append(version)
+    for _k, _v in (("gcp_project_id", "test-project"), ("gcp_region", "us-central1")):
+        await session.execute(
+            text(
+                "INSERT INTO platform_config (key, value) VALUES (:k, :v) "
+                "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value"
+            ).bindparams(k=_k, v=_v)
+        )
+    await session.commit()
+    received: list[dict] = []
+
+    async def listener(payload):
+        received.append(payload)
+
+    event_bus.subscribe(ENVIRONMENT_BUILD_COMPLETED, listener)
+
+    async def status(_db, build_id):
+        if build_id == "build-second":
+            raise RuntimeError("the process died here")
+        return "SUCCESS"
+
+    with patch("app.services.notebook_image_service.check_build_status", side_effect=status):
+        with pytest.raises(RuntimeError):
+            await EnvironmentBuildService.poll_in_progress_builds(session)
+    await session.rollback()
+    await wait_for_deferred_events()
+    first = (
+        await session.execute(select(EnvironmentVersion).where(EnvironmentVersion.id == versions[0].id))
+    ).scalar_one()
+    assert first.status == "ready"
+    assert [p["environment_version_id"] for p in received] == [versions[0].id]

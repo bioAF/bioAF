@@ -21,6 +21,14 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import Any
 
+from app.platform.vm_image_policy import VmImageFacts
+
+
+class ImageBuildRefused(Exception):
+    """The builder answered that it started nothing (a client error it will not retry). Any other failure
+    of a submission (a timeout, a lost reply, a server error) leaves its outcome unknown."""
+
+
 # Neutral build-status contract. Cloud Build returns these verbatim; other
 # backends map their native statuses onto this set. UNKNOWN is the off-contract
 # fallback a provider returns when it cannot read the status.
@@ -39,6 +47,31 @@ BUILD_STATUSES = frozenset({QUEUED, WORKING, SUCCESS, FAILURE, CANCELLED, TIMEOU
 CAPABILITY_FILE = "/etc/bioaf/notebook-capability.json"
 # The most evidence a build may return (Cloud Build keeps the first 4 KB of a step's output).
 MAX_EVIDENCE_BYTES = 4096
+
+# The Work Node template's conda environment, built the same way on every cloud. Conda packages may run their own
+# install scripts, so the template's packages install as a dedicated account with no sudo (never root, never the
+# sudo-capable build user) into the shared install; the result is then root-owned and readable, but not writable,
+# by every node user, and the account and its package cache are removed.
+CONDA_BUILD_USER = "bioaf-conda-build"
+_CONDA_BUILD_HOME = f"/var/tmp/{CONDA_BUILD_USER}"
+CONDA_ENV_COMMANDS = (
+    f"sudo useradd --system --create-home --home-dir {_CONDA_BUILD_HOME} --shell /usr/sbin/nologin {CONDA_BUILD_USER}",
+    f"sudo install -d -o {CONDA_BUILD_USER} -g {CONDA_BUILD_USER} -m 0755 /opt/conda/envs",
+    f"sudo install -o {CONDA_BUILD_USER} -g {CONDA_BUILD_USER} -m 0644 /tmp/environment.yml {_CONDA_BUILD_HOME}/environment.yml",
+    # From /: sudo keeps the caller's working directory (the Packer user's home, 0750), which conda's worker
+    # processes, running as the build account, could not enter.
+    f"cd / && sudo -u {CONDA_BUILD_USER} -H env CONDA_ENVS_PATH=/opt/conda/envs CONDA_PKGS_DIRS={_CONDA_BUILD_HOME}/pkgs"
+    f" /opt/conda/bin/conda env create -f {_CONDA_BUILD_HOME}/environment.yml",
+    "sudo chown -R root:root /opt/conda/envs",
+    "sudo chmod -R a+rX,go-w /opt/conda/envs",
+    f"sudo userdel --remove {CONDA_BUILD_USER}",
+    "rm /tmp/environment.yml",
+)
+CONDA_ENV_PROVISIONER = (
+    '  provisioner "shell" {\n    inline = [\n'
+    + "".join(f'      "{command}",\n' for command in CONDA_ENV_COMMANDS)
+    + "    ]\n  }\n"
+)
 
 
 @dataclass(frozen=True)
@@ -63,6 +96,24 @@ def decode_evidence(raw: str | None) -> dict | None:
     except (binascii.Error, UnicodeDecodeError, ValueError):
         return None
     return value if isinstance(value, dict) else None
+
+
+@dataclass(frozen=True)
+class PlatformSpec:
+    """This build provider's platform facts, as data the provider-blind image services read: which
+    platform_config keys hold its configuration, what its registry target requires, what its build service
+    needs provisioned, which key names the identity a build runs as, and how it authenticates."""
+
+    # platform_config key -> config key the provider reads.
+    keys: tuple[tuple[str, str], ...]
+    # The registry target: (config key, the message when it is missing), in order.
+    target: tuple[tuple[str, str], ...]
+    # The config key a provisioned build service needs (None: serverless, nothing to provision).
+    build_service_key: str | None
+    # The platform_config key naming the identity a build runs as (None: the build service's own role).
+    build_sa_key: str | None
+    # True: the provider authenticates ambiently (no credentials object is loaded).
+    ambient_credentials: bool
 
 
 class ImageBuildProvider(ABC):
@@ -99,6 +150,7 @@ class ImageBuildProvider(ABC):
         build_vars: dict[str, str],
         timeout: str,
         build_sa: str | None = None,
+        idempotency_key: str | None = None,
     ) -> str:
         """Submit a Packer build that produces a VM image (a GCE image / EC2 AMI).
 
@@ -112,9 +164,33 @@ class ImageBuildProvider(ABC):
 
         VM-image builds are distinct from container builds (:meth:`submit_build`):
         the artifact is a machine image, not a registry image. A backend that
-        cannot build VM images raises.
+        cannot build VM images raises. ``idempotency_key`` identifies the submission
+        attempt where the builder deduplicates retried calls.
         """
         raise NotImplementedError("This image-build backend cannot build VM images")
+
+    def inspect_vm_image(self, credentials: Any, config: dict, image_name: str) -> list[VmImageFacts] | None:
+        """Every machine image under ``image_name`` in the installation's location, as neutral facts.
+
+        An empty list: the provider confirms there is none. None: it could not answer (never "none").
+        """
+        raise NotImplementedError("This image-build backend cannot inspect VM images")
+
+    def inspect_vm_image_id(self, credentials: Any, config: dict, image_id: str) -> VmImageFacts | None:
+        """The image with this immutable ID, or None when it cannot be confirmed (absent or unreadable)."""
+        raise NotImplementedError("This image-build backend cannot inspect VM images")
+
+    @abstractmethod
+    def vm_build_inputs(self, config: dict, *, image_name: str, conda_env_name: str) -> tuple[str, dict, str]:
+        """This provider's Work Node image build: (Packer template, build variables, the image's recorded URI)."""
+
+    @abstractmethod
+    def build_identity(self, build_sa: str | None, credentials: Any) -> str | None:
+        """The identity a build runs as (``build_sa`` is the configured one, possibly None)."""
+
+    @abstractmethod
+    def build_console_url(self, config: dict, build_id: str) -> str:
+        """Where an operator follows build ``build_id`` in the provider's console."""
 
     @abstractmethod
     def check_build_status(self, credentials: Any, config: dict, build_id: str) -> str:

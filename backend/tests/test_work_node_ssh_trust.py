@@ -4,6 +4,8 @@ These run a real SSH server in-process (asyncssh) so verification is exercised e
 matching host key lets the sync command run, any other key refuses before a command runs.
 """
 
+import asyncio
+
 import asyncssh
 import pytest
 
@@ -145,3 +147,88 @@ def test_host_key_install_writes_only_the_launch_key_with_root_permissions():
     # sshd's configuration is validated before it is reloaded.
     assert "sshd -t" in script
     assert identity.host_public_key in script
+
+
+async def _serve_output(host_key, client_public, reply: bytes, received: list):
+    async def handle(process):
+        data = await process.stdin.read()
+        received.append((process.command, data))
+        process.stdout.write(reply)
+        process.exit(0)
+
+    authorized = asyncssh.import_public_key(client_public)
+    return await asyncssh.listen(
+        "127.0.0.1",
+        0,
+        server_host_keys=[host_key],
+        server_factory=lambda: _Server(authorized),
+        process_factory=handle,
+        encoding=None,
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_node_command_returns_its_bounded_output_and_takes_input_on_the_verified_connection():
+    from app.adapters.work_nodes.node_ssh import NodeSyncError, run_node_command
+
+    identity = generate_node_identity()
+    received: list = []
+    server = await _serve_output(
+        asyncssh.import_private_key(identity.host_private_key), identity.sync_public_key, b"a\0b\0", received
+    )
+    port = server.sockets[0].getsockname()[1]
+    kwargs = dict(sync_private_key=identity.sync_private_key, host_public_key=identity.host_public_key, port=port)
+    try:
+        status, out = await run_node_command("127.0.0.1", command="list", stdin=b"x\0y\0", timeout=10, **kwargs)
+        with pytest.raises(NodeSyncError):
+            await run_node_command("127.0.0.1", command="list", timeout=10, max_output=2, **kwargs)
+    finally:
+        server.close()
+    assert (status, out) == (0, b"a\0b\0")
+    assert received[0] == ("list", b"x\0y\0")
+
+
+@pytest.mark.asyncio
+async def test_a_wrapped_commands_start_is_acknowledged_while_it_still_runs_and_survives_a_lost_reply():
+    from app.adapters.work_nodes.node_ssh import NodeSyncError, run_node_command
+
+    identity = generate_node_identity()
+    release = asyncio.Event()
+
+    async def handle(process):
+        process.stdout.write(b"started\n")
+        await release.wait()
+        process.close()  # the channel drops before any exit status: a lost reply
+
+    authorized = asyncssh.import_public_key(identity.sync_public_key)
+    server = await asyncssh.listen(
+        "127.0.0.1",
+        0,
+        server_host_keys=[asyncssh.import_private_key(identity.host_private_key)],
+        server_factory=lambda: _Server(authorized),
+        process_factory=handle,
+        encoding=None,
+    )
+    port = server.sockets[0].getsockname()[1]
+    acknowledged: list[bool] = []
+
+    async def on_started():
+        acknowledged.append(True)
+        release.set()  # only after the acknowledgement does the node let the command end
+
+    try:
+        status, out = await run_node_command(
+            "127.0.0.1",
+            command="copy",
+            timeout=10,
+            on_started=on_started,
+            sync_private_key=identity.sync_private_key,
+            host_public_key=identity.host_public_key,
+            port=port,
+        )
+    except NodeSyncError:
+        status, out = None, b"started\n"
+    finally:
+        server.close()
+    assert acknowledged == [True]
+    assert out.startswith(b"started\n") and status != 0

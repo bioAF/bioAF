@@ -8,8 +8,8 @@ Uses Cloud Build REST APIs with google-auth credentials.
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
 import io
-import json
 import logging
 import tarfile
 import time
@@ -23,328 +23,48 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.adapters.image_build import get_image_build_provider
 from app.adapters.image_registry import get_image_registry_provider
 from app.exceptions import NotFoundError, StateError, ValidationError
-from app.platform.aws_installation import installation_id
 from app.models.environment import Environment
 from app.models.environment_version import EnvironmentVersion
 from app.services.audit_service import log_action
 from app.services.post_commit_events import defer_event
 from app.services.event_types import ENVIRONMENT_BUILD_COMPLETED
-from app.platform.cloud_provider import get_cloud_provider
 from app.services.image_build_platform import resolve_image_credentials, resolve_image_platform
 from app.services.notebook_image_service import (
-    _get_credentials,
+    _get_credentials,  # noqa: F401  (re-exported; test_image_build_credentials pins the one implementation)
     _read_config,
 )
+from app.services.work_node_images import vm_image_submission
 
 logger = logging.getLogger("bioaf.environment_build")
 
-# The GCE work-node template requires the googlecompute plugin release recorded in docker/image-inputs.json; the
-# GCP image-build adapter (app/adapters/image_build/gcp.py) runs the pinned Packer image and checks the plugin.
 
-# Packer template for building GCE VM images with conda environments (ADR-043).
-# Stored as a string constant; written to the build context at build time.
-PACKER_VM_TEMPLATE = """\
-packer {
-  required_plugins {
-    googlecompute = {
-      version = "= 1.2.9"
-      source  = "github.com/hashicorp/googlecompute"
-    }
-  }
-}
-
-variable "project_id" {
-  type = string
-}
-
-variable "zone" {
-  type = string
-}
-
-variable "image_name" {
-  type = string
-}
-
-variable "environment_yml_gcs" {
-  type = string
-}
-
-variable "conda_env_name" {
-  type    = string
-  default = "bioaf"
-}
-
-source "googlecompute" "work_node" {
-  project_id   = var.project_id
-  zone         = var.zone
-  machine_type = "e2-standard-4"
-
-  # Ubuntu 26.04 (OpenSSH 10.x, hybrid ML-KEM key exchange by default), the same family the installer resolves
-  # for application hosts (installer/host_os_policy.sh). Older images and running nodes are unchanged.
-  source_image_family = "ubuntu-2604-lts-amd64"
-  source_image_project_id = ["ubuntu-os-cloud"]
-
-  image_name        = var.image_name
-  image_description = "bioAF work node environment"
-  image_family      = "bioaf-worknode"
-  image_labels = {
-    bioaf-managed  = "true"
-    bioaf-base-os  = "ubuntu-2604"
-  }
-
-  # The build VM is transient (Packer creates it, runs the provisioner,
-  # destroys it). Use pd-standard so the 50 GB does not consume the
-  # regional SSD_TOTAL_GB quota -- which is already under pressure from
-  # the GKE pool nodes' pd-balanced boot disks (those count toward
-  # SSD_TOTAL_GB too). The image artifact uploaded to GCE Image Service
-  # is unaffected and still works for pd-ssd work-node boot disks at
-  # launch time. See documentation/to-resolve.md for the quota story.
-  disk_size = 50
-  disk_type = "pd-standard"
-
-  ssh_username = "packer"
-}
-
-build {
-  sources = ["source.googlecompute.work_node"]
-
-  # System packages
-  provisioner "shell" {
-    inline = [
-      "sudo add-apt-repository -y universe",
-      "sudo apt-get update",
-      "sudo DEBIAN_FRONTEND=noninteractive apt-get install -y openssh-server git tmux htop curl fail2ban",
-      "sudo systemctl enable ssh",
-      # Password login is not set here: each launch installs an account-scoped policy (plan 03B).
-    ]
-  }
-
-  # Install gcsfuse
-  provisioner "shell" {
-    inline = [
-      # apt-key is gone from Ubuntu 26.04: the repository is trusted only through its own keyring.
-      "export GCSFUSE_REPO=gcsfuse-$(lsb_release -c -s)",
-      "sudo curl -fsSL https://packages.cloud.google.com/apt/doc/apt-key.gpg -o /usr/share/keyrings/cloud.google.asc",
-      "echo \\"deb [signed-by=/usr/share/keyrings/cloud.google.asc] https://packages.cloud.google.com/apt $GCSFUSE_REPO main\\" | sudo tee /etc/apt/sources.list.d/gcsfuse.list",
-      "sudo apt-get update && sudo apt-get install -y gcsfuse",
-    ]
-  }
-
-  # Install miniforge (conda-forge only, no Anaconda TOS)
-  provisioner "shell" {
-    inline = [
-      "wget -q https://github.com/conda-forge/miniforge/releases/latest/download/Miniforge3-Linux-x86_64.sh -O /tmp/miniforge.sh",
-      "sudo bash /tmp/miniforge.sh -b -p /opt/conda",
-      "sudo chmod -R a+rx /opt/conda",
-      "rm /tmp/miniforge.sh",
-      "echo 'export PATH=/opt/conda/bin:$PATH' | sudo tee /etc/profile.d/conda.sh",
-    ]
-  }
-
-  # Download environment.yml from the bucket and create conda env. The download
-  # command is filled in by the storage adapter (cloud-selected CLI) at build time.
-  provisioner "shell" {
-    inline = [
-      "export PATH=/opt/conda/bin:$PATH",
-      "__DOWNLOAD_ENV_YML__",
-      "conda env create -f /tmp/environment.yml",
-      "conda clean -afy",
-      "rm /tmp/environment.yml",
-    ]
-  }
-
-  # Install bioaf heartbeat agent
-  provisioner "shell" {
-    inline = [
-      "sudo mkdir -p /etc/bioaf",
-      "sudo mkdir -p /outputs /scratch",
-    ]
-  }
-
-  # Cleanup
-  provisioner "shell" {
-    inline = [
-      "sudo apt-get clean",
-      "sudo rm -rf /var/lib/apt/lists/*",
-    ]
-  }
-}
-"""
+# The Work Node Packer templates are provider mechanics: each Image Build adapter owns its own, with the variables
+# and image identity it builds with (``vm_build_inputs``).
 
 
-# Packer template for building EC2 AMIs with conda environments (AWS analog of
-# PACKER_VM_TEMPLATE; the work-node VM image on AWS, cleanup item 8b). Differences
-# from the GCE template that are faithful per-cloud mechanics, not regressions:
-#   - amazon-ebs source (vs googlecompute); region var (vs project/zone).
-#   - The builder launches in the account's default VPC (no compute dependency).
-#   - environment.yml is shipped to the builder via a Packer ``file`` provisioner
-#     (from the CodeBuild workspace), so the builder needs NO S3/IAM access.
-#   - awscli + S3 output sync replace the GCS staging tooling (the runtime sync
-#     runs from the work-node startup script in the EC2 launch provider, 8b-launch).
-#   - force_deregister/force_delete_snapshot so a rebuild can reuse the AMI name. The build role
-#     may remove only images and snapshots tagged as this installation's at CreateImage (plan 04B).
-# Packer reads its inputs from PKR_VAR_* env vars the CodeBuild build sets.
-PACKER_VM_TEMPLATE_AWS = """\
-packer {
-  required_plugins {
-    amazon = {
-      version = "= 1.8.4"
-      source  = "github.com/hashicorp/amazon"
-    }
-  }
-}
-
-variable "region" {
-  type = string
-}
-
-variable "image_name" {
-  type = string
-}
-
-variable "conda_env_name" {
-  type    = string
-  default = "bioaf"
-}
-
-# This installation's ownership tag value (plan 04B): the build role may change and clean up only
-# the builder instances and volumes that carry it (applied at launch).
-variable "installation_id" {
-  type = string
-}
-
-source "amazon-ebs" "work_node" {
-  region        = var.region
-  instance_type = "t3.large"
-
-  source_ami_filter {
-    filters = {
-      # Canonical's Ubuntu 26.04 AMIs (OpenSSH 10.x, hybrid ML-KEM key exchange by default); the installer
-      # resolves the same release for application hosts (installer/host_os_policy.sh).
-      name                = "ubuntu/images/hvm-ssd-gp3/ubuntu-resolute-26.04-amd64-server-*"
-      root-device-type    = "ebs"
-      virtualization-type = "hvm"
-    }
-    owners      = ["099720109477"]
-    most_recent = true
-  }
-
-  ssh_username    = "ubuntu"
-  ami_name        = var.image_name
-
-  # A rebuild reuses the deterministic AMI name, so deregister the prior one. Only an image this
-  # installation tagged at creation (run_tags reach CreateImage) can be removed.
-  force_deregister      = true
-  force_delete_snapshot = true
-
-  # The pre-created builder group (image_build module), so Packer creates no security group.
-  security_group_filter {
-    filters = {
-      "tag:bioaf:installation" = var.installation_id
-      "group-name"             = "bioaf-packer-builder"
-    }
-  }
-
-  run_tags = {
-    "bioaf:installation" = var.installation_id
-    bioaf-managed        = "true"
-  }
-  run_volume_tags = {
-    "bioaf:installation" = var.installation_id
-    bioaf-managed        = "true"
-  }
-  # The AMI and its snapshots are tagged after creation, so they never carry the ownership tag:
-  # the build role may not add it to an existing image (plan 04B review).
-  snapshot_tags = {
-    bioaf-managed = "true"
-  }
-  # No ami_description: amazon-ebs writes it with ModifyImageAttribute, which the build role is
-  # denied because the same call shares images. The description is a tag instead.
-
-  # The build instance is transient (Packer creates it, provisions, destroys it).
-  launch_block_device_mappings {
-    device_name           = "/dev/sda1"
-    volume_size           = 50
-    volume_type           = "gp3"
-    delete_on_termination = true
-  }
-
-  tags = {
-    bioaf-managed = "true"
-    Description   = "bioAF work node environment"
-    "bioaf:base-os" = "ubuntu-26.04"
-  }
-}
-
-build {
-  sources = ["source.amazon-ebs.work_node"]
-
-  # System packages
-  provisioner "shell" {
-    inline = [
-      "sudo add-apt-repository -y universe",
-      "sudo apt-get update",
-      "sudo DEBIAN_FRONTEND=noninteractive apt-get install -y openssh-server git tmux htop curl unzip fail2ban awscli",
-      "sudo systemctl enable ssh",
-      # Password login is not set here: each launch installs an account-scoped policy (plan 03B).
-    ]
-  }
-
-  # Install miniforge (conda-forge only, no Anaconda TOS)
-  provisioner "shell" {
-    inline = [
-      "wget -q https://github.com/conda-forge/miniforge/releases/latest/download/Miniforge3-Linux-x86_64.sh -O /tmp/miniforge.sh",
-      "sudo bash /tmp/miniforge.sh -b -p /opt/conda",
-      "sudo chmod -R a+rx /opt/conda",
-      "rm /tmp/miniforge.sh",
-      "echo 'export PATH=/opt/conda/bin:$PATH' | sudo tee /etc/profile.d/conda.sh",
-    ]
-  }
-
-  # Ship environment.yml from the build workspace (no S3 access on the builder),
-  # then create the conda env.
-  provisioner "file" {
-    source      = "environment.yml"
-    destination = "/tmp/environment.yml"
-  }
-
-  provisioner "shell" {
-    inline = [
-      "export PATH=/opt/conda/bin:$PATH",
-      "conda env create -f /tmp/environment.yml",
-      "conda clean -afy",
-      "rm /tmp/environment.yml",
-    ]
-  }
-
-  # bioaf directories
-  provisioner "shell" {
-    inline = [
-      "sudo mkdir -p /etc/bioaf /outputs /scratch",
-    ]
-  }
-
-  # Cleanup
-  provisioner "shell" {
-    inline = [
-      "sudo apt-get clean",
-      "sudo rm -rf /var/lib/apt/lists/*",
-    ]
-  }
-}
-"""
+# GCE image names: lowercase letter first, then up to 62 of [-a-z0-9], not ending in a hyphen. AMI names
+# allow more, so the GCE rule is the one shared name rule.
+_VM_IMAGE_NAME_MAX = 63
+_VM_ATTEMPT_SUFFIX = 12
 
 
-def _get_vm_image_name(env_name: str, version_number: int, build_number: int) -> str:
-    """Construct GCE image name for a work node environment."""
-    safe_name = env_name.lower().replace(" ", "-").replace("_", "-")
-    return f"bioaf-worknode-{safe_name}-v{version_number}-{build_number}"
+def vm_image_name(env_name: str, version_number: int, build_number: int, attempt_id: str) -> str:
+    """The image one Work Node build submission produces: readable, then the submission's own suffix.
 
+    ``bioaf-worknode-<env>-v<version>-<build>-<attempt>``. The attempt suffix makes every submission's
+    image distinct, retries of one build included, so no build can replace or be mistaken for another's.
+    The readable part is shortened to fit; it never decides uniqueness.
+    """
+    import re
 
-def _get_vm_image_uri(project_id: str, env_name: str, version_number: int, build_number: int) -> str:
-    """Construct GCE image self-link URI."""
-    name = _get_vm_image_name(env_name, version_number, build_number)
-    return f"projects/{project_id}/global/images/{name}"
+    if not (len(attempt_id) == 32 and all(c in "0123456789abcdef" for c in attempt_id)):
+        raise ValueError("A build attempt ID is a 32-character lowercase hex string")
+    tail = f"-v{version_number}-{build_number}-{attempt_id[:_VM_ATTEMPT_SUFFIX]}"
+    readable = re.sub(r"[^a-z0-9-]+", "-", _safe_image_name(env_name)).strip("-") or "env"
+    head = "bioaf-worknode-"
+    room = _VM_IMAGE_NAME_MAX - len(head) - len(tail)
+    readable = readable[:room].rstrip("-") or "env"
+    return f"{head}{readable}{tail}"
 
 
 # Template for wrapping a conda environment.yml in a Dockerfile (pipeline Environments).
@@ -400,19 +120,6 @@ def _parse_work_node_conda_name(content: str) -> str:
     return data.get("name", "bioaf")
 
 
-def _render_packer_vm_template(adapter, env_yml_uri: str) -> str:
-    """The GCE work-node Packer template with its environment.yml download filled in.
-
-    The download is the storage adapter's copy command with the URI as one quoted literal, built
-    here rather than from ``${var.environment_yml_gcs}``: Packer substitutes a variable into the
-    shell line as raw text, so an environment name reached the shell unquoted. The command is then
-    escaped as an HCL string (quotes, backslashes, and the ``${``/``%{`` template sequences).
-    """
-    command = adapter.cli_copy_in(env_yml_uri, "/tmp/environment.yml")
-    hcl = json.dumps(command)[1:-1].replace("${", "$${").replace("%{", "%%{")
-    return PACKER_VM_TEMPLATE.replace("__DOWNLOAD_ENV_YML__", hcl)
-
-
 def _safe_image_name(env_name: str) -> str:
     """Sanitize an environment name for use as an image / repository name.
 
@@ -456,6 +163,67 @@ def _environment_image(registry, config: dict, organization_id: int, environment
         if len(readable) <= len(owner):
             raise ValidationError("The image registry path is too long for any Environment image name.")
         readable = readable[: max(len(readable) - overflow, len(owner))].rstrip("-._") or owner
+
+
+async def _defer_completion(session: AsyncSession, version: EnvironmentVersion) -> None:
+    """The build's completion event, deferred in the same transaction as its ready state: the per-build
+    commit publishes both together, so an interrupted poll never leaves a ready build without its event."""
+    env = (
+        await session.execute(select(Environment).where(Environment.id == version.environment_id))
+    ).scalar_one_or_none()
+    if env is None:
+        return
+    defer_event(
+        session,
+        ENVIRONMENT_BUILD_COMPLETED,
+        {
+            "environment_id": env.id,
+            "environment_version_id": version.id,
+            "environment_type": env.environment_type,
+            "organization_id": env.organization_id,
+        },
+    )
+
+
+async def _is_work_node_environment(session: AsyncSession, environment_id: int) -> bool:
+    env_type = await session.scalar(select(Environment.environment_type).where(Environment.id == environment_id))
+    return env_type == "work_node"
+
+
+async def _record_legacy_submission(
+    session: AsyncSession, version: EnvironmentVersion, build_id: str, record: dict
+) -> bool:
+    import json
+
+    from sqlalchemy import text
+
+    result = await session.execute(
+        text(
+            "UPDATE environment_versions SET vm_image = CAST(:record AS jsonb) "
+            "WHERE id = :id AND status = 'building' AND build_id = :build "
+            "AND (vm_image IS NULL OR vm_image = 'null'::jsonb)"
+        ),
+        {"record": json.dumps(record), "id": version.id, "build": build_id},
+    )
+    return bool(result.rowcount)
+
+
+async def _legacy_vm_image_record(session: AsyncSession, version: EnvironmentVersion, build_id: str) -> dict:
+    """The submission record a pre-upgrade Work Node build would have had: its image name (from the version's
+    image reference) in the current deployment, under this build ID."""
+    from app.services import work_node_images as images
+
+    platform = await resolve_image_platform(session)
+    scope = images.deployment_scope(platform)
+    name = (version.image_uri or "").rstrip("/").rsplit("/", 1)[-1]
+    return images.vm_image_submission(
+        platform.cloud_provider,
+        attempt_id=f"legacy-{build_id}",
+        image_name=name,
+        build_id=build_id,
+        location=scope["location"],
+        region=scope["region"],
+    )
 
 
 async def _is_notebook_environment(session: AsyncSession, environment_id: int) -> bool:
@@ -646,19 +414,26 @@ async def upload_build_context(context_uri: str, data) -> None:
         await get_storage_adapter().upload_file(context_uri, body, content_type="application/gzip")
 
 
+def vm_build_context_path(attempt: BuildContextAttempt) -> str:
+    """The bucket-relative object of one Work Node build submission's archive."""
+    return attempt.object_path().replace("/source.tar.gz", "/work_node_image.tar.gz")
+
+
 async def _upload_vm_build_context(
     working_bucket: str,
     version: EnvironmentVersion,
-    env_name: str,
-    template: str = PACKER_VM_TEMPLATE_AWS,
+    *,
+    attempt: BuildContextAttempt,
+    template: str,
 ) -> str:
-    """Create a tar.gz with the Packer template (``work_node.pkr.hcl``) + environment.yml and upload it.
+    """Publish this submission's archive (``work_node.pkr.hcl`` + ``environment.yml``) create-only.
 
-    The image-build backend extracts this context and runs ``packer build`` on the template (CodeBuild ships
-    ``environment.yml`` to the builder with a ``file`` provisioner; the GCE template downloads it from storage).
-    Returns the storage object path (bucket-relative).
+    The key is the attempt's own (``BuildContextAttempt``), so no other submission, retry or rebuild
+    can replace the bytes this build reads, and an occupied key is refused rather than overwritten.
+    Admitted like any background write. Returns the bucket-relative object path.
     """
     from app.adapters.registry import get_storage_adapter
+    from app.services.storage_write_admission import background_write
 
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as tar:
@@ -672,33 +447,44 @@ async def _upload_vm_build_context(
             info.mtime = int(time.time())
             tar.addfile(info, io.BytesIO(data))
 
-    buf.seek(0)
-    safe_name = _safe_image_name(env_name)
-    object_path = f"builds/{safe_name}/v{version.version_number}/work_node_image.tar.gz"
+    object_path = vm_build_context_path(attempt)
     adapter = get_storage_adapter()
     context_uri = adapter.build_uri(working_bucket, object_path)
-    await upload_build_context(context_uri, buf)
+    async with background_write("environment build context"):
+        await adapter.write_bytes_create_only(context_uri, buf.getvalue(), content_type="application/gzip")
     logger.info("Uploaded Work Node image build context to %s", context_uri)
-
     return object_path
 
 
-async def _still_current(session: AsyncSession, version: EnvironmentVersion, build_id: str) -> bool:
-    """Whether ``build_id`` is still the version's build, re-read under a row lock.
+async def _still_current(
+    session: AsyncSession, version: EnvironmentVersion, build_id: str | None, *, attempt_id: str | None = None
+) -> bool:
+    """Whether ``build_id`` (and, for a Work Node image, ``attempt_id``) is still the version's build, re-read
+    from the database under a row lock, never from the loaded row.
 
     A provider result describes one build. It is applied only while the version is still building
     that build: a result for a build the version no longer records is stale and changes nothing
-    (no status, no audit entry, no completion event and so no cascade).
+    (no status, no audit entry, no completion event and so no cascade). Two unresolved submissions both
+    have no build ID, so a Work Node image result also names its attempt.
     """
     current = (
         await session.execute(
-            select(EnvironmentVersion.status, EnvironmentVersion.build_id)
+            select(EnvironmentVersion.status, EnvironmentVersion.build_id, EnvironmentVersion.vm_image)
             .where(EnvironmentVersion.id == version.id)
             # A locked row is a build being started: leave it to the next poll instead of waiting.
             .with_for_update(skip_locked=True)
         )
     ).one_or_none()
     if current is None:
+        return False
+    recorded_attempt = (current.vm_image or {}).get("attempt_id") if isinstance(current.vm_image, dict) else None
+    if attempt_id is not None and recorded_attempt != attempt_id:
+        logger.warning(
+            "Ignoring the result of attempt %s for environment version %d: the version now records attempt %s",
+            attempt_id,
+            version.id,
+            recorded_attempt,
+        )
         return False
     if current.status != "building" or current.build_id != build_id:
         logger.warning(
@@ -746,6 +532,150 @@ async def _release_unpollable(session: AsyncSession, version: EnvironmentVersion
         entity_id=version.id,
         action="build_failed",
         details={"build_id": None, "version_number": version.version_number, "reason": "build_id_missing"},
+    )
+    return True
+
+
+async def _refuse_out_of_scope(session: AsyncSession, version: EnvironmentVersion, submission: dict, build_id) -> bool:
+    """A submission reserved in another deployment than the current one is never made ready here: whatever
+    an image of its name is in this deployment, it is not that build's. Failed, so it can be built again."""
+    from app.services import work_node_images as images
+
+    if not await _still_current(session, version, build_id, attempt_id=submission.get("attempt_id")):
+        return False
+    version.vm_image = images.rejected_record(submission, "deployment_changed")
+    version.status = "failed"
+    logger.error("Work Node image build for version %d belongs to another deployment; failed", version.id)
+    await log_action(
+        session,
+        user_id=None,
+        entity_type="environment_version",
+        entity_id=version.id,
+        action="build_failed",
+        details={"build_id": build_id, "version_number": version.version_number, "reason": "deployment_changed"},
+    )
+    return True
+
+
+async def _reconcile_submission(session: AsyncSession, version: EnvironmentVersion) -> bool:
+    """Settle a submission whose reply was lost (``vm_image`` ``submitting``, no build ID). True when changed.
+
+    Its image name belongs to this attempt alone, so a verified, owned image under it is this build's:
+    the version is ready. No image yet: still waiting while a build of the attempt could still finish
+    (``SUBMISSION_WINDOW``), failed after. An unusable image fails it as a finished build's would.
+    """
+    from app.platform.work_node_journal import parse_time
+    from app.services import work_node_images as images
+
+    submission = dict(version.vm_image or {})
+    platform = await resolve_image_platform(session)
+    if images.scope_mismatch(submission, images.deployment_scope(platform)):
+        return await _refuse_out_of_scope(session, version, submission, None)
+    credentials = await resolve_image_credentials(session, platform)
+    found = await asyncio.to_thread(
+        get_image_build_provider().inspect_vm_image, credentials, platform.config, submission["image_name"]
+    )
+    verdict = images.judge(found)
+    if not await _still_current(session, version, None, attempt_id=submission.get("attempt_id")):
+        return False
+    submitted = parse_time(submission.get("submitted_at"))
+    expired = submitted is None or datetime.now(timezone.utc) >= submitted + images.SUBMISSION_WINDOW
+    if verdict.outcome == "verified" and verdict.facts is not None:
+        version.vm_image = images.verified_record(submission, verdict.facts)
+        version.status = "ready"
+        await log_action(
+            session,
+            user_id=None,
+            entity_type="environment_version",
+            entity_id=version.id,
+            action="build_succeeded",
+            details={
+                "build_id": None,
+                "version_number": version.version_number,
+                "image_id": verdict.facts.image_id,
+                "image_name": submission["image_name"],
+            },
+        )
+        return True
+    if verdict.outcome == "rejected" and verdict.reason != "image_missing":
+        reason = verdict.reason or "image_unverifiable"
+    elif expired:
+        reason = "submission_unconfirmed"
+    else:
+        return False
+    version.vm_image = images.rejected_record(submission, reason)
+    version.status = "failed"
+    logger.error("Work Node image build for version %d failed (%s)", version.id, reason)
+    await log_action(
+        session,
+        user_id=None,
+        entity_type="environment_version",
+        entity_id=version.id,
+        action="build_failed",
+        details={"build_id": None, "version_number": version.version_number, "reason": reason},
+    )
+    return True
+
+
+async def _settle_vm_image(session: AsyncSession, version: EnvironmentVersion, build_id: str) -> bool:
+    """Apply a successful Work Node build's image verification. True when the row changed.
+
+    Verified: ready, with the image's immutable ID recorded. Rejected (missing, ambiguous, foreign,
+    public): failed, the evidence kept. Unreadable: read again, failed after ``MAX_INSPECTIONS``.
+    Every write rechecks, under the row lock, that the version still records this build.
+    """
+    from app.services import work_node_images as images
+
+    submission = dict(version.vm_image or {})
+    if submission.get("build_id") != build_id or submission.get("state") != images.SUBMITTED:
+        return False
+    platform = await resolve_image_platform(session)
+    if images.scope_mismatch(submission, images.deployment_scope(platform)):
+        return await _refuse_out_of_scope(session, version, submission, build_id)
+    credentials = await resolve_image_credentials(session, platform)
+    found = await asyncio.to_thread(
+        get_image_build_provider().inspect_vm_image, credentials, platform.config, submission["image_name"]
+    )
+    verdict = images.judge(found)
+    if not await _still_current(session, version, build_id, attempt_id=submission.get("attempt_id")):
+        return False
+    if verdict.outcome == "unknown":
+        submission["inspections"] = int(submission.get("inspections") or 0) + 1
+        if submission["inspections"] < images.MAX_INSPECTIONS:
+            version.vm_image = submission
+            return True
+        verdict = images.Verdict("rejected", reason="image_unverifiable")
+    if verdict.outcome == "verified" and verdict.facts is not None:
+        version.vm_image = images.verified_record(submission, verdict.facts)
+        version.status = "ready"
+        logger.info("Build %s produced verified image %s for version %d", build_id, verdict.facts.image_id, version.id)
+        await log_action(
+            session,
+            user_id=None,
+            entity_type="environment_version",
+            entity_id=version.id,
+            action="build_succeeded",
+            details={
+                "build_id": build_id,
+                "version_number": version.version_number,
+                "image_id": verdict.facts.image_id,
+                "image_name": submission["image_name"],
+            },
+        )
+        return True
+    reason = verdict.reason or "image_unverifiable"
+    version.vm_image = images.rejected_record(submission, reason)
+    version.status = "failed"
+    logger.error(
+        "Build %s succeeded but its image cannot be used (%s); version %d failed", build_id, reason, version.id
+    )
+    await log_action(
+        session,
+        user_id=None,
+        entity_type="environment_version",
+        entity_id=version.id,
+        action="build_failed",
+        details={"build_id": build_id, "version_number": version.version_number, "reason": reason},
     )
     return True
 
@@ -871,9 +801,7 @@ class EnvironmentBuildService:
         # On GCP, fall back to the credentials' own SA when no explicit build SA is
         # configured (matches the pre-seam behavior). AWS has no build SA (the
         # CodeBuild project runs as its own Terraform-provisioned role).
-        build_sa = platform.build_sa
-        if platform.cloud_provider != "aws" and not build_sa:
-            build_sa = getattr(credentials, "service_account_email", None)
+        build_sa = get_image_build_provider().build_identity(platform.build_sa, credentials)
 
         # Logged before submitting: if the provider's reply is lost, or this request's commit fails,
         # the build may still run, and this line is how an operator finds it in the provider's history.
@@ -931,121 +859,19 @@ class EnvironmentBuildService:
         user_id: int,
         environment_id: int,
     ) -> str:
-        """Build a work-node VM image via Packer (ADR-043), through the ImageBuild seam on both clouds.
+        """Build a Work Node VM image via Packer (ADR-043) through the ImageBuild seam, one flow on both clouds.
 
-        GCP builds a GCE image (Cloud Build), AWS an EC2 AMI (CodeBuild, ``_build_vm_image_aws``). Where the
-        builder runs is the image-build backend's choice, not this service's.
-        """
-        if await get_cloud_provider(session) == "aws":
-            return await EnvironmentBuildService._build_vm_image_aws(
-                session, env, version, org_id, user_id, environment_id
-            )
-
-        if version.definition_format != "conda":
-            raise ValidationError("Work node environments only support conda definition format")
-
-        project_id = await _read_config(session, "gcp_project_id")
-        region = await _read_config(session, "gcp_region")
-        working_bucket = await _read_config(session, "working_bucket_name")
-
-        if not project_id or project_id == "null":
-            raise ValidationError("GCP project not configured")
-        if not region or region == "null":
-            raise ValidationError("GCP region not configured")
-        if not working_bucket or working_bucket == "null":
-            raise ValidationError("Working bucket not configured")
-
-        # Extract conda env name from the YAML
-        conda_env_name = _parse_work_node_conda_name(version.definition_content)
-
-        # environment.yml in storage (the GCE template downloads it), and the template in the build context.
-        from app.adapters.registry import get_storage_adapter
-
-        credentials = await _get_credentials(session)
-        adapter = get_storage_adapter()
-
-        safe_name = env.name.lower().replace(" ", "-").replace("_", "-")
-        env_yml_path = f"builds/{safe_name}/v{version.version_number}/environment.yml"
-        env_yml_gcs = adapter.build_uri(working_bucket, env_yml_path)
-        # The template's download command is filled from the storage adapter (the build VM has the cloud CLI).
-        packer_template = _render_packer_vm_template(adapter, env_yml_gcs)
-        from app.services.storage_write_admission import background_write
-
-        async with background_write("environment definition"):
-            await adapter.write_text(env_yml_gcs, version.definition_content, content_type="text/yaml")
-        object_path = await _upload_vm_build_context(working_bucket, version, env.name, template=packer_template)
-
-        # Build image name and URI
-        image_name = _get_vm_image_name(env.name, version.version_number, version.build_number)
-        image_uri = _get_vm_image_uri(project_id, env.name, version.version_number, version.build_number)
-
-        sa_email = await _read_config(session, "gcp_service_account_email")
-        if not sa_email or sa_email == "null":
-            sa_email = getattr(credentials, "service_account_email", None)
-
-        build_id = get_image_build_provider().submit_vm_image_build(
-            credentials,
-            {"project_id": project_id, "region": region},
-            context_object_uri=adapter.build_uri(working_bucket, object_path),
-            image_name=image_name,
-            build_vars={"environment_yml_gcs": env_yml_gcs, "conda_env_name": conda_env_name},
-            timeout="3600s",
-            build_sa=sa_email,
-        )
-
-        # Update version record
-        _require_build_id(build_id, version)
-        version.status = "building"
-        # A new build proves (or not) again; nothing is claimed while it runs (plan 03.5B).
-        version.notebook_capability = None
-        version.build_id = build_id
-        version.image_uri = image_uri
-        await session.flush()
-
-        await log_action(
-            session,
-            user_id=user_id,
-            entity_type="environment_version",
-            entity_id=version.id,
-            action="build_vm_image",
-            details={
-                "environment_id": environment_id,
-                "version_number": version.version_number,
-                "build_id": build_id,
-                "image_name": image_name,
-            },
-        )
-
-        logger.info(
-            "Submitted Packer VM build %s for %s v%d",
-            build_id,
-            env.name,
-            version.version_number,
-        )
-        return build_id
-
-    @staticmethod
-    async def _build_vm_image_aws(
-        session: AsyncSession,
-        env: Environment,
-        version: EnvironmentVersion,
-        org_id: int,
-        user_id: int,
-        environment_id: int,
-    ) -> str:
-        """Build an EC2 AMI via CodeBuild + Packer (work node environments on AWS).
-
-        The AWS analog of the GCE-image build: routes the Packer build through the
-        ImageBuild seam's ``submit_vm_image_build`` (CodeBuild StartBuild of a
-        ``amazon-ebs`` template). The work-node ``image_uri`` is the deterministic
-        AMI *name* (the EC2 launch provider resolves name -> AMI id at launch),
-        mirroring how the GCP path stores a deterministic image self-link.
+        GCP builds a GCE image (Cloud Build), AWS an EC2 AMI (CodeBuild); the BAL owns the builder and its
+        identity. Every submission gets its own attempt: its own create-only archive (template and
+        definition), its own image name and, where the builder deduplicates, its own idempotency key. The
+        submission is recorded in ``vm_image``; only the poller's verification of the owned image it
+        produced makes the version ready.
         """
         if version.definition_format != "conda":
             raise ValidationError("Work node environments only support conda definition format")
 
         platform = await resolve_image_platform(session)
-        platform.require_target()
+        platform.require_target()  # each platform's own target and build-service requirements
         platform.require_build_service()
 
         working_bucket = await _read_config(session, "working_bucket_name")
@@ -1054,38 +880,114 @@ class EnvironmentBuildService:
 
         conda_env_name = _parse_work_node_conda_name(version.definition_content)
 
-        # Deterministic AMI name (same naming as the GCE image); the launch
-        # provider resolves it to an AMI id via a name filter at launch time.
-        image_name = _get_vm_image_name(env.name, version.version_number, version.build_number)
+        attempt = BuildContextAttempt(
+            organization_id=org_id,
+            environment_id=env.id,
+            version_id=version.id,
+            version_number=version.version_number,
+            build_number=version.build_number,
+        )
+        image_name = vm_image_name(env.name, version.version_number, version.build_number, attempt.attempt_id)
 
-        # Upload the build context (Packer template + environment.yml) as a tar.gz.
         from app.adapters.registry import get_storage_adapter
 
-        adapter = get_storage_adapter()
-        object_path = await _upload_vm_build_context(working_bucket, version, env.name)
-        context_uri = adapter.build_uri(working_bucket, object_path)
-
-        credentials = await resolve_image_credentials(session, platform)  # None on AWS (ambient creds)
-        build_id = get_image_build_provider().submit_vm_image_build(
-            credentials,
-            platform.config,
-            context_object_uri=context_uri,
-            image_name=image_name,
-            build_vars={
-                "region": platform.config["region"],
-                "image_name": image_name,
-                "conda_env_name": conda_env_name,
-                "installation_id": installation_id(platform.config.get("account_id"), platform.config["region"]) or "",
-            },
-            timeout="3600s",
+        # The provider's own mechanics (template, variables, image identity), behind the Image Build BAL.
+        template, build_vars, image_uri = get_image_build_provider().vm_build_inputs(
+            platform.config, image_name=image_name, conda_env_name=conda_env_name
         )
 
-        _require_build_id(build_id, version)
+        # The attempt is recorded and committed before the build is sent: if the reply is lost the build may
+        # still run, and the poller reconciles it from the image its attempt alone can produce (its name).
+        from app.adapters.image_build.base import ImageBuildRefused
+        from app.services import work_node_images as images
+
+        location = platform.config.get("project_id") or platform.config.get("account_id") or ""
+        reserved = vm_image_submission(
+            platform.cloud_provider,
+            attempt_id=attempt.attempt_id,
+            image_name=image_name,
+            build_id=None,
+            location=location,
+            region=platform.config.get("region") or "",
+        )
         version.status = "building"
         # A new build proves (or not) again; nothing is claimed while it runs (plan 03.5B).
         version.notebook_capability = None
+        version.build_id = None
+        version.image_uri = image_uri
+        version.vm_image = reserved
+        await session.commit()  # the row lock is released here: no upload or provider call runs under it
+        try:
+            object_path = await _upload_vm_build_context(working_bucket, version, attempt=attempt, template=template)
+        except Exception:
+            # Nothing was sent: the attempt fails at once (only while it is still the version's).
+            if await _still_current(session, version, None, attempt_id=attempt.attempt_id):
+                version.status = "failed"
+                version.vm_image = images.rejected_record(reserved, "context_upload_failed")
+            await session.commit()
+            raise
+        version_id = version.id  # never read from the row after a rollback expired it
+        context_uri = get_storage_adapter().build_uri(working_bucket, object_path)
+        try:
+            credentials = await resolve_image_credentials(session, platform)
+        except Exception:
+            # Nothing was sent: settled as failed at once (only while this attempt is still the version's).
+            if await _still_current(session, version, None, attempt_id=attempt.attempt_id):
+                version.status = "failed"
+                version.vm_image = images.rejected_record(reserved, "credentials_unavailable")
+            await session.commit()
+            raise
+        build_sa = get_image_build_provider().build_identity(platform.build_sa, credentials)
+        # Re-proved immediately before dispatch: a newer attempt that replaced this one while it uploaded is
+        # never joined by a second build.
+        if not await _still_current(session, version, None, attempt_id=attempt.attempt_id):
+            await session.rollback()
+            logger.warning("Work Node image build for version %d was superseded before it was sent", version_id)
+            from app.exceptions import ConflictError
+
+            raise ConflictError("A newer build of this environment version started meanwhile; nothing was sent.")
+        await session.commit()  # the check's lock is not held across the provider call
+        logger.info(
+            "Submitting Work Node image build for environment version %d attempt %s from %s as %s",
+            version.id,
+            attempt.attempt_id,
+            context_uri,
+            image_name,
+        )
+        try:
+            build_id = await asyncio.to_thread(
+                get_image_build_provider().submit_vm_image_build,
+                credentials,
+                platform.config,
+                context_object_uri=context_uri,
+                image_name=image_name,
+                build_vars=build_vars,
+                timeout="3600s",
+                build_sa=build_sa,
+                idempotency_key=attempt.attempt_id,
+            )
+            _require_build_id(build_id, version)
+        except ImageBuildRefused:
+            # Nothing started: the version can be built again at once (only while this attempt is current).
+            if await _still_current(session, version, None, attempt_id=attempt.attempt_id):
+                version.status = "failed"
+                version.vm_image = images.rejected_record(reserved, "submission_refused")
+            await session.commit()
+            raise
+        except Exception:
+            # The outcome is unknown: the reserved attempt stays for the poller to reconcile.
+            logger.warning("Work Node image build for version %d: submission outcome unknown", version.id)
+            await session.commit()
+            raise
+
+        # The reply is recorded only while this attempt is still the version's (a newer submission may have
+        # replaced it while this one was in flight); otherwise it changes nothing.
+        if not await _still_current(session, version, None, attempt_id=attempt.attempt_id):
+            await session.rollback()
+            logger.warning("Work Node image build %s for version %d was superseded; not recorded", build_id, version_id)
+            return build_id
         version.build_id = build_id
-        version.image_uri = image_name
+        version.vm_image = {**reserved, "state": images.SUBMITTED, "build_id": build_id}
         await session.flush()
 
         await log_action(
@@ -1099,15 +1001,10 @@ class EnvironmentBuildService:
                 "version_number": version.version_number,
                 "build_id": build_id,
                 "image_name": image_name,
+                "attempt_id": attempt.attempt_id,
             },
         )
-
-        logger.info(
-            "Submitted CodeBuild AMI build %s for %s v%d",
-            build_id,
-            env.name,
-            version.version_number,
-        )
+        logger.info("Submitted Work Node image build %s for %s v%d", build_id, env.name, version.version_number)
         return build_id
 
     @staticmethod
@@ -1134,10 +1031,20 @@ class EnvironmentBuildService:
             return 0
 
         changed = 0
-        completed_versions: list[EnvironmentVersion] = []
-        for version in building_versions:
+        for index, version in enumerate(building_versions):
+            if index:
+                # Each build's recorded change is committed before the next build's provider read: no version
+                # row stays locked across another build's remote wait.
+                await session.commit()
             build_id = version.build_id
             if not build_id:
+                if (version.vm_image or {}).get("state") == "submitting":
+                    # A submission whose reply was lost: settled from the image only its attempt can produce.
+                    if await _reconcile_submission(session, version):
+                        changed += 1
+                        if version.status == "ready":
+                            await _defer_completion(session, version)
+                    continue
                 # Building with no build to poll (recorded before submissions required an ID): it can
                 # never finish, and while it is building it cannot be retried. Release it as failed.
                 if await _release_unpollable(session, version):
@@ -1146,6 +1053,29 @@ class EnvironmentBuildService:
 
             status = await check_build_status(session, build_id)
 
+            if (
+                status == "SUCCESS"
+                and not version.vm_image
+                and await _is_work_node_environment(session, version.environment_id)
+            ):
+                # A Work Node build submitted before builds were recorded (an upgrade mid-build): it gets the
+                # same artifact decision as every build, from the image its reference names in this deployment.
+                # The record is written only onto this exact build with no record yet (one guarded statement),
+                # never over a newer attempt; then the version is read again before anything else.
+                legacy = await _legacy_vm_image_record(session, version, build_id)
+                if not await _record_legacy_submission(session, version, build_id, legacy):
+                    continue
+                # Committed before the provider is inspected: no row lock is held across that wait, and the
+                # settlement below revalidates the build against the row as it then stands.
+                await session.commit()
+                await session.refresh(version)
+            if status == "SUCCESS" and version.vm_image:
+                # A Work Node build: ready only with its verified, owned image (step 11).
+                if await _settle_vm_image(session, version, build_id):
+                    changed += 1
+                    if version.status == "ready":
+                        await _defer_completion(session, version)
+                continue
             if status == "SUCCESS":
                 if await _is_notebook_environment(session, version.environment_id):
                     from app.services.notebook_image_service import MAX_EVIDENCE_ATTEMPTS, check_build_result
@@ -1175,7 +1105,7 @@ class EnvironmentBuildService:
                     continue
                 version.status = "ready"
                 changed += 1
-                completed_versions.append(version)
+                await _defer_completion(session, version)
                 logger.info(
                     "Build %s succeeded for environment version %d",
                     version.build_id,
@@ -1219,22 +1149,6 @@ class EnvironmentBuildService:
         if changed:
             await session.flush()
 
-        for version in completed_versions:
-            env_result = await session.execute(select(Environment).where(Environment.id == version.environment_id))
-            env = env_result.scalar_one_or_none()
-            if env is None:
-                continue
-            defer_event(
-                session,
-                ENVIRONMENT_BUILD_COMPLETED,
-                {
-                    "environment_id": env.id,
-                    "environment_version_id": version.id,
-                    "environment_type": env.environment_type,
-                    "organization_id": env.organization_id,
-                },
-            )
-
         return changed
 
     @staticmethod
@@ -1249,8 +1163,4 @@ class EnvironmentBuildService:
         if not build_id:
             return None
         platform = await resolve_image_platform(session)
-        if platform.cloud_provider == "aws":
-            region = platform.config.get("region", "")
-            return f"https://{region}.console.aws.amazon.com/codesuite/codebuild/builds/{build_id}?region={region}"
-        project_id = platform.config.get("project_id", "")
-        return f"https://console.cloud.google.com/cloud-build/builds/{build_id}?project={project_id}"
+        return get_image_build_provider().build_console_url(platform.config, build_id)

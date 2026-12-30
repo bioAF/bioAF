@@ -7,7 +7,15 @@ provider deletion paths in the adapter suites.
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from dataclasses import replace
+
 import pytest
+
+from tests.support.work_node_clouds import launch_facts_mock
+
+from tests.support.work_node_clouds import adapter_double, reserve, seed_working_bucket, stop_double
+
+from app.platform.work_node_journal import coerce_requests
 import pytest_asyncio
 from sqlalchemy import select, text
 
@@ -75,7 +83,7 @@ async def test_launch_commits_encrypted_sync_key_and_host_identity_before_the_pr
             provider_details={"gcp_project_id": "proj", "provider_instance_id": "1234567890123"},
         )
 
-    adapter = MagicMock()
+    adapter = adapter_double()
     adapter.launch_vm = AsyncMock(side_effect=fake_launch)
     with patch("app.services.work_node_service.get_work_node_adapter", return_value=adapter):
         response = await _launch(client, comp_bio_token, seed_project, seed_environment)
@@ -127,7 +135,7 @@ async def test_each_provider_request_is_journalled_and_committed_before_the_laun
 
     async def fake_launch(vm_spec):
         seen["in_flight"] = vm_spec["session_id"] in _LAUNCHING
-        await vm_spec["record_launch_request"]({"key": "us-central1-b", "zone": "us-central1-b", "state": "requested"})
+        # The service journalled this request before sending it (step 11: the one placement loop).
         async with async_session_factory() as other:
             seen["metadata"] = (
                 await other.execute(
@@ -136,13 +144,15 @@ async def test_each_provider_request_is_journalled_and_committed_before_the_laun
             ).scalar_one()
         raise RuntimeError("connection reset")
 
-    adapter = MagicMock()
+    adapter = adapter_double()
     adapter.launch_vm = AsyncMock(side_effect=fake_launch)
     with patch("app.services.work_node_service.get_work_node_adapter", return_value=adapter):
         await _launch(client, comp_bio_token, seed_project, seed_environment)
 
     journal = seen["metadata"]["launch_journal"]
-    assert journal["requests"] == [{"key": "us-central1-b", "zone": "us-central1-b", "state": "requested"}]
+    (request,) = journal["requests"]
+    assert (request["key"], request["zone"], request["state"]) == ("us-central1-b", "us-central1-b", "requested")
+    assert request["idempotency"] and request["sent_at"]
     assert journal["runner"]["process"] == launch_runner()["process"]
     assert seen["in_flight"] is True
     assert not _LAUNCHING
@@ -179,13 +189,14 @@ async def durable_node(session, comp_bio_user):
     return node
 
 
-@pytest.fixture
-def adapter():
-    adapter = MagicMock(name="work node adapter")
-    adapter.terminate_vm = AsyncMock(return_value=TerminationResult())
+@pytest_asyncio.fixture
+async def adapter(session):
+    await seed_working_bucket(session)
+    adapter = adapter_double()
     with (
         patch("app.services.work_node_service.get_work_node_adapter", return_value=adapter),
         patch.object(event_bus, "emit", AsyncMock()) as emit,
+        stop_double(adapter),
     ):
         adapter.emit = emit
         yield adapter
@@ -208,11 +219,13 @@ async def test_stop_hands_the_durable_credentials_to_the_provider(
 ):
     response = await client.post(f"/api/v1/work-nodes/sessions/{durable_node.id}/stop", headers=_bearer(comp_bio_token))
     assert response.status_code == 200
-    kwargs = adapter.terminate_vm.call_args.kwargs
-    assert kwargs["sync_private_key"] == "sync-private"
-    assert kwargs["host_public_key"] == "ssh-ed25519 AAAAhost"
-    assert kwargs["provider_instance_id"] == "555"
-    assert kwargs["launch_attempt_id"] == "attempt-1"
+    # Step 11: the save runs with the durable credentials; the delete names the recorded binding.
+    (save,) = adapter.saves
+    assert save["sync_private_key"] == "sync-private"
+    assert save["host_public_key"] == "ssh-ed25519 AAAAhost"
+    binding = adapter.delete_instance.await_args.args[0]
+    assert binding["provider_instance_id"] == "555"
+    assert binding["launch_attempt_id"] == "attempt-1"
     row = await _row(session, durable_node.id)
     assert row.status == "stopped"
     assert row.stopped_at is not None
@@ -226,7 +239,7 @@ async def test_stop_hands_the_durable_credentials_to_the_provider(
 async def test_a_kept_node_is_reported_stop_failed_and_keeps_its_obligations(
     client, session, comp_bio_token, durable_node, adapter, reason
 ):
-    adapter.terminate_vm.return_value = TerminationResult(status=ServiceState.RUNNING, stop_failure=reason)
+    adapter.stop_result = TerminationResult(status=ServiceState.RUNNING, stop_failure=reason)
     response = await client.post(f"/api/v1/work-nodes/sessions/{durable_node.id}/stop", headers=_bearer(comp_bio_token))
     assert response.status_code == 200
     body = response.json()
@@ -245,7 +258,7 @@ async def test_a_kept_node_is_reported_stop_failed_and_keeps_its_obligations(
 async def test_a_provider_exception_is_an_unknown_state_not_a_stop(
     client, session, comp_bio_token, durable_node, adapter
 ):
-    adapter.terminate_vm.side_effect = RuntimeError("boom")
+    adapter.stop_result = RuntimeError("boom")
     response = await client.post(f"/api/v1/work-nodes/sessions/{durable_node.id}/stop", headers=_bearer(comp_bio_token))
     assert response.status_code == 200
     row = await _row(session, durable_node.id)
@@ -257,9 +270,9 @@ async def test_a_provider_exception_is_an_unknown_state_not_a_stop(
 async def test_retry_stop_after_a_failure_completes_and_registers_outputs_once(
     client, session, comp_bio_token, durable_node, adapter
 ):
-    adapter.terminate_vm.return_value = TerminationResult(status=ServiceState.RUNNING, stop_failure="save_failed")
+    adapter.stop_result = TerminationResult(status=ServiceState.RUNNING, stop_failure="save_failed")
     await client.post(f"/api/v1/work-nodes/sessions/{durable_node.id}/stop", headers=_bearer(comp_bio_token))
-    adapter.terminate_vm.return_value = TerminationResult(
+    adapter.stop_result = TerminationResult(
         output_files=[StoredObject(filename="r.csv", storage_uri="gs://w/sessions/1/outputs/r.csv", size_bytes=3)],
         output_prefix="gs://w/sessions/1/outputs/",
     )
@@ -277,7 +290,7 @@ async def test_a_concurrent_stop_does_not_run_twice(client, session, comp_bio_to
     await session.commit()
     response = await client.post(f"/api/v1/work-nodes/sessions/{durable_node.id}/stop", headers=_bearer(comp_bio_token))
     assert response.status_code == 409
-    adapter.terminate_vm.assert_not_called()
+    assert not adapter.saves and not adapter.delete_instance.await_count
 
 
 @pytest.mark.asyncio
@@ -287,7 +300,7 @@ async def test_an_abandoned_stop_claim_can_be_retried(client, session, comp_bio_
     await session.commit()
     response = await client.post(f"/api/v1/work-nodes/sessions/{durable_node.id}/stop", headers=_bearer(comp_bio_token))
     assert response.status_code == 200
-    adapter.terminate_vm.assert_called_once()
+    assert len(adapter.saves) == 1
 
 
 @pytest.mark.asyncio
@@ -301,10 +314,11 @@ async def test_a_silent_node_is_never_stopped_automatically(session, durable_nod
     await session.commit()
 
     await WorkNodeService.check_heartbeat_timeouts(session, idle_timeout_hours=24)
+    await WorkNodeService.drain_background_stops()
 
     row = await _row(session, durable_node.id)
     assert row.status == "running"
-    adapter.terminate_vm.assert_not_called()
+    assert not adapter.saves and not adapter.delete_instance.await_count
     assert _stopped_events(adapter, durable_node.id) == []
 
 
@@ -318,16 +332,17 @@ async def test_background_cleanup_retries_a_requested_stop_a_bounded_number_of_t
     durable_node.stop_failure = "save_failed"
     durable_node.stop_attempts = 1
     await session.commit()
-    adapter.terminate_vm.return_value = TerminationResult(status=ServiceState.RUNNING, stop_failure="save_failed")
+    adapter.stop_result = TerminationResult(status=ServiceState.RUNNING, stop_failure="save_failed")
 
     for _ in range(5):
         await WorkNodeService.check_heartbeat_timeouts(session, idle_timeout_hours=24)
+        await WorkNodeService.drain_background_stops()
 
     row = await _row(session, durable_node.id)
     assert row.status == "stop_failed"
     assert row.stopped_at is None
     assert row.sync_private_key == "sync-private"
-    assert adapter.terminate_vm.call_count == 2
+    assert len(adapter.saves) == 2
     assert _stopped_events(adapter, durable_node.id) == []
 
 
@@ -404,16 +419,16 @@ async def _unbound(session, node):
 async def test_stop_of_an_unbound_launch_keeps_the_node_when_the_provider_cannot_answer(
     client, session, comp_bio_token, durable_node, adapter
 ):
-    from app.services.work_node_readiness import InventoryUnavailable
-
     await _unbound(session, durable_node)
-    adapter.inventory_instances = AsyncMock(side_effect=InventoryUnavailable("timeout"))
+    durable_node.provider_metadata = _journal(REQUESTED)
+    await session.commit()
+    adapter.launch_facts = launch_facts_mock(side_effect=TimeoutError("timeout"))
     response = await client.post(f"/api/v1/work-nodes/sessions/{durable_node.id}/stop", headers=_bearer(comp_bio_token))
     assert response.status_code == 200
     row = await _row(session, durable_node.id)
     assert (row.status, row.stop_failure, row.stopped_at) == ("stop_failed", "state_unknown", None)
     assert row.sync_private_key == "sync-private"
-    adapter.terminate_vm.assert_not_called()
+    assert not adapter.saves and not adapter.delete_instance.await_count
     assert _stopped_events(adapter, durable_node.id) == []
 
 
@@ -421,31 +436,35 @@ async def test_stop_of_an_unbound_launch_keeps_the_node_when_the_provider_cannot
 async def test_stop_of_an_unbound_launch_binds_the_found_instance_and_saves_it(
     client, session, comp_bio_token, durable_node, adapter
 ):
+    # Review round 2: bound only from the settlement of this launch's recorded requests, never a listing.
+    from app.platform.work_node_inventory import LaunchOutcome
     from app.services.work_node_readiness import ManagedInstance
 
     await _unbound(session, durable_node)
-    adapter.inventory_instances = AsyncMock(
-        return_value=[
-            ManagedInstance(name="bioaf-worknode-other", session_id="999", zone="us-central1-a"),
-            ManagedInstance(
+    durable_node.provider_metadata = _journal(REQUESTED)
+    await session.commit()
+    adapter.launch_facts = launch_facts_mock(
+        LaunchOutcome(
+            "created",
+            instance=ManagedInstance(
                 name="bioaf-worknode-1",
                 session_id=str(durable_node.id),
-                zone="us-central1-c",
+                zone="us-central1-b",  # where the request was sent
                 provider_instance_id="777",
                 launch_attempt_id="attempt-1",
             ),
-        ]
+        )
     )
     response = await client.post(f"/api/v1/work-nodes/sessions/{durable_node.id}/stop", headers=_bearer(comp_bio_token))
     assert response.json()["status"] == "stopped"
-    args, kwargs = adapter.terminate_vm.call_args
-    assert args == ("bioaf-worknode-1", "us-central1-c")
-    assert kwargs["provider_instance_id"] == "777"
-    assert kwargs["sync_private_key"] == "sync-private"
+    binding = adapter.delete_instance.await_args.args[0]
+    assert (binding["instance_name"], binding["zone"]) == ("bioaf-worknode-1", "us-central1-b")
+    assert binding["provider_instance_id"] == "777"
+    assert adapter.saves[-1]["sync_private_key"] == "sync-private"
     row = await _row(session, durable_node.id)
     assert (row.gce_instance_name, row.gce_zone, row.provider_instance_id) == (
         "bioaf-worknode-1",
-        "us-central1-c",
+        "us-central1-b",
         "777",
     )
 
@@ -454,20 +473,24 @@ async def test_stop_of_an_unbound_launch_binds_the_found_instance_and_saves_it(
 async def test_stop_of_an_unbound_launch_keeps_the_node_when_the_found_instance_is_another_attempt(
     client, session, comp_bio_token, durable_node, adapter
 ):
+    from app.platform.work_node_inventory import LaunchOutcome
     from app.services.work_node_readiness import ManagedInstance
 
     await _unbound(session, durable_node)
-    adapter.inventory_instances = AsyncMock(
-        return_value=[
-            ManagedInstance(
+    durable_node.provider_metadata = _journal(REQUESTED)
+    await session.commit()
+    adapter.launch_facts = launch_facts_mock(
+        LaunchOutcome(
+            "created",
+            instance=ManagedInstance(
                 name="bioaf-worknode-1", session_id=str(durable_node.id), zone="us-central1-c", launch_attempt_id="x"
-            )
-        ]
+            ),
+        )
     )
     await client.post(f"/api/v1/work-nodes/sessions/{durable_node.id}/stop", headers=_bearer(comp_bio_token))
     row = await _row(session, durable_node.id)
     assert (row.status, row.stop_failure) == ("stop_failed", "state_unknown")
-    adapter.terminate_vm.assert_not_called()
+    assert not adapter.saves and not adapter.delete_instance.await_count
 
 
 @pytest.mark.asyncio
@@ -481,12 +504,15 @@ async def test_stop_of_an_unbound_launch_completes_only_when_the_provider_confir
     durable_node.provider_metadata = _journal(REQUESTED)
     await session.commit()
     adapter.inventory_instances = AsyncMock(return_value=[])
-    adapter.settle_launch = AsyncMock(return_value=LaunchOutcome("none"))
+    adapter.launch_facts = launch_facts_mock(LaunchOutcome("none"))
     response = await client.post(f"/api/v1/work-nodes/sessions/{durable_node.id}/stop", headers=_bearer(comp_bio_token))
     assert response.json()["status"] == "stopped"
-    assert adapter.settle_launch.await_args.args[0] == REQUESTED
-    assert adapter.settle_launch.await_args.kwargs["session_id"] == durable_node.id
-    adapter.terminate_vm.assert_not_called()
+    # Exactly the recorded requests; one recorded without a send time carries the session's creation (plan 4.6).
+    passed = adapter.launch_facts.await_args.args[0]
+    assert [replace(r, sent_at=None) for r in passed] == [replace(r, sent_at=None) for r in coerce_requests(REQUESTED)]
+    assert all(r.sent_at for r in passed)
+    assert adapter.launch_facts.await_args.kwargs["session_id"] == durable_node.id
+    assert not adapter.saves and not adapter.delete_instance.await_count
     row = await _row(session, durable_node.id)
     assert row.sync_private_key is None
 
@@ -504,13 +530,14 @@ async def test_background_cleanup_resumes_an_abandoned_stop(session, durable_nod
     durable_node.stop_claimed_at = datetime.now(timezone.utc) - timedelta(hours=1)
     durable_node.heartbeat_at = datetime.now(timezone.utc)
     await session.commit()
-    adapter.terminate_vm.return_value = TerminationResult(status=ServiceState.RUNNING, stop_failure="save_failed")
+    adapter.stop_result = TerminationResult(status=ServiceState.RUNNING, stop_failure="save_failed")
 
     await WorkNodeService.check_heartbeat_timeouts(session, idle_timeout_hours=24)
+    await WorkNodeService.drain_background_stops()
 
     row = await _row(session, durable_node.id)
     assert (row.status, row.stop_failure) == ("stop_failed", "save_failed")
-    adapter.terminate_vm.assert_called_once()
+    assert len(adapter.saves) == 1
 
 
 @pytest.mark.asyncio
@@ -521,7 +548,8 @@ async def test_background_cleanup_leaves_a_fresh_stop_claim_alone(session, durab
     durable_node.stop_claimed_at = datetime.now(timezone.utc)
     await session.commit()
     await WorkNodeService.check_heartbeat_timeouts(session, idle_timeout_hours=24)
-    adapter.terminate_vm.assert_not_called()
+    await WorkNodeService.drain_background_stops()
+    assert not adapter.saves and not adapter.delete_instance.await_count
     assert (await _row(session, durable_node.id)).status == "stopping"
 
 
@@ -542,7 +570,7 @@ async def test_an_unbound_launch_without_a_settled_outcome_keeps_its_key(
         durable_node.provider_metadata = _journal(REQUESTED)
     await session.commit()
     adapter.inventory_instances = AsyncMock(return_value=[])
-    adapter.settle_launch = AsyncMock(return_value=LaunchOutcome("unknown" if case == "unknown" else "none"))
+    adapter.launch_facts = launch_facts_mock(LaunchOutcome("unknown" if case == "unknown" else "none"))
     if case == "in_flight":
         work_node_service._LAUNCHING.add(durable_node.id)
     try:
@@ -553,7 +581,7 @@ async def test_an_unbound_launch_without_a_settled_outcome_keeps_its_key(
     assert (row.status, row.stop_failure) == ("stop_failed", "state_unknown")
     assert row.sync_private_key == "sync-private"
     if case != "unknown":
-        adapter.settle_launch.assert_not_called()
+        adapter.launch_facts.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -567,8 +595,8 @@ async def test_an_unbound_launch_whose_requests_settled_to_a_vm_binds_and_saves_
     durable_node.provider_metadata = _journal(REQUESTED)
     await session.commit()
     adapter.inventory_instances = AsyncMock(return_value=[])
-    adapter.settle_launch = AsyncMock(
-        return_value=LaunchOutcome(
+    adapter.launch_facts = launch_facts_mock(
+        LaunchOutcome(
             "created",
             ManagedInstance(
                 name="bioaf-worknode-1",
@@ -581,6 +609,150 @@ async def test_an_unbound_launch_whose_requests_settled_to_a_vm_binds_and_saves_
     )
     response = await client.post(f"/api/v1/work-nodes/sessions/{durable_node.id}/stop", headers=_bearer(comp_bio_token))
     assert response.json()["status"] == "stopped"
-    args, kwargs = adapter.terminate_vm.call_args
-    assert args == ("bioaf-worknode-1", "us-central1-b")
-    assert kwargs["provider_instance_id"] == "999"
+    binding = adapter.delete_instance.await_args.args[0]
+    assert (binding["instance_name"], binding["zone"]) == ("bioaf-worknode-1", "us-central1-b")
+    assert binding["provider_instance_id"] == "999"
+
+
+# -- One Stop attempt, its deadlines and takeover (step 11, stage 6) --------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_taken_over_stop_resumes_the_same_attempt_with_its_original_deadline(session, durable_node, adapter):
+    from app.services import work_node_stop
+    from app.services.work_node_service import WorkNodeService
+
+    started = datetime.now(timezone.utc) - timedelta(minutes=20)
+    durable_node.status = "stopping"
+    durable_node.stop_claimed_at = datetime.now(timezone.utc) - timedelta(minutes=16)  # abandoned
+    durable_node.provider_metadata = {"stop": {"attempt": {"id": "A1", "started_at": started.isoformat()}}}
+    await session.commit()
+    await WorkNodeService.check_heartbeat_timeouts(session)
+    await WorkNodeService.drain_background_stops()
+    (save,) = adapter.saves
+    assert save["progress"].save_deadline == started + work_node_stop.SAVE_BUDGET
+    row = await _row(session, durable_node.id)
+    assert row.status == "stopped" and row.stop_attempts == 0
+    assert (row.provider_metadata or {})["stop"]["attempt"]["id"] == "A1"
+
+
+@pytest.mark.asyncio
+async def test_an_expired_attempt_is_not_resumed_and_a_new_attempt_gets_fresh_time(session, durable_node, adapter):
+    from app.services import work_node_stop
+    from app.services.work_node_service import WorkNodeService
+
+    durable_node.status = "stopping"
+    durable_node.stop_claimed_at = datetime.now(timezone.utc) - timedelta(hours=2)
+    old = datetime.now(timezone.utc) - timedelta(hours=2)
+    durable_node.provider_metadata = {"stop": {"attempt": {"id": "OLD", "started_at": old.isoformat()}}}
+    await session.commit()
+    before = datetime.now(timezone.utc)
+    await WorkNodeService.check_heartbeat_timeouts(session)
+    await WorkNodeService.drain_background_stops()
+    (save,) = adapter.saves
+    assert save["progress"].save_deadline >= before + work_node_stop.SAVE_BUDGET - timedelta(seconds=5)
+    row = await _row(session, durable_node.id)
+    assert (row.provider_metadata or {})["stop"]["attempt"]["id"] != "OLD"
+
+
+@pytest.mark.asyncio
+async def test_a_failed_attempt_is_counted_once_and_finished(client, session, comp_bio_token, durable_node, adapter):
+    adapter.stop_result = TerminationResult(status=ServiceState.RUNNING, stop_failure="save_failed")
+    await client.post(f"/api/v1/work-nodes/sessions/{durable_node.id}/stop", headers=_bearer(comp_bio_token))
+    row = await _row(session, durable_node.id)
+    assert row.stop_attempts == 1
+    assert (row.provider_metadata or {})["stop"]["attempt"]["finished"] is True
+
+
+@pytest.mark.asyncio
+async def test_stop_of_an_unbound_launch_never_overwrites_a_binding_recorded_meanwhile(
+    client, session, comp_bio_token, durable_node, adapter
+):
+    from app.database import async_session_factory
+    from app.platform.work_node_inventory import LaunchOutcome
+    from app.services.work_node_readiness import ManagedInstance
+
+    await _unbound(session, durable_node)
+    durable_node.provider_metadata = _journal(REQUESTED)
+    await session.commit()
+
+    async def settle_while_the_launch_records_its_vm(*_a, **_kw):
+        async with async_session_factory() as db:
+            await db.execute(
+                text("UPDATE compute_sessions SET gce_instance_name = 'recorded', gce_zone = 'z-1' WHERE id = :id"),
+                {"id": durable_node.id},
+            )
+            await db.commit()
+        return LaunchOutcome(
+            "created",
+            instance=ManagedInstance(
+                name="bioaf-worknode-1",
+                session_id=str(durable_node.id),
+                zone="us-central1-b",  # where the request was sent
+                provider_instance_id="777",
+                launch_attempt_id="attempt-1",
+            ),
+        )
+
+    adapter.launch_facts = launch_facts_mock(side_effect=settle_while_the_launch_records_its_vm)
+    await client.post(f"/api/v1/work-nodes/sessions/{durable_node.id}/stop", headers=_bearer(comp_bio_token))
+    row = await _row(session, durable_node.id)
+    assert (row.gce_instance_name, row.gce_zone) == ("recorded", "z-1")
+
+
+# -- The launch's recorded target governs later operations (step 11) ------------------------------------
+
+
+async def _record_target(session, node, *, bucket: str, generation: str):
+    from app.platform.work_node_journal import new_journal
+
+    journal = new_journal(
+        runner={},
+        reserved_at=datetime.now(timezone.utc),
+        target={
+            "provider": "gce",
+            "location": "proj",
+            "region": "us-central1",
+            "placements": [],
+            "image": {"id": "9"},
+            "storage": {"generation": generation, "working_bucket": bucket},
+        },
+    ).to_dict()
+    node.provider_metadata = {"launch_journal": journal}
+    reserve(node)  # as the reservation that recorded this target records its contract
+    await session.commit()
+
+
+async def _config(session, **kv):
+    for k, v in kv.items():
+        await session.execute(
+            text(
+                "INSERT INTO platform_config (key, value) VALUES (:k, :v) "
+                "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value"
+            ),
+            {"k": k, "v": v},
+        )
+    await session.commit()
+
+
+@pytest.mark.asyncio
+async def test_stop_saves_to_the_store_the_launch_recorded_even_after_the_default_changes(
+    client, session, comp_bio_token, durable_node, adapter
+):
+    await _config(session, working_bucket_name="bioaf-working-new", storage_stack_uid="gen-1")
+    await _record_target(session, durable_node, bucket="bioaf-working", generation="gen-1")
+    await client.post(f"/api/v1/work-nodes/sessions/{durable_node.id}/stop", headers=_bearer(comp_bio_token))
+    (save,) = adapter.saves
+    assert save["operations"].usual_prefix == f"gs://bioaf-working/sessions/{durable_node.id}/outputs/"
+
+
+@pytest.mark.asyncio
+async def test_stop_never_saves_into_a_store_from_another_storage_generation(
+    client, session, comp_bio_token, durable_node, adapter
+):
+    await _config(session, working_bucket_name="bioaf-working", storage_stack_uid="gen-2")
+    await _record_target(session, durable_node, bucket="bioaf-working", generation="gen-1")
+    await client.post(f"/api/v1/work-nodes/sessions/{durable_node.id}/stop", headers=_bearer(comp_bio_token))
+    row = await _row(session, durable_node.id)
+    assert (row.status, row.stop_failure) == ("stop_failed", "save_failed")
+    assert not adapter.saves and not adapter.delete_instance.await_count

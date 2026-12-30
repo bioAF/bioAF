@@ -14,11 +14,11 @@ explicitly. GPU and ARM shapes are not cluster pool choices on either cloud.
 from __future__ import annotations
 
 import math
-import re
 from collections.abc import Callable
 from dataclasses import dataclass
 
 from app.adapters.compute import ec2_quota
+from app.platform.cloud_provider import DEFAULT_CLOUD_PROVIDER
 from app.services.cluster_quota import PoolPlan, QuotaDemand, gce_demand
 from app.platform.node_capacity import (
     GKE_ALLOCATABLE_FALLBACK,
@@ -177,19 +177,8 @@ _AWS_INTERACTIVE = (
     _ec2("r5.8xlarge", 32, 256, "Extreme memory workloads"),
 )
 
-# GiB of memory per vCPU in the EC2 families whose size names follow the standard ladder.
-_EC2_MEMORY_PER_VCPU = {"m": 4, "r": 8, "c": 2}
-# <family><generation><attributes>.<size>: attribute "g" is Graviton (ARM), so it is excluded.
-_EC2_NAME = re.compile(r"^(?P<family>[mrc])(?P<gen>\d+)(?P<attrs>[abdeinz]*)\.(?P<size>large|xlarge|\d+xlarge)$")
-
-
-def _ec2_shape(name: str) -> tuple[int, int] | None:
-    match = _EC2_NAME.match(name)
-    if not match:
-        return None
-    size = match["size"]
-    vcpu = 2 if size == "large" else 4 * (int(size[: -len("xlarge")]) if size != "xlarge" else 1)
-    return vcpu, vcpu * _EC2_MEMORY_PER_VCPU[match["family"]]
+# The EC2 size ladder is provider mechanics, owned by the Work Node BAL (one definition for both catalogs).
+from app.adapters.work_nodes.machine_catalog import ec2_ladder_shape as _ec2_shape  # noqa: E402
 
 
 def _cluster_aliases() -> dict[str, str]:
@@ -254,9 +243,11 @@ _AWS = ClusterCatalog(
     _quota_demand=_ec2_quota_demand,
 )
 
-_CATALOGS = {"gcp": _GCP, "aws": _AWS}
+# Each record carries its own cloud tag; which one applies is chosen from that tag and the policy's default.
+_CATALOGS = {catalog.provider: catalog for catalog in (_GCP, _AWS)}
 
 
 def catalog_for(provider: str | None) -> ClusterCatalog:
-    """The catalog for an installation's provider (unset means GCP, as for every legacy install)."""
-    return _CATALOGS.get(provider or "gcp", _GCP)
+    """The catalog for an installation's provider (unset means the policy's default, as for every legacy install)."""
+    default = _CATALOGS[DEFAULT_CLOUD_PROVIDER]
+    return _CATALOGS.get(provider or DEFAULT_CLOUD_PROVIDER, default)

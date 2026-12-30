@@ -19,7 +19,7 @@ import {
   projectOptionsFromError,
   type ProjectOptions,
 } from "@/lib/projectOptions";
-import { resolveWorkNodeProfiles } from "@/lib/workNodeProfiles";
+import { isMachineAvailable, memoryLabel, resolveWorkNodeProfiles } from "@/lib/workNodeProfiles";
 import type { WorkNodeRecreatePrefill } from "@/lib/sessionRecreate";
 import { useLaunchSelection } from "@/components/launch/useLaunchSelection";
 import { ExperimentPicker } from "@/components/experiments/ExperimentPicker";
@@ -300,7 +300,7 @@ export function WorkNodeLaunchDialog({
                         {profile.machineType && (
                           <span className="text-xs text-gray-500">
                             {profile.machineType.cpu} CPU /{" "}
-                            {profile.machineType.memory_gb} GB
+                            {memoryLabel(profile.machineType.memory_gb, profile.machineType.memory_unit)}
                             {profile.machineType.gpu
                               ? ` / ${profile.machineType.gpu}`
                               : ""}
@@ -345,20 +345,28 @@ export function WorkNodeLaunchDialog({
                             <button
                               key={mt.name}
                               type="button"
+                              disabled={!isMachineAvailable(mt)}
                               onClick={() => setSelectedMachineType(mt.name)}
                               className={`w-full text-left p-2 border rounded-lg text-xs transition-colors ${
-                                selectedMachineType === mt.name
-                                  ? "border-bioaf-500 bg-bioaf-50"
-                                  : "border-gray-200 hover:border-gray-300"
+                                !isMachineAvailable(mt)
+                                  ? "border-gray-200 opacity-50 cursor-not-allowed"
+                                  : selectedMachineType === mt.name
+                                    ? "border-bioaf-500 bg-bioaf-50"
+                                    : "border-gray-200 hover:border-gray-300"
                               }`}
                             >
                               <div className="flex justify-between items-center">
                                 <span className="font-mono">{mt.name}</span>
                                 <span className="text-gray-500">
-                                  {mt.cpu} CPU / {mt.memory_gb} GB
+                                  {mt.cpu} CPU / {memoryLabel(mt.memory_gb, mt.memory_unit)}
                                   {mt.gpu ? ` / ${mt.gpu}` : ""}
                                 </span>
                               </div>
+                              {!isMachineAvailable(mt) && (
+                                <div className="mt-1 text-gray-500">
+                                  Not available on this installation&apos;s cloud
+                                </div>
+                              )}
                             </button>
                           ))}
                         </div>
@@ -584,7 +592,7 @@ export function WorkNodeLaunchDialog({
                   <div className="flex justify-between">
                     <span className="text-gray-500">Resources</span>
                     <span>
-                      {mt.cpu} CPU / {mt.memory_gb} GB
+                      {mt.cpu} CPU / {memoryLabel(mt.memory_gb, mt.memory_unit)}
                       {mt.gpu ? ` / ${mt.gpu}` : ""}
                     </span>
                   </div>

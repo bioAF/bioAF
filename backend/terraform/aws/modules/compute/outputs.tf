@@ -81,6 +81,17 @@ output "work_node_subnet_id" {
   description = "Public subnet work-node EC2 instances launch into."
 }
 
+# Every deployed public subnet a Work Node may be placed in, in index order (index zero first, the same subnet
+# work_node_subnet_id names), as one versioned JSON document so a reader can refuse a mixed or partial value.
+output "work_node_subnets" {
+  value = jsonencode({
+    version = 1
+    vpc_id  = aws_vpc.this.id
+    subnets = [for subnet in aws_subnet.public : { id = subnet.id, availability_zone = subnet.availability_zone }]
+  })
+  description = "Ordered Work Node placement candidates (versioned JSON: vpc_id and each subnet's id and availability zone)."
+}
+
 output "work_node_security_group_id" {
   value       = aws_security_group.work_node.id
   description = "Security group for work-node EC2 instances (SSH ingress)."

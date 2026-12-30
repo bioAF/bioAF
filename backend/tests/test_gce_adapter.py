@@ -1,13 +1,13 @@
 """Tests for GCE work-node adapter SA hardening (Breakages 1, 2)."""
 
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
 from app.settings_contract import ComputeMode
 from tests.support.mode_adapters import build_mode_adapter
 from app.adapters.work_nodes.gce import GCEWorkNodeProvider
-from app.exceptions import ValidationError
+from app.platform.work_node_inventory import Placement
 
 
 def _launch_provider():
@@ -33,43 +33,6 @@ def _launch_vm_spec():
 
 
 @pytest.mark.asyncio
-async def test_launch_advances_past_exhausted_zone():
-    """A zone stockout must skip to the next zone, not silently succeed.
-
-    GCE instances.insert is asynchronous: it returns an accepted operation and
-    the ZONE_RESOURCE_POOL_EXHAUSTED failure only surfaces when the operation
-    result is resolved. The adapter must resolve the operation so the existing
-    zone-failover loop actually advances past the exhausted zone.
-    """
-    provider = _launch_provider()
-    insert_calls: list[str] = []
-
-    def insert_side_effect(**kwargs):
-        zone = kwargs["zone"]
-        insert_calls.append(zone)
-        op = MagicMock()
-        if zone.endswith("-b"):
-            op.result.side_effect = Exception("operation failed: ZONE_RESOURCE_POOL_EXHAUSTED")
-        else:
-            op.result.return_value = None
-        return op
-
-    fake_client = MagicMock()
-    fake_client.insert.side_effect = insert_side_effect
-
-    with (
-        patch("google.cloud.compute_v1.InstancesClient", return_value=fake_client),
-        patch.object(provider, "_get_gcp_credentials", return_value=MagicMock()),
-        patch.object(provider, "_poll_vm_ready", new=AsyncMock()),
-    ):
-        result = await provider._gce_launch_vm(_launch_vm_spec())
-
-    assert result["zone"] == "us-central1-c"
-    assert insert_calls[0] == "us-central1-b"
-    assert "us-central1-c" in insert_calls
-
-
-@pytest.mark.asyncio
 async def test_launch_applies_configured_boot_disk():
     """vm_spec boot_disk_gb / boot_disk_type drive the created boot disk."""
     provider = _launch_provider()
@@ -91,9 +54,8 @@ async def test_launch_applies_configured_boot_disk():
     with (
         patch("google.cloud.compute_v1.InstancesClient", return_value=fake_client),
         patch.object(provider, "_get_gcp_credentials", return_value=MagicMock()),
-        patch.object(provider, "_poll_vm_ready", new=AsyncMock()),
     ):
-        await provider._gce_launch_vm(vm_spec)
+        await provider.send_request(vm_spec, Placement(zone="us-central1-b"), idempotency="a-0")
 
     init_params = captured["instance"].disks[0].initialize_params
     assert init_params.disk_size_gb == 150
@@ -118,44 +80,12 @@ async def test_launch_boot_disk_defaults_to_100gb_pd_ssd():
     with (
         patch("google.cloud.compute_v1.InstancesClient", return_value=fake_client),
         patch.object(provider, "_get_gcp_credentials", return_value=MagicMock()),
-        patch.object(provider, "_poll_vm_ready", new=AsyncMock()),
     ):
-        await provider._gce_launch_vm(_launch_vm_spec())
+        await provider.send_request(_launch_vm_spec(), Placement(zone="us-central1-b"), idempotency="a-0")
 
     init_params = captured["instance"].disks[0].initialize_params
     assert init_params.disk_size_gb == 100
     assert init_params.disk_type.endswith("/diskTypes/pd-ssd")
-
-
-@pytest.mark.asyncio
-async def test_launch_raises_when_all_zones_exhausted():
-    """If every zone is exhausted, the adapter raises after trying them all."""
-    provider = _launch_provider()
-    insert_calls: list[str] = []
-
-    def insert_side_effect(**kwargs):
-        insert_calls.append(kwargs["zone"])
-        op = MagicMock()
-        op.result.side_effect = Exception("operation failed: ZONE_RESOURCE_POOL_EXHAUSTED")
-        return op
-
-    fake_client = MagicMock()
-    fake_client.insert.side_effect = insert_side_effect
-
-    with (
-        patch("google.cloud.compute_v1.InstancesClient", return_value=fake_client),
-        patch.object(provider, "_get_gcp_credentials", return_value=MagicMock()),
-        patch.object(provider, "_poll_vm_ready", new=AsyncMock()),
-    ):
-        with pytest.raises(ValidationError, match="resources unavailable"):
-            await provider._gce_launch_vm(_launch_vm_spec())
-
-    assert insert_calls == [
-        "us-central1-b",
-        "us-central1-c",
-        "us-central1-f",
-        "us-central1-a",
-    ]
 
 
 def test_get_gcp_credentials_uses_credential_injector_in_vm_default():
@@ -275,112 +205,6 @@ _GCE_CREDS = dict(
 )
 
 
-async def _gce_delete(client, sync=None, **over):
-    provider = _launch_provider()
-    provider._delete_poll_interval = 0
-    sync = sync or AsyncMock(return_value=0)
-    blob = MagicMock()
-    blob.name = "sessions/7/outputs/result.csv"
-    blob.size = 12
-    storage_client = MagicMock()
-    storage_client.bucket.return_value.list_blobs.return_value = [blob]
-    with (
-        patch("google.cloud.compute_v1.InstancesClient", return_value=client),
-        patch("google.cloud.storage.Client", return_value=storage_client),
-        patch.object(provider, "_get_gcp_credentials", return_value=MagicMock()),
-        patch("app.adapters.work_nodes.gce.run_sync_command", sync),
-    ):
-        result = await provider.delete("bioaf-worknode-7", "us-central1-b", **{**_GCE_CREDS, **over})
-    return result, sync
-
-
-def _not_found():
-    from google.api_core.exceptions import NotFound
-
-    return NotFound("gone")
-
-
-@pytest.mark.asyncio
-async def test_gce_delete_saves_with_recorded_identity_then_confirms_deletion():
-    client = MagicMock()
-    client.get.side_effect = [_gce_instance(), _not_found()]
-    result, sync = await _gce_delete(client)
-    assert sync.call_args.args[0] == "34.1.2.3"
-    assert sync.call_args.kwargs["host_public_key"] == "ssh-ed25519 AAAAhost"
-    assert "|| exit 1" in sync.call_args.kwargs["command"]
-    client.delete.assert_called_once()
-    assert result.stop_failure is None
-    assert result.status.value == "stopped"
-    assert [o.filename for o in result.output_files] == ["result.csv"]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("exit_status", [1, 255])
-async def test_gce_delete_keeps_the_vm_when_the_save_fails(exit_status):
-    client = MagicMock()
-    client.get.return_value = _gce_instance()
-    result, _ = await _gce_delete(client, AsyncMock(return_value=exit_status))
-    client.delete.assert_not_called()
-    client.stop.assert_not_called()
-    assert result.stop_failure == "save_failed"
-    assert result.status.value == "running"
-
-
-@pytest.mark.asyncio
-async def test_gce_delete_keeps_the_vm_without_an_address_or_credentials():
-    for over, instance in [
-        ({}, _gce_instance(ip=None)),
-        ({"sync_private_key": None}, _gce_instance()),
-        ({"host_public_key": None}, _gce_instance()),
-        ({"working_bucket": ""}, _gce_instance()),
-    ]:
-        client = MagicMock()
-        client.get.return_value = instance
-        result, sync = await _gce_delete(client, **over)
-        sync.assert_not_called()
-        client.delete.assert_not_called()
-        assert result.stop_failure == "save_failed", over
-
-
-@pytest.mark.asyncio
-async def test_gce_delete_refuses_a_replacement_vm_with_the_same_name():
-    """A VM recreated under the recorded name is a different instance: it is never trusted or deleted."""
-    client = MagicMock()
-    client.get.return_value = _gce_instance(instance_id=999)
-    result, sync = await _gce_delete(client)
-    sync.assert_not_called()
-    client.delete.assert_not_called()
-    assert result.stop_failure == "state_unknown"
-
-
-@pytest.mark.asyncio
-async def test_gce_delete_reports_unknown_when_the_vm_cannot_be_read():
-    client = MagicMock()
-    client.get.side_effect = RuntimeError("permission denied")
-    result, _ = await _gce_delete(client)
-    client.delete.assert_not_called()
-    assert result.stop_failure == "state_unknown"
-
-
-@pytest.mark.asyncio
-async def test_gce_delete_reports_unconfirmed_deletion_after_a_save():
-    client = MagicMock()
-    client.get.return_value = _gce_instance()  # still there after delete
-    result, _ = await _gce_delete(client)
-    client.delete.assert_called_once()
-    assert result.stop_failure == "delete_unconfirmed"
-
-
-@pytest.mark.asyncio
-async def test_gce_delete_of_a_missing_vm_is_stopped():
-    client = MagicMock()
-    client.get.side_effect = _not_found()
-    result, sync = await _gce_delete(client)
-    sync.assert_not_called()
-    client.delete.assert_not_called()
-    assert result.stop_failure is None
-
-
 @pytest.mark.asyncio
 async def test_gce_launch_installs_host_key_labels_attempt_and_returns_instance_id():
     from app.adapters.work_nodes.node_ssh import generate_node_identity
@@ -389,6 +213,7 @@ async def test_gce_launch_installs_host_key_labels_attempt_and_returns_instance_
     provider = _launch_provider()
     fake_client = MagicMock()
     fake_client.insert.return_value.result.return_value = None
+    fake_client.insert.return_value.target_id = 4242  # the insert names the VM it made
     fake_client.get.return_value = _gce_instance(instance_id=4242)
     spec = {
         **_launch_vm_spec(),
@@ -400,68 +225,49 @@ async def test_gce_launch_installs_host_key_labels_attempt_and_returns_instance_
     with (
         patch("google.cloud.compute_v1.InstancesClient", return_value=fake_client),
         patch.object(provider, "_get_gcp_credentials", return_value=MagicMock()),
-        patch.object(provider, "_poll_vm_ready", new=AsyncMock()),
     ):
-        result = await provider._gce_launch_vm(spec)
+        result = await provider.send_request(spec, Placement(zone="us-central1-b"), idempotency="a-0")
 
     instance = fake_client.insert.call_args.kwargs["instance_resource"]
     items = {i.key: i.value for i in instance.metadata.items}
     assert "/etc/ssh/bioaf_host_ed25519_key" in items["startup-script"]
     assert items["bioaf-host-public-key"] == identity.host_public_key
     assert instance.labels["bioaf-launch"] == "attempt-9"
-    assert result["provider_instance_id"] == "4242"
+    assert result.instance.provider_instance_id == "4242"
 
 
 # -- Recorded launch requests and their settled outcome (review 3, item 4) ----------------------
 
 
-@pytest.mark.asyncio
-async def test_gce_launch_records_each_zone_request_before_sending_it():
-    provider = _launch_provider()
-    events: list[tuple] = []
+def _op(
+    status="DONE",
+    error=None,
+    target_id=4242,
+    operation_type="insert",
+    name="bioaf-worknode-7",
+    insert_time="2026-12-22T10:00:05+00:00",
+    op_name="op-own",
+):
+    """A zone operation as GCE reports it (the SDK's own ``compute_v1.Operation``): its type and the VM it targets
+    are part of the evidence; ``error`` given means it finished with a structured error."""
+    from google.cloud import compute_v1
 
-    async def record(entry):
-        events.append(("record", entry["zone"], entry["state"]))
-
-    def insert_side_effect(**kwargs):
-        events.append(("insert", kwargs["zone"]))
-        op = MagicMock()
-        if kwargs["zone"].endswith("-b"):
-            op.result.side_effect = Exception("operation failed: ZONE_RESOURCE_POOL_EXHAUSTED")
-        return op
-
-    fake_client = MagicMock()
-    fake_client.insert.side_effect = insert_side_effect
-    spec = {**_launch_vm_spec(), "launch_attempt_id": "attempt-9", "record_launch_request": record}
-    with (
-        patch("google.cloud.compute_v1.InstancesClient", return_value=fake_client),
-        patch.object(provider, "_get_gcp_credentials", return_value=MagicMock()),
-        patch.object(provider, "_poll_vm_ready", new=AsyncMock()),
-    ):
-        await provider._gce_launch_vm(spec)
-
-    b, c = "us-central1-b", "us-central1-c"
-    assert events == [
-        ("record", b, "requested"),
-        ("insert", b),
-        ("record", b, "failed"),
-        ("record", c, "requested"),
-        ("insert", c),
-        ("record", c, "created"),
-    ]
+    return compute_v1.Operation(
+        status=getattr(compute_v1.Operation.Status, status),
+        error={"errors": [{"code": "ZONE_RESOURCE_POOL_EXHAUSTED", "message": "failed"}]} if error else None,
+        target_id=target_id or 0,
+        operation_type=operation_type,
+        target_link=f"https://www.googleapis.com/compute/v1/projects/proj/zones/us-central1-b/instances/{name}",
+        insert_time=insert_time,  # GCE dates every operation
+        name=op_name,  # an operation read by its reference returns that reference
+    )
 
 
-def _op(status="DONE", error=None, target_id=4242):
-    op = MagicMock()
-    op.status = status
-    op.error = error
-    op.target_id = target_id
-    return op
-
-
-async def _settle(requests, ops=None, instance=None, ops_error=None, instance_reads=None):
+async def _settle(requests, ops=None, instance=None, ops_error=None, instance_reads=None, own_op=None):
     provider = _launch_provider()
     zone_ops = MagicMock()
+    if own_op is not None:
+        zone_ops.get.return_value = own_op  # the request's own recorded operation
     if ops_error:
         zone_ops.list.side_effect = ops_error
     else:
@@ -483,7 +289,13 @@ async def _settle(requests, ops=None, instance=None, ops_error=None, instance_re
         return await provider.settle_launch(requests, session_id=7), zone_ops
 
 
-REQ = {"key": "us-central1-b", "zone": "us-central1-b", "project": "proj", "state": "requested"}
+REQ = {
+    "key": "us-central1-b",
+    "zone": "us-central1-b",
+    "location": "proj",
+    "state": "requested",
+    "sent_at": "2026-12-22T10:00:00+00:00",  # every request of this release records when it was sent
+}
 
 
 @pytest.mark.asyncio
@@ -498,15 +310,36 @@ async def test_gce_a_request_the_zone_never_accepted_settles_as_no_vm():
     # unanswered request is not proof that nothing was made, so it stays unknown (the key is kept).
     outcome, zone_ops = await _settle([REQ], ops=[])
     assert outcome.state == "unknown"
-    query = zone_ops.list.call_args.kwargs["request"].filter
-    assert 'operationType = "insert"' in query
-    assert "zones/us-central1-b/instances/bioaf-worknode-7" in query
+    queries = [c.kwargs["request"].filter for c in zone_ops.list.call_args_list]
+    assert any(
+        'operationType = "insert"' in q and "zones/us-central1-b/instances/bioaf-worknode-7" in q for q in queries
+    )
 
 
 @pytest.mark.asyncio
 async def test_gce_a_failed_insert_operation_settles_as_no_vm():
-    outcome, _ = await _settle([REQ], ops=[_op(error=MagicMock(errors=[MagicMock()]))])
+    # Review round 3: only this request's own dated failure proves nothing was made; an undated one might
+    # be another attempt's under the same name, so it is not proof.
+    sent = "2026-12-22T10:00:00+00:00"
+    request = {
+        "key": "us-central1-b",
+        "zone": "us-central1-b",
+        "location": "proj",
+        "state": "requested",
+        "sent_at": sent,
+    }
+    failed = _op(error=True, target_id=0)
+    failed.insert_time = "2026-12-22T10:00:05+00:00"
+    # Review round 7: only the request's own recorded operation proves it made nothing. A failed insert of
+    # the same name found by listing, even dated after the send, may be another request's.
+    outcome, _ = await _settle([{**request, "operation": "op-own"}], own_op=failed)
     assert outcome.state == "none"
+    outcome, _ = await _settle([request], ops=[failed])
+    assert outcome.state == "unknown"
+    undated = _op(error=True, target_id=0)
+    undated.insert_time = ""
+    outcome, _ = await _settle([REQ], ops=[undated])
+    assert outcome.state == "unknown"
 
 
 @pytest.mark.asyncio
@@ -528,38 +361,6 @@ async def test_gce_an_unfinished_or_unreadable_operation_is_unknown(case):
     else:
         outcome, _ = await _settle([REQ], ops_error=RuntimeError("denied"))
     assert outcome.state == "unknown"
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["deadline_while_polling", "insert_unavailable"])
-async def test_gce_an_ambiguous_error_is_not_recorded_as_a_failed_request(case):
-    """Review 4 item 1: only an operation GCE reports done with an error proves no VM; a polling
-    deadline on an accepted operation or a failed insert call stays "requested" for settlement."""
-    from google.api_core.exceptions import DeadlineExceeded, ServiceUnavailable
-
-    provider = _launch_provider()
-    states: list[str] = []
-
-    async def record(entry):
-        states.append(entry["state"])
-
-    fake_client = MagicMock()
-    if case == "deadline_while_polling":
-        op = MagicMock()
-        op.done.return_value = False
-        op.result.side_effect = DeadlineExceeded("still running")
-        fake_client.insert.return_value = op
-    else:
-        fake_client.insert.side_effect = ServiceUnavailable("try later")
-    spec = {**_launch_vm_spec(), "launch_attempt_id": "attempt-9", "record_launch_request": record}
-    with (
-        patch("google.cloud.compute_v1.InstancesClient", return_value=fake_client),
-        patch.object(provider, "_get_gcp_credentials", return_value=MagicMock()),
-        patch.object(provider, "_poll_vm_ready", new=AsyncMock()),
-        pytest.raises(Exception),
-    ):
-        await provider._gce_launch_vm(spec)
-    assert states == ["requested"]
 
 
 @pytest.mark.asyncio
@@ -592,3 +393,183 @@ async def test_gce_a_recorded_failure_settles_as_no_vm_without_reading_anything(
     outcome, zone_ops = await _settle([{**REQ, "state": "failed"}])
     assert outcome.state == "none"
     zone_ops.list.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_gce_two_zones_each_holding_the_launchs_vm_never_settle_to_one():
+    """Review round 3: every request is settled before concluding; two VMs answer nothing."""
+    other = {**REQ, "key": "us-central1-c", "zone": "us-central1-c"}
+    outcome, _ = await _settle([REQ, other], ops=[_op(error=None)], instance=_gce_instance(instance_id=4242))
+    assert outcome.state == "unknown"
+
+
+@pytest.mark.asyncio
+async def test_gce_settlement_refuses_a_vm_that_is_not_the_recorded_answer():
+    """Review round 4: the journal recorded 777; a VM 99999 under the name is not this request's."""
+    answered = {
+        "key": "us-central1-b",
+        "zone": "us-central1-b",
+        "location": "proj",
+        "state": "created",
+        "instance_id": "777",
+    }
+    outcome, _ = await _settle([answered], ops=[_op(error=None)], instance=_gce_instance(instance_id=99999))
+    assert outcome.state == "unknown"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stamp", ["not-a-time", "2026-12-22T09:58:00+00:00"])
+async def test_gce_a_malformed_or_earlier_failure_never_proves_nothing_was_made(stamp):
+    sent = "2026-12-22T10:00:00+00:00"
+    request = {
+        "key": "us-central1-b",
+        "zone": "us-central1-b",
+        "location": "proj",
+        "state": "requested",
+        "sent_at": sent,
+    }
+    failed = _op(error=True, target_id=0)
+    failed.insert_time = stamp
+    outcome, _ = await _settle([request], ops=[failed])
+    assert outcome.state == "unknown"
+
+
+@pytest.mark.asyncio
+async def test_gce_settlement_refuses_a_vm_its_insert_operation_does_not_name():
+    """Review round 5: the operation's target ID 777 and a VM 99999 under the name never correlate."""
+    outcome, _ = await _settle([REQ], ops=[_op(error=None, target_id=777)], instance=_gce_instance(instance_id=99999))
+    assert outcome.state == "unknown"
+
+
+@pytest.mark.asyncio
+async def test_gce_a_recorded_creation_never_settles_to_none_on_another_inserts_failure():
+    created = {
+        "key": "us-central1-b",
+        "zone": "us-central1-b",
+        "location": "proj",
+        "state": "created",
+        "sent_at": "2026-12-22T10:00:00+00:00",
+    }
+    failed = _op(error=True, target_id=0)
+    failed.insert_time = "2026-12-22T10:00:05+00:00"
+    outcome, _ = await _settle([created], ops=[failed])
+    assert outcome.state == "unknown"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("op", ["failed", "no_target"])
+async def test_gce_a_vm_under_the_name_needs_a_successful_insert_naming_it(op):
+    """Review round 6: a failed insert, or one naming no VM, never correlates a VM to the request."""
+    operation = _op(error=True, target_id=0) if op == "failed" else _op(error=None, target_id=0)
+    outcome, _ = await _settle([REQ], ops=[operation], instance=_gce_instance(instance_id=4242))
+    assert outcome.state == "unknown"
+
+
+@pytest.mark.asyncio
+async def test_gce_an_insert_from_before_the_send_never_proves_absence():
+    sent = "2026-12-22T10:00:00+00:00"
+    request = {
+        "key": "us-central1-b",
+        "zone": "us-central1-b",
+        "location": "proj",
+        "state": "requested",
+        "sent_at": sent,
+    }
+    failed = _op(error=True, target_id=0)
+    failed.insert_time = "2026-12-22T09:59:55+00:00"  # five seconds before this request was sent
+    outcome, _ = await _settle([request], ops=[failed])
+    assert outcome.state == "unknown"
+
+
+@pytest.mark.asyncio
+async def test_gce_a_pending_insert_naming_the_vm_never_binds_it():
+    """Review round 7: correlation needs a finished, successful insert; a pending one proves nothing yet."""
+    outcome, _ = await _settle(
+        [REQ], ops=[_op(status="RUNNING", target_id=555)], instance=_gce_instance(instance_id=555)
+    )
+    assert outcome.state == "unknown"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("targets", [[0], [555, 556]])
+async def test_gce_a_late_vm_is_bound_only_by_exactly_one_named_immutable_id(targets):
+    """Review round 7: after a first read found no VM, a successful insert naming no VM, or two inserts
+    naming different VMs, never bind whatever is under the name now."""
+    from google.api_core.exceptions import NotFound
+
+    reads = [NotFound("not yet"), _gce_instance(instance_id=555)]
+    outcome, _ = await _settle([REQ], ops=[_op(target_id=t) for t in targets], instance_reads=reads)
+    assert outcome.state == "unknown"
+
+
+@pytest.mark.asyncio
+async def test_gce_a_late_vm_must_be_the_one_the_answer_recorded():
+    from google.api_core.exceptions import NotFound
+
+    reads = [NotFound("not yet"), _gce_instance(instance_id=555)]
+    outcome, _ = await _settle(
+        [
+            {
+                "key": "us-central1-b",
+                "zone": "us-central1-b",
+                "location": "proj",
+                "state": "created",
+                "instance_id": "999",
+            }
+        ],
+        ops=[_op(target_id=555)],
+        instance_reads=reads,
+    )
+    assert outcome.state == "unknown"
+    reads = [NotFound("not yet"), _gce_instance(instance_id=555)]
+    outcome, _ = await _settle([REQ], ops=[_op(target_id=555)], instance_reads=reads)
+    assert outcome.state == "created" and outcome.instance.provider_instance_id == "555"
+
+
+def test_the_gce_double_accepts_only_what_the_sdk_accepts():
+    """Round 9 item 1: every method of the GCE double takes only parameters some simulated SDK client's
+    same method takes, so an adapter call the SDK would reject also fails against the double."""
+    import inspect
+
+    from google.cloud import compute_v1
+
+    from tests.support.work_node_clouds import FakeGce
+
+    clients = [
+        compute_v1.InstancesClient,
+        compute_v1.ZoneOperationsClient,
+        compute_v1.DisksClient,
+        compute_v1.MachineTypesClient,
+        compute_v1.AcceleratorTypesClient,
+    ]
+    for name in ("get", "list", "insert", "delete", "aggregated_list"):
+        allowed = set()
+        for client in clients:
+            if hasattr(client, name):
+                allowed |= set(inspect.signature(getattr(client, name)).parameters) - {"self"}
+        double = set(inspect.signature(getattr(FakeGce, name)).parameters) - {"self"}
+        assert double <= allowed, (name, double - allowed)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("evidence", ["a_delete", "another_vm", "no_type"])
+async def test_gce_only_an_insert_of_this_vm_is_evidence_about_a_request(evidence):
+    """Round 10 item 4: the request's own recorded operation must be an insert of exactly this VM; a failed
+    delete, or a failed insert of another VM, never proves the launch made nothing."""
+    request = {
+        "key": "us-central1-b",
+        "zone": "us-central1-b",
+        "location": "proj",
+        "state": "requested",
+        "operation": "op-own",
+        "sent_at": "2026-12-22T10:00:00+00:00",
+    }
+    kind = {
+        "a_delete": {"operation_type": "delete"},
+        "another_vm": {"name": "bioaf-worknode-8"},
+        "no_type": {"operation_type": ""},
+    }[evidence]
+    outcome, _ = await _settle([request], own_op=_op(error=True, target_id=0, **kind))
+    assert outcome.state == "unknown"
+    outcome, _ = await _settle([request], own_op=_op(error=True, target_id=0))
+    assert outcome.state == "none"  # the positive control: this VM's own failed insert

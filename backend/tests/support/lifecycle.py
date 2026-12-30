@@ -47,6 +47,17 @@ RESET_STATE: tuple[tuple[str, str], ...] = (
     ("app.services.host_maintenance_admission", "_closed_operation"),
     ("app.adapters.storage.workers", "_running"),
     ("app.services.work_node_service", "_LAUNCHING"),
+    ("app.services.work_node_service", "_BACKGROUND_STOPS"),
+    ("app.services.work_node_service", "_BACKGROUND_FILE_WORK"),
+    ("app.services.work_node_service", "_BACKGROUND_LAUNCHES"),
+    ("app.services.machine_types", "_OFFERINGS"),
+    ("app.services.work_node_lifecycle", "_OBSERVING"),
+    # The read markers this process holds (reads it runs, reads that lost an observation): per process.
+    ("app.services.work_node_lifecycle", "_HELD_READS"),
+    # The backend this process registered at startup (the ownership handoff): per process.
+    ("app.services.work_node_lifecycle", "_REGISTERED_BACKEND"),
+    # One relay slot per process, bound to its event loop: a fresh one per test.
+    ("app.services.work_node_stop", "_RELAY_SLOT"),
     ("app.services.upgrade_service", "_version_cache"),
     ("app.services.upgrade_service", "_version_cache_time"),
     ("app.services.terraform_executor", "_active_processes"),

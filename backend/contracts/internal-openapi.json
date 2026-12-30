@@ -12325,6 +12325,11 @@
       },
       "MachineTypeResponse": {
         "properties": {
+          "available": {
+            "default": true,
+            "title": "Available",
+            "type": "boolean"
+          },
           "category": {
             "title": "Category",
             "type": "string"
@@ -12352,9 +12357,36 @@
             "title": "Memory Gb",
             "type": "integer"
           },
+          "memory_unit": {
+            "default": "GB",
+            "title": "Memory Unit",
+            "type": "string"
+          },
           "name": {
             "title": "Name",
             "type": "string"
+          },
+          "native_type": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Native Type"
+          },
+          "unavailable_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Unavailable Reason"
           }
         },
         "required": [
@@ -28913,6 +28945,18 @@
               }
             ],
             "title": "Access Url"
+          },
+          "allocation": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Allocation"
           },
           "cpu_cores": {
             "title": "Cpu Cores",

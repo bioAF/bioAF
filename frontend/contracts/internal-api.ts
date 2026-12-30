@@ -13745,6 +13745,11 @@ export interface components {
         };
         /** MachineTypeResponse */
         MachineTypeResponse: {
+            /**
+             * Available
+             * @default true
+             */
+            available: boolean;
             /** Category */
             category: string;
             /** Cpu */
@@ -13755,8 +13760,17 @@ export interface components {
             gpu?: string | null;
             /** Memory Gb */
             memory_gb: number;
+            /**
+             * Memory Unit
+             * @default GB
+             */
+            memory_unit: string;
             /** Name */
             name: string;
+            /** Native Type */
+            native_type?: string | null;
+            /** Unavailable Reason */
+            unavailable_reason?: string | null;
         };
         /** ManifestEntryResponse */
         ManifestEntryResponse: {
@@ -18952,6 +18966,10 @@ export interface components {
         WorkNodeResponse: {
             /** Access Url */
             access_url?: string | null;
+            /** Allocation */
+            allocation?: {
+                [key: string]: unknown;
+            } | null;
             /** Cpu Cores */
             cpu_cores: number;
             /**

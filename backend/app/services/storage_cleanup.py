@@ -130,12 +130,12 @@ async def record_relocation(
     await FileVerificationService.relocate(session, file, destination, source=previous, proven_copy=proven_copy)
 
 
-async def _other_claims(session: AsyncSession, file: File, uri: str) -> bool:
+async def _other_claims(session: AsyncSession, file: File | None, uri: str) -> bool:
     """Whether anything but ``file`` still names ``uri``. Across organizations: an internal safety
     check whose answer is never shown to anyone."""
     other_file = await session.scalar(
         select(func.count(File.id)).where(
-            File.id != file.id,
+            File.id != (file.id if file is not None else -1),
             or_(
                 and_(
                     or_(File.storage_uri == uri, File.gcs_uri == uri),
@@ -261,6 +261,28 @@ async def clean_pending(session: AsyncSession, file: File) -> str:
         )
         return "retry"
     file.pending_storage_cleanup = None
+    return "deleted" if deleted else "absent"
+
+
+async def remove_unclaimed(session: AsyncSession, identity: ObjectIdentity) -> str:
+    """Remove one recorded object version that no File record owns (a staging or recovery copy).
+
+    The same protections as a File's cleanup: under storage write admission, only while no File,
+    pending cleanup or unfinished upload names the object, and only the exact recorded version.
+    Returns ``deleted``, ``absent``, ``referenced`` or ``changed`` (both kept), or ``paused``.
+    """
+    from app.adapters.registry import get_storage_adapter
+    from app.services.storage_write_admission import StorageWritesPaused, admitted
+
+    try:
+        async with admitted(session, error=StorageWritesPaused):
+            if await _other_claims(session, None, identity.uri):
+                return "referenced"
+            deleted = await get_storage_adapter().delete_if_unchanged(identity)
+    except StorageWritesPaused:
+        return "paused"
+    except ObjectChanged:
+        return "changed"
     return "deleted" if deleted else "absent"
 
 

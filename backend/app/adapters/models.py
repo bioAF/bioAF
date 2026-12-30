@@ -305,6 +305,11 @@ class UploadedPart(BaseModel):
     etag: str = Field(min_length=1, max_length=256)
 
 
+class UnpinnableVersion(ValueError):
+    """The store cannot sign a read of exactly this recorded version (an S3 ETag, or a version of another
+    store): a caller refuses rather than sign whatever is at the name now."""
+
+
 class StorageObjectNotFound(Exception):
     """Raised when a read/download/metadata op targets an object that is absent.
 
@@ -354,6 +359,15 @@ class StorageAccessDenied(Exception):
         super().__init__(f"Storage access denied: {uri}")
 
 
+class StorageUnavailable(Exception):
+    """The store did not answer a read, or failed it (a timeout, a server error): no answer about the object."""
+
+    def __init__(self, uri: str, reason: str | None = None) -> None:
+        self.uri = uri
+        self.reason = reason
+        super().__init__(f"Storage unavailable: {uri}")
+
+
 class StorageOutcomeUnknown(Exception):
     """A change request may or may not have applied (lost reply, conflict, provider error).
 
@@ -377,7 +391,20 @@ class DestinationExists(Exception):
 # Metadata keys only bioAF writes, on create-only publication: a source's (or a client's) values for
 # them are never carried to a destination, so they can serve as evidence of which File, organization
 # and upload an object was published for.
-RESERVED_OWNER_METADATA = ("bioaf-file-uuid", "bioaf-organization-id", "bioaf-upload-id")
+RESERVED_OWNER_METADATA = (
+    "bioaf-file-uuid",
+    "bioaf-organization-id",
+    "bioaf-upload-id",
+    "bioaf-session-id",
+    "bioaf-output-path",
+    "bioaf-source-version",
+)
+
+
+def shutdown_capture_metadata(session_id: int) -> dict[str, str]:
+    """The metadata a Work Node's own shutdown capture writes with each object (its startup script). An
+    object under a session's prefix is registered as a late write only when it carries these."""
+    return {"bioaf-capture": "shutdown", "bioaf-capture-session": str(int(session_id))}
 
 
 def owner_metadata(source: dict[str, str] | None, authoritative: dict[str, str] | None) -> dict[str, str]:
@@ -395,6 +422,12 @@ DIGEST_CHUNK_BYTES = 8 * 1024 * 1024
 # (128 MiB, so two concurrent imports stay well inside the backend's memory). 1.22 TiB. An application
 # ceiling, not a provider limit: S3 and GCS objects can be larger.
 MAX_STREAM_UPLOAD_BYTES = 10_000 * 128 * 1024 * 1024
+
+
+def immutable_version(version: str) -> bool:
+    """Whether an ``ObjectIdentity.version`` names immutable bytes: a GCS generation, an S3 version ID or the
+    local store's inode stamp (an S3 ETag alone does not: a later write can reuse the key)."""
+    return version.startswith(("generation:", "versionid:", "local:"))
 
 
 class ObjectIdentity(BaseModel):
@@ -867,7 +900,7 @@ class TerminationResult(BaseModel):
 
 
 class NodeReportResult(BaseModel):
-    """Returned from report_vm (plan 03.5D): the outcome of one Work Node report attempt.
+    """Returned from work_node_contact.read_report (plan 03.5D): the outcome of one Work Node report attempt.
 
     ``outcome`` is "reported" only for an authenticated, well-formed reply from the recorded
     instance. Otherwise: "unreachable" (not running, no address, transport failure or timeout),

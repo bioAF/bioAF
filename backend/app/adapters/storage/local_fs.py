@@ -308,6 +308,30 @@ class LocalObjectFilesystem:
 
         return read, f.close
 
+    def open_version_at(self, uri: str, version: str, offset: int) -> tuple[Callable[[int], bytes], Callable[[], None]]:
+        """A reader over exactly ``version`` of the object starting at ``offset``, or ObjectChanged.
+
+        The open file is checked against the version before the first read and after every read.
+        """
+        from app.adapters.models import ObjectChanged
+
+        try:
+            f = self._open(uri)
+        except StorageObjectNotFound as e:
+            raise ObjectChanged(uri) from e
+        if self._version(os.fstat(f.fileno())) != version:
+            f.close()
+            raise ObjectChanged(uri)
+        f.seek(offset)
+
+        def read(n: int) -> bytes:
+            chunk = f.read(n)
+            if self._version(os.fstat(f.fileno())) != version:
+                raise ObjectChanged(uri)
+            return chunk
+
+        return read, f.close
+
     def exists(self, uri: str) -> bool:
         return os.path.isfile(self.path(uri))
 

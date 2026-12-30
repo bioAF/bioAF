@@ -7,8 +7,9 @@ recently attempted first, and for each:
 1. claims it with a conditional UPDATE (the Stop-claim pattern) so two workers never contact the
    same node within ``REPORT_INTERVAL``;
 2. asks the provider adapter for a report, with no database session or row lock held;
-3. locks and reloads the row and patches only the reporting fields, and only while the node is
-   still eligible under the same launch attempt.
+3. records the outcome through the one guarded reporting write (``work_node_records.record_node_report``), only
+   while the node is still this Organization's eligible SSH session under the same binding and this round's own
+   report claim; a newer heartbeat's policy is kept.
 
 ``heartbeat_at`` moves only for an authenticated, well-formed reply, to the backend's receipt time.
 A failed attempt records ``report_failure`` and leaves ``heartbeat_at`` alone. Nothing here stops a
@@ -22,12 +23,15 @@ import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import or_, select, update
+from sqlalchemy import or_, select, text, update
 
 from app import runtime
 from app.adapters.registry import get_work_node_adapter
 from app.adapters.work_nodes.node_ssh import REPORT_FAILURES, REPORT_REPORTED, REPORT_UNAVAILABLE, REPORT_UNREACHABLE
 from app.models.notebook_session import ComputeSession
+from app.services import work_node_records as records
+from app.services.work_node_records import REPORT_STATUSES, REPORTABLE
+from app.platform.work_node_inventory import binding_of
 
 logger = logging.getLogger("bioaf.work_node_reports")
 
@@ -37,14 +41,14 @@ REPORT_CONCURRENCY = 8
 NODE_DEADLINE_SECONDS = 15
 ROUND_BUDGET_SECONDS = 120
 
-# Running nodes, and nodes a failed Stop kept running.
-ELIGIBLE_STATUSES = ("running", "stop_failed")
-KNOWN_POLICY_STATES = ("applied", "failed", "failed_closed")
+# Running nodes, and nodes a failed Stop kept running (the one definition: ``work_node_records.REPORT_STATUSES``).
+ELIGIBLE_STATUSES = REPORT_STATUSES
 
 
 @dataclass(frozen=True)
 class _Target:
     id: int
+    organization_id: int
     instance_name: str
     zone: str
     gcp_project_id: str
@@ -53,17 +57,17 @@ class _Target:
     sync_route: str | None
     sync_private_key: str
     host_public_key: str
+    # The row's recorded binding (``binding_of``): owner, image and deployment included.
+    binding: dict
+
+
+def _binding(target: _Target) -> dict:
+    return target.binding
 
 
 def _eligible():
-    return (
-        ComputeSession.session_type == "ssh",
-        ComputeSession.status.in_(ELIGIBLE_STATUSES),
-        ComputeSession.node_trust_version.is_not(None),
-        ComputeSession.sync_private_key.is_not(None),
-        ComputeSession.host_public_key.is_not(None),
-        ComputeSession.gce_instance_name.is_not(None),
-    )
+    """A node a report round may contact: the one rule its completion also requires (``REPORTABLE``)."""
+    return (text(REPORTABLE),)
 
 
 def _aware(value: datetime | None) -> datetime | None:
@@ -111,6 +115,7 @@ async def _candidates(factory, now: datetime) -> list[_Target]:
         return [
             _Target(
                 id=r.id,
+                organization_id=r.organization_id,
                 instance_name=r.gce_instance_name,
                 zone=r.gce_zone or "",
                 gcp_project_id=r.gce_project_id or "",
@@ -119,6 +124,7 @@ async def _candidates(factory, now: datetime) -> list[_Target]:
                 sync_route=r.sync_route,
                 sync_private_key=r.sync_private_key,
                 host_public_key=r.host_public_key,
+                binding=binding_of(r),
             )
             for r in rows
         ]
@@ -131,17 +137,24 @@ def _same_launch(target: _Target):
 
 
 async def _claim(factory, target: _Target, now: datetime) -> bool:
+    """Claim this report round for ``target``, only while the row is still the binding it was selected for
+    (the complete fingerprint ``work_node_records._BINDING_HELD``): a row rebound since is neither claimed
+    (its next report is not delayed) nor contacted."""
+    from app.services.work_node_records import binding_guard
+
     async with factory() as session:
         claimed = await session.execute(
             update(ComputeSession)
             .where(
                 ComputeSession.id == target.id,
+                ComputeSession.organization_id == target.organization_id,
                 *_eligible(),
                 _same_launch(target),
                 or_(
                     ComputeSession.report_attempted_at.is_(None),
                     ComputeSession.report_attempted_at < now - REPORT_INTERVAL,
                 ),
+                binding_guard(target.binding),
             )
             .values(report_attempted_at=now)
             .execution_options(synchronize_session=False)
@@ -150,24 +163,26 @@ async def _claim(factory, target: _Target, now: datetime) -> bool:
         return bool(claimed.rowcount)
 
 
-async def _complete(factory, target: _Target, outcome: str, policy: str | None, received_at: datetime) -> None:
+async def _complete(
+    factory, target: _Target, outcome: str, policy: str | None, received_at: datetime, claimed_at: datetime
+) -> None:
+    """Record a report round's outcome through the one guarded reporting write: a late reply for a node stopped,
+    failed, moved, rebound or claimed by a later round changes nothing."""
+    from app.services.work_node_records import ReportRound, binding_doc, record_node_report
+
+    failure = None if outcome == REPORT_REPORTED else (outcome if outcome in REPORT_FAILURES else REPORT_UNAVAILABLE)
     async with factory() as session:
-        node = (
-            await session.execute(
-                select(ComputeSession).where(ComputeSession.id == target.id, _same_launch(target)).with_for_update()
-            )
-        ).scalar_one_or_none()
-        if node is None or node.status not in ELIGIBLE_STATUSES:
-            # Stopped, failed or replaced while the report was in flight: a late reply changes nothing.
-            await session.rollback()
-            return
-        if outcome == REPORT_REPORTED:
-            node.heartbeat_at = received_at
-            node.report_failure = None
-            if policy in KNOWN_POLICY_STATES and (node.provider_metadata or {}).get("ssh_policy_status") != policy:
-                node.provider_metadata = {**(node.provider_metadata or {}), "ssh_policy_status": policy}
-        else:
-            node.report_failure = outcome if outcome in REPORT_FAILURES else REPORT_UNAVAILABLE
+        await record_node_report(
+            session,
+            node_id=target.id,
+            org_id=target.organization_id,
+            received_at=received_at,
+            policy=policy,
+            failure=failure,
+            report_round=ReportRound(
+                attempt=target.launch_attempt_id, binding=binding_doc(target.binding), claimed_at=claimed_at
+            ),
+        )
         await session.commit()
 
 
@@ -177,28 +192,26 @@ async def _report_one(factory, adapter, target: _Target, now: datetime, node_dea
     claimed.add(target.id)
     policy = None
     try:
-        result = await asyncio.wait_for(
-            adapter.report_vm(
-                target.instance_name,
-                target.zone,
-                gcp_project_id=target.gcp_project_id,
-                session_id=target.id,
-                sync_private_key=target.sync_private_key,
-                host_public_key=target.host_public_key,
-                provider_instance_id=target.provider_instance_id,
-                launch_attempt_id=target.launch_attempt_id,
-                sync_route=target.sync_route,
+        from app.services.work_node_contact import read_report
+
+        with records.within(node_deadline):
+            result = await asyncio.wait_for(
+                read_report(
+                    adapter,
+                    _binding(target),
+                    sync_private_key=target.sync_private_key,
+                    host_public_key=target.host_public_key,
+                    timeout=node_deadline,
+                ),
                 timeout=node_deadline,
-            ),
-            timeout=node_deadline,
-        )
+            )
         outcome, policy = result.outcome, result.ssh_policy_status
     except asyncio.TimeoutError:
         outcome = REPORT_UNREACHABLE
     except Exception as exc:
         logger.warning("Work node %d report raised %s", target.id, type(exc).__name__)
         outcome = REPORT_UNAVAILABLE
-    await _complete(factory, target, outcome, policy, datetime.now(timezone.utc))
+    await _complete(factory, target, outcome, policy, datetime.now(timezone.utc), now)
     claimed.discard(target.id)
 
 
@@ -232,7 +245,7 @@ async def report_round(
     # Claimed but cut off by the round budget: the attempt is recorded as a failure.
     for target in targets:
         if target.id in in_flight:
-            await _complete(factory, target, REPORT_UNREACHABLE, None, datetime.now(timezone.utc))
+            await _complete(factory, target, REPORT_UNREACHABLE, None, datetime.now(timezone.utc), now)
     for task in done:
         if task.exception() is not None:
             logger.warning("Work node report task failed: %s", type(task.exception()).__name__)

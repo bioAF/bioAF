@@ -132,4 +132,11 @@ class TerraformPlanParser:
             # number of apply_complete events Terraform will emit.
             "total": add_count + change_count + destroy_count,
             "resources": resources,
+            # Root outputs the plan would add, change or remove. Outputs live only in state, so a plan whose only
+            # changes are these still has to be applied for the outputs to exist.
+            "output_changes": sorted(
+                name
+                for name, change in (plan.get("output_changes") or {}).items()
+                if (change or {}).get("actions") not in (None, [], ["no-op"])
+            ),
         }

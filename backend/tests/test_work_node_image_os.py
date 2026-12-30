@@ -13,7 +13,13 @@ from pathlib import Path
 
 import pytest
 
-from app.services import environment_build_service as ebs
+from types import SimpleNamespace
+
+from app.adapters.image_build.aws import PACKER_VM_TEMPLATE_AWS
+from app.adapters.image_build.gcp import PACKER_VM_TEMPLATE
+
+# Each provider's own template, owned by its Image Build adapter.
+ebs = SimpleNamespace(PACKER_VM_TEMPLATE=PACKER_VM_TEMPLATE, PACKER_VM_TEMPLATE_AWS=PACKER_VM_TEMPLATE_AWS)
 
 REPO = Path(__file__).resolve().parents[2]
 HOST_POLICY = (REPO / "installer" / "host_os_policy.sh").read_text()
@@ -73,3 +79,33 @@ def test_each_new_image_records_its_base_os():
     assert re.fullmatch(r"[a-z0-9_-]{1,63}", "ubuntu-2604")
     aws = re.search(r"\n  tags\s*=\s*\{(.*?)\}", ebs.PACKER_VM_TEMPLATE_AWS, re.S).group(1)
     assert '"bioaf:base-os" = "ubuntu-26.04"' in aws
+
+
+@pytest.mark.parametrize("template", ["PACKER_VM_TEMPLATE", "PACKER_VM_TEMPLATE_AWS"])
+def test_both_templates_build_the_environment_with_the_one_shared_provisioner(template):
+    """Live (both clouds): an unprivileged create fell back to the build user's home, which no node user can read.
+    Both clouds use one provisioner (no per-cloud copy) that builds into the shared install."""
+    from app.adapters.image_build.base import CONDA_ENV_PROVISIONER
+
+    text = getattr(ebs, template)
+    assert text.count(CONDA_ENV_PROVISIONER) == 1
+    assert text.count("conda env create") == 1
+
+
+def test_the_environment_packages_install_without_root_and_finish_root_owned_and_readable():
+    """Conda packages may run their own scripts, so the template's packages install as a dedicated account with no
+    sudo (never root, never the sudo-capable build user); the result is then root-owned, readable by every user and
+    writable by none, and the account is removed."""
+    from app.adapters.image_build.base import CONDA_BUILD_USER, CONDA_ENV_COMMANDS
+
+    creates = [c for c in CONDA_ENV_COMMANDS if "conda env create" in c]
+    assert len(creates) == 1
+    # Live (AWS): sudo keeps the Packer user's working directory (/home/ubuntu, 0750), which conda's worker
+    # processes could not enter (BrokenProcessPool); the create runs from a directory every account can enter.
+    assert creates[0].startswith(f"cd / && sudo -u {CONDA_BUILD_USER} ")
+    assert "CONDA_ENVS_PATH=/opt/conda/envs" in creates[0]
+    assert all(f"-u {CONDA_BUILD_USER} " in c for c in CONDA_ENV_COMMANDS if "bin/conda " in c)
+    after = CONDA_ENV_COMMANDS[CONDA_ENV_COMMANDS.index(creates[0]) + 1 :]
+    assert "sudo chown -R root:root /opt/conda/envs" in after
+    assert "sudo chmod -R a+rX,go-w /opt/conda/envs" in after
+    assert any(c.startswith(f"sudo userdel --remove {CONDA_BUILD_USER}") for c in after)

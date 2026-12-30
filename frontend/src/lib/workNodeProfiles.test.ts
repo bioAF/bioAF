@@ -1,4 +1,4 @@
-import { resolveWorkNodeProfiles, WORK_NODE_PROFILE_ORDER } from "./workNodeProfiles";
+import { memoryLabel, resolveWorkNodeProfiles, WORK_NODE_PROFILE_ORDER } from "./workNodeProfiles";
 import type { MachineType } from "./types";
 
 const fullCatalog: MachineType[] = [
@@ -66,5 +66,38 @@ describe("resolveWorkNodeProfiles", () => {
     expect(byId.small.machineType?.name).toBe("e2-standard-4");
     expect(byId.medium.machineType).toBeNull();
     expect(byId.large.machineType).toBeNull();
+  });
+});
+
+describe("unavailable machine types (the API's provider resolution)", () => {
+  const v100Unavailable = fullCatalog.map((m) =>
+    m.name === "n1-standard-16-nvidia-tesla-v100"
+      ? { ...m, available: false, unavailable_reason: "fewer_vcpus_than_advertised" }
+      : m
+  );
+
+  it("never offers an unavailable machine type as a quick choice", () => {
+    const onlyV100 = v100Unavailable.filter((m) => m.name !== "n1-standard-8-nvidia-tesla-t4");
+    const gpu = resolveWorkNodeProfiles(onlyV100).find((p) => p.id === "gpu");
+    expect(gpu?.machineType).toBeNull();
+  });
+
+  it("still resolves the available GPU when another is unavailable", () => {
+    const gpu = resolveWorkNodeProfiles(v100Unavailable).find((p) => p.id === "gpu");
+    expect(gpu?.machineType?.name).toBe("n1-standard-8-nvidia-tesla-t4");
+  });
+
+  it("treats a machine type without an availability field (an older API) as available", () => {
+    const profiles = resolveWorkNodeProfiles(fullCatalog);
+    expect(profiles.find((p) => p.id === "gpu")?.machineType?.name).toBe("n1-standard-8-nvidia-tesla-t4");
+  });
+});
+
+describe("memoryLabel", () => {
+  it("shows the provider's unit, and GB when none is given", () => {
+    expect(memoryLabel(32, "GiB")).toBe("32 GiB");
+    expect(memoryLabel(16, "GB")).toBe("16 GB");
+    expect(memoryLabel(16)).toBe("16 GB");
+    expect(memoryLabel(16, null)).toBe("16 GB");
   });
 });

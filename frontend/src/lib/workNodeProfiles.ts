@@ -99,7 +99,18 @@ function largestInCategory(machineTypes: MachineType[], category: string): Machi
   return items.reduce((max, m) => (m.cpu * m.memory_gb > max.cpu * max.memory_gb ? m : max));
 }
 
-export function resolveWorkNodeProfiles(machineTypes: MachineType[]): WorkNodeProfile[] {
+/** Whether a machine type can be launched on this installation's cloud (older APIs say nothing: yes). */
+/** A memory size in the unit its provider states it in ("GB" when the API gives none, as before). */
+export function memoryLabel(memory: number, unit?: string | null): string {
+  return `${memory} ${unit || "GB"}`;
+}
+
+export function isMachineAvailable(machineType: MachineType): boolean {
+  return machineType.available !== false;
+}
+
+export function resolveWorkNodeProfiles(allMachineTypes: MachineType[]): WorkNodeProfile[] {
+  const machineTypes = allMachineTypes.filter(isMachineAvailable);
   const tiers: WorkNodeProfile[] = CPU_TIERS.map((spec) => ({
     id: spec.id,
     label: spec.label,

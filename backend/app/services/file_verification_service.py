@@ -128,6 +128,12 @@ _RESOLVED_IDENTITY = "resolved_identity"
 _UNPROVEN = "unproven-copy"
 
 
+def _is_md5(value) -> bool:
+    import re
+
+    return isinstance(value, str) and bool(re.fullmatch(r"[0-9a-fA-F]{32}", value))
+
+
 def _carry_resolved_identity(record, destination, *, source, proven_copy: bool) -> None:
     """Follow a File move with its resolved identity, only for a proven copy of the resolved object.
 
@@ -145,12 +151,91 @@ def _carry_resolved_identity(record, destination, *, source, proven_copy: bool) 
         and source.uri == resolved.get("uri")
         and source.version == resolved.get("version")
     )
+    digest = {"md5": resolved["md5"]} if _is_md5(resolved.get("md5")) else {}
     carried = (
-        {"uri": destination.uri, "version": destination.version, "size_bytes": destination.size_bytes}
+        {"uri": destination.uri, "version": destination.version, "size_bytes": destination.size_bytes, **digest}
         if proven
-        else {"uri": destination.uri, "version": _UNPROVEN, "size_bytes": resolved.get("size_bytes")}
+        else {"uri": destination.uri, "version": _UNPROVEN, "size_bytes": resolved.get("size_bytes"), **digest}
     )
     record.discovery_context = {**context, _RESOLVED_IDENTITY: carried}
+
+
+@dataclass(frozen=True)
+class RecordedVersion:
+    """What a File's verification record says about its bytes, the one decision every reader uses.
+
+    ``identity``: the exact object version it was registered with, still its stored object. ``invalidated``:
+    the record named a version that no longer stands (a move published unproven bytes, or the record names
+    another object than the File's): its bytes must never be served or moved as the File's. Neither: a
+    legacy File with no recorded version (nothing to pin; ordinary access)."""
+
+    identity: object | None = None
+    invalidated: bool = False
+
+
+class NotServable(Exception):
+    """The File's recorded evidence no longer proves its stored bytes: they are never served as the File's."""
+
+
+async def serving_evidence(session: AsyncSession, file: File) -> dict:
+    """Everything recorded that ``servable_version`` decides on, from the database alone: the File's place and
+    deletion state and its verification evidence. Two equal snapshots mean the decision still stands."""
+    record = await current_record(session, file.id)
+    context = (record.discovery_context or {}) if record is not None else {}
+    return {
+        "uri": file.storage_uri or file.gcs_uri,
+        "storage_deleted": bool(file.storage_deleted),
+        "deleted": file.deleted_at is not None,
+        "resolved": context.get(_RESOLVED_IDENTITY),
+        "status": record.status if record is not None else None,
+        "observed": [record.observed_uri, record.observed_object_version, record.observed_checksum]
+        if record is not None
+        else None,
+        "expected": record.expected_checksum if record is not None else None,
+    }
+
+
+async def servable_version(session: AsyncSession, file: File, adapter):
+    """The one decision of which stored version may be served as ``file``, made once per read for content,
+    download and Work Node staging alike: its recorded version, pinned (``pinned_identity``: the immutable
+    version every caller reads, signs or copies, never re-pinned); for evidence a move invalidated, the live
+    object only when it is positively proven to be the File's recorded bytes (``recorded_bytes_evidence``
+    True), pinned the same way; None for a legacy File with no recorded version. Every answer is only for
+    storage that keeps versions, the documented support decision, which the storage BAL enforces in exactly
+    those two calls (``pinned_identity``, and ``require_kept_versions`` for a legacy File): ``UnpinnableVersion``
+    otherwise. Raises ``NotServable`` otherwise."""
+    if file.storage_deleted or file.deleted_at is not None:
+        raise NotServable()  # its bytes are gone, or the File is: nothing is served as it
+    recorded = await recorded_version(session, file)
+    if recorded.identity is not None:
+        return await adapter.pinned_identity(recorded.identity)
+    if not recorded.invalidated:
+        await adapter.require_kept_versions(file.storage_uri or file.gcs_uri)
+        return None
+    live = await adapter.current_identity(file.storage_uri or file.gcs_uri)
+    if await recorded_bytes_evidence(session, file, live) is True:
+        return await adapter.pinned_identity(live)
+    raise NotServable()
+
+
+async def recorded_version(session: AsyncSession, file: File) -> RecordedVersion:
+    from app.adapters.models import ObjectIdentity
+
+    record = await current_record(session, file.id)
+    resolved = ((record.discovery_context or {}).get(_RESOLVED_IDENTITY) or {}) if record else {}
+    if not resolved:
+        return RecordedVersion()
+    version, uri = resolved.get("version"), resolved.get("uri")
+    if not uri or not version or version == _UNPROVEN:
+        return RecordedVersion(invalidated=True)
+    current = file.storage_uri or file.gcs_uri
+    if current and uri != current:
+        return RecordedVersion(invalidated=True)
+    return RecordedVersion(
+        identity=ObjectIdentity(
+            uri=uri, size_bytes=int(resolved.get("size_bytes") or file.size_bytes or 0), version=version
+        )
+    )
 
 
 async def recorded_bytes_evidence(session: AsyncSession, file: File, identity: "ObjectIdentity") -> bool | None:
@@ -162,8 +247,13 @@ async def recorded_bytes_evidence(session: AsyncSession, file: File, identity: "
     if record is None:
         return None
     resolved = (record.discovery_context or {}).get(_RESOLVED_IDENTITY) or {}
-    if resolved.get("uri") == identity.uri and resolved.get("version"):
+    # A resolved identity a move left unproven names no version: it is no evidence either way, and the
+    # observation or checksum below can still prove (or disprove) the bytes.
+    if resolved.get("uri") == identity.uri and resolved.get("version") and resolved["version"] != _UNPROVEN:
         return resolved["version"] == identity.version
+    # The provider's own digest recorded at registration, against the provider's digest of this object.
+    if resolved.get("uri") == identity.uri and _is_md5(resolved.get("md5")) and identity.native_md5:
+        return resolved["md5"].lower() == identity.native_md5.lower()
     if record.status == VERIFIED and record.observed_uri == identity.uri and record.observed_object_version:
         return record.observed_object_version == identity.version
     if record.expected_checksum and identity.native_md5:
@@ -258,8 +348,13 @@ class FileVerificationService:
         *,
         expected_size: int | None = None,
         expected_version: str | None = None,
+        expected_md5: str | None = None,
     ) -> str:
         """Start a registered file on its way to readiness, in the registering transaction.
+
+        ``expected_md5``: the provider's own digest of the resolved version, when the caller read one. It is
+        kept with the resolved identity as independent evidence: a later copy whose own provider digest
+        equals it is proven to be the File's bytes even after a move left the version unproven.
 
         Returns ``ready``, ``already_ready``, ``pending`` (the worker or discovery continues),
         ``checksum_mismatch``, or ``failed``. Only a metadata read happens here: an explicit MD5 is
@@ -287,6 +382,7 @@ class FileVerificationService:
                         "uri": file.storage_uri or file.gcs_uri,
                         "version": expected_version,
                         "size_bytes": expected_size,
+                        **({"md5": expected_md5.lower()} if _is_md5(expected_md5) else {}),
                     },
                 }
                 await session.flush()

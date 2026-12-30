@@ -6474,6 +6474,16 @@
    "evidence": [],
    "route": "none"
   },
+  "test_storage_range_digest.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
+  "test_storage_relay.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
   "test_storage_staging_image.py": {
    "category": "no_database",
    "evidence": [],
@@ -7239,7 +7249,33 @@
    ],
    "route": "rollback_candidate"
   },
+  "test_work_node_acceptance.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:client",
+    "fixture:db_engine",
+    "fixture:session",
+    "async_session_factory",
+    "http requests use their own sessions"
+   ],
+   "route": "committed_reset_candidate"
+  },
   "test_work_node_build_zone.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
+  "test_work_node_catalog.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:client",
+    "fixture:db_engine",
+    "fixture:session",
+    "http requests use their own sessions"
+   ],
+   "route": "committed_reset_candidate"
+  },
+  "test_work_node_copy_wrapper.py": {
    "category": "no_database",
    "evidence": [],
    "route": "none"
@@ -7248,6 +7284,15 @@
    "category": "no_database",
    "evidence": [],
    "route": "none"
+  },
+  "test_work_node_evidence_invariants.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session",
+    "async_session_factory"
+   ],
+   "route": "committed_reset_candidate"
   },
   "test_work_node_experiment_link.py": {
    "category": "real_commit",
@@ -7259,10 +7304,65 @@
    ],
    "route": "committed_reset_candidate"
   },
+  "test_work_node_file_work.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:client",
+    "fixture:db_engine",
+    "fixture:session",
+    "async_session_factory",
+    "http requests use their own sessions"
+   ],
+   "route": "committed_reset_candidate"
+  },
+  "test_work_node_host_verification.py": {
+   "category": "single_connection",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session"
+   ],
+   "route": "rollback_candidate"
+  },
+  "test_work_node_image_build.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session",
+    "async_session_factory"
+   ],
+   "route": "committed_reset_candidate"
+  },
   "test_work_node_image_os.py": {
    "category": "no_database",
    "evidence": [],
    "route": "none"
+  },
+  "test_work_node_journal.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
+  "test_work_node_launch_inputs.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:client",
+    "fixture:db_engine",
+    "fixture:session",
+    "http requests use their own sessions"
+   ],
+   "route": "committed_reset_candidate"
+  },
+  "test_work_node_lifecycle.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:client",
+    "fixture:db_engine",
+    "fixture:session",
+    "async_session_factory",
+    "create_task",
+    "http requests use their own sessions"
+   ],
+   "route": "committed_reset_candidate"
   },
   "test_work_node_login_key.py": {
    "category": "real_commit",
@@ -7270,7 +7370,28 @@
     "fixture:client",
     "fixture:db_engine",
     "fixture:session",
+    "async_session_factory",
     "http requests use their own sessions"
+   ],
+   "route": "committed_reset_candidate"
+  },
+  "test_work_node_notebook_isolation.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:client",
+    "fixture:db_engine",
+    "fixture:session",
+    "async_session_factory",
+    "http requests use their own sessions"
+   ],
+   "route": "committed_reset_candidate"
+  },
+  "test_work_node_placement.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session",
+    "async_session_factory"
    ],
    "route": "committed_reset_candidate"
   },
@@ -7281,6 +7402,27 @@
     "fixture:session"
    ],
    "route": "rollback_candidate"
+  },
+  "test_work_node_recovery_regressions.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:client",
+    "fixture:db_engine",
+    "fixture:session",
+    "async_session_factory",
+    "create_task",
+    "http requests use their own sessions"
+   ],
+   "route": "committed_reset_candidate"
+  },
+  "test_work_node_release.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session",
+    "async_session_factory"
+   ],
+   "route": "committed_reset_candidate"
   },
   "test_work_node_report.py": {
    "category": "no_database",
@@ -7308,6 +7450,22 @@
    ],
    "route": "committed_reset_candidate"
   },
+  "test_work_node_safety_gates.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:client",
+    "fixture:db_engine",
+    "fixture:session",
+    "async_session_factory",
+    "http requests use their own sessions"
+   ],
+   "route": "committed_reset_candidate"
+  },
+  "test_work_node_save.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
   "test_work_node_ssh_trust.py": {
    "category": "no_database",
    "evidence": [],
@@ -7320,6 +7478,21 @@
     "fixture:db_engine",
     "fixture:session",
     "http requests use their own sessions"
+   ],
+   "route": "committed_reset_candidate"
+  },
+  "test_work_node_startup.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
+  "test_work_node_stop_claim.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session",
+    "async_session_factory",
+    "create_task"
    ],
    "route": "committed_reset_candidate"
   },
@@ -7336,6 +7509,15 @@
     "fixture:session",
     "async_session_factory",
     "http requests use their own sessions"
+   ],
+   "route": "committed_reset_candidate"
+  },
+  "test_work_node_upgrade.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session",
+    "async_session_factory"
    ],
    "route": "committed_reset_candidate"
   },

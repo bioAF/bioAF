@@ -15,6 +15,8 @@ from app.adapters.models import ServiceState
 # Session types whose launch, readiness and cleanup this lifecycle manages. Work Nodes ("ssh") and
 # headless executions have their own lifecycles.
 INTERACTIVE_SESSION_TYPES = ("jupyter", "rstudio")
+# A Work Node's rows: never reached through a notebook lookup or the notebook Stop statement.
+WORK_NODE_SESSION_TYPE = "ssh"
 
 # Node provisioning, image download, initialization, and an address, all together.
 STARTUP_DEADLINE = timedelta(minutes=30)

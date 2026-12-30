@@ -55,7 +55,9 @@ aws_iam_policy_document() {
     owned="\"StringEquals\":{\"aws:ResourceTag/bioaf:installation\":\"${id}\"}"
     tagged="\"StringEquals\":{\"aws:RequestTag/bioaf:installation\":\"${id}\"}"
     # Denials shared by the app and every role it creates.
-    retag='{"Sid":"DenyOwnershipRetag","Effect":"Deny","Action":["ec2:CreateTags","ec2:DeleteTags"],"Resource":"*","Condition":{"Null":{"ec2:CreateAction":"true"},"ForAnyValue:StringEquals":{"aws:TagKeys":["bioaf:installation"]}}}'
+    # Ownership and Work Node identity tags (session, owner, launch and the host key fingerprint an operator
+    # verifies a node against) are set only at creation: no later change, removal or bulk tag deletion.
+    retag='{"Sid":"DenyOwnershipRetag","Effect":"Deny","Action":["ec2:CreateTags","ec2:DeleteTags"],"Resource":"*","Condition":{"Null":{"ec2:CreateAction":"true"},"ForAnyValue:StringEquals":{"aws:TagKeys":["bioaf:installation","bioaf-host-key-sha256","bioaf-session","bioaf-user","bioaf-launch"]}}},{"Sid":"DenyBulkTagDelete","Effect":"Deny","Action":"ec2:DeleteTags","Resource":"*","Condition":{"Null":{"aws:TagKeys":"true"}}}'
     share='{"Sid":"DenySharing","Effect":"Deny","Action":["ec2:ModifyImageAttribute","ec2:ModifySnapshotAttribute"],"Resource":"*"}'
     logdel='{"Sid":"DenyLogHistoryDelete","Effect":"Deny","Action":"logs:DeleteLogGroup","Resource":"*"}'
     case "$name" in
@@ -80,6 +82,7 @@ JSON
         cat <<JSON
 {"Version":"2012-10-17","Statement":[
 {"Sid":"Objects","Effect":"Allow","Action":["s3:GetObject","s3:PutObject","s3:DeleteObject"],"Resource":"arn:aws:s3:::bioaf-*/*","Condition":{"StringEquals":{"aws:ResourceAccount":"${a}"}}},
+{"Sid":"WorkNodeObjectVersions","Effect":"Allow","Action":"s3:GetObjectVersion","Resource":"arn:aws:s3:::bioaf-*/*","Condition":{"StringEquals":{"aws:ResourceAccount":"${a}"},"ArnLike":{"aws:PrincipalArn":["arn:aws:iam::${a}:role/bioaf-work-node-??????","arn:aws:iam::${a}:role/bioaf/bioaf-work-node-??????"]}}},
 {"Sid":"Buckets","Effect":"Allow","Action":["s3:ListBucket","s3:GetBucketLocation"],"Resource":"arn:aws:s3:::bioaf-*","Condition":{"StringEquals":{"aws:ResourceAccount":"${a}"}}}
 ]}
 JSON

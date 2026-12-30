@@ -596,6 +596,14 @@ NORMAL_STEPS = [
         "Infrastructure definition notice not reconciled: %s",
     ),
     Step("install_metrics", install_metrics, "optional", "Installation metrics state not reconciled: %s"),
+    # The Work Node ownership handoff: this container records itself as the installation's one backend before any
+    # Work Node work starts, so reads a replaced container left open can be reconciled (never by elapsed time).
+    Step(
+        "work_node_backend",
+        _committed("app.services.work_node_lifecycle", "register_backend"),
+        "optional",
+        "Work Node backend handoff not recorded (reads a replaced container left open stay unresolved): %s",
+    ),
 ]
 
 

@@ -444,8 +444,21 @@ class GcsStorageProvider(StorageProvider):
             raise ValidationError("A Cloud Storage object version must be a generation")
         return shell_join(["sh", "-c", _VERIFIED_FETCH, "sh", self._remote(uri), absolute_path(local_path), generation])
 
+    def cli_copy_in_version_setup(self) -> str:
+        # The verified fetch defined once as a shell function: each staged object adds one short call.
+        return f'bioaf_fetch_version() {{ sh -c {shell_word(_VERIFIED_FETCH)} sh "$1" "$2" "$3"; }}'
+
+    def cli_copy_in_version_call(self, uri: str, local_path: str, version: str) -> str:
+        generation = version.removeprefix("generation:")
+        if not version.startswith("generation:") or not generation.isdigit():
+            raise ValidationError("A Cloud Storage object version must be a generation")
+        return shell_join(["bioaf_fetch_version", self._remote(uri), absolute_path(local_path), generation])
+
     def cli_copy_out(self, local_path: str, uri: str) -> str:
         return shell_join(["gcloud", "storage", "cp", "-r", self._source(absolute_path(local_path)), self._remote(uri)])
+
+    def cli_upload_stdin(self, uri: str, size_bytes: int) -> str:
+        return shell_join(["gcloud", "storage", "cp", "-", self._remote(uri)])
 
     def cli_copy_out_file(self, local_path: str, uri: str) -> str:
         return shell_join(["gcloud", "storage", "cp", self._source(absolute_path(local_path)), self._remote(uri)])
@@ -804,6 +817,19 @@ class GcsStorageProvider(StorageProvider):
         creds = await self._get_credentials()
         return await asyncio.to_thread(self._gcs_get_object_metadata, uri, creds)
 
+    def normalized_read_error(self, exc: Exception, uri: str) -> Exception:
+        from google.api_core import exceptions as gexc
+
+        from app.adapters.models import StorageAccessDenied, StorageObjectNotFound, StorageUnavailable
+
+        if isinstance(exc, gexc.NotFound):
+            return StorageObjectNotFound(uri)
+        if isinstance(exc, (gexc.Forbidden, gexc.Unauthorized, gexc.PermissionDenied)):
+            return StorageAccessDenied(uri, type(exc).__name__)
+        if isinstance(exc, gexc.GoogleAPICallError):
+            return StorageUnavailable(uri, type(exc).__name__)
+        return super().normalized_read_error(exc, uri)
+
     async def object_identity(self, uri: str) -> ObjectIdentity:
         if self.is_local:
             size, version = await asyncio.to_thread(self._local_fs().identity, uri)
@@ -828,6 +854,35 @@ class GcsStorageProvider(StorageProvider):
             chunk_size=chunk_size,
             on_progress=on_progress,
         )
+
+    async def open_relay(self, uri: str, size: int, resume: dict | None = None):
+        from app.adapters.storage.relay import open_gcs_relay, open_local_relay
+
+        if self.is_local:
+            return await asyncio.to_thread(open_local_relay, self._local_fs(), uri, size, resume)
+        return await open_gcs_relay(self, uri, size, resume)
+
+    async def abandon_relay(self, uri: str, resume: dict) -> None:
+        from app.adapters.storage.relay import abandon_gcs_relay, abandon_local_relay
+
+        if self.is_local:
+            await asyncio.to_thread(abandon_local_relay, self._local_fs(), resume)
+            return
+        await abandon_gcs_relay(resume)
+
+    async def range_sha256(self, identity: ObjectIdentity, offset: int, length: int) -> str:
+        from app.adapters.storage.digest import ordered_range_sha256
+
+        if offset < 0 or length < 0 or offset + length > identity.size_bytes:
+            raise ValueError("range outside the object")
+        if self.is_local:
+            read, close = await asyncio.to_thread(
+                self._local_fs().open_version_at, identity.uri, identity.version, offset
+            )
+        else:
+            creds = await self._get_credentials()
+            read, close = self._gcs_generation_reader(identity, creds, start=offset)
+        return await ordered_range_sha256(read, close, uri=identity.uri, length=length)
 
     async def read_version(self, identity: ObjectIdentity, *, max_bytes: int) -> bytes:
         if identity.size_bytes > max_bytes:
@@ -879,6 +934,28 @@ class GcsStorageProvider(StorageProvider):
         creds = await self._get_credentials()
         return await asyncio.to_thread(self._gcs_generate_signed_url, uri, method, expiry_seconds, content_type, creds)
 
+    async def sign_version_read(self, identity: ObjectIdentity, *, expiry_seconds: int = 3600) -> str:
+        from app.adapters.models import UnpinnableVersion
+
+        if self.is_local and identity.version.startswith("local:"):
+            # The local store's own version stamp, already compared with the object by the caller.
+            return await self.generate_signed_url(identity.uri, method="GET", expiry_seconds=expiry_seconds)
+        if not identity.version.startswith("generation:"):
+            raise UnpinnableVersion("only a GCS generation can be pinned")
+        generation = int(identity.version.split(":", 1)[1])
+        if self.is_local:
+            return await self.generate_signed_url(identity.uri, method="GET", expiry_seconds=expiry_seconds)
+        creds = await self._get_credentials()
+
+        def sign() -> str:
+            bucket, key = self._parse_uri(identity.uri)
+            blob = self._get_gcs_client(creds).bucket(bucket).blob(key, generation=generation)
+            return blob.generate_signed_url(
+                version="v4", expiration=expiry_seconds, method="GET", generation=generation
+            )
+
+        return await asyncio.to_thread(sign)
+
     async def sign_download(self, uri: str, *, max_ttl_seconds: int, min_ttl_seconds: int) -> SignedDownload:
         # A V4 link's lifetime is its own X-Goog-Expires, not the signing token's. The clock is
         # read before signing, so the advertised expiry is never later than the real one.
@@ -893,10 +970,11 @@ class GcsStorageProvider(StorageProvider):
         content_type: str = "application/octet-stream",
         size_bytes: int | None = None,
         origin: str | None = None,
+        create_only: bool = False,
     ) -> str:
         creds = await self._get_credentials()
         return await asyncio.to_thread(
-            self._gcs_create_resumable_upload_url, uri, content_type, size_bytes, origin, creds
+            self._gcs_create_resumable_upload_url, uri, content_type, size_bytes, origin, creds, create_only
         )
 
     # -- Direct-upload sessions: GCS resumable sessions (11F/11G) --
@@ -1385,14 +1463,15 @@ class GcsStorageProvider(StorageProvider):
             uri=uri, size_bytes=blob.size or 0, version=f"generation:{blob.generation}", native_md5=native
         )
 
-    def _gcs_generation_reader(self, identity: ObjectIdentity, creds):
-        """Ordered ranged reads of exactly the identified generation; a replaced object is ObjectChanged."""
+    def _gcs_generation_reader(self, identity: ObjectIdentity, creds, *, start: int = 0):
+        """Ordered ranged reads of exactly the identified generation (from ``start``); a replaced object is
+        ObjectChanged."""
         from google.api_core.exceptions import Forbidden, NotFound, PreconditionFailed
 
         bucket, key = self._parse_uri(identity.uri)
         generation = int(identity.version.partition(":")[2])
         blob = self._get_gcs_client(creds).bucket(bucket).blob(key, generation=generation)
-        offset = 0
+        offset = start
 
         def read(n: int) -> bytes:
             nonlocal offset
@@ -1461,10 +1540,14 @@ class GcsStorageProvider(StorageProvider):
             limits=() if project_number is not None else ("owner",),
         )
 
-    def _gcs_create_resumable_upload_url(self, uri: str, content_type, size_bytes, origin, creds) -> str:
+    def _gcs_create_resumable_upload_url(
+        self, uri: str, content_type, size_bytes, origin, creds, create_only: bool = False
+    ) -> str:
         bucket, key = self._parse_uri(uri)
         blob = self._get_gcs_client(creds).bucket(bucket).blob(key)
-        return blob.create_resumable_upload_session(content_type=content_type, size=size_bytes, origin=origin)
+        # create_only: the session can publish only where no object is (generation 0), never replace one.
+        extra = {"if_generation_match": 0} if create_only else {}
+        return blob.create_resumable_upload_session(content_type=content_type, size=size_bytes, origin=origin, **extra)
 
     # -- Local mode implementations --
 

@@ -271,8 +271,10 @@ work.
   when its role is recreated. Roles the EKS cluster or a node group uses are the exception, at any
   path: see
   [A deleted cluster or node role](#a-deleted-cluster-or-node-role).
-- Packer removes a same-named AMI on rebuild and cleans up an AMI after a failed build only when the
-  image carries this installation's tag from creation. A same-named AMI from elsewhere stops the
-  build. Packer does not clean up an AMI if waiting for it to become available fails.
+- Every Work Node image build names its own AMI (the readable name, then the submission's own
+  suffix), so Packer never deregisters an AMI or deletes a snapshot on rebuild. Earlier ready builds
+  stay launchable and keep accruing snapshot storage charges until an operator retires them; nothing
+  expires automatically. See [Work Node images](work-node-images.md). Packer does not clean up an AMI
+  if waiting for it to become available fails.
 - These documents were checked with a static evaluator in the test suite, not with AWS's policy
   simulator or a live installation. Validate on a test account before production.

@@ -108,7 +108,9 @@ class FileOrganizationService:
         return {"bioaf-file-uuid": str(file_uuid), "bioaf-organization-id": str(org_id)}
 
     @staticmethod
-    async def publish_copy(session: AsyncSession, file, *, org_id: int, source_uri: str, destination_uri: str) -> tuple:
+    async def publish_copy(
+        session: AsyncSession, file, *, org_id: int, source_uri: str, destination_uri: str, source_identity=None
+    ) -> tuple:
         """Publish ``file``'s bytes at ``destination_uri`` create-only, under write admission.
 
         Returns ``(previous, destination, proven_copy)``: the pinned source identity (None when the
@@ -130,10 +132,15 @@ class FileOrganizationService:
         adapter = get_storage_adapter()
         owner = FileOrganizationService._owner_metadata(file.uuid, org_id)
         async with admitted(session, error=StorageWritesPaused, message=STORAGE_PAUSED):
-            try:
-                previous = await adapter.object_identity(source_uri)
-            except StorageObjectNotFound:
-                previous = None
+            if source_identity is not None:
+                # The caller's verified version: only exactly those bytes are published (a later object at
+                # the name makes the pinned copy refuse, never stand in).
+                previous = source_identity
+            else:
+                try:
+                    previous = await adapter.object_identity(source_uri)
+                except StorageObjectNotFound:
+                    previous = None
             for _attempt in range(2):
                 try:
                     observed = await adapter.inspect_object(destination_uri)

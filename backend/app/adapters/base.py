@@ -6,9 +6,21 @@ All service-layer code depends on these abstractions, never concrete implementat
 
 from abc import ABC, abstractmethod
 from collections.abc import Callable
-from typing import BinaryIO
+from collections.abc import Sequence
+from typing import TYPE_CHECKING, BinaryIO
 
 from app.adapters.capabilities import CapabilityNotSupported, ProviderCapabilities
+
+if TYPE_CHECKING:
+    from app.platform.work_node_evidence import LaunchFacts
+    from app.platform.work_node_inventory import (
+        LaunchOutcome,
+        Placement,
+        ReportEvidence,
+        ReportIdentities,
+        RequestOutcome,
+    )
+    from app.platform.work_node_journal import LaunchRequest
 from app.adapters.job_specs import JobSpec
 from app.adapters.task_cleanup import TaskCleanupOutcome, TaskCleanupResult
 from app.adapters.models import (
@@ -55,9 +67,15 @@ from app.adapters.models import (
     UploadedPart,
     UploadSessionGrant,
     UploadSessionStatus,
+    ServiceState,
     VmInfo,
     VmStatus,
 )
+
+
+# ``launch_target``'s ``discovery`` when the caller took none (it may then read the cloud itself). A launch always
+# passes what its own pre-lock ``launch_discovery`` returned, even None, so admission never reads the cloud.
+NOT_DISCOVERED: object = object()
 
 
 class ComputeProvider(ABC):
@@ -406,8 +424,21 @@ class StorageProvider(ABC):
         to ``local_path``; it fails, never falls back, when that version cannot be read."""
         raise NotImplementedError
 
+    def cli_copy_in_version_setup(self) -> str:
+        """Shell lines a script renders once before any ``cli_copy_in_version_call`` (shared helpers, so a
+        script staging many objects repeats only the short call). Empty when none is needed."""
+        return ""
+
+    def cli_copy_in_version_call(self, uri: str, local_path: str, version: str) -> str:
+        """``cli_copy_in_version`` for a script that rendered ``cli_copy_in_version_setup`` once."""
+        return self.cli_copy_in_version(uri, local_path, version)
+
     def cli_copy_out(self, local_path: str, uri: str) -> str:
         """Shell command to recursively copy ``local_path`` to a bucket ``uri`` in a container."""
+        raise NotImplementedError
+
+    def cli_upload_stdin(self, uri: str, size_bytes: int) -> str:
+        """Shell command that stores its standard input (exactly ``size_bytes``) as the object ``uri``."""
         raise NotImplementedError
 
     def cli_copy_out_file(self, local_path: str, uri: str) -> str:
@@ -775,6 +806,30 @@ class StorageProvider(ABC):
         """
         raise NotImplementedError
 
+    async def open_relay(self, uri: str, size: int, resume: dict | None = None):
+        """A resumable backend-side upload of exactly ``size`` bytes to the fresh object ``uri``
+        (``storage.relay.RelayUpload``). ``resume`` is an earlier relay's ``state()``; progress the store
+        cannot confirm is redone. Raises ``RelayStateInvalid`` when the state names another relay."""
+        raise NotImplementedError
+
+    async def abort_incomplete_uploads(self, prefix_uri: str) -> int:
+        """End every unfinished multipart upload under ``prefix_uri`` (an interrupted CLI copy leaves one, and
+        it keeps accruing storage). Returns how many were ended; a store without such uploads ends none."""
+        return 0
+
+    async def abandon_relay(self, uri: str, resume: dict) -> None:
+        """End the writer an earlier relay's ``state()`` names (an S3 multipart upload, a GCS resumable
+        session, a local staging file) so nothing more can arrive. An already ended writer is not an error."""
+        raise NotImplementedError
+
+    async def range_sha256(self, identity: ObjectIdentity, offset: int, length: int) -> str:
+        """SHA-256 of exactly ``length`` bytes at ``offset`` of the object version ``identity`` names.
+
+        Reads in bounded chunks off the event loop; a replaced object, a short range or a size change raises
+        ObjectChanged. For proving a large saved file one range at a time (Work Node Stop).
+        """
+        raise NotImplementedError
+
     async def read_version(self, identity: ObjectIdentity, *, max_bytes: int) -> bytes:
         """Exactly the bytes of the object version ``identity`` names (a staged chunk), at most
         ``max_bytes`` of them (ValueError when the version is larger). A replaced object, or a version
@@ -812,6 +867,48 @@ class StorageProvider(ABC):
         ``UNSUPPORTED``.
         """
         return ContainerObservation(presence=ContainerPresence.UNSUPPORTED, limits=("presence",))
+
+    async def is_current_version(self, identity: ObjectIdentity) -> bool:
+        """Whether the object now at ``identity.uri`` is exactly the recorded version, whatever form the
+        recorded version takes (the store's own comparison: an S3 ETag and its version ID name one object).
+        Raises only normalized errors (``StorageObjectNotFound``, ``StorageAccessDenied``, ``StorageUnavailable``)."""
+        return (await self.current_identity(identity.uri)).version == identity.version
+
+    async def current_identity(self, uri: str) -> ObjectIdentity:
+        """``object_identity`` for a serving decision, raising only normalized errors."""
+        try:
+            return await self.object_identity(uri)
+        except Exception as exc:
+            raise self.normalized_read_error(exc, uri) from exc
+
+    def normalized_read_error(self, exc: Exception, uri: str) -> Exception:
+        """The BAL's own error for a provider read error (each provider maps its SDK's errors)."""
+        from app.adapters.models import StorageAccessDenied, StorageObjectNotFound, StorageUnavailable
+
+        if isinstance(exc, (StorageObjectNotFound, StorageAccessDenied, StorageUnavailable)):
+            return exc
+        return StorageUnavailable(uri, type(exc).__name__)
+
+    async def require_kept_versions(self, uri: str) -> None:
+        """Raise ``UnpinnableVersion`` when the store holding ``uri`` does not keep object versions (the
+        documented support decision), with read errors normalized. GCS keeps generations and the local store its
+        own stamps, so by default every store does."""
+        return None
+
+    async def pinned_identity(self, identity: ObjectIdentity) -> ObjectIdentity:
+        """The immutable version ``identity`` names, in the form a pinned read or copy uses; raises
+        ``UnpinnableVersion`` when the store has none (the one decision for download and staging)."""
+        from app.adapters.models import UnpinnableVersion, immutable_version
+
+        if immutable_version(identity.version):
+            return identity
+        raise UnpinnableVersion("this version is not immutable")
+
+    async def sign_version_read(self, identity: ObjectIdentity, *, expiry_seconds: int = 3600) -> str:
+        """A time-limited signed read of exactly the object version ``identity`` names (a GCS generation, an S3
+        version ID, the local store's own stamp in local mode), never whatever is at its name later. The one
+        decision of what this store can pin: raises ``UnpinnableVersion`` for any other version (an S3 ETag)."""
+        raise NotImplementedError
 
     async def generate_signed_url(
         self,
@@ -852,6 +949,7 @@ class StorageProvider(ABC):
         content_type: str = "application/octet-stream",
         size_bytes: int | None = None,
         origin: str | None = None,
+        create_only: bool = False,
     ) -> str:
         """Create a resumable upload session URL the client PUTs bytes to directly.
 
@@ -1122,8 +1220,39 @@ class VmInstance(ABC):
         raise NotImplementedError("This VM backend cannot probe zone capacity")
 
 
+async def provision_first_candidate(provider, vm_spec: dict) -> VmInfo:
+    """The VmInstance ``provision`` primitive on a Work Node backend: one request to the first candidate.
+
+    No failover, journal or readiness: the Work Node lifecycle (``work_node_lifecycle.place``) owns those.
+    Raises when the provider refuses the request or its answer is uncertain.
+    """
+    target = await provider.launch_target(vm_spec)
+    outcome = await provider.send_request(
+        vm_spec, target.placements[0], idempotency=vm_spec.get("launch_attempt_id") or None
+    )
+    if outcome.kind != "created" or outcome.instance is None:
+        raise RuntimeError(f"VM request {outcome.kind}: {outcome.reason or outcome.detail or 'no answer'}")
+    instance = outcome.instance
+    return VmInfo(
+        instance_name=instance.name,
+        status=ServiceState.RUNNING if outcome.detail == "local" else ServiceState.STARTING,
+        zone=instance.zone,
+        access_url="ssh://127.0.0.1:22" if outcome.detail == "local" else None,
+        provider_details={
+            "provider_instance_id": instance.provider_instance_id,
+            "gcp_project_id": target.location if target.provider == "gce" else None,
+        },
+    )
+
+
 class WorkNodeProvider(ABC):
     """Abstract interface for work node VM backends (GCE)."""
+
+    @property
+    def is_local(self) -> bool:
+        """Simulated (local mode) Work Nodes have no VM to observe, contact, save or delete. Every backend
+        states it; callers read this typed property rather than inspecting the adapter."""
+        return False
 
     def capabilities(self) -> ProviderCapabilities:
         """Declare what this backend can do. Default: nothing (see ComputeProvider)."""
@@ -1133,9 +1262,39 @@ class WorkNodeProvider(ABC):
     async def launch_vm(self, vm_spec: dict) -> VmInfo:
         """Create and start a work-node VM. Returns a VmInfo."""
 
-    @abstractmethod
-    async def terminate_vm(self, instance_name: str, zone: str, **kwargs) -> TerminationResult:
-        """Sync outputs, then stop and delete a VM. Returns a TerminationResult."""
+    def output_sync_command(self, prefix_uri: str) -> str:
+        """The node-side command that copies /outputs to ``prefix_uri`` without following links."""
+        raise NotImplementedError(f"{type(self).__name__} cannot save Work Node outputs")
+
+    async def observe_instance(self, binding: dict, *, report=None):
+        """One read of a bound instance (``work_node_inventory.InstanceObservation``); never raises.
+
+        ``report`` (async, ``report(immutable_id, deletion=None)``): awaited with what the read meets before the rest
+        of it runs: another VM's ID under the bound name, or (``deletion``) the bound VM's deletion facts as each is
+        read, so the lifecycle persists them even when the read is then cut short. A ``report`` that raises ends the
+        read. Adapters collect facts only; the lifecycle decides."""
+        from app.platform.work_node_inventory import InstanceObservation
+
+        return InstanceObservation(state="unknown")
+
+    async def delete_instance(self, binding: dict, *, on_sent=None, report=None) -> bool | None:
+        """Request deletion of the bound instance by its recorded identity; True when accepted.
+
+        ``report``: as for ``observe_instance``, for any other VM's ID a pre-delete check reads (the deletion is then
+        refused, and the ID is reported first).
+
+        ``on_sent`` (async, given the provider's operation name) is awaited as soon as the provider has the
+        request as an operation, before its result is awaited. Acceptance is not confirmation: the Stop
+        owner confirms the instance is gone.
+        """
+        return False
+
+    async def settle_deletion(self, binding: dict, *, operation: str | None) -> str:
+        """What the provider's own record of exactly this deletion (``operation``, recorded when it was sent)
+        proves: ``"accepted"`` (it succeeded), ``"refused"`` (it finished with an error) or ``"unknown"``. No
+        recorded operation, another VM's operation or anything unreadable is unknown: an unrelated failure is
+        never evidence about this deletion, and neither is elapsed time. Never raises."""
+        return "unknown"
 
     @abstractmethod
     async def get_vm_status(self, instance_name: str, zone: str) -> VmStatus:
@@ -1145,31 +1304,105 @@ class WorkNodeProvider(ABC):
     async def list_vms(self, filters: dict | None = None) -> list[VmStatus]:
         """List active work node VMs."""
 
-    async def settle_launch(self, requests: list[dict], *, session_id: int):
-        """The settled outcome of a launch attempt from its recorded provider requests (LaunchOutcome).
+    async def launch_discovery(self, vm_spec: dict):
+        """Any cloud read ``launch_target`` needs, made by the launch before it locks anything and passed back to
+        ``launch_target`` as ``discovery``; None when the provider needs none or found nothing to read."""
+        return None
 
-        An attempt that recorded no request never reached the provider. Providers that can read
-        their request history override this; the default cannot prove anything else.
+    async def launch_target(self, vm_spec: dict, discovery=NOT_DISCOVERED):
+        """Where a new launch may place its VM (LaunchTarget), from one fresh deployment snapshot.
+
+        Raises ValidationError when the deployment is missing, malformed or mixed: no fallback.
         """
-        from app.platform.work_node_inventory import LaunchOutcome
+        from app.exceptions import ValidationError
 
-        return LaunchOutcome("none") if not requests else LaunchOutcome("unknown")
+        raise ValidationError(f"{type(self).__name__} cannot place Work Nodes")
 
-    async def report_vm(self, instance_name: str, zone: str, **kwargs):
-        """Read the node's liveness/policy report over its recorded verified route (NodeReportResult).
+    async def inspect_image(self, reference: dict) -> list | None:
+        """The images a launch reference names, as ``vm_image_policy.VmImageFacts`` (None: unreadable)."""
+        return None
 
-        The default cannot reach a node and says so; it never reports liveness it did not observe.
+    async def offered_zones(self, vm_spec: dict, target) -> set[str] | None:
+        """The target's zones that offer the requested machine; None when the provider has no such check
+        or the lookup failed (the provider's own refusal of a request is then authoritative)."""
+        return None
+
+    async def incompatible_image(self, vm_spec: dict, target) -> str | None:
+        """Why the pinned image cannot boot on the requested machine ("architecture", "boot_mode"), or None
+        when it can or the provider cannot say (its own refusal of a request is then authoritative)."""
+        return None
+
+    async def send_request(
+        self,
+        vm_spec: dict,
+        placement: "Placement",
+        *,
+        idempotency: str | None,
+        report: "ReportEvidence | None" = None,
+    ) -> "RequestOutcome":
+        """Send one candidate request and report what the provider's answer proves (RequestOutcome).
+
+        ``report``: awaited with everything known so far (operation, every immutable ID observed) each time an
+        observation adds evidence while the request is outstanding, before the final answer: a cancelled or
+        interrupted sender never loses evidence it had seen. ``RequestOutcome.reported`` carries every ID seen.
         """
-        from app.adapters.models import NodeReportResult
+        from app.exceptions import ValidationError
 
-        return NodeReportResult(outcome="unavailable")
+        raise ValidationError(f"{type(self).__name__} cannot place Work Nodes")
 
-    async def inventory_instances(self) -> list:
+    async def launch_facts(
+        self,
+        requests: "Sequence[LaunchRequest]",
+        *,
+        session_id: int,
+        attempt_id: str | None = None,
+        deployment: dict | None = None,
+        report: "ReportIdentities | None" = None,
+        inventory: bool = False,
+    ) -> "LaunchFacts":
+        """Every cloud fact about a launch's recorded requests, normalized and undecided (``LaunchFacts``): what each
+        request made, every instance reported for it, its visibility and its deletion state. ``report`` is awaited
+        with each newly observed (request key, immutable ID) before the read goes on; when it fails the read stops.
+        ``inventory``: also list the recorded ``deployment`` (never the current configuration) for every VM of this
+        launch (``work_node_evidence.with_listing``, through ``inventory_instances``), page by page.
+        Providers collect facts only: every decision is ``work_node_evidence.launch_verdict``'s. The default reads
+        nothing, so it proves nothing."""
+        from app.platform.work_node_evidence import REQUEST_UNKNOWN, LaunchFacts
+        from app.platform.work_node_journal import coerce_requests
+
+        live = [r for r in coerce_requests(requests) if r.state != "refused"]
+        return LaunchFacts(requests={r.key: REQUEST_UNKNOWN for r in live}, complete=not live and not inventory)
+
+    async def settle_launch(
+        self,
+        requests: "Sequence[LaunchRequest]",
+        *,
+        session_id: int,
+        attempt_id: str | None = None,
+        deployment: dict | None = None,
+    ) -> "LaunchOutcome":
+        """A launch's outcome from its requests alone: this provider's facts judged by the one shared decision
+        (``launch_verdict``). Not overridden by any provider (the BAL contract test checks it): providers supply
+        ``launch_facts`` only. The lifecycle decides with the launch's full journal through the same verdict."""
+        from types import SimpleNamespace
+
+        from app.platform.work_node_evidence import launch_verdict, outcome_of
+        from app.platform.work_node_journal import coerce_requests
+
+        facts = await self.launch_facts(requests, session_id=session_id, attempt_id=attempt_id, deployment=deployment)
+        journal = SimpleNamespace(requests=tuple(coerce_requests(requests)), removal=None)
+        return outcome_of(launch_verdict(journal, facts), facts)
+
+    async def inventory_instances(self, deployment: dict | None = None, *, session_id=None, on_page=None) -> list:
         """Every existing bioAF Work Node instance in this installation, as ManagedInstance records.
 
         Used by the first-update gate (``app.services.work_node_readiness``). Unlike ``list_vms`` it
         raises ``InventoryUnavailable`` instead of returning an empty list when the provider cannot
         answer. The default raises: a backend that cannot inventory its nodes cannot prove safety.
+        ``deployment``: list that recorded deployment (``location`` the GCP project, ``region`` the AWS Region) instead
+        of the configured one. ``session_id``: only that work node's instances. ``on_page``: awaited with each page's
+        records (including any without an immutable ID) before the next page is read; a page that cannot be read
+        raises after the earlier ones were passed.
         """
         from app.platform.work_node_inventory import InventoryUnavailable
 

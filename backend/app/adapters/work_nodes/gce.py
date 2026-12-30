@@ -6,53 +6,46 @@ Supports local/mock mode for development and real GCE API for production.
 
 import asyncio
 import logging
-import posixpath
 import uuid
+from dataclasses import dataclass
 from datetime import datetime, timezone
 
 from app.config import compute_mode_for
 from app.settings_contract import ComputeMode, is_simulated
-from app.adapters.base import VmInstance, WorkNodeProvider
+from app.adapters.base import NOT_DISCOVERED, VmInstance, WorkNodeProvider
 from app.adapters.capabilities import ProviderCapabilities
 from app.adapters.models import (
-    NodeReportResult,
     StoredObject,
     TerminationResult,
     VmInfo,
     VmStatus,
     to_service_state,
 )
-from app.adapters.session_status import update_compute_session
-from app.adapters.work_nodes.sshd_policy import sshd_policy_install_lines
-from app.adapters.work_nodes.node_ssh import (
-    STOP_DELETE_UNCONFIRMED,
-    STOP_SAVE_FAILED,
-    STOP_STATE_UNKNOWN,
-    REPORT_MISMATCH,
-    REPORT_REPORTED,
-    REPORT_UNAVAILABLE,
-    REPORT_UNREACHABLE,
-    NodeSyncError,
-    host_key_install_lines,
-    read_node_report,
-    report_error_outcome,
-    run_sync_command,
-    sync_outputs_command,
-)
 from app.exceptions import ValidationError
-from app.platform.git_trust import (
-    LEGACY_UNVERIFIED_OPTIONS,
-    STRICT_OPTIONS,
-    github_known_hosts,
-    ssh_host,
-    write_known_hosts_lines,
-)
 from app.adapters.storage.gcs import gcs_cli_source, gcs_fetch_command
-from app.platform.shell_args import ShellExpr, safe_relative_path, shell_join, shell_word
+from app.platform.shell_args import shell_join
+from app.adapters.work_nodes.startup import EACH_FILE, StartupTooling, render_startup_script
 from app.adapters.credentials.credential_injector import load_gcp_credentials
-from app import runtime
+
+from collections.abc import Sequence
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from app.platform.work_node_evidence import LaunchFacts
+    from app.platform.work_node_inventory import Placement, ReportEvidence, ReportIdentities, RequestOutcome
+    from app.platform.work_node_journal import LaunchRequest
 
 logger = logging.getLogger("bioaf.adapters.work_nodes.gce")
+
+# How long one candidate request waits for GCE to finish its insert operation before it is uncertain.
+INSERT_WAIT_SECONDS = 120
+# Seconds between refreshes of an insert operation while it is waited on (each refresh's target is evidence).
+INSERT_POLL_INTERVAL = 2.0
+# The insert operation error codes that prove a zone had no capacity for the request.
+_STOCKOUT_CODES = {"ZONE_RESOURCE_POOL_EXHAUSTED", "ZONE_RESOURCE_POOL_EXHAUSTED_WITH_DETAILS"}
+
+# The order a launch tries the configured region's zones in (avoiding -a, often capacity-constrained).
+GCE_ZONE_SUFFIXES = ("b", "c", "f", "a")
 
 # In-memory session store for local mode
 _local_vms: dict[str, dict] = {}
@@ -124,253 +117,51 @@ def _termination_result_from_dict(d: dict) -> TerminationResult:
 
 
 # The loop variable `find -exec sh -c '...' sh {} +` binds each found name to.
-_EACH_FILE = ShellExpr('"$f"')
+_EACH_FILE = EACH_FILE
 
 
-def _capture_each(scripts_prefix: str) -> str:
+def _gcs_tags(metadata: dict[str, str]) -> list[str]:
+    """gsutil's top-level header options writing ``metadata`` as each object's custom metadata."""
+    return [word for k, v in metadata.items() for word in ("-h", f"x-goog-meta-{k}:{v}")]
+
+
+def _capture_each(scripts_prefix: str, metadata: dict[str, str]) -> str:
     """The per-file copy `find -exec sh -c` runs: each found name is an argument, never re-parsed."""
-    copy = shell_join(["gsutil", "cp", gcs_cli_source(_EACH_FILE), scripts_prefix])
+    copy = shell_join(["gsutil", *_gcs_tags(metadata), "cp", gcs_cli_source(_EACH_FILE), scripts_prefix])
     return f"for f do {copy} || exit 1; done"
 
 
+def _gcs_commands():
+    """The storage BAL's GCS command builder (pure command text; no client or configuration is used)."""
+    from app.adapters.storage.gcs import GcsStorageProvider
+    from app.settings_contract import ComputeMode
+
+    return GcsStorageProvider(mode=ComputeMode.KUBERNETES)
+
+
+def _gcs_copy_in(uri: str, dest: str) -> str:
+    # A name gsutil cannot represent (`[*?#` in the key, `[*?` in the destination) goes through the
+    # adapter's verified JSON API fetch instead, which leaves the destination untouched on any failure.
+    return gcs_fetch_command(uri, dest, shell_join(["gsutil", "cp", gcs_cli_source(uri), dest]))
+
+
+GCE_STARTUP_TOOLING = StartupTooling(
+    label="GCS",
+    tool="gsutil",
+    scheme="gs",
+    copy_in=_gcs_copy_in,
+    copy_in_version=lambda uri, dest, version: _gcs_commands().cli_copy_in_version_call(uri, dest, version),
+    copy_in_version_setup=lambda: _gcs_commands().cli_copy_in_version_setup(),
+    sync_out=lambda local, prefix, metadata: shell_join(
+        ["gsutil", *_gcs_tags(metadata), "-m", "rsync", "-r", "-e", local, prefix]
+    ),
+    capture_each=_capture_each,
+)
+
+
 def _build_startup_script(vm_spec: dict) -> str:
-    """Build the VM startup script from a work node spec.
-
-    The Packer-built image already has conda, sshd, gcsfuse, and system
-    packages installed. This script handles user-specific configuration.
-    """
-    creds = vm_spec.get("session_credentials", {})
-    username = creds.get("username", "bioaf")
-    password_hash = creds.get("password_hash", "")
-    home_dir = f"/home/{username}"
-
-    ssh_private_key = vm_spec.get("ssh_private_key", "")
-    ssh_public_key = vm_spec.get("ssh_public_key", "")
-    heartbeat_token = vm_spec.get("heartbeat_token", "")
-    github_repos = vm_spec.get("github_repos", [])
-    input_files = vm_spec.get("input_files", [])
-    working_bucket = vm_spec.get("working_bucket", "")
-    session_id = vm_spec.get("session_id", 0)
-    env_name = vm_spec.get("conda_env_name", "base")
-    env_label = vm_spec.get("environment_label", "")
-
-    lines = [
-        "#!/bin/bash",
-        "# Log all output for debugging",
-        "exec > >(tee -a /var/log/bioaf-startup.log) 2>&1",
-    ]
-    host_private_key = vm_spec.get("host_private_key", "")
-    host_public_key = vm_spec.get("host_public_key", "")
-    if host_private_key and host_public_key:
-        lines += host_key_install_lines(host_private_key, host_public_key)
-    lines += [
-        "",
-        "# 1. Create PAM user with session credentials",
-        f"useradd -m -d {home_dir} -s /bin/bash {username} || true",
-    ]
-
-    if password_hash.startswith("$2"):
-        lines.append(f"echo '{username}:{password_hash}' | chpasswd -e")
-    else:
-        lines.append(f"echo '{username}:{password_hash}' | chpasswd")
-
-    # 1b. Account-scoped SSH login policy (plan 03B, D03-5); no global password override.
-    ssh_policy = vm_spec.get("ssh_policy") or {}
-    lines += sshd_policy_install_lines(username, list(ssh_policy.get("ranges") or []))
-
-    # 2. SSH keys for GitHub
-    if ssh_private_key:
-        escaped_key = ssh_private_key.replace("'", "'\\''")
-        lines += [
-            "",
-            "# 2. SSH keys for GitHub",
-            f"mkdir -p {home_dir}/.ssh",
-            f"printf '%s\\n' '{escaped_key}' > {home_dir}/.ssh/id_rsa",
-            f"chmod 600 {home_dir}/.ssh/id_rsa",
-        ]
-        # Git server trust: shipped GitHub keys plus operator-approved hosts, never a key scan.
-        lines += write_known_hosts_lines(
-            f"{home_dir}/.ssh/known_hosts", vm_spec.get("git_known_hosts") or github_known_hosts()
-        )
-        if ssh_public_key:
-            escaped_pub = ssh_public_key.replace("'", "'\\''")
-            lines.append(f"printf '%s\\n' '{escaped_pub}' > {home_dir}/.ssh/id_rsa.pub")
-        lines.append(f"chown -R {username}:{username} {home_dir}/.ssh")
-
-    # 2b. The user's own login key (plan 03B, D03-6): only this user's public key, in their own
-    # authorized_keys, with sshd's required ownership and permissions.
-    login_public_key = (vm_spec.get("login_public_key") or "").strip()
-    if login_public_key:
-        safe_login = login_public_key.replace("'", "")
-        lines += [
-            "",
-            "# 2b. The user's login key",
-            f"mkdir -p {home_dir}/.ssh",
-            f"printf '%s\\n' '{safe_login}' > {home_dir}/.ssh/authorized_keys",
-            f"chmod 700 {home_dir}/.ssh",
-            f"chmod 600 {home_dir}/.ssh/authorized_keys",
-            f"chown -R {username}:{username} {home_dir}/.ssh",
-        ]
-
-    # 3. Clone GitHub repos
-    if github_repos:
-        lines += [
-            "",
-            "# 3. Clone GitHub repos",
-            f"mkdir -p {home_dir}/repos",
-        ]
-        untrusted = set(vm_spec.get("git_untrusted_hosts") or [])
-        strict = STRICT_OPTIONS.format(path=f"{home_dir}/.ssh/known_hosts")
-        for repo in github_repos:
-            url = repo["git_ssh_url"]
-            name = repo["display_name"]
-            safe_name = name.replace("'", "'\\''")
-            safe_url = url.replace("'", "'\\''")
-            host = ssh_host(url)
-            # A custom host with no approved key keeps its previous behavior for this repository only
-            # (plan 03C deferral; reported to operators). Everything else is verified.
-            options = LEGACY_UNVERIFIED_OPTIONS if host and f"{host[0]}:{host[1]}" in untrusted else strict
-            lines.append(
-                f"cd {home_dir}/repos && "
-                f"GIT_SSH_COMMAND='ssh {options} -i {home_dir}/.ssh/id_rsa' "
-                f"git clone '{safe_url}' '{safe_name}' || "
-                f"echo 'Warning: failed to clone {safe_name}'"
-            )
-        lines.append(f"chown -R {username}:{username} {home_dir}/repos")
-
-    # 4. Copy input files from GCS
-    if input_files:
-        lines += [
-            "",
-            "# 4. Copy input files from GCS",
-            "mkdir -p /data",
-        ]
-        for input_file in input_files:
-            # Every operand is one quoted literal (a filename is data, never shell) and the path
-            # cannot leave /data. A name gsutil cannot represent (`[*?#` in the key, `[*?` in the
-            # destination) goes through the adapter's verified JSON API fetch instead, which
-            # leaves the destination untouched on any failure.
-            rel_path = safe_relative_path(input_file["relative_path"])
-            dest_path = f"/data/{rel_path}"
-            fetch = gcs_fetch_command(
-                input_file["gcs_uri"],
-                dest_path,
-                shell_join(["gsutil", "cp", gcs_cli_source(input_file["gcs_uri"]), dest_path]),
-            )
-            lines.append(
-                f"mkdir -p {shell_word(posixpath.dirname(dest_path))} && "
-                + fetch
-                + f" || echo {shell_word('Warning: failed to copy ' + rel_path)}"
-            )
-
-    # 5. Create output and scratch directories
-    lines += [
-        "",
-        "# 5. Create output and scratch directories",
-        "mkdir -p /outputs /scratch",
-        f"chown {username}:{username} /outputs /scratch",
-    ]
-
-    # 6. Create bioaf-sync user for backend SSH access (output sync at stop)
-    sync_public_key = vm_spec.get("sync_public_key", "")
-    if sync_public_key:
-        lines += [
-            "",
-            "# 6. Create bioaf-sync user for output sync",
-            "useradd -r -m -s /bin/bash bioaf-sync || true",
-            "mkdir -p /home/bioaf-sync/.ssh",
-            f"echo '{sync_public_key}' > /home/bioaf-sync/.ssh/authorized_keys",
-            "chmod 700 /home/bioaf-sync/.ssh",
-            "chmod 600 /home/bioaf-sync/.ssh/authorized_keys",
-            "chown -R bioaf-sync:bioaf-sync /home/bioaf-sync/.ssh",
-            "# Allow bioaf-sync to read /outputs/ and run gsutil",
-            "usermod -aG root bioaf-sync 2>/dev/null || true",
-        ]
-
-    # 7. Install shutdown sync service (fallback for unclean stops)
-    if working_bucket and session_id:
-        gcs_output_prefix = f"gs://{working_bucket}/sessions/{session_id}/outputs/"
-        gcs_scripts_prefix = f"gs://{working_bucket}/sessions/{session_id}/scripts/"
-        lines += [
-            "",
-            "# 6. Install shutdown sync service",
-            "cat > /usr/local/bin/bioaf-shutdown-sync.sh << 'SYNCEOF'",
-            "#!/bin/bash",
-            'if [ -d /outputs ] && [ "$(ls -A /outputs)" ]; then',
-            f"  gsutil -m rsync -r /outputs {gcs_output_prefix}",
-            "fi",
-            f"find /home -maxdepth 4 "
-            r"\( -name '*.ipynb' -o -name '*.Rmd' -o -name '*.R' -o -name '*.py' \) "
-            f"-type f "
-            f"-exec sh -c {shell_word(_capture_each(gcs_scripts_prefix))} sh {{}} +",
-            "SYNCEOF",
-            "chmod +x /usr/local/bin/bioaf-shutdown-sync.sh",
-            "",
-            "cat > /etc/systemd/system/bioaf-shutdown-sync.service << 'SVCEOF'",
-            "[Unit]",
-            "Description=bioAF output sync on shutdown",
-            "DefaultDependencies=no",
-            "Before=shutdown.target reboot.target halt.target",
-            "",
-            "[Service]",
-            "Type=oneshot",
-            "ExecStart=/usr/local/bin/bioaf-shutdown-sync.sh",
-            "TimeoutStartSec=300",
-            "",
-            "[Install]",
-            "WantedBy=halt.target reboot.target shutdown.target",
-            "SVCEOF",
-            "systemctl daemon-reload",
-            "systemctl enable bioaf-shutdown-sync.service",
-        ]
-
-    # 7. Activate conda env in user's shell
-    if env_name and env_name != "base":
-        lines += [
-            "",
-            "# 6. Activate conda environment",
-            f"echo 'source /opt/conda/etc/profile.d/conda.sh && conda activate {env_name}' >> {home_dir}/.bashrc",
-        ]
-
-    # 7. Generate MOTD
-    repo_names = ", ".join(r["display_name"] for r in github_repos) if github_repos else "(none)"
-    file_count = len(input_files)
-    lines += [
-        "",
-        "# 7. Generate MOTD",
-        "cat > /etc/motd << 'MOTD_EOF'",
-        "",
-        "=== bioAF Work Node ===",
-        "",
-        "  Input data:     /data/                    (copied from GCS at boot)",
-        f"  Your repos:     {home_dir}/repos/          (cloned from GitHub)",
-        "  Output files:   /outputs/                  (synced to GCS on stop)",
-        "  Scratch space:  /scratch/                  (LOST on stop)",
-        "",
-        f"  Environment:    {env_label}",
-        f"  Repos:          {repo_names}",
-        f"  Input files:    {file_count} file(s)",
-        "",
-        "MOTD_EOF",
-    ]
-
-    # 8. Heartbeat token
-    if heartbeat_token:
-        lines += [
-            "",
-            "# 8. Heartbeat token (kept for existing clients; the backend reads reports over SSH)",
-            "mkdir -p /etc/bioaf",
-            f"echo '{heartbeat_token}' > /etc/bioaf/token",
-        ]
-
-    # 9. Ownership
-    lines += [
-        "",
-        "# 9. Final ownership",
-        f"chown -R {username}:{username} {home_dir}",
-    ]
-
-    return "\n".join(lines)
+    """The GCE VM startup script (the shared Work Node sequence with gsutil commands)."""
+    return render_startup_script(vm_spec, GCE_STARTUP_TOOLING)
 
 
 class GceVmInstance(VmInstance):
@@ -404,7 +195,8 @@ class GceVmInstance(VmInstance):
             return self._gcp_config
 
         if not self._session_factory:
-            self._gcp_config = {}
+            # Nothing to read from: keep what was given (or nothing).
+            self._gcp_config = self._gcp_config or {}
             return self._gcp_config
 
         async with self._session_factory() as session:
@@ -438,16 +230,18 @@ class GceVmInstance(VmInstance):
         return load_gcp_credentials(cfg)
 
     async def provision(self, vm_spec: dict) -> VmInfo:
-        d = self._local_launch_vm(vm_spec) if self.is_local else await self._gce_launch_vm(vm_spec)
-        return _vm_info_from_dict(d)
+        if self.is_local:
+            return _vm_info_from_dict(self._local_launch_vm(vm_spec))
+        from app.adapters.base import provision_first_candidate
+
+        return await provision_first_candidate(self, vm_spec)
 
     async def delete(self, instance_name: str, zone: str, **kwargs) -> TerminationResult:
-        d = (
-            self._local_terminate_vm(instance_name)
-            if self.is_local
-            else await self._gce_terminate_vm(instance_name, zone, **kwargs)
-        )
-        return _termination_result_from_dict(d)
+        """The VmInstance primitive: request deletion (no save; the Work Node Stop owner saves first)."""
+        if self.is_local:
+            return _termination_result_from_dict(self._local_terminate_vm(instance_name))
+        accepted = await self.delete_instance({"instance_name": instance_name, "zone": zone, **kwargs})
+        return TerminationResult(status=to_service_state("stopping" if accepted else "unknown"))
 
     async def inspect(self, instance_name: str, zone: str) -> VmStatus:
         d = (
@@ -483,287 +277,430 @@ class GceVmInstance(VmInstance):
             machine_type=machine_type,
         )
 
-    # -- GCE API implementations --
-
-    async def _gce_launch_vm(self, vm_spec: dict) -> dict:
-        """Create a GCE VM instance for a work node."""
-        from google.cloud import compute_v1
-
-        await self.load_gcp_config()
-        cfg = self._gcp_config or {}
-
+    async def launch_discovery(self, vm_spec: dict):
+        """The cloud read a launch makes before it locks anything: the configured region's current zones, as
+        (project, region, zones), with zones None when they could not be read."""
+        if self.is_local:
+            return None
+        cfg = await self.load_gcp_config(force=True)
         project = vm_spec.get("gcp_project_id") or cfg.get("gcp_project_id", "")
         configured_zone = vm_spec.get("gcp_zone") or cfg.get("gcp_zone", "")
         if not project or not configured_zone:
-            raise RuntimeError("GCP project or zone not configured")
-
-        # Derive region and build a list of zones to try, avoiding repeated
-        # capacity failures in a single zone.
+            return None
         region = configured_zone.rsplit("-", 1)[0]
-        zone_suffixes = ["b", "c", "f", "a"]
-        zones_to_try = [f"{region}-{s}" for s in zone_suffixes]
+        return (project, region, await self._region_zones(project, region))
 
+    async def launch_target(self, vm_spec: dict, discovery=NOT_DISCOVERED):
+        """The zones a new launch may use: the configured region's zones, in the established order.
+
+        ``discovery`` is what the launch's own earlier ``launch_discovery`` returned (taken before any lock, even
+        when it found nothing), so this makes no cloud request; only a caller that took none (``NOT_DISCOVERED``,
+        holding no lock) has it read the region. Only zones the region is known to have are candidates: when its
+        zones are unknown, only the configured zone is."""
+        from app.platform.work_node_inventory import LaunchTarget, Placement
+
+        if self.is_local:
+            return LaunchTarget(
+                "gce", "local-project", "us-central1", (Placement(zone="us-central1-a"),), simulated=True
+            )
+        cfg = await self.load_gcp_config(force=True)
+        project = vm_spec.get("gcp_project_id") or cfg.get("gcp_project_id", "")
+        configured_zone = vm_spec.get("gcp_zone") or cfg.get("gcp_zone", "")
+        if not project or not configured_zone:
+            raise ValidationError("GCP project or zone not configured")
+        region = configured_zone.rsplit("-", 1)[0]
+        if discovery is NOT_DISCOVERED:
+            discovery = await self.launch_discovery(vm_spec)
+        existing = discovery[2] if isinstance(discovery, tuple) and discovery[:2] == (project, region) else None
+        if existing is None:
+            # The configured zone is the one zone this deployment is known to have; a guessed suffix (us-east1
+            # has no -f or -a) is never read or sent to.
+            candidates = [configured_zone]
+        else:
+            candidates = [z for z in (f"{region}-{suffix}" for suffix in GCE_ZONE_SUFFIXES) if z in existing]
+            if not candidates:
+                raise ValidationError(f"The region {region} has none of the zones Work Nodes launch in")
+        zones = tuple(Placement(zone=z) for z in candidates)
+        return LaunchTarget(
+            "gce",
+            project,
+            region,
+            zones,
+            network=vm_spec.get("network") or "default",
+            answer_correlation="operation",  # an insert reply names its operation
+            answered_by_field="operation",  # verified: the insert operation names exactly the VM
+        )
+
+    async def _region_zones(self, project: str, region: str) -> set[str] | None:
+        """The region's current zones, as GCE lists them: one attempt bounded at 30 s (the SDK's default retry
+        would run for up to 600 s); None when they cannot be read."""
+
+        def read() -> set[str]:
+            from google.cloud import compute_v1
+
+            client = compute_v1.RegionsClient(credentials=self._get_gcp_credentials())
+            found = client.get(project=project, region=region, timeout=30, retry=None)
+            return {str(url).rstrip("/").rsplit("/", 1)[-1] for url in found.zones or []}
+
+        try:
+            return await asyncio.to_thread(read)
+        except Exception as exc:
+            logger.warning("Could not read the zones of %s: %s", region, type(exc).__name__)
+            return None
+
+    async def inspect_image(self, reference: dict) -> list | None:
+        """The GCE image a launch reference names, as neutral facts (see ``vm_image_policy``).
+
+        GCE boots an image by name, and a name is unique within a project, so this reads the named image
+        and reports its immutable ID for the caller to compare with the recorded one. None: unreadable.
+        """
+        from app.platform.vm_image_policy import VmImageFacts
+
+        if self.is_local:
+            return [VmImageFacts(image_id="local-image", name="local", owned=True, private=True, available=True)]
+        from google.api_core.exceptions import NotFound
+        from google.cloud import compute_v1
+
+        await self.load_gcp_config()
+        uri = reference.get("image_uri") or ""
+        project_cfg = (self._gcp_config or {}).get("gcp_project_id", "")
+        parts = uri.split("/")
+        if len(parts) < 5 or parts[0] != "projects" or parts[2:4] != ["global", "images"]:
+            logger.warning("Work node image reference %r is not a GCE image URI", uri)
+            return []
+        project, name = parts[1], parts[4]
+
+        def read():
+            client = compute_v1.ImagesClient(credentials=self._get_gcp_credentials())
+            found = client.get(project=project, image=name)
+            policy = client.get_iam_policy(project=project, resource=name)
+            return found, list(policy.bindings or [])
+
+        try:
+            image, bindings = await asyncio.to_thread(read)
+        except NotFound:
+            return []
+        except Exception as exc:
+            # The image or its IAM policy cannot be read: unverifiable, never assumed private.
+            logger.warning("Could not read the work node image %s: %s", name, type(exc).__name__)
+            return None
+        from app.platform.vm_image_policy import shared_publicly
+
+        return [
+            VmImageFacts(
+                image_id=str(image.id),
+                name=image.name,
+                owned=bool(project_cfg) and project == project_cfg,
+                private=not shared_publicly(bindings),
+                available=str(image.status) == "READY",
+            )
+        ]
+
+    # -- GCE API implementations --
+
+    def _instance_resource(self, vm_spec: dict, zone: str):
+        """The compute_v1.Instance one candidate request inserts into ``zone``."""
+        from google.cloud import compute_v1
+
+        cfg = self._gcp_config or {}
         session_id = vm_spec.get("session_id", 0)
-        user_id = vm_spec.get("user_id", 0)
-        machine_type = vm_spec.get("machine_type", "n2-standard-4")
         image_uri = vm_spec.get("image_uri", "")
-
         if not image_uri:
             raise ValidationError("No image_uri provided for work node")
-
-        instance_name = f"bioaf-worknode-{session_id}"
-
-        # Resolve GCE machine type for GPU types
-        gce_machine_type = vm_spec.get("gce_machine_type", machine_type)
-
-        boot_disk_gb = vm_spec.get("boot_disk_gb", 100)
-        boot_disk_type = vm_spec.get("boot_disk_type", "pd-ssd")
-
-        # The service generated and committed the sync key and host identity before this call;
-        # only their public halves (and the node's own host key) are in the spec.
-        # Build startup script
-        startup_script = _build_startup_script(vm_spec)
-
-        # Service account attached to the work-node VM. The legacy
-        # gcp_service_account_email field is now used for bioaf-bootstrap
-        # impersonation, NOT for VM identity, so it is intentionally not
-        # consulted here.
+        machine_type = vm_spec.get("native_machine_type")
+        # Service account attached to the work-node VM. The legacy gcp_service_account_email field is used for
+        # bioaf-bootstrap impersonation, NOT for VM identity, so it is intentionally not consulted here.
         sa_email = vm_spec.get("service_account_email") or cfg.get("notebook_runner_sa_email", "")
         if not sa_email:
             raise ValidationError(
                 "No service account configured for work node -- set notebook_runner_sa_email in admin settings"
             )
 
-        credentials = self._get_gcp_credentials()
-        instances_client = compute_v1.InstancesClient(credentials=credentials)
+        instance = compute_v1.Instance()
+        instance.name = f"bioaf-worknode-{session_id}"
+        instance.machine_type = f"zones/{zone}/machineTypes/{machine_type}"
 
-        # Try creating the VM across zones until one succeeds
-        accelerator_type = vm_spec.get("accelerator_type")
-        accelerator_count = vm_spec.get("accelerator_count", 1)
-        zone = zones_to_try[0]  # default for error reporting
+        disk = compute_v1.AttachedDisk()
+        disk.auto_delete = True
+        disk.boot = True
+        init_params = compute_v1.AttachedDiskInitializeParams()
+        init_params.source_image = image_uri
+        init_params.disk_size_gb = vm_spec.get("boot_disk_gb", 100)
+        init_params.disk_type = f"zones/{zone}/diskTypes/{vm_spec.get('boot_disk_type', 'pd-ssd')}"
+        disk.initialize_params = init_params
+        instance.disks = [disk]
 
-        record = vm_spec.get("record_launch_request")
+        network_interface = compute_v1.NetworkInterface()
+        # The application VM's own network (plan 03B private sync); "default" otherwise.
+        network_interface.network = f"global/networks/{vm_spec.get('network') or 'default'}"
+        access_config = compute_v1.AccessConfig()
+        access_config.name = "External NAT"
+        access_config.type_ = "ONE_TO_ONE_NAT"
+        network_interface.access_configs = [access_config]
+        instance.network_interfaces = [network_interface]
 
-        async def journal(zone_name: str, state: str) -> None:
-            # Each request is recorded before it is sent, then with GCE's answer (plan 03A review).
-            if record is not None:
-                from app.platform.work_node_inventory import journal_entry
+        sa = compute_v1.ServiceAccount()
+        sa.email = sa_email
+        sa.scopes = ["https://www.googleapis.com/auth/cloud-platform"]
+        instance.service_accounts = [sa]
 
-                await record(journal_entry(zone_name, state, zone=zone_name, project=project))
+        tags = compute_v1.Tags()
+        tags.items = ["bioaf-work-node"]
+        if vm_spec.get("sync_route") == "private-v1" and vm_spec.get("sync_tag"):
+            tags.items.append(vm_spec["sync_tag"])
+        instance.tags = tags
 
-        for try_zone in zones_to_try:
-            await journal(try_zone, "requested")
-            operation = None
-            try:
-                instance = compute_v1.Instance()
-                instance.name = instance_name
-                instance.machine_type = f"zones/{try_zone}/machineTypes/{gce_machine_type}"
-
-                disk = compute_v1.AttachedDisk()
-                disk.auto_delete = True
-                disk.boot = True
-                init_params = compute_v1.AttachedDiskInitializeParams()
-                init_params.source_image = image_uri
-                init_params.disk_size_gb = boot_disk_gb
-                init_params.disk_type = f"zones/{try_zone}/diskTypes/{boot_disk_type}"
-                disk.initialize_params = init_params
-                instance.disks = [disk]
-
-                network_interface = compute_v1.NetworkInterface()
-                # The application VM's own network (plan 03B private sync); "default" otherwise.
-                network_interface.network = f"global/networks/{vm_spec.get('network') or 'default'}"
-                access_config = compute_v1.AccessConfig()
-                access_config.name = "External NAT"
-                access_config.type_ = "ONE_TO_ONE_NAT"
-                network_interface.access_configs = [access_config]
-                instance.network_interfaces = [network_interface]
-
-                if sa_email:
-                    sa = compute_v1.ServiceAccount()
-                    sa.email = sa_email
-                    sa.scopes = ["https://www.googleapis.com/auth/cloud-platform"]
-                    instance.service_accounts = [sa]
-
-                tags = compute_v1.Tags()
-                tags.items = ["bioaf-work-node"]
-                if vm_spec.get("sync_route") == "private-v1" and vm_spec.get("sync_tag"):
-                    tags.items.append(vm_spec["sync_tag"])
-                instance.tags = tags
-
-                instance.labels = {
-                    "bioaf-session": str(session_id),
-                    "bioaf-user": str(user_id),
-                    "bioaf-managed": "true",
-                }
-                if vm_spec.get("launch_attempt_id"):
-                    instance.labels["bioaf-launch"] = str(vm_spec["launch_attempt_id"])
-
-                metadata = compute_v1.Metadata()
-                metadata.items = [
-                    compute_v1.Items(key="startup-script", value=startup_script),
-                ]
-                if vm_spec.get("host_public_key"):
-                    # The node's server identity, readable by authorized cloud users with bioAF down.
-                    metadata.items.append(
-                        compute_v1.Items(key="bioaf-host-public-key", value=vm_spec["host_public_key"])
-                    )
-                instance.metadata = metadata
-
-                if accelerator_type:
-                    accel = compute_v1.AcceleratorConfig()
-                    accel.accelerator_type = f"zones/{try_zone}/acceleratorTypes/{accelerator_type}"
-                    accel.accelerator_count = accelerator_count
-                    instance.guest_accelerators = [accel]
-                    scheduling = compute_v1.Scheduling()
-                    scheduling.on_host_maintenance = "TERMINATE"
-                    instance.scheduling = scheduling
-
-                operation = instances_client.insert(
-                    project=project,
-                    zone=try_zone,
-                    instance_resource=instance,
-                )
-                # insert() is asynchronous: it returns an accepted operation and
-                # a capacity stockout (ZONE_RESOURCE_POOL_EXHAUSTED) only surfaces
-                # when the operation is resolved. Resolve it here so the failover
-                # loop below can actually advance to the next zone.
-                operation.result()
-                zone = try_zone
-                await journal(try_zone, "created")
-                logger.info("Creating GCE instance %s in %s/%s", instance_name, project, zone)
-                break
-            except Exception as e:
-                exhausted = "ZONE_RESOURCE_POOL_EXHAUSTED" in str(e) or "does not have enough resources" in str(e)
-                if _finished_with_error(operation):
-                    # GCE finished this request's operation with an error: it made no VM. Anything else
-                    # (a polling deadline, a failed or lost insert call) stays "requested" and is settled
-                    # from the zone's own record (settle_launch).
-                    await journal(try_zone, "failed")
-                if exhausted:
-                    logger.warning("Zone %s exhausted for %s, trying next zone", try_zone, machine_type)
-                    continue
-                raise
-        else:
-            # All zones exhausted -- for loop completed without break
-            raise ValidationError(
-                f"GCP resources unavailable: no {machine_type} capacity in any {region} zone. "
-                "Try again later or choose a different machine type."
-            )
-
-        # Bind the immutable instance id: a later VM recreated under this name is a different server.
-        provider_instance_id = ""
-        try:
-            provider_instance_id = str(instances_client.get(project=project, zone=zone, instance=instance_name).id)
-        except Exception as exc:
-            logger.warning("Could not read the instance id of %s: %s", instance_name, exc)
-
-        # Launch background poller
-        creds = vm_spec.get("session_credentials", {})
-        ssh_username = creds.get("username", "")
-        runtime.spawn(
-            self._poll_vm_ready(
-                session_id,
-                instance_name,
-                project,
-                zone,
-                ssh_username,
-                organization_id=vm_spec.get("organization_id"),
-            ),
-            role="work-node-readiness",
-        )
-
-        return {
-            "instance_name": instance_name,
-            "zone": zone,
-            "gcp_project_id": project,
-            "provider_instance_id": provider_instance_id,
-            "status": "starting",
-            "access_url": None,
+        instance.labels = {
+            "bioaf-session": str(session_id),
+            "bioaf-user": str(vm_spec.get("user_id", 0)),
+            "bioaf-managed": "true",
         }
+        if vm_spec.get("launch_attempt_id"):
+            instance.labels["bioaf-launch"] = str(vm_spec["launch_attempt_id"])
 
-    async def _poll_vm_ready(
+        metadata = compute_v1.Metadata()
+        # The service generated and committed the sync key and host identity before this call;
+        # only their public halves (and the node's own host key) are in the spec.
+        metadata.items = [compute_v1.Items(key="startup-script", value=_build_startup_script(vm_spec))]
+        if vm_spec.get("host_public_key"):
+            # The node's server identity, readable by authorized cloud users with bioAF down.
+            metadata.items.append(compute_v1.Items(key="bioaf-host-public-key", value=vm_spec["host_public_key"]))
+        instance.metadata = metadata
+
+        accelerator_type = vm_spec.get("accelerator_type")
+        if accelerator_type:
+            accel = compute_v1.AcceleratorConfig()
+            accel.accelerator_type = f"zones/{zone}/acceleratorTypes/{accelerator_type}"
+            accel.accelerator_count = vm_spec.get("accelerator_count", 1)
+            instance.guest_accelerators = [accel]
+            scheduling = compute_v1.Scheduling()
+            scheduling.on_host_maintenance = "TERMINATE"
+            instance.scheduling = scheduling
+        return instance
+
+    async def send_request(
         self,
-        session_id: int,
-        instance_name: str,
-        project: str,
-        zone: str,
-        ssh_username: str = "",
+        vm_spec: dict,
+        placement: "Placement",
         *,
-        organization_id: int | None = None,
-    ) -> None:
-        """Background: poll for VM running status + external IP, then update DB."""
-        try:
-            from google.cloud import compute_v1
+        idempotency: str | None,
+        report: "ReportEvidence | None" = None,
+    ) -> "RequestOutcome":
+        """Insert the VM into ``placement.zone`` and report what GCE's answer proves (RequestOutcome).
 
-            credentials = self._get_gcp_credentials()
-            instances_client = compute_v1.InstancesClient(credentials=credentials)
+        ``report``: an async callback the caller records evidence with as soon as it exists (the insert's own
+        operation and every immutable ID an observation names, as an ``uncertain`` RequestOutcome), so a
+        cancelled or interrupted wait never loses it.
 
-            external_ip = None
-            last_terminal_status = None
-            for _ in range(60):  # up to 5 minutes
-                try:
-                    instance = instances_client.get(project=project, zone=zone, instance=instance_name)
-                    if instance.status == "RUNNING":
-                        for iface in instance.network_interfaces:
-                            for ac in iface.access_configs:
-                                if ac.nat_i_p:
-                                    external_ip = ac.nat_i_p
-                                    break
-                            if external_ip:
-                                break
-                        if external_ip:
-                            break
-                    elif instance.status in ("TERMINATED", "STOPPED", "SUSPENDED"):
-                        last_terminal_status = instance.status
-                        logger.error("VM %s entered %s status", instance_name, instance.status)
-                        reason, message = self._classify_vm_failure_from_operations(
-                            instances_client, project, zone, instance_name, last_terminal_status
-                        )
-                        await self._update_session_in_db(
-                            organization_id,
-                            session_id,
-                            status="failed",
-                            access_url=None,
-                            failure_reason=reason,
-                            failure_message=message,
-                        )
-                        return
-                except Exception:
-                    pass
-                await asyncio.sleep(5)
+        GCE inserts are asynchronous: only an insert operation GCE reports done with an error proves no VM
+        was made (a zone stockout is the capacity refusal). A synchronous 4xx rejection made nothing. A
+        timeout, an unavailable service or an operation still running is uncertain, whatever its message
+        says. Blocking calls run off the event loop.
+        """
+        from app.platform.work_node_inventory import ManagedInstance, RequestOutcome
 
-            if not external_ip:
-                logger.error("VM %s not running with external IP after 5 min", instance_name)
-                reason, message = self._classify_vm_failure_from_operations(
-                    instances_client, project, zone, instance_name, last_terminal_status
-                )
-                await self._update_session_in_db(
-                    organization_id,
-                    session_id,
-                    status="failed",
-                    access_url=None,
-                    failure_reason=reason,
-                    failure_message=message,
-                )
-                return
-
-            user_prefix = f"{ssh_username}@" if ssh_username else ""
-            access_url = f"ssh://{user_prefix}{external_ip}:22"
-            logger.info("VM %s ready at %s", instance_name, external_ip)
-            await self._update_session_in_db(organization_id, session_id, status="running", access_url=access_url)
-
-        except Exception as e:
-            from app.adapters.failure_classification import FAILURE_REASON_UNKNOWN
-
-            logger.exception("Background poll failed for VM session %s", session_id)
-            await self._update_session_in_db(
-                organization_id,
-                session_id,
-                status="failed",
-                access_url=None,
-                failure_reason=FAILURE_REASON_UNKNOWN,
-                failure_message=f"Background poll raised: {e}",
+        if self.is_local:
+            d = self._local_launch_vm(vm_spec)
+            return RequestOutcome(
+                "created",
+                instance=ManagedInstance(
+                    name=d["instance_name"],
+                    session_id=str(vm_spec.get("session_id")),
+                    zone=d["zone"],
+                    # A simulated VM's name is its identity (as on EC2's local mode).
+                    provider_instance_id=d["instance_name"],
+                    launch_attempt_id=vm_spec.get("launch_attempt_id"),
+                    state="running",
+                ),
+                detail="local",
             )
+        from google.api_core import exceptions as gexc
+        from google.cloud import compute_v1
+
+        await self.load_gcp_config()
+        cfg = self._gcp_config or {}
+        project = vm_spec.get("gcp_project_id") or cfg.get("gcp_project_id", "")
+        zone = placement.zone
+        instance = self._instance_resource(vm_spec, zone)
+        client = compute_v1.InstancesClient(credentials=self._get_gcp_credentials())
+
+        def insert():
+            return client.insert(project=project, zone=zone, instance_resource=instance)
+
+        try:
+            operation = await asyncio.to_thread(insert)
+        except (gexc.Forbidden, gexc.Unauthorized, gexc.PermissionDenied) as exc:
+            return RequestOutcome("refused", reason="permission", detail=type(exc).__name__)
+        except (gexc.BadRequest, gexc.NotFound, gexc.Conflict) as exc:
+            return RequestOutcome("refused", reason="invalid_configuration", detail=type(exc).__name__)
+        except Exception as exc:
+            logger.warning("Insert of work node %s in %s unanswered: %s", instance.name, zone, type(exc).__name__)
+            return RequestOutcome("uncertain", detail=type(exc).__name__)
+        # Missing evidence is None at this boundary (never ""): the shared verification reads None as not reported.
+        operation_ref = str(getattr(operation, "name", None) or "") or None
+
+        def reported(target: str | None) -> ManagedInstance | None:
+            """The VM the insert's operation names, kept as the request's evidence on every exit (never verified
+            by itself: recovery then requires exactly that VM)."""
+            if not target:
+                return None
+            return ManagedInstance(
+                name=instance.name, session_id=str(vm_spec.get("session_id")), zone=zone, provider_instance_id=target
+            )
+
+        # Every immutable ID any observation of the operation names, in order (the reply's first, before any
+        # polling; then each refresh). Two different IDs are conflicting evidence, wherever they were seen.
+        seen: list[str] = []
+
+        async def record() -> None:
+            """One write of everything known so far (the operation and every ID seen): an observation's evidence is
+            never split across writes, so a cancellation between writes cannot lose part of it."""
+            if report is None or not (operation_ref or seen):
+                return
+            try:
+                await report(
+                    RequestOutcome(
+                        "uncertain",
+                        operation=operation_ref,
+                        instance=reported(seen[0] if seen else None),
+                        reported=tuple(seen),
+                    )
+                )
+            except Exception as exc:  # the final answer is recorded again; nothing is decided from this failure
+                logger.warning("Could not record insert evidence of %s: %s", instance.name, type(exc).__name__)
+
+        async def observe(target: str | None, *, first: bool = False) -> None:
+            """Record an observation at once when it adds evidence (always for the reply itself)."""
+            new = bool(target) and target not in seen
+            if new:
+                seen.append(str(target))
+            if new or first:
+                await record()
+
+        await observe(_target_of(operation), first=True)  # the reply: its operation and any ID, in one write
+
+        def poll():
+            """One refresh of the operation off the event loop (the SDK's ``done()`` reads GCE)."""
+            return bool(operation.done()), _target_of(operation)
+
+        settled = failed = False
+        raised = ""
+        codes: frozenset[str] = frozenset()
+        waited_until = asyncio.get_running_loop().time() + INSERT_WAIT_SECONDS
+        while True:
+            try:
+                done, target = await asyncio.to_thread(poll)
+            except Exception as exc:
+                raised = type(exc).__name__
+                break
+            await observe(target)
+            if len(seen) > 1:
+                logger.warning("Insert of work node %s in %s named two VMs", instance.name, zone)
+                return RequestOutcome(
+                    "uncertain",
+                    operation=operation_ref,
+                    detail="target_changed",
+                    instance=reported(seen[0]),
+                    reported=tuple(seen),
+                )
+            if done:
+                # Finished: judged by the one classifier (any error evidence is a failure, structured-only
+                # included; unreadable evidence decides nothing).
+                evidence = operation_evidence(operation)
+                codes = evidence.codes
+                failed = evidence.state == "failed"
+                settled = evidence.state == "succeeded"
+                if not (failed or settled):
+                    raised = f"operation_{evidence.state}"
+                break
+            if asyncio.get_running_loop().time() >= waited_until:
+                raised = "DeadlineExceeded"
+                break
+            await asyncio.sleep(INSERT_POLL_INTERVAL)
+        target_id = seen[0] if seen else None
+        if not settled and not failed:
+            logger.warning("Insert of work node %s in %s not settled: %s", instance.name, zone, raised)
+            return RequestOutcome(
+                "uncertain", operation=operation_ref, detail=raised, instance=reported(target_id), reported=tuple(seen)
+            )
+        if failed:
+            detail = ",".join(sorted(codes)) or "error"
+            if target_id:
+                # A failed insert that names a VM is never a refusal by itself: the reported ID is kept and the
+                # request stays outstanding until settlement concludes (no failover). A VM under the name now
+                # contradicts the failure outright, and its own immutable ID is evidence too (the same identity
+                # reporting as the successful path's lookup).
+                found_id = await asyncio.to_thread(_lookup_id, client, project, zone, instance.name)
+                if found_id not in (None, False, "") and found_id not in seen:
+                    seen.append(str(found_id))
+                    if report is not None:
+                        await report(RequestOutcome("uncertain", operation=operation_ref, reported=tuple(seen)))
+                contradicted = found_id is not False
+                logger.warning("Insert of work node %s in %s failed yet names a VM", instance.name, zone)
+                return RequestOutcome(
+                    "uncertain",
+                    operation=operation_ref,
+                    detail="contradictory" if contradicted else "failed_naming_vm",
+                    instance=reported(target_id),
+                    conflict=contradicted,
+                    reported=tuple(seen),
+                )
+            # Only GCE's structured error codes classify a refusal (never the HTTP status or message wording).
+            if codes and codes <= _STOCKOUT_CODES:
+                return RequestOutcome("refused", reason="capacity", operation=operation_ref, detail=detail)
+            if any("QUOTA" in code.upper() for code in codes):
+                return RequestOutcome("refused", reason="quota", operation=operation_ref, detail=detail)
+            return RequestOutcome("refused", reason="rejected", operation=operation_ref, detail=detail)
+
+        def read():
+            return client.get(project=project, zone=zone, instance=instance.name)
+
+        found = None
+        try:
+            found = await asyncio.to_thread(read)
+        except Exception as exc:
+            # Created (the operation finished cleanly) but not readable yet: still created; the binding's
+            # immutable ID is read again before any action.
+            logger.warning("Could not read the instance id of %s: %s", instance.name, type(exc).__name__)
+        if found is not None and target_id and str(found.id) != target_id:
+            # The VM under the name is not the one this insert made: another attempt's, or a replacement. Both are
+            # evidence: the insert's own report of what it made and the VM the lookup read (never discarded).
+            logger.warning("Work node %s: the VM under its name is not this insert's target", instance.name)
+            other = str(found.id)
+            if other not in seen:
+                seen.append(other)
+                if report is not None:
+                    await report(RequestOutcome("uncertain", operation=operation_ref, reported=tuple(seen)))
+            return RequestOutcome(
+                "uncertain",
+                operation=operation_ref,
+                detail="target_mismatch",
+                instance=reported(target_id),
+                conflict=True,
+                reported=tuple(seen),
+            )
+        logger.info("Created GCE instance %s in %s/%s", instance.name, project, zone)
+        # The insert operation answers for the VM only when it names it: its target ID is the immutable ID of the
+        # VM read under the name. A VM not readable yet is not vouched for: the request stays outstanding with its
+        # operation, and recovery verifies the same thing before anything is bound.
+        verified = bool(target_id) and found is not None and str(found.id) == target_id
+        return RequestOutcome(
+            "created",
+            instance=ManagedInstance(
+                name=instance.name,
+                session_id=str(vm_spec.get("session_id")),
+                zone=zone,
+                # Every immutable ID the reply reported: the VM read under the name, else the one its insert names.
+                provider_instance_id=(str(found.id) if found is not None and getattr(found, "id", None) else None)
+                or target_id,
+                launch_attempt_id=vm_spec.get("launch_attempt_id"),
+                native_type=str(getattr(found, "machine_type", "") or instance.machine_type).rsplit("/", 1)[-1],
+                state=str(getattr(found, "status", "") or "") or None,
+                answered_by=operation_ref if verified else None,
+            ),
+            operation=operation_ref,
+            reported=tuple(seen),
+        )
 
     def _classify_vm_failure_from_operations(
         self,
@@ -806,191 +743,251 @@ class GceVmInstance(VmInstance):
             return classify_gce_vm_failure(f"VM entered {last_terminal_status} status")
         return (FAILURE_REASON_UNKNOWN, "VM did not start within 5 minutes.")
 
-    async def _update_session_in_db(
-        self,
-        organization_id: int | None,
-        session_id: int,
-        status: str,
-        access_url: str | None,
-        failure_reason: str | None = None,
-        failure_message: str | None = None,
-    ) -> None:
-        """Record the poll's outcome on the session row (id AND organization; see
-        ``app.adapters.session_status``). Failure fields are written only when set."""
-        await update_compute_session(
-            self._session_factory,
-            organization_id=organization_id,
-            session_id=session_id,
-            status=status,
-            access_url=access_url,
-            failure_reason=failure_reason,
-            failure_message=failure_message,
-        )
-
-    async def _gce_terminate_vm(
-        self,
-        instance_name: str,
-        zone: str,
-        *,
-        gcp_project_id: str = "",
-        session_id: int = 0,
-        working_bucket: str = "",
-        sync_private_key: str | None = None,
-        host_public_key: str | None = None,
-        provider_instance_id: str | None = None,
-        launch_attempt_id: str | None = None,
-        sync_route: str | None = None,
-        **kwargs,
-    ) -> dict:
-        """Save the node's outputs over verified SSH, then delete the VM and confirm it is gone.
-
-        The VM is deleted only after every required transfer succeeded. Unknown state, a
-        different instance under the recorded name, missing credentials/bucket/address, an
-        untrusted server or a failed transfer keep the VM and its disks and report why.
-        """
+    @staticmethod
+    def _instance_by_id(client, project: str, zone: str, instance_id: str):
+        """The VM in ``zone`` carrying ``instance_id`` under any name, None when none does, _UNKNOWN when
+        the listing could not be read completely."""
         from google.cloud import compute_v1
 
-        await self.load_gcp_config()
-        cfg = self._gcp_config or {}
-        project = gcp_project_id or cfg.get("gcp_project_id", "")
-        gcs_output_prefix = f"gs://{working_bucket}/sessions/{session_id}/outputs/" if working_bucket else ""
+        try:
+            request = compute_v1.ListInstancesRequest(project=project, zone=zone, filter=f"id = {int(instance_id)}")
+            for found in client.list(request=request):
+                if str(getattr(found, "id", "")) == instance_id:
+                    return found
+            return None
+        except Exception:
+            return _UNKNOWN
 
-        def kept(reason: str, state: str = "unknown") -> dict:
-            logger.warning("Kept work node VM %s (session %s): %s", instance_name, session_id, reason)
-            return {
-                "instance_name": instance_name,
-                "status": state,
-                "output_files": [],
-                "gcs_output_prefix": gcs_output_prefix,
-                "stop_failure": reason,
-            }
+    async def observe_instance(self, binding: dict, *, report=None):
+        """One read of the bound VM (InstanceObservation); never raises (``report``: see the BAL)."""
+        from app.platform.work_node_inventory import InstanceObservation, foreign_binding
 
-        credentials = self._get_gcp_credentials()
-        instances_client = compute_v1.InstancesClient(credentials=credentials)
-        instance = self._get_instance(instances_client, project, zone, instance_name)
-        if instance is _UNKNOWN:
-            return kept(STOP_STATE_UNKNOWN)
-        if instance is not None:
-            labels = dict(instance.labels or {})
-            if provider_instance_id and str(instance.id) != str(provider_instance_id):
-                return kept(STOP_STATE_UNKNOWN)
-            if session_id and labels.get("bioaf-session") != str(session_id):
-                return kept(STOP_STATE_UNKNOWN)
-            if launch_attempt_id and labels.get("bioaf-launch") != launch_attempt_id:
-                return kept(STOP_STATE_UNKNOWN)
-            if instance.status != "RUNNING":
-                return kept(STOP_STATE_UNKNOWN)
-            if session_id:
-                # Private-route nodes are saved over the internal network (plan 03B); earlier
-                # generations keep the public route they were launched with.
-                address = _internal_ip(instance) if sync_route == "private-v1" else _external_ip(instance)
-                if not (working_bucket and address and sync_private_key and host_public_key):
-                    return kept(STOP_SAVE_FAILED, "running")
-                command = sync_outputs_command(f"gsutil -m rsync -r /outputs {gcs_output_prefix}")
-                try:
-                    status = await run_sync_command(
-                        address,
-                        sync_private_key=sync_private_key,
-                        host_public_key=host_public_key,
-                        command=command,
-                    )
-                except NodeSyncError as exc:
-                    logger.warning("Output sync for VM %s failed: %s", instance_name, exc)
-                    return kept(STOP_SAVE_FAILED, "running")
-                if status != 0:
-                    logger.warning("Output sync for VM %s exited %s", instance_name, status)
-                    return kept(STOP_SAVE_FAILED, "running")
-                logger.info("Output sync complete for VM %s", instance_name)
-
-            if not await self._delete_and_confirm(instances_client, project, zone, instance_name):
-                return kept(STOP_DELETE_UNCONFIRMED, "running")
-
-        output_files: list[dict] = []
-        if working_bucket and session_id:
-            try:
-                from google.cloud import storage
-
-                storage_client = storage.Client(project=project, credentials=credentials)
-                bucket = storage_client.bucket(working_bucket)
-                for blob in bucket.list_blobs(prefix=f"sessions/{session_id}/"):
-                    output_files.append(
-                        {
-                            "gcs_uri": f"gs://{working_bucket}/{blob.name}",
-                            "size_bytes": blob.size or 0,
-                            "filename": blob.name.split("/")[-1],
-                        }
-                    )
-            except Exception as e:
-                logger.warning("Failed to list output files for session %s: %s", session_id, e)
-
-        return {
-            "instance_name": instance_name,
-            "status": "stopped",
-            "stopped_at": datetime.now(timezone.utc).isoformat(),
-            "output_files": output_files,
-            "gcs_output_prefix": gcs_output_prefix,
-        }
-
-    async def report_vm(
-        self,
-        instance_name: str,
-        zone: str,
-        *,
-        gcp_project_id: str = "",
-        session_id: int = 0,
-        sync_private_key: str | None = None,
-        host_public_key: str | None = None,
-        provider_instance_id: str | None = None,
-        launch_attempt_id: str | None = None,
-        sync_route: str | None = None,
-        timeout: float = 15,
-        **kwargs,
-    ) -> NodeReportResult:
-        """Read the node's report from the instance it was launched as, over its recorded route only.
-
-        A replaced or missing instance is a mismatch and is not contacted. A private-route node is
-        read over its internal address; a failure there is never retried over the public address.
-        """
+        if foreign_binding(binding, backend="gce", simulated=self.is_local):
+            # The row and its journal disagree, or another backend bound it: nothing is read.
+            return InstanceObservation(state="unknown")
         if self.is_local:
-            return NodeReportResult(outcome=REPORT_UNAVAILABLE)
+            return InstanceObservation(state="running", identity_matches=True, external_address="127.0.0.1")
+        try:
+            from google.cloud import compute_v1
+
+            project = _bound_project(binding)
+            if not project:
+                # No project recorded for this VM: the configured one is never taken as its (nothing is read).
+                return InstanceObservation(state="unknown")
+            client = compute_v1.InstancesClient(credentials=self._get_gcp_credentials())
+        except Exception:
+            return InstanceObservation(state="unknown")
+        instance = await asyncio.to_thread(
+            self._get_instance, client, project, binding.get("zone") or "", binding["instance_name"]
+        )
+        if instance is _UNKNOWN:
+            return InstanceObservation(state="unknown")
+        recorded_id = str(binding.get("provider_instance_id") or "")
+        if (
+            instance is not None
+            and report is not None
+            and recorded_id
+            and str(getattr(instance, "id", "")) != recorded_id
+        ):
+            # Another VM under the bound name: its identity is reported before anything else is read.
+            await report(str(instance.id))
+        if instance is None:
+            # GCE's NotFound answers for the recorded name only. Absence is proven only in the recorded project
+            # and zone, and only when no VM there carries the recorded immutable ID under any name (a renamed
+            # row, or a VM recreated under another name, is never proof the bound VM is gone).
+            recorded = str(binding.get("provider_instance_id") or "")
+            if not (project and binding.get("zone") and recorded):
+                return InstanceObservation(state="absent", absence_proven=False)
+            holder = await asyncio.to_thread(self._instance_by_id, client, project, binding.get("zone") or "", recorded)
+            if holder is _UNKNOWN or holder is not None:
+                if holder is not None:
+                    logger.warning("Work node VM %s exists under another name than the recorded one", recorded)
+                return InstanceObservation(state="unknown")
+            return InstanceObservation(state="absent", absence_proven=True)
+        from app.platform.work_node_inventory import target_mismatch
+
+        labels = dict(instance.labels or {})
+        interfaces = list(instance.network_interfaces or [])
+        facts = {
+            "provider": "gce",
+            "instance_id": str(instance.id) if getattr(instance, "id", None) else None,
+            "labels": labels,
+            "zone": getattr(instance, "zone", None) or binding.get("zone"),
+            "network": getattr(interfaces[0], "network", None) if interfaces else None,
+        }
+        why = target_mismatch(binding, **facts)
+        status = str(instance.status)
+        state = {
+            "PROVISIONING": "pending",
+            "STAGING": "pending",
+            "RUNNING": "running",
+            "STOPPING": "stopping",
+            "SUSPENDING": "stopping",
+            "TERMINATED": "stopped",
+            "STOPPED": "stopped",
+            "SUSPENDED": "stopped",
+        }.get(status, "unknown")
+        accelerators = list(getattr(instance, "guest_accelerators", None) or [])
+        image_id = None
+        if state == "running" and why is None:
+            image_id = await asyncio.to_thread(self._boot_image_id, project, binding.get("zone") or "", instance)
+            why = target_mismatch(binding, **facts, image_id=image_id, check_image=True)
+        if why:
+            logger.warning("Work node VM %s is not the recorded target (%s)", binding.get("instance_name"), why)
+        matches = why is None
+        operations = compute_v1.ZoneOperationsClient(credentials=self._get_gcp_credentials())
+
+        async def found(state: str) -> None:
+            if report is not None:
+                await report(str(instance.id), deletion=state)  # deletion facts of the bound VM, kept as they are seen
+
+        deletion = await _deletion_state(operations, project, binding.get("zone") or "", str(instance.id), None, found)
+        return InstanceObservation(
+            deletion=deletion,
+            state=state,
+            image_id=image_id,
+            identity_matches=matches,
+            instance_id=str(instance.id),
+            external_address=_external_ip(instance),
+            internal_address=_internal_ip(instance),
+            native_type=str(instance.machine_type or "").rsplit("/", 1)[-1] or None,
+            gpu_count=sum(int(getattr(a, "accelerator_count", 0) or 0) for a in accelerators),
+            gpu_model=next(
+                (str(a.accelerator_type).rstrip("/").rsplit("/", 1)[-1] for a in accelerators if a.accelerator_type),
+                None,
+            ),
+        )
+
+    def output_sync_command(self, prefix_uri: str) -> str:
+        """The node-side copy of /outputs to ``prefix_uri`` (``-e``: links are not followed)."""
+        return shell_join(["gsutil", "-m", "rsync", "-r", "-e", "/outputs", prefix_uri])
+
+    async def delete_instance(self, binding: dict, *, on_sent=None, report=None) -> bool | None:
+        """Request deletion of the bound VM, only while the VM under its name is still the recorded one.
+        True accepted, False refused (nothing deleted), None unanswered (it may have been). Another VM's ID met by the
+        pre-delete check is passed to ``report`` before the refusal is returned."""
+        from app.platform.work_node_inventory import foreign_binding
+
+        if foreign_binding(binding, backend="gce", simulated=self.is_local):
+            return False  # never acted on a binding its row and journal disagree on, or another backend's
         from google.cloud import compute_v1
 
+        project = _bound_project(binding)
+        if not project:
+            return False  # no recorded project: nothing is deleted in the configured one
+        zone, name = binding.get("zone") or "", binding["instance_name"]
+
+        sent: list[bool] = []
+        answered: list[str] = []
+        met: list[str] = []
+
+        def send():
+            client = compute_v1.InstancesClient(credentials=self._get_gcp_credentials())
+            current = client.get(project=project, zone=zone, instance=name)
+            met.append(str(getattr(current, "id", "") or ""))
+            if not binding.get("provider_instance_id") or str(current.id) != str(binding["provider_instance_id"]):
+                raise RuntimeError("the VM under the name is not the recorded one")
+            from google.api_core.exceptions import ClientError as GoogleClientError
+
+            sent.append(True)
+            try:
+                return client.delete(project=project, zone=zone, instance=name)
+            except GoogleClientError:
+                answered.append("refused")  # the delete request itself was refused: nothing was deleted
+                raise
+
         try:
-            await self.load_gcp_config()
-            project = gcp_project_id or (self._gcp_config or {}).get("gcp_project_id", "")
-            instances_client = compute_v1.InstancesClient(credentials=self._get_gcp_credentials())
+            operation = await asyncio.to_thread(send)
         except Exception as exc:
-            logger.warning("Work node report for %s: provider unavailable (%s)", instance_name, type(exc).__name__)
-            return NodeReportResult(outcome=REPORT_UNAVAILABLE)
-        instance = await asyncio.to_thread(self._get_instance, instances_client, project, zone, instance_name)
-        if instance is _UNKNOWN:
-            return NodeReportResult(outcome=REPORT_UNAVAILABLE)
-        if instance is None:
-            return NodeReportResult(outcome=REPORT_MISMATCH)
-        labels = dict(instance.labels or {})
-        if (
-            (provider_instance_id and str(instance.id) != str(provider_instance_id))
-            or (session_id and labels.get("bioaf-session") != str(session_id))
-            or (launch_attempt_id and labels.get("bioaf-launch") != launch_attempt_id)
-        ):
-            return NodeReportResult(outcome=REPORT_MISMATCH)
-        if instance.status != "RUNNING":
-            return NodeReportResult(outcome=REPORT_UNREACHABLE)
-        address = _internal_ip(instance) if sync_route == "private-v1" else _external_ip(instance)
-        if not address:
-            return NodeReportResult(outcome=REPORT_UNREACHABLE)
+            recorded = str(binding.get("provider_instance_id") or "")
+            if report is not None and met and met[0] and recorded and met[0] != recorded:
+                await report(met[0])  # the VM the pre-delete check met instead: evidence before the refusal
+            logger.warning("Deletion of work node %s was not sent or not accepted: %s", name, type(exc).__name__)
+            # Refused before anything was sent, or the delete request itself refused: not deleted. Anything
+            # else after the request left (a lost reply) may have deleted it.
+            return False if (not sent or answered) else None
+        name_of = str(getattr(operation, "name", "") or "")
+        if on_sent is not None and name_of:
+            await on_sent(name_of)
         try:
-            report = await read_node_report(
-                address, sync_private_key=sync_private_key, host_public_key=host_public_key, timeout=timeout
+            await asyncio.to_thread(operation.result, timeout=120)
+            return True
+        except Exception as exc:
+            # A failed status lookup or a timeout is no answer about the deletion: settled later, from its
+            # recorded operation.
+            logger.warning("Deletion of work node %s not confirmed by its operation: %s", name, type(exc).__name__)
+            return None
+
+    async def settle_deletion(self, binding: dict, *, operation: str | None) -> str:
+        """From exactly this deletion's own zone operation (recorded when GCE created it): finished cleanly is
+        "accepted", finished with an error is "refused"; still running, another VM's or a non-delete
+        operation, or anything unreadable is "unknown"."""
+        from app.platform.work_node_inventory import foreign_binding
+
+        if foreign_binding(binding, backend="gce", simulated=self.is_local) or self.is_local or not operation:
+            return "unknown"
+        recorded = str(binding.get("provider_instance_id") or "")
+        project, zone = _bound_project(binding), binding.get("zone") or ""
+        name = str(binding.get("instance_name") or "")
+        if not (recorded and project and zone and name):
+            return "unknown"
+
+        def read() -> str:
+            from google.cloud import compute_v1
+
+            operations = compute_v1.ZoneOperationsClient(credentials=self._get_gcp_credentials())
+            op = operations.get(project=project, zone=zone, operation=operation)
+            if str(getattr(op, "operation_type", "") or "") != "delete":
+                return "unknown"  # only this VM's own delete operation is evidence about its deletion
+            if not str(getattr(op, "target_link", "") or "").endswith(
+                f"/projects/{project}/zones/{zone}/instances/{name}"
+            ):
+                return "unknown"  # the complete target: this project, zone and VM
+            evidence = operation_evidence(op)
+            if evidence.target_id != recorded or evidence.state not in ("succeeded", "failed"):
+                return "unknown"
+            return "refused" if evidence.state == "failed" else "accepted"
+
+        try:
+            return await asyncio.to_thread(read)
+        except Exception as exc:
+            logger.warning("Deletion of work node %s could not be settled: %s", recorded, type(exc).__name__)
+            return "unknown"
+
+    async def readiness_failure(self, binding: dict, last_state: str | None) -> tuple[str, str]:
+        """Why a bound VM did not become ready, from its zone's operations (failure_reason, message)."""
+        from google.cloud import compute_v1
+
+        project = _bound_project(binding)
+        if not project:
+            from app.adapters.failure_classification import FAILURE_REASON_UNKNOWN
+
+            return (FAILURE_REASON_UNKNOWN, "VM did not start within 5 minutes.")
+        terminal = {"stopped": "TERMINATED", "stopping": "STOPPING"}.get(last_state or "")
+
+        def classify():
+            client = compute_v1.InstancesClient(credentials=self._get_gcp_credentials())
+            return self._classify_vm_failure_from_operations(
+                client, project, binding.get("zone") or "", binding["instance_name"], terminal
             )
-        except NodeSyncError as exc:
-            logger.info("Work node report for %s failed: %s", instance_name, type(exc).__name__)
-            return NodeReportResult(outcome=report_error_outcome(exc))
-        return NodeReportResult(
-            outcome=REPORT_REPORTED,
-            ssh_policy_status=report.ssh_policy_status,
-            transport=report.transport.as_dict() if report.transport else None,
-        )
+
+        return await asyncio.to_thread(classify)
+
+    def _boot_image_id(self, project: str, zone: str, instance) -> str | None:
+        """The ID of the image the instance's boot disk was made from, as GCE reports it; None when unread."""
+        from google.cloud import compute_v1
+
+        boot = next((d for d in getattr(instance, "disks", None) or [] if d.boot), None)
+        if boot is None or not boot.source:
+            return None
+        try:
+            disk = compute_v1.DisksClient(credentials=self._get_gcp_credentials()).get(
+                project=project, zone=zone, disk=boot.source.rsplit("/", 1)[-1]
+            )
+        except Exception as exc:
+            logger.warning("Could not read a work node's boot disk: %s", type(exc).__name__)
+            return None
+        return str(disk.source_image_id) if disk.source_image_id else None
 
     @staticmethod
     def _get_instance(instances_client, project: str, zone: str, instance_name: str):
@@ -1004,19 +1001,6 @@ class GceVmInstance(VmInstance):
         except Exception as exc:
             logger.warning("Could not read VM %s: %s", instance_name, exc)
             return _UNKNOWN
-
-    async def _delete_and_confirm(self, instances_client, project: str, zone: str, instance_name: str) -> bool:
-        try:
-            operation = instances_client.delete(project=project, zone=zone, instance=instance_name)
-            await asyncio.to_thread(operation.result)
-        except Exception as exc:
-            logger.warning("Failed to delete VM %s: %s", instance_name, exc)
-        for _ in range(self._delete_poll_attempts):
-            if self._get_instance(instances_client, project, zone, instance_name) is None:
-                logger.info("Deleted VM %s", instance_name)
-                return True
-            await asyncio.sleep(self._delete_poll_interval)
-        return False
 
     async def _gce_get_vm_status(self, instance_name: str, zone: str) -> dict:
         """Query GCE API for VM status."""
@@ -1106,133 +1090,198 @@ class GceVmInstance(VmInstance):
             logger.exception("Failed to list GCE VMs")
             return []
 
-    async def settle_launch(self, requests: list[dict], *, session_id: int):
-        """Settle a launch attempt from its recorded zone requests (see LaunchOutcome).
-
-        Per zone: the VM under the attempt's fixed name is the answer when it exists. Otherwise the
-        zone's insert operations for that name decide: all finished with an error, no VM from it; one
-        finished cleanly, the VM is read again and bound (it may have been created after the first
-        read); one still running, no operation at all, or anything unreadable, unknown.
-        """
-        from app.platform.work_node_inventory import LaunchOutcome, ManagedInstance
-
-        if not requests:
-            return LaunchOutcome("none")
+    async def offered_zones(self, vm_spec: dict, target) -> set[str] | None:
+        """The candidate zones that offer the machine type and, for a GPU choice, its accelerator type (one
+        bounded read per zone). None when a read fails: the insert's own refusal is then authoritative."""
         if self.is_local:
-            return LaunchOutcome("unknown")
+            return None
+        native = vm_spec.get("native_machine_type")
+        accelerator = vm_spec.get("accelerator_type")
+        zones = [p.zone for p in target.placements if p.zone]
+        if not native or not zones:
+            return None
 
-        def check():
+        def read() -> set[str]:
             from google.api_core.exceptions import NotFound
             from google.cloud import compute_v1
 
             credentials = self._get_gcp_credentials()
-            instances = compute_v1.InstancesClient(credentials=credentials)
-            operations = compute_v1.ZoneOperationsClient(credentials=credentials)
-            name = f"bioaf-worknode-{session_id}"
-
-            def read_vm(project: str, zone: str):
-                """The attempt's VM as an outcome, None when GCE says it does not exist. Raises otherwise."""
+            machines = compute_v1.MachineTypesClient(credentials=credentials)
+            accelerators = compute_v1.AcceleratorTypesClient(credentials=credentials) if accelerator else None
+            offered: set[str] = set()
+            for zone in zones:
                 try:
-                    found = instances.get(project=project, zone=zone, instance=name)
+                    machines.get(project=target.location, zone=zone, machine_type=native)
+                    if accelerators is not None:
+                        accelerators.get(project=target.location, zone=zone, accelerator_type=accelerator)
                 except NotFound:
-                    return None
-                labels = dict(found.labels or {})
-                return LaunchOutcome(
-                    "created",
-                    ManagedInstance(
-                        name=name,
-                        session_id=labels.get("bioaf-session"),
-                        zone=zone,
-                        provider_instance_id=str(found.id),
-                        launch_attempt_id=labels.get("bioaf-launch"),
-                    ),
-                )
+                    continue
+                offered.add(zone)
+            return offered
 
-            unknown = False
-            for req in requests:
-                if req.get("state") == "failed":
-                    continue  # GCE finished this request's operation with an error
-                project, zone = req.get("project", ""), req.get("zone", "")
+        try:
+            return await asyncio.to_thread(read)
+        except Exception as exc:
+            logger.warning("Could not read %s offerings: %s", native, type(exc).__name__)
+            return None
+
+    async def incompatible_image(self, vm_spec: dict, target) -> str | None:
+        """The pinned image against the machine type in every candidate zone: architecture, and the boot
+        features the machine family needs (UEFI, gVNIC). An unread fact is ``unverifiable``, never compatible."""
+        native = vm_spec.get("native_machine_type")
+        parts = str(vm_spec.get("image_uri") or "").split("/")
+        zones = [p.zone for p in target.placements if p.zone]
+        if self.is_local or not native or not zones or len(parts) < 5 or parts[2:4] != ["global", "images"]:
+            return None
+
+        def read():
+            from google.cloud import compute_v1
+
+            credentials = self._get_gcp_credentials()
+            from google.api_core.exceptions import NotFound
+
+            image = compute_v1.ImagesClient(credentials=credentials).get(project=parts[1], image=parts[4])
+            machines = compute_v1.MachineTypesClient(credentials=credentials)
+            found = []
+            for z in zones:
                 try:
-                    vm = read_vm(project, zone)
-                except Exception as exc:
-                    logger.warning("Could not read VM %s in %s: %s", name, zone, type(exc).__name__)
-                    unknown = True
-                    continue
-                if vm is not None:
-                    return vm
-                target = f"https://www.googleapis.com/compute/v1/projects/{project}/zones/{zone}/instances/{name}"
-                query = f'(operationType = "insert") AND (targetLink = "{target}")'
-                try:
-                    found_ops = list(
-                        operations.list(
-                            request=compute_v1.ListZoneOperationsRequest(project=project, zone=zone, filter=query)
-                        )
-                    )
-                except Exception as exc:
-                    logger.warning("Could not read insert operations in %s: %s", zone, type(exc).__name__)
-                    unknown = True
-                    continue
-                if not found_ops:
-                    # No VM and no operation for a request that never got an answer is not proof
-                    # that nothing was made (review 5): the outcome stays unknown.
-                    unknown = True
-                    continue
-                if any(str(getattr(op.status, "name", op.status)) != "DONE" for op in found_ops):
-                    unknown = True
-                    continue
-                if any(not op.error for op in found_ops):
-                    # An insert finished without an error after the first read: read the VM again so it
-                    # is bound, never discarded (creation is asynchronous).
-                    try:
-                        vm = read_vm(project, zone)
-                    except Exception as exc:
-                        logger.warning("Could not re-read VM %s in %s: %s", name, zone, type(exc).__name__)
-                        unknown = True
-                        continue
-                    if vm is not None:
-                        return vm
-                    # Created and since deleted: nothing remains of this request.
-                # Every insert for it finished with an error: no VM from this request.
-            return LaunchOutcome("unknown") if unknown else LaunchOutcome("none")
+                    found.append(machines.get(project=target.location, zone=z, machine_type=native))
+                except NotFound:
+                    continue  # not offered in this zone: no request goes there, so it is not judged
+            return image, found
 
-        return await asyncio.to_thread(check)
+        try:
+            image, machine_types = await asyncio.to_thread(read)
+        except Exception as exc:
+            logger.warning("Could not read the image or %s for compatibility: %s", native, type(exc).__name__)
+            return "unverifiable"
+        pinned = vm_spec.get("image_id")
+        if pinned and str(getattr(image, "id", "") or "") != str(pinned):
+            return "image_replaced"  # the name now holds another image than the one this launch pinned
+        if not machine_types:
+            return "unverifiable"
+        if any(_architecture(image) != _architecture(m) for m in machine_types):
+            return "architecture"
+        features = {
+            str(getattr(f, "type_", getattr(f, "type", "")) or "").upper() for f in (image.guest_os_features or [])
+        }
+        family = native.split("-", 1)[0].lower()
+        missing = _GCE_BOOT_FEATURES.get(family, set()) - features
+        return "boot_features" if missing else None
 
-    async def inventory_instances(self) -> list:
-        """Every existing bioAF Work Node VM in the project, across all zones (launches fail over
-        between zones). A stopped VM still exists with its disks. Raises InventoryUnavailable."""
+    async def launch_facts(
+        self,
+        requests: "Sequence[LaunchRequest]",
+        *,
+        session_id: int,
+        attempt_id: str | None = None,
+        deployment: dict | None = None,
+        report: "ReportIdentities | None" = None,
+        inventory: bool = False,
+    ) -> "LaunchFacts":
+        """Every GCE fact about a launch's recorded requests, normalized and undecided (``work_node_evidence``).
+        ``inventory``: also every VM labelled for this launch in the recorded project (``with_listing``).
+
+        Per request: the VM under the attempt's name, the request's own insert (by its reference) or the listed
+        inserts of exactly this VM dated after its send, and the deletion facts of every VM any of that names (found
+        by immutable ID). Each newly observed identity is passed to ``report`` before anything else is read, so an
+        interruption at any later read never loses it; a ``report`` that fails stops the read.
+        """
+        from app.platform.work_node_evidence import LaunchFacts, with_listing
+        from app.platform.work_node_journal import coerce_requests
+
+        live = [r for r in coerce_requests(requests) if r.state != "refused"]
+        if not live and not inventory:
+            return LaunchFacts()
+        if self.is_local:
+            return LaunchFacts(requests={r.key: "unknown" for r in live}, complete=False)
+        from google.cloud import compute_v1
+
+        credentials = self._get_gcp_credentials()
+        instances = compute_v1.InstancesClient(credentials=credentials)
+        operations = compute_v1.ZoneOperationsClient(credentials=credentials)
+        name = f"bioaf-worknode-{session_id}"
+        facts: dict[str, object] = {}
+        states: dict[str, str] = {}
+        for req in live:
+            state, found = await _request_facts(instances, operations, req, name, deployment, attempt_id, report)
+            states[req.key] = state
+            for fact in found:
+                facts[fact.id] = _merge_fact(facts.get(fact.id), fact)
+        result = LaunchFacts(instances=tuple(facts.values()), requests=states)  # type: ignore[arg-type]
+        if not inventory:
+            return result
+        projects = {r.location for r in live if r.location} | (
+            {str(deployment["location"])} if isinstance(deployment, dict) and deployment.get("location") else set()
+        )
+        if len(projects) != 1:
+            # One launch is one recorded project: anything else is not provable (never the configured one).
+            return LaunchFacts(instances=result.instances, requests=result.requests, complete=False)
+        project = next(iter(projects))
+
+        def list_pages(on_page):
+            return self.inventory_instances({"location": project}, session_id=session_id, on_page=on_page)
+
+        return await with_listing(result, list_pages, session_id=session_id, attempt_id=attempt_id, report=report)
+
+    async def inventory_instances(self, deployment: dict | None = None, *, session_id=None, on_page=None) -> list:
+        """Every existing bioAF Work Node VM in the project (the recorded ``deployment``'s when given, never then the
+        configured one), across all zones (launches fail over between zones), read one page at a time (see the base
+        contract for ``session_id`` and ``on_page``). A stopped VM still exists with its disks. Raises
+        InventoryUnavailable."""
         from app.platform.work_node_inventory import InventoryUnavailable, ManagedInstance
 
         if self.is_local:
             return []
+        labels = 'labels.bioaf-managed="true"'
+        if session_id is not None:
+            labels += f' AND labels.bioaf-session="{int(session_id)}"'
         try:
             from google.cloud import compute_v1
 
-            await self.load_gcp_config()
-            project = (self._gcp_config or {}).get("gcp_project_id", "")
+            if deployment is not None:
+                project = str(deployment.get("location") or "")
+            else:
+                await self.load_gcp_config()
+                project = (self._gcp_config or {}).get("gcp_project_id", "")
             if not project:
-                raise InventoryUnavailable("no GCP project configured")
+                raise InventoryUnavailable("no GCP project recorded or configured")
             client = compute_v1.InstancesClient(credentials=self._get_gcp_credentials())
-            request = compute_v1.AggregatedListInstancesRequest(project=project, filter='labels.bioaf-managed="true"')
-            pages = await asyncio.to_thread(lambda: list(client.aggregated_list(request=request)))
+            request = compute_v1.AggregatedListInstancesRequest(project=project, filter=labels)
+            # The pager's construction fetches the first page: off the event loop, like every later page.
+            pages = iter(await asyncio.to_thread(client.aggregated_list, request=request))
         except InventoryUnavailable:
             raise
         except Exception as exc:
             raise InventoryUnavailable(type(exc).__name__) from exc
         found = []
-        for _zone, scoped in pages:
+        while True:
+            try:
+                item = await asyncio.to_thread(next, pages, None)
+            except Exception as exc:
+                raise InventoryUnavailable(type(exc).__name__) from exc
+            if item is None:
+                return found
+            _zone, scoped = item
+            records = []
             for instance in getattr(scoped, "instances", None) or []:
-                labels = dict(instance.labels or {})
-                found.append(
+                labels_of = dict(instance.labels or {})
+                if labels_of.get("bioaf-role") == "image-builder":
+                    continue  # positively an image builder; anything unclassified stays for the safety checks
+                if session_id is not None and labels_of.get("bioaf-session") != str(session_id):
+                    continue
+                records.append(
                     ManagedInstance(
                         name=instance.name,
-                        session_id=labels.get("bioaf-session"),
+                        session_id=labels_of.get("bioaf-session"),
                         zone=str(getattr(instance, "zone", "") or "").rsplit("/", 1)[-1] or None,
                         provider_instance_id=str(instance.id) if getattr(instance, "id", None) else None,
-                        launch_attempt_id=labels.get("bioaf-launch"),
+                        launch_attempt_id=labels_of.get("bioaf-launch"),
                     )
                 )
-        return found
+            if on_page is not None:
+                await on_page(records)
+            found.extend(records)
 
     # -- Local mode implementations --
 
@@ -1272,16 +1321,353 @@ class GceVmInstance(VmInstance):
         return list(_local_vms.values())
 
 
-def _finished_with_error(operation) -> bool:
-    """True only when GCE reports the insert operation done with an error."""
-    if operation is None:
-        return False
+def _target_of(operation) -> str | None:
+    """The immutable ID an insert operation names (None when it names none: GCE reports 0 before it knows)."""
+    value = str(getattr(operation, "target_id", None) or "")
+    return value if value and value != "0" else None
+
+
+# Machine families whose VMs boot only from images declaring these guest OS features.
+_GCE_BOOT_FEATURES: dict[str, set[str]] = {
+    family: {"UEFI_COMPATIBLE", "GVNIC"} for family in ("c3", "c3d", "c4", "c4a", "c4d", "n4", "h3", "z3", "a3", "x4")
+}
+
+
+def _architecture(resource) -> str:
+    """A GCE image's or machine type's architecture; an unspecified one is x86-64 (GCE's default)."""
+    raw = str(getattr(getattr(resource, "architecture", None), "name", getattr(resource, "architecture", "")) or "")
+    raw = raw.upper()
+    return "X86_64" if raw in ("", "ARCHITECTURE_UNSPECIFIED", "UNDEFINED_ARCHITECTURE") else raw
+
+
+def _lookup_id(client, project: str, zone: str, name: str):
+    """The immutable ID of the VM under ``name`` (a string), False when GCE answers that none exists, None when the
+    lookup could not be read."""
+    from google.api_core.exceptions import NotFound
+
     try:
-        return bool(operation.done()) and bool(
-            getattr(operation, "error_code", None) or getattr(operation, "error_message", None)
-        )
-    except Exception:
+        return str(getattr(client.get(project=project, zone=zone, instance=name), "id", "") or "")
+    except NotFound:
         return False
+    except Exception:
+        return None
+
+
+async def _deletion_state(operations, project: str, zone: str, iid: str, since: str | None, found=None) -> str:
+    """The deletion facts for exactly VM ``iid`` in this project and zone, found by its immutable ID whatever it is
+    called now (``work_node_evidence.DELETION_*``). With ``since``, a successful delete counts as proof only when
+    dated after it (one dated before is an earlier VM's); without, any successful delete of that unique ID does.
+
+    The history is consumed one operation at a time (pages fetched as needed), and each deletion fact is passed to
+    ``found`` (async, given the state) as soon as it is seen: a later page that fails, times out or is cancelled never
+    loses a deletion already seen (the read then answers that fact, never a lesser one)."""
+    from google.cloud import compute_v1
+
+    from app.platform.work_node_evidence import DELETION_DELETED, DELETION_DELETING, DELETION_NONE, DELETION_UNKNOWN
+
+    where = f"https://www.googleapis.com/compute/v1/projects/{project}/zones/{zone}/instances/"
+    query = f'(operationType = "delete") AND (targetId = "{iid}")'
+    state = DELETION_NONE
+    try:
+        pager = await asyncio.to_thread(
+            operations.list, request=compute_v1.ListZoneOperationsRequest(project=project, zone=zone, filter=query)
+        )
+        items = iter(pager)
+    except Exception as exc:
+        logger.warning("Could not read delete operations of %s in %s: %s", iid, zone, type(exc).__name__)
+        return DELETION_UNKNOWN
+    while True:
+        try:
+            op = await asyncio.to_thread(next, items, None)
+        except Exception as exc:
+            logger.warning("Could not read delete operations of %s in %s: %s", iid, zone, type(exc).__name__)
+            return state if state != DELETION_NONE else DELETION_UNKNOWN
+        if op is None:
+            return state
+        evidence = operation_evidence(op)
+        if (
+            str(getattr(op, "operation_type", "") or "") != "delete"
+            or not str(getattr(op, "target_link", "") or "").startswith(where)
+            or evidence.target_id != iid
+            or evidence.state == "failed"
+        ):
+            continue
+        if evidence.state == "succeeded" and (since is None or _dated_since(op, since)):
+            if found is not None:
+                await found(DELETION_DELETED)
+            return DELETION_DELETED
+        if evidence.state == "succeeded" and evidence.at is not None and since is not None:
+            try:
+                from app.platform.work_node_journal import parse_time
+
+                if parse_time(since) is not None:
+                    continue  # dated before the request was sent: an earlier VM's delete
+            except (TypeError, ValueError):
+                pass
+        if state != DELETION_DELETING:
+            state = DELETION_DELETING
+            if found is not None:
+                await found(DELETION_DELETING)
+
+
+async def _request_facts(instances, operations, req, name: str, deployment, attempt_id, report):
+    """One request's facts (its REQUEST_* state and the InstanceFacts its evidence names), each newly observed
+    identity reported before the next read."""
+    from google.api_core.exceptions import NotFound
+    from google.cloud import compute_v1
+
+    from app.platform.work_node_evidence import (
+        DELETION_UNKNOWN,
+        REQUEST_MADE,
+        REQUEST_REFUSED,
+        REQUEST_UNKNOWN,
+        InstanceFact,
+    )
+
+    project = req.location or str((deployment or {}).get("location") or "")
+    zone = req.zone or ""
+    target = f"https://www.googleapis.com/compute/v1/projects/{project}/zones/{zone}/instances/{name}"
+    reported: set[str] = set(req.named_ids)
+
+    async def observed(iid: str | None) -> None:
+        if iid and iid not in reported:
+            reported.add(iid)
+            if report is not None:
+                await report(frozenset({(req.key, iid)}))  # a failure stops this read (nothing decided after)
+
+    def read_vm():
+        try:
+            return instances.get(project=project, zone=zone, instance=name)
+        except NotFound:
+            return None
+        except Exception as exc:
+            logger.warning("Could not read VM %s in %s: %s", name, zone, type(exc).__name__)
+            return _UNKNOWN
+
+    vm = await asyncio.to_thread(read_vm)
+    ours = (
+        vm is not None
+        and vm is not _UNKNOWN
+        and (
+            attempt_id is None  # no attempt to compare (a template read): its own insert decides below
+            or dict(vm.labels or {}).get("bioaf-launch") in (None, attempt_id)
+            or str(vm.id) in req.named_ids
+        )
+    )
+    if ours:
+        await observed(str(vm.id))
+    complete = vm is not _UNKNOWN
+    undated = False
+    inserts: list[tuple[str | None, OperationEvidence]] = []
+
+    async def take(op) -> None:
+        nonlocal complete, undated
+        if req.operation and (str(getattr(op, "name", "") or "") != req.operation or not _is_insert_of(op, target)):
+            complete = False  # the operation returned for the reference is not exactly it: foreign evidence
+            return
+        if not _is_insert_of(op, target):
+            return
+        evidence = operation_evidence(op)
+        if req.operation:
+            await observed(evidence.target_id)  # its own operation: every ID it names, whatever its state or date
+        if evidence.at is None or _sent(req) is None:
+            undated = True  # one time rule (I5): an undated insert decides nothing
+            return
+        if not _dated_since(op, req.sent_at):
+            if req.operation:
+                complete = False  # its own reference dated before its send contradicts the reference
+            return
+        if not req.operation:
+            await observed(evidence.target_id)  # a listed insert is this request's once dated after its send
+        inserts.append((str(getattr(op, "name", "") or "") or None, evidence))
+
+    # Only the provider calls are guarded: a ``report`` that fails (the evidence was not persisted) always propagates.
+    if req.operation:
+        try:
+            own = await asyncio.to_thread(operations.get, project=project, zone=zone, operation=req.operation)
+        except Exception as exc:
+            logger.warning("Could not read operation %s in %s: %s", req.operation, zone, type(exc).__name__)
+            complete, own = False, None
+        if own is not None:
+            await take(own)
+    else:
+        query = f'(operationType = "insert") AND (targetLink = "{target}")'
+        try:
+            pager = await asyncio.to_thread(
+                operations.list,
+                request=compute_v1.ListZoneOperationsRequest(project=project, zone=zone, filter=query),
+            )
+            pages = iter(pager)
+        except Exception as exc:
+            logger.warning("Could not list insert operations in %s: %s", zone, type(exc).__name__)
+            complete, pages = False, iter(())
+        while True:
+            # One operation at a time (a page is fetched as needed): what earlier pages showed is reported before a
+            # later page is read, so a failure, timeout or cancellation there loses nothing.
+            try:
+                op = await asyncio.to_thread(next, pages, None)
+            except Exception as exc:
+                logger.warning("Could not read insert operations in %s: %s", zone, type(exc).__name__)
+                complete = False
+                break
+            if op is None:
+                break
+            await take(op)
+    if vm is None and any(e.state == "succeeded" and e.target_id for _, e in inserts):
+        # Creation is asynchronous: read once more so the facts are complete before anything is decided.
+        vm = await asyncio.to_thread(read_vm)
+        complete = complete and vm is not _UNKNOWN
+        if vm is not None and vm is not _UNKNOWN:
+            ours = True
+            await observed(str(vm.id))
+    visible_id = str(vm.id) if vm is not None and vm is not _UNKNOWN else None
+    candidates = set(reported) | ({visible_id} if visible_id else set())
+    deletion: dict[str, str] = {}
+    for iid in sorted(candidates):
+        # Each ID's deletion facts are reported as soon as they are read, before the next ID's are: a cancellation or
+        # a later failure never loses a deletion this read saw.
+        async def found(_state: str, iid: str = iid) -> None:
+            if report is not None:
+                await report(frozenset(), frozenset({iid}))
+
+        deletion[iid] = await _deletion_state(operations, project, zone, iid, req.sent_at, found)
+    succeeded = {e.target_id: op_name for op_name, e in inserts if e.state == "succeeded" and e.target_id}
+    facts = []
+    for iid in sorted(candidates):
+        visible = iid == visible_id
+        labels = dict(vm.labels or {}) if visible else {}
+        facts.append(
+            InstanceFact(
+                id=iid,
+                # A VM is this request's evidence when its own evidence names it: recorded, or named by one of its own
+                # inserts (a VM another attempt labelled is reported, never as this request's).
+                request_key=req.key if (iid in reported and (not visible or ours or iid in succeeded)) else None,
+                tied=iid in succeeded,
+                visible=visible,
+                deletion=deletion.get(iid, DELETION_UNKNOWN),
+                name=name,
+                zone=zone,
+                session_id=labels.get("bioaf-session") if visible else None,
+                launch_attempt_id=labels.get("bioaf-launch") if visible else None,
+                answered_by=succeeded.get(iid),
+            )
+        )
+    if not complete or undated or any(e.state not in ("succeeded", "failed") for _, e in inserts):
+        return REQUEST_UNKNOWN, facts
+    if reported or visible_id:
+        return REQUEST_MADE, facts
+    if req.operation and inserts and all(e.state == "failed" for _, e in inserts) and not req.conflicting:
+        return REQUEST_REFUSED, facts
+    return REQUEST_UNKNOWN, facts
+
+
+def _merge_fact(existing, fact):
+    """Two requests' facts about one identity: the most informative reading of each field (never less evidence)."""
+    if existing is None:
+        return fact
+    from dataclasses import replace
+
+    from app.platform.work_node_evidence import DELETION_NONE
+
+    return replace(
+        existing,
+        request_key=existing.request_key or fact.request_key,
+        tied=existing.tied or fact.tied,
+        visible=existing.visible or fact.visible,
+        deletion=existing.deletion if existing.deletion != DELETION_NONE else fact.deletion,
+        answered_by=existing.answered_by or fact.answered_by,
+        session_id=existing.session_id or fact.session_id,
+        launch_attempt_id=existing.launch_attempt_id or fact.launch_attempt_id,
+    )
+
+
+def _sent(req):
+    from app.platform.work_node_journal import parse_time
+
+    try:
+        return parse_time(req.sent_at)
+    except (TypeError, ValueError):
+        return None
+
+
+def _is_insert_of(op, target_link: str) -> bool:
+    """Whether ``op`` is an insert operation of exactly the VM at ``target_link``: the only operation that is
+    evidence about a launch request (a missing type or target is no evidence)."""
+    return (
+        str(getattr(op, "operation_type", "") or "") == "insert"
+        and str(getattr(op, "target_link", "") or "") == target_link
+    )
+
+
+@dataclass(frozen=True)
+class OperationEvidence:
+    """What one GCE zone operation proves, as the one classifier (``operation_evidence``) reads it.
+
+    ``state``: ``pending`` (not done), ``succeeded`` (done, no error evidence at all), ``failed`` (done with any
+    error evidence: an ``error.errors`` entry with or without a code, an HTTP status or message), or
+    ``inconclusive`` (anything unreadable). ``codes``: GCE's structured error codes. ``target_id``: the immutable
+    ID it names (None for none). ``at``: its insert time, None when missing or malformed."""
+
+    state: str
+    codes: frozenset[str] = frozenset()
+    target_id: str | None = None
+    at: datetime | None = None
+
+
+def operation_evidence(op) -> OperationEvidence:
+    """The one reading of a GCE operation, for the initial insert, recovery (insert and delete operations) and
+    deletion settlement alike. Missing or contradictory required evidence is ``inconclusive``, never success."""
+    try:
+        status = getattr(op, "status", None)
+        status_name = str(getattr(status, "name", status) or "")
+        entries = list(getattr(getattr(op, "error", None), "errors", None) or [])
+        codes = frozenset(str(getattr(e, "code", "") or "") for e in entries) - {""}
+        http = any(
+            getattr(op, field, None)
+            for field in ("http_error_status_code", "http_error_message", "error_code", "error_message")
+        )
+        target = _target_of(op)
+        raw = getattr(op, "insert_time", None)
+        at = None
+        if isinstance(raw, str) and raw:
+            try:
+                at = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+                at = at if at.tzinfo else at.replace(tzinfo=timezone.utc)
+            except ValueError:
+                at = None
+    except Exception:
+        return OperationEvidence("inconclusive")
+    if status_name in ("PENDING", "RUNNING"):
+        return OperationEvidence("pending", codes, target, at)
+    if status_name != "DONE":
+        return OperationEvidence("inconclusive", codes, target, at)
+    if entries or http:
+        return OperationEvidence("failed", codes, target, at)
+    return OperationEvidence("succeeded", codes, target, at)
+
+
+def _dated_since(op, sent_at: str | None) -> bool:
+    """Strictly dated after the send: a missing or malformed time (on the operation or the request) is never
+    proof that an operation happened after it."""
+    from app.platform.work_node_journal import parse_time
+
+    try:
+        sent = parse_time(sent_at)
+    except (TypeError, ValueError):
+        return False
+    at = operation_evidence(op).at
+    return sent is not None and at is not None and (at - sent).total_seconds() >= -_INSERT_SKEW_SECONDS
+
+
+# Clock skew allowed between the backend's record of a send and GCE's operation insert time (an operation
+# from before this is an earlier attempt's, never this request's answer).
+_INSERT_SKEW_SECONDS = 0
+
+
+def _bound_project(binding: dict) -> str:
+    """The project a bound VM lives in: the row's, else the one its launch recorded (``binding_of`` has
+    already refused a binding whose recorded projects disagree). Never the configured project."""
+    return str(binding.get("location") or binding.get("recorded_location") or "")
 
 
 class GCEWorkNodeProvider(GceVmInstance, WorkNodeProvider):
@@ -1300,9 +1686,6 @@ class GCEWorkNodeProvider(GceVmInstance, WorkNodeProvider):
 
     async def launch_vm(self, vm_spec: dict) -> VmInfo:
         return await self.provision(vm_spec)
-
-    async def terminate_vm(self, instance_name: str, zone: str, **kwargs) -> TerminationResult:
-        return await self.delete(instance_name, zone, **kwargs)
 
     async def get_vm_status(self, instance_name: str, zone: str) -> VmStatus:
         return await self.inspect(instance_name, zone)
