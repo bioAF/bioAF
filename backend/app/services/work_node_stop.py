@@ -934,21 +934,24 @@ def decided_on_row(node, outcome: StopResult, *, prefix: str) -> StopResult:
     (``recorded_release``, the one validator, against the row's binding now) is a finished release whatever this
     worker's own result said (a proof whose acknowledgment was lost); a missing or mismatched one never is. An attempt
     whose deadline passed authorizes nothing more and keeps the VM; why is the committed Stop state's: a deletion that
-    may have been sent (``sent`` or ``accepted``) stays unconfirmed, reconciled before any later effect; a VM the row
-    names had no save established it may delete on; anything else is unknown. Otherwise the worker's result."""
+    may have been sent (``sent`` or ``accepted``) stays unconfirmed, reconciled before any later effect; a VM the
+    persisted evidence authorizes had no save established it may delete on; anything else is unknown. Otherwise the
+    worker's result."""
     if outcome.stop_failure:
         released = recorded_release(node, prefix=outcome.prefix or prefix)
         if released is not None:
             return released
     if outcome.expired:
-        from app.platform.work_node_inventory import vm_evidence
+        from app.platform.work_node_evidence import persisted_authorizes
+        from app.platform.work_node_inventory import binding_of
 
         state = (node.provider_metadata or {}).get("stop") or {}
         if state.get("delete") in ("sent", "accepted"):
             return StopResult(STOP_DELETE_UNCONFIRMED, prefix=outcome.prefix)
-        # A save is only ever attempted on a VM this row names (``vm_evidence``); anything else (an unresolved
-        # launch, evidence it cannot act on) is not known.
-        saved_on = vm_evidence(node) in ("bound", "partial")
+        # A save is only ever attempted on a VM the persisted evidence authorizes (the same rules live Stop applies,
+        # ``persisted_authorizes``); anything else (an unresolved launch, an unverified or contested identity, an
+        # open read, recorded deletion) is not known.
+        saved_on = persisted_authorizes(binding_of(node))
         return StopResult(STOP_SAVE_FAILED if saved_on else STOP_STATE_UNKNOWN, prefix=outcome.prefix)
     return outcome
 

@@ -348,9 +348,17 @@ def launch_verdict(journal, facts: LaunchFacts | None = None, *, proof_ids=None)
 def observation_authorizes(binding: dict, observation) -> bool:
     """The authority decision for a bound VM at readiness, contact and deletion, from the observation and the
     persisted launch evidence alike (the same rules ``launch_verdict`` applies): nothing now shows the VM deleted or
-    being deleted, no read ever recorded its deletion, the launch names no identity but the bound one, no removal is
-    recorded and no read's evidence may be lost."""
-    if getattr(observation, "deletion", DELETION_NONE) != DELETION_NONE or binding.get("removal"):
+    being deleted, and the persisted evidence authorizes it (``persisted_authorizes``)."""
+    if getattr(observation, "deletion", DELETION_NONE) != DELETION_NONE:
+        return False
+    return persisted_authorizes(binding)
+
+
+def persisted_authorizes(binding: dict) -> bool:
+    """The persisted half of the authority decision for a bound VM, shared by live Stop and every recovery of one:
+    a verified immutable ID is bound, no read ever recorded its deletion, the launch names no identity but the bound
+    one, no removal is recorded and no read's evidence may be lost."""
+    if binding.get("removal"):
         return False
     bound = str(binding.get("provider_instance_id") or "")
     readable, journal = _bound_journal(binding)
