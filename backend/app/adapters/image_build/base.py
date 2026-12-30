@@ -58,7 +58,9 @@ CONDA_ENV_COMMANDS = (
     f"sudo useradd --system --create-home --home-dir {_CONDA_BUILD_HOME} --shell /usr/sbin/nologin {CONDA_BUILD_USER}",
     f"sudo install -d -o {CONDA_BUILD_USER} -g {CONDA_BUILD_USER} -m 0755 /opt/conda/envs",
     f"sudo install -o {CONDA_BUILD_USER} -g {CONDA_BUILD_USER} -m 0644 /tmp/environment.yml {_CONDA_BUILD_HOME}/environment.yml",
-    f"sudo -u {CONDA_BUILD_USER} -H env CONDA_ENVS_PATH=/opt/conda/envs CONDA_PKGS_DIRS={_CONDA_BUILD_HOME}/pkgs"
+    # From /: sudo keeps the caller's working directory (the Packer user's home, 0750), which conda's worker
+    # processes, running as the build account, could not enter.
+    f"cd / && sudo -u {CONDA_BUILD_USER} -H env CONDA_ENVS_PATH=/opt/conda/envs CONDA_PKGS_DIRS={_CONDA_BUILD_HOME}/pkgs"
     f" /opt/conda/bin/conda env create -f {_CONDA_BUILD_HOME}/environment.yml",
     "sudo chown -R root:root /opt/conda/envs",
     "sudo chmod -R a+rX,go-w /opt/conda/envs",

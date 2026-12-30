@@ -100,7 +100,9 @@ def test_the_environment_packages_install_without_root_and_finish_root_owned_and
 
     creates = [c for c in CONDA_ENV_COMMANDS if "conda env create" in c]
     assert len(creates) == 1
-    assert creates[0].startswith(f"sudo -u {CONDA_BUILD_USER} ")
+    # Live (AWS): sudo keeps the Packer user's working directory (/home/ubuntu, 0750), which conda's worker
+    # processes could not enter (BrokenProcessPool); the create runs from a directory every account can enter.
+    assert creates[0].startswith(f"cd / && sudo -u {CONDA_BUILD_USER} ")
     assert "CONDA_ENVS_PATH=/opt/conda/envs" in creates[0]
     assert all(f"-u {CONDA_BUILD_USER} " in c for c in CONDA_ENV_COMMANDS if "bin/conda " in c)
     after = CONDA_ENV_COMMANDS[CONDA_ENV_COMMANDS.index(creates[0]) + 1 :]
