@@ -1050,7 +1050,6 @@ class WorkNodeService:
         from app.services.work_node_records import binding_guard
 
         selected = binding_guard(binding_of(node))
-        now = datetime.now(timezone.utc)
         locked = (
             await session.execute(
                 select(ComputeSession)
@@ -1066,7 +1065,11 @@ class WorkNodeService:
         if locked is None:
             await session.commit()
             return None
+        # Every decision is made on the facts read under the lock, at the time the lock was granted (a claim that
+        # waited for it never resumes an attempt that expired meanwhile).
+        now = datetime.now(timezone.utc)
         prior = locked.status
+        interrupted = ((((locked.provider_metadata or {}).get("stop") or {}).get("attempt")) or {}).get("id")
         plan = plan_attempt(locked, takeover=prior == "stopping", background=background, now=now)
         empty = literal_column("'{}'::jsonb")
         metadata = func.coalesce(ComputeSession.provider_metadata, empty).op("||")(
@@ -1111,7 +1114,7 @@ class WorkNodeService:
                 details={
                     "reason": "attempt_expired",
                     "attempt": claimed.stop_attempts,
-                    "attempt_id": plan.attempt.get("id"),
+                    "attempt_id": interrupted,  # the attempt that expired, never the one replacing it
                 },
                 previous_value={"status": "stopping"},
             )

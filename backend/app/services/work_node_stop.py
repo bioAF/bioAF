@@ -934,16 +934,22 @@ def decided_on_row(node, outcome: StopResult, *, prefix: str) -> StopResult:
     (``recorded_release``, the one validator, against the row's binding now) is a finished release whatever this
     worker's own result said (a proof whose acknowledgment was lost); a missing or mismatched one never is. An attempt
     whose deadline passed authorizes nothing more and keeps the VM; why is the committed Stop state's: a deletion that
-    may have been sent (``sent`` or ``accepted``) stays unconfirmed, reconciled before any later effect, otherwise
-    this attempt established no save it may delete on. Otherwise the worker's result."""
+    may have been sent (``sent`` or ``accepted``) stays unconfirmed, reconciled before any later effect; a VM the row
+    names had no save established it may delete on; anything else is unknown. Otherwise the worker's result."""
     if outcome.stop_failure:
         released = recorded_release(node, prefix=outcome.prefix or prefix)
         if released is not None:
             return released
     if outcome.expired:
+        from app.platform.work_node_inventory import vm_evidence
+
         state = (node.provider_metadata or {}).get("stop") or {}
-        unconfirmed = state.get("delete") in ("sent", "accepted")
-        return StopResult(STOP_DELETE_UNCONFIRMED if unconfirmed else STOP_SAVE_FAILED, prefix=outcome.prefix)
+        if state.get("delete") in ("sent", "accepted"):
+            return StopResult(STOP_DELETE_UNCONFIRMED, prefix=outcome.prefix)
+        # A save is only ever attempted on a VM this row names (``vm_evidence``); anything else (an unresolved
+        # launch, evidence it cannot act on) is not known.
+        saved_on = vm_evidence(node) in ("bound", "partial")
+        return StopResult(STOP_SAVE_FAILED if saved_on else STOP_STATE_UNKNOWN, prefix=outcome.prefix)
     return outcome
 
 
