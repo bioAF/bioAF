@@ -8694,17 +8694,13 @@ async def test_journal_lock_budget_is_transaction_local(session):
     server's default afterwards."""
     from sqlalchemy import text
 
-    loop = asyncio.get_running_loop()
     async with database.async_session_factory() as db:
         default = (await db.execute(text("SHOW lock_timeout"))).scalar_one()
         await db.commit()
-        deadline = records.SETTLEMENT_DEADLINE.set(loop.time() + 5)
-        try:
+        with records.within(5):
             await records._locked_journal(db, node_id=-1, org_id=-1, attempt_id="none")
             bounded = (await db.execute(text("SHOW lock_timeout"))).scalar_one()
             await db.commit()
-        finally:
-            records.SETTLEMENT_DEADLINE.reset(deadline)
         after = (await db.execute(text("SHOW lock_timeout"))).scalar_one()
     assert bounded != default and after == default
 

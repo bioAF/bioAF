@@ -29,6 +29,7 @@ from app.platform.work_node_inventory import LaunchTarget, ManagedInstance, Plac
 from app.platform.work_node_journal import (
     CONFLICTING_EVIDENCE,
     REFUSAL_CAPACITY,
+    REFUSAL_OTHER,
     REFUSAL_QUOTA,
     SETTLED_CREATED,
     LaunchRequest,
@@ -213,6 +214,8 @@ async def place(
                 local=outcome.detail == "local",
                 request=records.request_doc(answered),
             )
+        if outcome.detail == NOT_SENT_DEADLINE:
+            return Placed("exhausted", sent=sent)  # as when the deadline passes between requests
         if outcome.kind == "refused" and outcome.reason == REFUSAL_CAPACITY:
             logger.info("Work node %s: no capacity in %s, trying the next zone", node_id, key)
             continue
@@ -231,6 +234,10 @@ def _outcome_ids(outcome: RequestOutcome) -> tuple[str, ...]:
         else []
     )
     return tuple(dict.fromkeys([*first, *outcome.reported]))
+
+
+# A request opened but never sent because placement's deadline passed first.
+NOT_SENT_DEADLINE = "not_sent_deadline"
 
 
 async def _send_one(
@@ -272,7 +279,12 @@ async def _send_one(
             recorded[0] = updated
 
     try:
-        outcome = await adapter.send_request(vm_spec, placement, idempotency=idempotency, report=report)
+        if records.expired():
+            # Placement ran out of time after this request was opened (a late acknowledgment): it is never sent, so
+            # nothing can exist for it.
+            outcome = RequestOutcome("refused", reason=REFUSAL_OTHER, detail=NOT_SENT_DEADLINE)
+        else:
+            outcome = await adapter.send_request(vm_spec, placement, idempotency=idempotency, report=report)
     except ValidationError as exc:
         # Refused before anything was sent (configuration, unverified image): nothing can exist.
         logger.warning("Work node %s request %s not sent: %s", node_id, key, exc)
@@ -1682,12 +1694,15 @@ class _DurableRead:
         only the provider calls' own limits), then close. A read the deadline cuts short finishes nothing: its marker,
         and any obligation it took over, stays. Every journal write the read makes, opening, persisting evidence and
         closing included, waits for the row's lock no longer than the earliest deadline it runs within: ``budget``,
-        or its caller's (``records.within``)."""
+        or its caller's (``records.within``). With a ``budget`` the sequence runs to that same deadline, never a
+        budget restarted after opening."""
         with records.within(budget):
             if not await self._open():
                 return await self._close(finished=False)
             try:
-                async with asyncio.timeout(budget):
+                # Its own budget runs to the deadline it set, opening included (a caller's deadline without one
+                # governs what it authorizes and its writes, never cutting an effect in flight short).
+                async with asyncio.timeout(records.remaining() if budget is not None else None):
                     value, finished = await sequence(self)
             except TimeoutError:
                 logger.warning("A launch read did not finish within its deadline; it stays unresolved")

@@ -16,7 +16,7 @@ import pytest
 
 from app.adapters.storage.gcs import GcsStorageProvider
 from app.adapters.storage.local_fs import LocalObjectFilesystem
-from app.services import work_node_stop
+from app.services import work_node_records, work_node_stop
 from app.settings_contract import ComputeMode
 
 PREFIX = "gs://bioaf-working/sessions/7/outputs/"
@@ -710,7 +710,7 @@ async def test_no_remote_wait_outlives_the_attempts_remaining_time(node):
     from unittest.mock import AsyncMock
 
     _write(node.root, "a.txt", b"alpha")
-    token = work_node_stop._PHASE_DEADLINE.set(datetime.now(timezone.utc) + timedelta(seconds=7))
+    token = work_node_records.SETTLEMENT_DEADLINE.set(datetime.now(timezone.utc) + timedelta(seconds=7))
     try:
         seen: list[float] = []
         real = work_node_stop.run_node_command
@@ -723,13 +723,13 @@ async def test_no_remote_wait_outlives_the_attempts_remaining_time(node):
             await _save(node)
         assert seen and all(t <= 7 for t in seen)
 
-        work_node_stop._PHASE_DEADLINE.set(datetime.now(timezone.utc) - timedelta(seconds=1))
+        work_node_records.SETTLEMENT_DEADLINE.set(datetime.now(timezone.utc) - timedelta(seconds=1))
         with patch.object(work_node_stop, "run_node_command", AsyncMock()) as never:
             result = await _save(node)
         assert not result.ok and "deadline" in (result.detail or "")
         never.assert_not_awaited()
     finally:
-        work_node_stop._PHASE_DEADLINE.reset(token)
+        work_node_records.SETTLEMENT_DEADLINE.reset(token)
 
 
 @pytest.mark.asyncio
@@ -741,11 +741,11 @@ async def test_a_copy_whose_timeout_cannot_fit_in_the_attempt_is_never_started(r
     _write(recovering.root, "a.txt", b"alpha")
     ops, log = _operations(recovering)
     room = work_node_copy.COPY_TIMEOUT + work_node_copy.TERMINATE_GRACE + 30 - 5
-    token = work_node_stop._PHASE_DEADLINE.set(datetime.now(timezone.utc) + timedelta(seconds=room))
+    token = work_node_records.SETTLEMENT_DEADLINE.set(datetime.now(timezone.utc) + timedelta(seconds=room))
     try:
         result = await _recover(recovering, _Adapter(recovering), ops)
     finally:
-        work_node_stop._PHASE_DEADLINE.reset(token)
+        work_node_records.SETTLEMENT_DEADLINE.reset(token)
     assert not result.ok and "not enough time" in (result.detail or "")
     assert not ops.log  # nothing reserved, nothing sent
 
@@ -981,11 +981,11 @@ async def test_a_revalidation_ending_past_the_attempts_time_never_authorizes_del
     storage = MagicMock()
 
     async def slow_identity(uri):
-        work_node_stop._PHASE_DEADLINE.set(datetime.now(timezone.utc) - timedelta(seconds=1))
+        work_node_records.SETTLEMENT_DEADLINE.set(datetime.now(timezone.utc) - timedelta(seconds=1))
         return await node.store.object_identity(uri)
 
     storage.object_identity = AsyncMock(side_effect=slow_identity)
-    token = work_node_stop._PHASE_DEADLINE.set(datetime.now(timezone.utc) + timedelta(minutes=5))
+    token = work_node_records.SETTLEMENT_DEADLINE.set(datetime.now(timezone.utc) + timedelta(minutes=5))
     try:
         with (
             patch.object(work_node_stop, "OUTPUTS", str(node.root)),
@@ -999,7 +999,7 @@ async def test_a_revalidation_ending_past_the_attempts_time_never_authorizes_del
                 present=result.present,
             )
     finally:
-        work_node_stop._PHASE_DEADLINE.reset(token)
+        work_node_records.SETTLEMENT_DEADLINE.reset(token)
     assert changed == "the attempt ran out of time before deletion"
 
 
@@ -1289,14 +1289,14 @@ async def test_a_storage_stream_never_outlives_the_phases_remaining_time(node):
     async def slow_stream(identity, on_progress=None):
         await asyncio.sleep(5)
 
-    token = work_node_stop._PHASE_DEADLINE.set(datetime.now(timezone.utc) + timedelta(seconds=1.5))
+    token = work_node_records.SETTLEMENT_DEADLINE.set(datetime.now(timezone.utc) + timedelta(seconds=1.5))
     try:
         with patch.object(node.store, "stream_md5", side_effect=slow_stream):
             started = time.monotonic()
             result = await _save(node)
             elapsed = time.monotonic() - started
     finally:
-        work_node_stop._PHASE_DEADLINE.reset(token)
+        work_node_records.SETTLEMENT_DEADLINE.reset(token)
     assert not result.ok and "deadline" in (result.detail or "")
     assert elapsed < 2.5  # the 5 s stream was cut off near the 1.5 s deadline
 

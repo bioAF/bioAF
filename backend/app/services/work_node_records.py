@@ -8,15 +8,15 @@ SSH policy report can land in any order and all of them survive.
 
 from __future__ import annotations
 
-import asyncio
 import json
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import logging
 
 from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.platform.work_node_journal import JournalError, JOURNAL_KEY, LaunchJournal, LaunchRequest, read_journal
@@ -88,19 +88,24 @@ async def write_file_work(db: AsyncSession, *, node_id: int, org_id: int, pass_i
     return bool(result.rowcount)
 
 
-# The event-loop time by which the Work Node operation this task's database work serves must end (``within``); None
-# outside one. Work it spawns (the runtime's owned writes) inherits it.
-SETTLEMENT_DEADLINE: ContextVar[float | None] = ContextVar("work_node_settlement_deadline", default=None)
+# The one deadline of the Work Node operation this task serves (``until``, ``within``): the earliest that applies, None
+# outside one. It is authoritative for everything the operation does: its provider calls (``bounded``), the effects it
+# may still authorize (``expired``), and its database writes, whose row-lock waits end with it (``_bounded_execute``).
+# Work the operation spawns (the runtime's owned writes) inherits it.
+SETTLEMENT_DEADLINE: ContextVar[datetime | None] = ContextVar("work_node_operation_deadline", default=None)
+
+
+def _clock() -> datetime:
+    return datetime.now(timezone.utc)
 
 
 @contextmanager
-def within(seconds: float | None):
-    """Bound every row-lock wait of the Work Node writes in this context by the operation's deadline, ``seconds``
-    from now (None: no deadline of its own), keeping any earlier deadline it runs within."""
-    if seconds is None:
+def until(at: datetime | None):
+    """Run the operation in this context to ``at`` (None: no deadline of its own), keeping any earlier deadline it
+    runs within."""
+    if at is None:
         yield
         return
-    at = asyncio.get_running_loop().time() + seconds
     current = SETTLEMENT_DEADLINE.get()
     token = SETTLEMENT_DEADLINE.set(at if current is None else min(current, at))
     try:
@@ -109,14 +114,47 @@ def within(seconds: float | None):
         SETTLEMENT_DEADLINE.reset(token)
 
 
-async def _bound_lock_wait(db: AsyncSession) -> None:
-    """Within an operation's deadline, the transaction's row-lock waits end with it (a transaction-local
-    ``lock_timeout`` from what remains): a lock not granted in time fails the write, so nothing waits past the
-    deadline and every attempt shares the one budget."""
+def within(seconds: float | None):
+    """``until`` ``seconds`` from now."""
+    return until(None if seconds is None else _clock() + timedelta(seconds=seconds))
+
+
+def remaining() -> float | None:
+    """Seconds left before the operation's deadline (at most 0 once it has passed); None without one."""
     deadline = SETTLEMENT_DEADLINE.get()
-    if deadline is not None:
-        remaining = deadline - asyncio.get_running_loop().time()
-        await db.execute(text(f"SET LOCAL lock_timeout = {max(1, int(remaining * 1000))}"))
+    return None if deadline is None else (deadline - _clock()).total_seconds()
+
+
+def expired() -> bool:
+    """Whether the operation's deadline has passed: no further effect is authorized."""
+    left = remaining()
+    return left is not None and left <= 0
+
+
+def bounded(timeout: float) -> float:
+    """``timeout`` capped by what remains of the operation's deadline; TimeoutError when nothing remains."""
+    left = remaining()
+    if left is None:
+        return timeout
+    if left <= 0:
+        raise TimeoutError("the operation's deadline")
+    return min(timeout, left)
+
+
+async def _bounded_execute(db: AsyncSession, statement, params=None):
+    """``db.execute`` whose row-lock wait ends with the operation's deadline (a transaction-local ``lock_timeout``
+    from what remains, at least 1 ms): TimeoutError when the lock is not granted in time, so nothing waits past the
+    deadline and every attempt shares the one budget."""
+    left = remaining()
+    if left is None:
+        return await db.execute(statement, params)
+    await db.execute(text(f"SET LOCAL lock_timeout = {max(1, int(left * 1000))}"))
+    try:
+        return await db.execute(statement, params)
+    except DBAPIError as exc:
+        if getattr(exc.orig, "sqlstate", None) == "55P03":  # lock_not_available
+            raise TimeoutError("the operation's deadline passed waiting for the row") from exc
+        raise
 
 
 async def _locked_journal(
@@ -131,10 +169,10 @@ async def _locked_journal(
 ):
     """The row's status, stop claim and journal, locked for a read-merge-write; None when not this attempt (or,
     with ``expected``, when its complete binding is no longer exactly that one; with ``starting``, when the node
-    is no longer starting). The wait for the row lock ends with the operation's deadline (``_bound_lock_wait``)."""
-    await _bound_lock_wait(db)
+    is no longer starting). The wait for the row lock ends with the operation's deadline (``_bounded_execute``)."""
     row = (
-        await db.execute(
+        await _bounded_execute(
+            db,
             text(
                 f"SELECT status, stop_claimed_at, gce_instance_name, provider_metadata, {_LAUNCH_DOC} AS launch_doc "
                 "FROM compute_sessions "
@@ -815,7 +853,8 @@ async def renew_stop_claim(
     Never revives a claim older than ``fresh_after`` (another worker may be taking it over) and never runs
     past the attempt's ``deadline``."""
     async with session_factory() as db:
-        result = await db.execute(
+        result = await _bounded_execute(
+            db,
             text(
                 f"UPDATE compute_sessions SET stop_claimed_at = :now WHERE {_GUARD} AND {_CLAIM_HELD} AND {_CLAIM_LIVE}"
             ),
@@ -859,7 +898,8 @@ async def write_stop_part(
         else "CAST(:value AS jsonb)"
     )
     async with session_factory() as db:
-        result = await db.execute(
+        result = await _bounded_execute(
+            db,
             text(
                 "UPDATE compute_sessions SET provider_metadata = jsonb_set("
                 "jsonb_set(COALESCE(provider_metadata, '{}'::jsonb), '{stop}', "
@@ -909,7 +949,8 @@ async def append_stop_ranges(
         else "COALESCE(provider_metadata #> ARRAY['stop', 'ranges', CAST(:path AS text)], '[]'::jsonb)"
     )
     async with session_factory() as db:
-        result = await db.execute(
+        result = await _bounded_execute(
+            db,
             text(
                 "UPDATE compute_sessions SET provider_metadata = jsonb_set("
                 "jsonb_set(jsonb_set(COALESCE(provider_metadata, '{}'::jsonb), '{stop}', "
@@ -957,8 +998,8 @@ async def write_stop_state(
     so a full write from a state read earlier never drops or restores pages appended since."""
     doc = {k: v for k, v in state.items() if k != "ranges"}
     async with session_factory() as db:
-        await _bound_lock_wait(db)
-        result = await db.execute(
+        result = await _bounded_execute(
+            db,
             text(
                 "UPDATE compute_sessions SET provider_metadata = "
                 "COALESCE(provider_metadata, '{}'::jsonb) || jsonb_build_object('stop', CAST(:doc AS jsonb) || "

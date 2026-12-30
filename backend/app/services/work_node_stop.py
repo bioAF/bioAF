@@ -25,7 +25,6 @@ import asyncio
 import re
 import logging
 from dataclasses import asdict, dataclass, field, replace
-import contextvars
 from datetime import datetime, timedelta, timezone
 
 from app.adapters.work_nodes.node_ssh import (
@@ -52,31 +51,35 @@ COMMAND_TIMEOUT = 300
 # The longest one storage read (a listing page set, an identity) may take within a Stop.
 STORAGE_TIMEOUT = 120
 
-# The deadline the current Stop phase runs to (the save's budget while saving, the attempt's otherwise):
-# every remote wait is capped by what remains of it, and a copy whose own timeout cannot fit is not started.
-_PHASE_DEADLINE: contextvars.ContextVar[datetime | None] = contextvars.ContextVar(
-    "work_node_stop_deadline", default=None
-)
+# The deadline the current Stop phase runs to (the save's budget while saving, the attempt's otherwise) is the
+# operation's one deadline (``work_node_records.until``): every remote wait and database write is capped by what
+# remains of it, and a copy whose own timeout cannot fit is not started.
 
 
 def _bounded(timeout: float) -> float:
     """``timeout`` capped by the current phase's remaining time; TimeoutError when none remains."""
-    deadline = _PHASE_DEADLINE.get()
-    if deadline is None:
-        return timeout
-    remaining = (deadline - _now()).total_seconds()
-    if remaining <= 0:
-        raise TimeoutError("attempt deadline")
-    return min(timeout, remaining)
+    from app.services import work_node_records as records
+
+    return records.bounded(timeout)
+
+
+async def _call(seconds: float, awaitable):
+    """``awaitable`` within ``seconds``, capped by the phase: the earlier of the two is its whole deadline, the
+    journal writes of the read it makes included."""
+    from app.services import work_node_records as records
+
+    limit = _bounded(seconds)
+    with records.within(limit):
+        return await asyncio.wait_for(awaitable, timeout=limit)
 
 
 def _copy_fits() -> bool:
     """Whether a wrapped copy's full timeout (plus its grace and reply) still fits in the current phase."""
-    from app.services import work_node_copy
+    from app.services import work_node_copy, work_node_records as records
 
-    deadline = _PHASE_DEADLINE.get()
+    left = records.remaining()
     need = work_node_copy.COPY_TIMEOUT + work_node_copy.TERMINATE_GRACE + 30
-    return deadline is None or (deadline - _now()).total_seconds() >= need
+    return left is None or left >= need
 
 
 # Deletion confirmation: polls of the instance after the delete request.
@@ -673,8 +676,9 @@ async def _prove_ranges(
                 storage.range_sha256(identity, offset, length), timeout=_bounded(STORAGE_TIMEOUT)
             )
         except TimeoutError:
-            deadline = _PHASE_DEADLINE.get()
-            if deadline is None or _now() < deadline:
+            from app.services import work_node_records as records
+
+            if not records.expired():
                 # The stored side's read did not finish (not the attempt's deadline): smaller ranges next time.
                 check["range_bytes"] = max(MIN_RANGE_BYTES, step // 2)
                 checks[source.path] = check
@@ -863,9 +867,7 @@ async def _confirm_gone(adapter, binding: dict):
         for _ in range(DELETE_POLLS):
             # Confirming this Stop's own deletion: another VM it reports is kept as evidence; the expected deletion of
             # its own target is not new evidence.
-            observation = await asyncio.wait_for(
-                observe_bound(adapter, binding, own_deletion=True), timeout=_bounded(60)
-            )
+            observation = await _call(60, observe_bound(adapter, binding, own_deletion=True))
             binding = adopt_observed(binding, observation)
             last = replace(observation, evidence_journal=binding.get("raw_journal"))
             if proves_released(observation):
@@ -916,15 +918,12 @@ async def release(node, *, adapter, storage, working_bucket: str, claim: StopCla
     from app.services import work_node_records as records
 
     ends = claim.started_at + ATTEMPT_BUDGET - FINAL_RECORD_RESERVE
-    token = _PHASE_DEADLINE.set(ends)
     try:
-        with records.within((ends - _now()).total_seconds()):  # its database waits too
+        with records.within((ends - _now()).total_seconds()):
             return await _release(node, adapter=adapter, storage=storage, working_bucket=working_bucket, claim=claim)
     except TimeoutError:
         logger.warning("Work node %s: the Stop attempt ran out of time; kept for the next attempt", node.id)
         return StopResult(STOP_SAVE_FAILED)
-    finally:
-        _PHASE_DEADLINE.reset(token)
 
 
 async def _release(node, *, adapter, storage, working_bucket: str, claim: StopClaim) -> StopResult:
@@ -966,7 +965,7 @@ async def _release(node, *, adapter, storage, working_bucket: str, claim: StopCl
         if gone is not None and await _record_release(claim, binding, gone):
             return StopResult(None, files=_files(committed) if committed else (), prefix=prefix)
     # Every observation below passes the one release judgment: identity first, then proof of absence.
-    seen = await asyncio.wait_for(contact(adapter, binding), timeout=_bounded(120))
+    seen = await _call(120, contact(adapter, binding))
     observation = seen.observation
     binding = _adopt(claim, binding, observation)
     # (``contact`` observed through the one observation owner: anything new it saw is already persisted.)
@@ -991,9 +990,7 @@ async def _release(node, *, adapter, storage, working_bucket: str, claim: StopCl
         # Still verifiably there after a deletion that may have been accepted. Nothing is saved or deleted
         # again until the provider's own record of that deletion settles it as refused: elapsed time is never
         # evidence that it lapsed (addendum rule 4). Accepted or unknown, it stays outstanding.
-        settled = await asyncio.wait_for(
-            adapter.settle_deletion(binding, operation=state.get("delete_operation")), timeout=_bounded(120)
-        )
+        settled = await _call(120, adapter.settle_deletion(binding, operation=state.get("delete_operation")))
         if settled != "refused" or observation.state != "running":
             return StopResult(STOP_DELETE_UNCONFIRMED, prefix=prefix)
         logger.warning("Work node %s: its deletion was refused (the VM is still running)", node.id)
@@ -1039,8 +1036,10 @@ async def _release(node, *, adapter, storage, working_bucket: str, claim: StopCl
         and not (state.get("attempt") or {}).get("resumed")
         and not getattr(claim, "takeover", False),
     )
-    saving = _PHASE_DEADLINE.set(min(progress.save_deadline, claim.started_at + ATTEMPT_BUDGET))
-    try:
+    from app.services import work_node_records as records
+
+    # The save's deadline holds through its commitment: a save not committed by then authorizes no deletion.
+    with records.within((min(progress.save_deadline, claim.started_at + ATTEMPT_BUDGET) - _now()).total_seconds()):
         result = await save_with_recovery(
             adapter=adapter,
             address=address,
@@ -1051,27 +1050,26 @@ async def _release(node, *, adapter, storage, working_bucket: str, claim: StopCl
             previous=assembled_checks(state),
             progress=progress,
         )
-    finally:
-        _PHASE_DEADLINE.reset(saving)
+        if result.ok:
+            save = {
+                "vm": node.provider_instance_id or node.gce_instance_name,
+                "prefix": prefix,
+                "count": len(result.files),
+                "bytes": result.total_bytes,
+                "present": result.present,
+                "files": [f.to_dict() for f in result.files],
+                "at": _now().isoformat(),
+            }
+            state = {**state, "save": save, "checks": verified_checks(result), "delete": "requested"}
+            await claim.store(state)  # committed before deletion is authorized
     if not result.ok:
         logger.warning("Work node %s: save not proven (%s); keeping the VM", node.id, result.detail)
         if result.checks:
             await claim.store({**state, "checks": result.checks})  # progress kept for the next attempt
         return StopResult(STOP_SAVE_FAILED, prefix=prefix)
-    save = {
-        "vm": node.provider_instance_id or node.gce_instance_name,
-        "prefix": prefix,
-        "count": len(result.files),
-        "bytes": result.total_bytes,
-        "present": result.present,
-        "files": [f.to_dict() for f in result.files],
-        "at": _now().isoformat(),
-    }
-    state = {**state, "save": save, "checks": verified_checks(result), "delete": "requested"}
-    await claim.store(state)  # committed before deletion is authorized
     if not await claim.renew():
         raise ClaimLost()
-    again = await asyncio.wait_for(contact(adapter, binding), timeout=_bounded(120))
+    again = await _call(120, contact(adapter, binding))
     if again.address != address:
         # Immediately before deletion: the same verified instance, still running, at the same address.
         return StopResult(STOP_STATE_UNKNOWN, prefix=prefix)
@@ -1114,11 +1112,11 @@ async def _release(node, *, adapter, storage, working_bucket: str, claim: StopCl
             # it, by exactly the binding it held before.
             claim.binding = _binding_doc(current) if current is not None else held_binding
 
-        accepted = await asyncio.wait_for(
+        accepted = await _call(
+            120,
             delete_bound(
                 adapter, binding, on_sent=sent, session_factory=getattr(claim, "session_factory", None), adopt=adopt
             ),
-            timeout=_bounded(120),
         )
     except TimeoutError:
         accepted = None  # unanswered: it may have been accepted
