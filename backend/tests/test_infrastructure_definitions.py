@@ -332,8 +332,8 @@ async def test_a_full_update_check_reconciles_every_planned_module(session, admi
 
     recorded: list = []
 
-    async def record(_s, module, expected):
-        recorded.append((module, expected))
+    async def record(_s, module):
+        recorded.append(module)
 
     monkeypatch.setattr(infra_update_service, "check_for_updates", check)
     monkeypatch.setattr(infra_update_service, "_record_module_outputs", record)
@@ -343,7 +343,7 @@ async def test_a_full_update_check_reconciles_every_planned_module(session, admi
     user_id = admin_user.id
     session.expire_all()
     # Each planned module's outputs are read back and recorded before it is reconciled.
-    assert recorded == [("storage", []), ("compute", [])]
+    assert recorded == ["storage", "compute"]
     assert await definitions.active_notice(session) is None
     view = await definitions.notice_for(session, user_id)
     assert view["destructive_only_modules"] == ["storage"]

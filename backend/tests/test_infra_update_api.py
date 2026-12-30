@@ -303,6 +303,12 @@ async def test_a_failed_output_apply_fails_the_update_instead_of_reporting_up_to
         "drift_replace",
         "drift_delete",
         "applied_then_read_fails_and_retry",
+        "blank",
+        "null",
+        "absent_value",
+        "absent_key_retry",
+        "missing_once",
+        "unchanged_on_replan",
     ],
 )
 async def test_an_update_advances_the_baseline_only_once_the_new_outputs_are_recorded(
@@ -351,13 +357,21 @@ async def test_an_update_advances_the_baseline_only_once_the_new_outputs_are_rec
             return {}
         if case in ("read_fails", "applied_then_read_fails_and_retry"):
             raise RuntimeError("could not read outputs")
-        if case == "missing_value":
+        if case in ("missing_value", "absent_key_retry", "missing_once"):
             return {}
+        if case == "blank":
+            return {"work_node_subnets": {"value": ""}}
+        if case == "null":
+            return {"work_node_subnets": {"value": None}}
+        if case == "absent_value":
+            return {"work_node_subnets": {}}
         return {"work_node_subnets": {"value": published}}
 
     async def run_plan(s, uid, module_name, targets=None, **_kw):
         assert module_name == "compute"
         doc = _outputs_only("work_node_subnets") if not applied else _outputs_only()
+        if planned and case == "unchanged_on_replan":
+            doc = _outputs_only()  # the re-plan no longer shows the output change, but state still lacks it
         if planned and case.startswith("drift_"):
             doc = {
                 **_plan([_resource("aws_subnet.public[1]", "aws_subnet", case.removeprefix("drift_"))]),

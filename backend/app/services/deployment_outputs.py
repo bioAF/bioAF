@@ -86,6 +86,35 @@ COMPUTE_AWS_OUTPUTS: OutputMap = {
     "backend_sync_security_group_id": "aws_backend_sync_security_group_id",
 }
 
+# Outputs a module is reconciled only with: this release's module always gives each one a value, so an update
+# that leaves one missing, blank or unrecorded is not finished. Every other output keeps its own blank rule (an
+# older stack without one of these is brought up to date by the update that records it).
+RECONCILED_OUTPUTS: dict[tuple[str, str], tuple[str, ...]] = {
+    ("compute", "aws"): ("work_node_subnets",),
+}
+
+
+def reconciled_keys(module: str, cloud: str) -> dict[str, str]:
+    """Each output ``module`` is reconciled only with on ``cloud``, mapped to the config key it is recorded in."""
+    mapping = (
+        STORAGE_SYNC_OUTPUTS
+        if module == "storage"
+        else {**COMPUTE_OUTPUTS, **(COMPUTE_AWS_OUTPUTS if cloud == "aws" else COMPUTE_GCP_OUTPUTS)}
+    )
+    return {name: mapping[name] for name in RECONCILED_OUTPUTS.get((module, cloud), ())}
+
+
+def unrecorded_outputs(outputs: dict, recorded: dict, module: str, cloud: str) -> list[str]:
+    """The outputs ``module`` is reconciled only with that ``outputs`` (read from state) gives no value, or that
+    ``recorded`` (config key -> stored value) does not hold exactly."""
+    missing = []
+    for name, key in reconciled_keys(module, cloud).items():
+        value = (outputs.get(name) or {}).get("value")
+        if value is None or not identifier_value(str(value)) or recorded.get(key) != str(value):
+            missing.append(name)
+    return missing
+
+
 # Set to "null" by compute teardown. Everything else survives it.
 COMPUTE_TEARDOWN_CLEARED_KEYS: tuple[str, ...] = (
     "gke_cluster_name",
