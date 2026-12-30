@@ -158,6 +158,12 @@ class FakeEc2:
             return
         if reads <= 0:
             inst["State"] = {"Name": "terminated"}
+            # As EC2 reports a terminated instance (seen live): its network interfaces are gone, so it no longer
+            # names a subnet, VPC, security groups, instance profile or addresses. Its ID, tags, zone, type and
+            # image remain.
+            for key in ("SubnetId", "VpcId", "IamInstanceProfile", "PublicIpAddress", "PrivateIpAddress"):
+                inst.pop(key, None)
+            inst["SecurityGroups"] = []
         else:
             inst["_terminate_reads"] = reads - 1
 

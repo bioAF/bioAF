@@ -412,6 +412,55 @@ def _binding(name, zone, **over):
 
 
 @pytest.mark.asyncio
+async def test_ec2_a_terminated_instance_is_still_the_recorded_target_without_its_network_attachment():
+    """Live (AWS throwaway): EC2 reports a terminated instance with no subnet, VPC, groups or profile, so a Stop's
+    confirmation read must judge it by what it still reports (ID, tags, installation, zone); otherwise every Stop
+    of an EC2 launch recorded by subnet ends delete_unconfirmed with the instance already gone."""
+    from app.platform.work_node_evidence import DELETION_DELETED
+
+    ec2 = FakeEc2()
+    outcome = await _ec2_send(ec2)
+    iid = outcome.instance.name
+    provider = _ec2_provider()
+    recorded = _binding(
+        iid,
+        "us-west-1a",
+        provider_instance_id=iid,
+        provider="ec2",
+        subnets=["subnet-a"],
+        pairs=[(None, "subnet-a")],
+        network="vpc-1",
+    )
+    with patch.object(provider, "_client", return_value=ec2):
+        ec2.boot(iid, "34.0.0.9")
+        running = await provider.observe_instance(recorded)
+        ec2.terminate_instances(InstanceIds=[iid])
+        gone = await provider.observe_instance(recorded)
+        elsewhere = await provider.observe_instance({**recorded, "zone": "us-west-1c"})
+        other_launch = await provider.observe_instance({**recorded, "launch_attempt_id": "attempt-2"})
+    assert running.identity_matches
+    assert (gone.state, gone.deletion, gone.identity_matches) == ("terminated", DELETION_DELETED, True)
+    # What the instance still reports is still judged.
+    assert not elsewhere.identity_matches and not other_launch.identity_matches
+
+
+@pytest.mark.asyncio
+async def test_ec2_a_live_instance_without_its_recorded_subnet_is_not_the_target():
+    ec2 = FakeEc2()
+    outcome = await _ec2_send(ec2)
+    iid = outcome.instance.name
+    provider = _ec2_provider()
+    recorded = _binding(
+        iid, "us-west-1a", provider_instance_id=iid, provider="ec2", subnets=["subnet-a"], pairs=[(None, "subnet-a")]
+    )
+    with patch.object(provider, "_client", return_value=ec2):
+        ec2.boot(iid, "34.0.0.9")
+        ec2.instances[iid].pop("SubnetId")
+        missing = await provider.observe_instance(recorded)
+    assert not missing.identity_matches
+
+
+@pytest.mark.asyncio
 async def test_ec2_observation_reports_state_addresses_type_and_identity():
     ec2 = FakeEc2()
     outcome = await _ec2_send(ec2)

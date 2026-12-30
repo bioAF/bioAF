@@ -694,6 +694,8 @@ class Ec2VmInstance(VmInstance):
                 "instance_profile": (inst.get("IamInstanceProfile") or {}).get("Arn"),
             },
             check_deployment=state in ("pending", "running", "stopping", "stopped"),
+            # A terminated instance's network interfaces are gone: it names no subnet or VPC any more.
+            attached=state != "terminated",
         )
         if why:
             logger.warning("Work node instance %s is not the recorded target (%s)", inst.get("InstanceId"), why)
