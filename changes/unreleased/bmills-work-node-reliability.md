@@ -19,8 +19,9 @@
   accruing storage charges until an operator retires them ([Work Node images](docs/operations/work-node-images.md)).
 - Mark a version ready only when its build produced exactly one private image owned by this installation, and
   boot that exact image by ID. A launch never picks the newest image that shares a name.
-- Build the template's conda environment under `/opt/conda/envs`, readable by every node user. It was being
-  built in the build user's home, so nodes had only the base install.
+- Build the template's conda environment under `/opt/conda/envs`, readable by every node user and writable by
+  none. It was being built in the build user's home, so nodes had only the base install. Its packages install
+  as a temporary account with no sudo (package scripts never run as root), which is removed after the build.
 
 ### Machines and placement
 
@@ -29,7 +30,8 @@
   unavailable instead of being shrunk. Each node records the native machine it was requested as (`allocation`
   in the API).
 - Try another zone only when the cloud confirms the previous one had no capacity. On AWS this now uses every
-  deployed zone; on GCP only the zones the region actually has are tried.
+  deployed zone; on GCP only the zones the region actually has are tried, or only the configured zone when the
+  region cannot be read. The region is read before the launch locks anything.
 - Refuse a launch before anything is created when its image cannot run on the chosen machine, when an input
   File's stored copy changed since registration, or when the AWS startup script cannot fit (it is now sent
   compressed, so many inputs fit).
@@ -55,7 +57,8 @@
   contents; links are never followed. Large saves continue from their checked progress on the next attempt,
   and the outputs are checked once more just before deletion.
 - Release a VM only on proof that this exact VM is gone: on EC2, the instance itself reported terminated with its
-  recorded identity; an EC2 "not found" is never treated as proof.
+  recorded identity (a subnet or VPC it no longer reports is accepted, a different one is not); an EC2 "not
+  found" is never treated as proof.
 - Register outputs from what was proven saved, as the exact versions saved. Registration and moves that fail
   stay owed and are retried in the background instead of being dropped.
 
@@ -69,4 +72,6 @@
 
 - Check for Infrastructure Updates now applies a module whose plan changes only Terraform outputs (no resource
   changes) and records those outputs. Before, a release that only added an output was reported up to date and
-  the app never learned the value.
+  the app never learned the value. An update is finished only once every module's outputs are read back and
+  recorded; if that fails, or a module's plan changes during the update, the update fails, nothing is marked up
+  to date, and the next check tries again.

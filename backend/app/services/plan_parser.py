@@ -139,4 +139,10 @@ class TerraformPlanParser:
                 for name, change in (plan.get("output_changes") or {}).items()
                 if (change or {}).get("actions") not in (None, [], ["no-op"])
             ),
+            # Of those, the outputs the plan removes (every other changed output must exist after the apply).
+            "outputs_removed": sorted(
+                name
+                for name, change in (plan.get("output_changes") or {}).items()
+                if (change or {}).get("actions") == ["delete"]
+            ),
         }

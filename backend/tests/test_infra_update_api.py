@@ -127,6 +127,7 @@ async def test_check_updates_destructive_not_auto_applied(session, admin_user, m
         raw_bucket_name="bioaf-raw-bioaf-co-41aae5",
     )
     monkeypatch.setattr(infra_update_service, "_persist_module_outputs", _noop_persist)
+    monkeypatch.setattr(infra_update_service, "_record_module_outputs", _noop_persist)
     monkeypatch.setattr(TerraformExecutor, "run_plan", _fake_run_plan({"storage": _plan([LIT, RAW_DELETE])}))
     applied: list = []
 
@@ -220,7 +221,12 @@ async def _run_check(session, admin_user, monkeypatch, plans: list[dict], apply_
     async def persist(_s, module):
         persisted.append(module)
 
+    async def read(_s, module):
+        # After an apply, state holds every output the plan named.
+        return {name: {"value": "x"} for plan in plans for name in plan.get("output_changes") or []}
+
     monkeypatch.setattr(infra_update_service, "_persist_module_outputs", persist)
+    monkeypatch.setattr(TerraformExecutor, "read_module_outputs", read)
     queue = list(plans)
 
     async def run_plan(s, user_id, module_name, targets=None, **_kw):
@@ -265,21 +271,7 @@ async def test_an_update_whose_only_change_is_a_new_output_applies_it_and_record
     op, applied, persisted = await _run_check(session, admin_user, monkeypatch, [_outputs_only("work_node_subnets")])
     assert op.status == "succeeded"
     assert applied == [None]
-    assert persisted.count("compute") >= 2  # recorded before the plan (as today) and again after the apply
     assert op.message == "Infrastructure updated."
-
-
-@pytest.mark.asyncio
-async def test_an_output_only_module_whose_replan_changes_a_resource_is_not_applied(session, admin_user, monkeypatch):
-    """The untargeted apply runs only on a re-plan that still changes no resource: anything else waits for the
-    next check (a resource change is applied only through the additive, targeted path)."""
-    later = _plan([_resource("module.compute.aws_subnet.public[1]", "aws_subnet", "update")])
-    op, applied, _ = await _run_check(
-        session, admin_user, monkeypatch, [_outputs_only("work_node_subnets"), {**later, "output_changes": []}]
-    )
-    assert op.status == "succeeded"
-    assert applied == []
-    assert op.message == "Your infrastructure is up to date."
 
 
 @pytest.mark.asyncio
@@ -297,3 +289,120 @@ async def test_a_failed_output_apply_fails_the_update_instead_of_reporting_up_to
     assert applied == [None]
     assert op.status == "failed"
     assert op.message == "Recording compute outputs failed. Nothing else was applied."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case",
+    [
+        "normal",
+        "recover_on_retry",
+        "read_fails",
+        "missing_value",
+        "drift_update",
+        "drift_replace",
+        "drift_delete",
+        "applied_then_read_fails_and_retry",
+    ],
+)
+async def test_an_update_advances_the_baseline_only_once_the_new_outputs_are_recorded(
+    session, admin_user, monkeypatch, case
+):
+    """An output-only release is reconciled only when its outputs are read back and recorded. A failed or empty
+    read, or a re-plan that now changes a resource, keeps the module pending (and says so) instead of reporting
+    success; the next check then records the outputs. Terraform is simulated; the operation and baseline are real."""
+    import json
+
+    from app.platform.platform_config_service import PlatformConfigService
+    from app.services import infrastructure_definitions as definitions
+    from app.services import infrastructure_operations as ops
+
+    await _seed(
+        session,
+        cloud_provider="aws",
+        terraform_initialized="true",
+        compute_deployed="true",
+        storage_deployed="false",
+        aws_work_node_subnet_id="subnet-a",
+        aws_work_node_subnets="null",
+    )
+    await definitions.reconcile_notice(session, "2026.12.35")
+    await session.commit()
+    assert "compute" in (await definitions._pending(session))[0]
+    published = json.dumps(
+        {
+            "version": 1,
+            "vpc_id": "vpc-1",
+            "subnets": [
+                {"id": "subnet-a", "availability_zone": "us-west-1a"},
+                {"id": "subnet-c", "availability_zone": "us-west-1c"},
+            ],
+        }
+    )
+    applied: list = []
+    planned: list = []
+    reads: list = []
+
+    async def read(_s, module):
+        reads.append(module)
+        if case == "recover_on_retry" and len(reads) == 2:
+            raise RuntimeError("output read failed once")
+        if not applied:
+            return {}
+        if case in ("read_fails", "applied_then_read_fails_and_retry"):
+            raise RuntimeError("could not read outputs")
+        if case == "missing_value":
+            return {}
+        return {"work_node_subnets": {"value": published}}
+
+    async def run_plan(s, uid, module_name, targets=None, **_kw):
+        assert module_name == "compute"
+        doc = _outputs_only("work_node_subnets") if not applied else _outputs_only()
+        if planned and case.startswith("drift_"):
+            doc = {
+                **_plan([_resource("aws_subnet.public[1]", "aws_subnet", case.removeprefix("drift_"))]),
+                "output_changes": ["work_node_subnets"],
+            }
+        planned.append(doc)
+        run = TerraformRun(
+            triggered_by_user_id=uid,
+            action="plan",
+            module_name=module_name,
+            status="awaiting_confirmation",
+            plan_json=doc,
+            resources_planned=doc["total"],
+        )
+        s.add(run)
+        await s.flush()
+        return run
+
+    async def run_apply(s, run_id, uid, targets=None):
+        applied.append(targets)
+        run = await s.get(TerraformRun, run_id)
+        run.status = "completed"
+        await s.flush()
+        if False:  # pragma: no cover - makes this an async generator
+            yield
+
+    monkeypatch.setattr(TerraformExecutor, "run_plan", run_plan)
+    monkeypatch.setattr(TerraformExecutor, "run_apply", run_apply)
+    monkeypatch.setattr(TerraformExecutor, "read_module_outputs", read)
+    uid = admin_user.id
+    for _ in range(2 if case.endswith("retry") else 1):
+        op_id, _ = await ops.accept(action="infrastructure_update", principal=ops.Principal(uid))
+        await ops.run_operation(op_id, lambda h: infra_update_service.run_update_check(h, uid))
+        session.expire_all()
+        op = await ops.get_operation(session, op_id)
+        await session.refresh(op)
+    subnets = await PlatformConfigService.get(session, "aws_work_node_subnets")
+    pending, _, destructive, _ = await definitions._pending(session)
+    if case in ("normal", "recover_on_retry"):
+        assert op.status == "succeeded"
+        assert subnets == published
+        assert not pending
+        assert applied == [None]
+    else:
+        assert op.status != "succeeded"
+        assert "compute" in pending + destructive
+        assert subnets != published
+        assert "up to date" not in (op.message or "")

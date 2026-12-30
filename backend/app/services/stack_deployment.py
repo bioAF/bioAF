@@ -2025,7 +2025,7 @@ async def destroy_storage(
     )
 
 
-async def sync_storage_config(session: AsyncSession) -> dict[str, str]:
+async def sync_storage_config(session: AsyncSession, outputs: dict | None = None) -> dict[str, str]:
     """Re-read the storage Terraform outputs and write bucket names to platform_config.
 
     Used to recover deployments where storage was applied before the output-
@@ -2036,7 +2036,8 @@ async def sync_storage_config(session: AsyncSession) -> dict[str, str]:
     from app.services.deployment_outputs import identifier_value
     from app.services.storage_identity import inspect_bucket
 
-    outputs = await TerraformExecutor.read_module_outputs(session, "storage")
+    if outputs is None:  # else the outputs the caller already read
+        outputs = await TerraformExecutor.read_module_outputs(session, "storage")
     populated: dict[str, str] = {}
     for output_name, config_key in STORAGE_SYNC_OUTPUTS.items():
         value = identifier_value(str(outputs.get(output_name, {}).get("value") or ""))
@@ -2060,7 +2061,7 @@ async def sync_storage_config(session: AsyncSession) -> dict[str, str]:
     return populated
 
 
-async def sync_compute_config(session: AsyncSession) -> dict[str, str]:
+async def sync_compute_config(session: AsyncSession, outputs: dict | None = None) -> dict[str, str]:
     """Re-read the compute Terraform outputs and write cluster config to platform_config.
 
     Used to recover deployments where the terraform output capture failed
@@ -2069,7 +2070,8 @@ async def sync_compute_config(session: AsyncSession) -> dict[str, str]:
     """
     from app.platform.cloud_provider import get_cloud_provider
 
-    outputs = await TerraformExecutor.read_module_outputs(session, "compute")
+    if outputs is None:  # else the outputs the caller already read
+        outputs = await TerraformExecutor.read_module_outputs(session, "compute")
     populated = await persist_outputs(session, outputs, COMPUTE_OUTPUTS, BlankOutputs.SKIP)
     if await get_cloud_provider(session) == "aws":
         populated |= await persist_outputs(session, outputs, COMPUTE_AWS_OUTPUTS, BlankOutputs.SKIP)
