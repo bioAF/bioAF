@@ -266,14 +266,82 @@ async def test_gce_candidates_leave_out_zones_the_region_does_not_have():
 
 
 @pytest.mark.asyncio
-async def test_gce_candidates_keep_the_established_order_when_the_region_cannot_be_read():
-    target = await _gce_target(_regions_client(fails=True))
-    assert [p.zone for p in target.placements] == [
-        "europe-west4-b",
-        "europe-west4-c",
-        "europe-west4-f",
-        "europe-west4-a",
-    ]
+async def test_gce_candidates_are_only_the_configured_zone_when_the_region_cannot_be_read():
+    """A guessed zone is never a candidate: with the region unreadable, only the zone the deployment was configured
+    with (and used) is offered, so no read or insert is judged against a zone that may not exist."""
+    target = await _gce_target(_regions_client(fails=True), zone="europe-west4-c")
+    assert [p.zone for p in target.placements] == ["europe-west4-c"]
+
+
+@pytest.mark.asyncio
+async def test_gce_region_read_is_one_bounded_attempt():
+    """The SDK's default retry runs for up to 600 s; the region read makes one attempt with its own 30 s bound."""
+    regions = _regions_client("europe-west4-a", "europe-west4-b")
+    await _gce_target(regions)
+    assert regions.get.call_count == 1
+    assert regions.get.call_args.kwargs["timeout"] == 30
+    assert regions.get.call_args.kwargs["retry"] is None
+
+
+@pytest.mark.asyncio
+async def test_gce_launch_target_uses_the_discovery_read_before_the_launch_locks():
+    """A launch reads the region before it locks anything and hands the result to launch_target, which then makes
+    no cloud request of its own (and still checks the discovery against the configuration it reads)."""
+    provider = _gce_provider()
+    regions = _regions_client("us-east1-b", "us-east1-c", "us-east1-d")
+    with (
+        patch.object(provider, "load_gcp_config", new=AsyncMock(return_value=provider._gcp_config)),
+        patch.object(provider, "_get_gcp_credentials", return_value=object()),
+        patch("google.cloud.compute_v1.RegionsClient", return_value=regions),
+    ):
+        discovery = await provider.launch_discovery(_spec(gcp_zone="us-east1-b"))
+        assert regions.get.call_count == 1
+        target = await provider.launch_target(_spec(gcp_zone="us-east1-b"), discovery=discovery)
+        assert regions.get.call_count == 1
+        assert [p.zone for p in target.placements] == ["us-east1-b", "us-east1-c"]
+        # A discovery of another region (the configuration changed in between) is not applied to this one.
+        moved = await provider.launch_target(_spec(gcp_zone="europe-west4-c"), discovery=discovery)
+        assert regions.get.call_count == 1
+        assert [p.zone for p in moved.placements] == ["europe-west4-c"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail", [False, True])
+async def test_gce_unreadable_region_still_launches_in_a_real_zone_with_image_compatibility_checked(fail):
+    """Live (us-east1 has b, c and d): with the region unreadable, the old guessed list put us-east1-f in the
+    target, its machine read failed and image compatibility came back unverifiable, refusing every launch."""
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from google.api_core.exceptions import BadRequest
+    from google.cloud import compute_v1
+
+    from app.services import machine_types
+
+    provider = _gce_provider()
+    spec = _spec(gcp_zone="us-east1-b", image_uri="projects/proj/global/images/my-image", image_id="1234")
+    target = await _gce_target(
+        _regions_client("us-east1-b", "us-east1-c", "us-east1-d", fails=fail), zone=spec["gcp_zone"]
+    )
+    reads: list = []
+
+    def machine(**kw):
+        reads.append(kw["zone"])
+        if kw["zone"] not in ["us-east1-b", "us-east1-c", "us-east1-d"]:
+            raise BadRequest("zone does not exist")
+        return SimpleNamespace(architecture="X86_64")
+
+    with (
+        patch.object(provider, "_get_gcp_credentials", return_value=object()),
+        patch.object(compute_v1, "ImagesClient") as images,
+        patch.object(compute_v1, "MachineTypesClient") as machines,
+    ):
+        images.return_value.get.return_value = SimpleNamespace(id="1234", architecture="X86_64", guest_os_features=[])
+        machines.return_value.get.side_effect = machine
+        eligible = await machine_types.eligible_placements(provider, None, target, spec=spec, fresh=True)
+        reason = await provider.incompatible_image(spec, replace(target, placements=eligible.placements))
+    assert reason is None
+    assert set(reads) <= {"us-east1-b", "us-east1-c", "us-east1-d"}
 
 
 @pytest.mark.asyncio
@@ -1132,3 +1200,43 @@ async def test_candidates_sharing_one_request_key_send_nothing_and_record_nothin
     assert (placed.kind, placed.reason) == ("refused", "invalid_configuration")
     adapter.send_request.assert_not_awaited()
     opened.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "subnet,vpc", [(None, None), ("subnet-other", None), (None, "vpc-other"), ("subnet-a", "vpc-1")]
+)
+async def test_a_terminated_instance_may_omit_its_network_but_never_contradict_it(subnet, vpc):
+    """EC2 drops a terminated instance's subnet and VPC, so their absence is accepted; a terminated instance that
+    still reports a different subnet or VPC is not the recorded VM and gives no release proof."""
+    from app.platform.work_node_inventory import release_proof
+
+    ec2 = FakeEc2()
+    reply = await _ec2_send(ec2)
+    iid = reply.instance.name
+    provider = _ec2_provider()
+    recorded = _binding(
+        iid,
+        "us-west-1a",
+        provider_instance_id=iid,
+        provider="ec2",
+        account="111122223333",
+        region="us-west-1",
+        subnets=["subnet-a"],
+        pairs=[("us-west-1a", "subnet-a")],
+        network="vpc-1",
+    )
+    with patch.object(provider, "_client", return_value=ec2):
+        ec2.boot(iid)
+        assert (await provider.observe_instance(recorded)).identity_matches
+        ec2.terminate_instances(InstanceIds=[iid])
+        assert (await provider.observe_instance(recorded)).state == "terminated"
+        inst = ec2.instances[iid]
+        inst["_terminate_reads"] = None
+        if subnet:
+            inst["SubnetId"] = subnet
+        if vpc:
+            inst["VpcId"] = vpc
+        result = await provider.observe_instance(recorded)
+    accepted = release_proof(recorded, result, at="2026-12-30T00:00:00+00:00") is not None
+    assert accepted == (subnet in (None, "subnet-a") and vpc in (None, "vpc-1"))

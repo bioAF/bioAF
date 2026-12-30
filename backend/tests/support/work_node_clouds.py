@@ -585,6 +585,7 @@ def adapter_double(name: str = "work node adapter"):
     adapter.inspect_image = AsyncMock(
         return_value=[VmImageFacts(image_id="image-1", name="image", owned=True, private=True, available=True)]
     )
+    adapter.launch_discovery = AsyncMock(return_value=None)
     adapter.launch_target = AsyncMock(
         return_value=LaunchTarget("gce", "proj", "us-central1", (Placement(zone="us-central1-b"),))
     )

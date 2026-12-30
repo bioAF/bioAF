@@ -1299,7 +1299,12 @@ class WorkNodeProvider(ABC):
     async def list_vms(self, filters: dict | None = None) -> list[VmStatus]:
         """List active work node VMs."""
 
-    async def launch_target(self, vm_spec: dict):
+    async def launch_discovery(self, vm_spec: dict):
+        """Any cloud read ``launch_target`` needs, made by the launch before it locks anything and passed back to
+        ``launch_target`` as ``discovery``; None when the provider needs none."""
+        return None
+
+    async def launch_target(self, vm_spec: dict, discovery=None):
         """Where a new launch may place its VM (LaunchTarget), from one fresh deployment snapshot.
 
         Raises ValidationError when the deployment is missing, malformed or mixed: no fallback.

@@ -277,8 +277,25 @@ class GceVmInstance(VmInstance):
             machine_type=machine_type,
         )
 
-    async def launch_target(self, vm_spec: dict):
-        """The zones a new launch may use: the configured zone's region, in the established order."""
+    async def launch_discovery(self, vm_spec: dict):
+        """The cloud read a launch makes before it locks anything: the configured region's current zones, as
+        (project, region, zones), with zones None when they could not be read."""
+        if self.is_local:
+            return None
+        cfg = await self.load_gcp_config(force=True)
+        project = vm_spec.get("gcp_project_id") or cfg.get("gcp_project_id", "")
+        configured_zone = vm_spec.get("gcp_zone") or cfg.get("gcp_zone", "")
+        if not project or not configured_zone:
+            return None
+        region = configured_zone.rsplit("-", 1)[0]
+        return (project, region, await self._region_zones(project, region))
+
+    async def launch_target(self, vm_spec: dict, discovery=None):
+        """The zones a new launch may use: the configured region's zones, in the established order.
+
+        ``discovery`` is the launch's own earlier ``launch_discovery`` read (taken before any lock), so this makes
+        no cloud request; without one (a caller holding no lock) it reads the region itself. Only zones the region
+        is known to have are candidates: when its zones are unknown, only the configured zone is."""
         from app.platform.work_node_inventory import LaunchTarget, Placement
 
         if self.is_local:
@@ -291,11 +308,15 @@ class GceVmInstance(VmInstance):
         if not project or not configured_zone:
             raise ValidationError("GCP project or zone not configured")
         region = configured_zone.rsplit("-", 1)[0]
-        candidates = [f"{region}-{suffix}" for suffix in GCE_ZONE_SUFFIXES]
-        existing = await self._region_zones(project, region)
-        if existing is not None:
-            # Only zones the region has: a suffix it lacks (us-east1 has no -f or -a) is never read or sent to.
-            candidates = [z for z in candidates if z in existing]
+        if discovery is None:
+            discovery = await self.launch_discovery(vm_spec)
+        existing = discovery[2] if discovery and tuple(discovery[:2]) == (project, region) else None
+        if existing is None:
+            # The configured zone is the one zone this deployment is known to have; a guessed suffix (us-east1
+            # has no -f or -a) is never read or sent to.
+            candidates = [configured_zone]
+        else:
+            candidates = [z for z in (f"{region}-{suffix}" for suffix in GCE_ZONE_SUFFIXES) if z in existing]
             if not candidates:
                 raise ValidationError(f"The region {region} has none of the zones Work Nodes launch in")
         zones = tuple(Placement(zone=z) for z in candidates)
@@ -310,14 +331,14 @@ class GceVmInstance(VmInstance):
         )
 
     async def _region_zones(self, project: str, region: str) -> set[str] | None:
-        """The region's current zones, as GCE lists them (one bounded read); None when they cannot be read, so
-        the established candidate order stands and each zone's own answer decides."""
+        """The region's current zones, as GCE lists them: one attempt bounded at 30 s (the SDK's default retry
+        would run for up to 600 s); None when they cannot be read."""
 
         def read() -> set[str]:
             from google.cloud import compute_v1
 
             client = compute_v1.RegionsClient(credentials=self._get_gcp_credentials())
-            found = client.get(project=project, region=region, timeout=30)
+            found = client.get(project=project, region=region, timeout=30, retry=None)
             return {str(url).rstrip("/").rsplit("/", 1)[-1] for url in found.zones or []}
 
         try:

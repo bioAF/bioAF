@@ -610,6 +610,10 @@ class WorkNodeService:
         # Inputs and their storage evidence, read before any lock: a storage read never holds the credential row.
         input_files_spec, input_recorded = await WorkNodeService._resolve_inputs(session, org_id, input_file_ids)
 
+        # The cloud read placement needs (GCE: the region's zones), made before any lock; launch_target below
+        # checks it against the deployment configuration it reads then, and makes no cloud request itself.
+        placement_discovery = await get_work_node_adapter().launch_discovery({})
+
         # The credential row stays locked until 'starting' is committed below, so a concurrent key
         # replacement either finishes first (this launch uses the new key) or sees this launch.
         cred = await SessionCredentialService.lock_for_user(session, user_id)
@@ -850,7 +854,7 @@ class WorkNodeService:
             vm_spec["launch_attempt_id"] = compute_session.launch_attempt_id
 
             # Where this launch may place its VM: one fresh, verified deployment snapshot, bound to the launch.
-            target = await adapter.launch_target(vm_spec)
+            target = await adapter.launch_target(vm_spec, discovery=placement_discovery)
 
             # Each provider request is journalled before it is sent (with the process running it), so
             # a Stop or key replacement after a restart settles from the provider's record of it.

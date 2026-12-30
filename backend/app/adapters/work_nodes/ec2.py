@@ -289,7 +289,7 @@ class Ec2VmInstance(VmInstance):
     def _clean(self, value) -> str:
         return value if value and value != "null" else ""
 
-    async def launch_target(self, vm_spec: dict):
+    async def launch_target(self, vm_spec: dict, discovery=None):
         """The deployed subnets a new launch may use, from a fresh read of this deployment's configuration.
 
         ``aws_work_node_subnets`` (versioned JSON) lists every candidate in index order; index zero must be

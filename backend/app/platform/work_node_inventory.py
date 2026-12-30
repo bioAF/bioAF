@@ -650,8 +650,8 @@ def target_mismatch(
     a contact and a deletion all act only on the same fully verified VM.
 
     ``attached`` is False only for a VM the provider reports with its network attachment already released (a
-    terminated EC2 instance names no subnet or VPC): those facts are then absent rather than different, and the
-    VM is judged on everything it still reports (immutable ID, account, installation, labels, zone)."""
+    terminated EC2 instance names no subnet or VPC): a subnet or VPC it no longer reports is then accepted as
+    absent, but one it still reports must match exactly as for any other VM."""
     recorded = binding.get("provider_instance_id")
     if not recorded or str(instance_id or "") != str(recorded):
         return "immutable_id"
@@ -675,16 +675,16 @@ def target_mismatch(
         return "deployment"  # a recorded zone needs the provider's own zone evidence, and the same zone
     if binding.get("zones") and _tail(zone or binding.get("zone")) not in binding["zones"]:
         return "deployment"
-    if attached and binding.get("subnets") and str(subnet or "") not in binding["subnets"]:
+    if binding.get("subnets") and (attached or subnet) and str(subnet or "") not in binding["subnets"]:
         return "deployment"
-    if attached and binding.get("network") and _tail(network) != _tail(binding["network"]):
+    if binding.get("network") and (attached or network) and _tail(network) != _tail(binding["network"]):
         return "deployment"
     # The exact place one request was sent: its zone together with its subnet (a subnet of another candidate
     # zone, or a zone with another candidate's subnet, is not where any request asked for this VM).
     # A subnet lies in exactly one zone, so a request recorded by subnet alone (a deployment from before
     # candidate lists) is matched by its subnet and the zone the provider reports for the VM in it.
     pairs = [(_tail(z) if z else None, s or None) for z, s in binding.get("pairs") or []]
-    if attached and pairs and any(s for _, s in pairs):
+    if (attached or subnet) and pairs and any(s for _, s in pairs):
         observed_zone = _tail(zone or binding.get("zone") or "") or None
         observed_subnet = str(subnet or "") or None
         if not any(s == observed_subnet and (z is None or z == observed_zone) for z, s in pairs):
