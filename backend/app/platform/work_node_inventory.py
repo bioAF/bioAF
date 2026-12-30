@@ -304,6 +304,14 @@ def removal_release_proof(removal, *, at: str, evidence_gap: str | None) -> dict
     return {"removal": dict(removal), "at": at, "absence_proven": True, "evidence_gap": evidence_gap}
 
 
+def reads_bound(binding: dict) -> bool:
+    """Whether a recorded binding reads as ``bound`` (``vm_evidence``): no conflict in its validated reading, and both
+    the VM's name and its verified immutable ID recorded. The one rule, for a row and for a binding alike."""
+    return (
+        not binding.get("conflict") and bool(binding.get("instance_name")) and bool(binding.get("provider_instance_id"))
+    )
+
+
 def vm_evidence(node) -> str:
     """The one reading of what a row records about its VM, which every consumer (Stop, key replacement)
     decides on: ``bound`` (its name and immutable ID), ``partial`` (its name, the ID not yet read),
@@ -311,13 +319,14 @@ def vm_evidence(node) -> str:
     every VM its launch named proven deleted outside bioAF), ``none``
     (no VM identity and nothing ever launched), or ``unresolved``: an immutable ID with neither the name it was
     bound with nor the launch attempt that could correlate it again, or launch requests without an attempt. Unresolved evidence is never read as "no VM"."""
-    if binding_of(node).get("conflict"):
+    binding = binding_of(node)
+    if binding.get("conflict"):
         # The binding owner's validated reading comes first: conflicting or unreadable evidence never means "no
         # VM", whatever the row's identity columns say.
         return "unresolved"
     name, iid = getattr(node, "gce_instance_name", None), getattr(node, "provider_instance_id", None)
     if name:
-        return "bound" if iid else "partial"
+        return "bound" if reads_bound(binding) else "partial"
     if getattr(node, "launch_attempt_id", None):
         from app.platform.work_node_journal import JournalError, read_journal
 

@@ -355,10 +355,14 @@ def observation_authorizes(binding: dict, observation) -> bool:
 
 
 def persisted_authorizes(binding: dict) -> bool:
-    """The persisted half of the authority decision for a bound VM, shared by live Stop and every recovery of one:
-    a verified immutable ID is bound, no read ever recorded its deletion, the launch names no identity but the bound
-    one, no removal is recorded and no read's evidence may be lost."""
-    if binding.get("removal"):
+    """The persisted half of the authority decision for a bound VM, shared by live Stop and every recovery of one
+    (one complete decision, never a part of it): the row reads as bound (``vm_evidence``: its validated binding has
+    no conflict, and it records both the VM's name and its verified immutable ID), no read ever recorded its
+    deletion, the launch names no identity but the bound one, no removal is recorded and no read's evidence may be
+    lost."""
+    from app.platform.work_node_inventory import reads_bound
+
+    if not reads_bound(binding) or binding.get("removal"):
         return False
     bound = str(binding.get("provider_instance_id") or "")
     readable, journal = _bound_journal(binding)
