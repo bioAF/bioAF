@@ -3535,18 +3535,19 @@ async def test_background_retry_exhaustion_never_clears_a_successors_claim(
             },
         )
         await db.commit()
-    real_settle = WorkNodeService._settle_expired_attempt
+    real_claim = WorkNodeService._claim_stop
     successor = datetime.now(timezone.utc) + timedelta(seconds=5)
 
     async def counted_then_taken_over(db, node, **kwargs):
-        await real_settle(db, node, **kwargs)
+        prior = await real_claim(db, node, **kwargs)  # the claim counts the expired attempt in its own write
         async with async_session_factory() as other:
             await other.execute(
                 text("UPDATE compute_sessions SET stop_claimed_at = :t WHERE id = :id"), {"t": successor, "id": node_id}
             )
             await other.commit()
+        return prior
 
-    with patch.object(WorkNodeService, "_settle_expired_attempt", AsyncMock(side_effect=counted_then_taken_over)):
+    with patch.object(WorkNodeService, "_claim_stop", AsyncMock(side_effect=counted_then_taken_over)):
         await WorkNodeService._background_stop(node_id, comp_bio_user.organization_id, "stopping")
     row = await _fresh(node_id)
     assert row.stop_attempts == 3  # the interrupted attempt was counted
@@ -3909,19 +3910,21 @@ async def test_an_expired_attempt_is_counted_only_on_the_row_and_binding_the_sto
             "launch_identity": "UPDATE compute_sessions SET launch_attempt_id = 'another-attempt' WHERE id = :id",
             "notebook_session": "UPDATE compute_sessions SET session_type = 'notebook' WHERE id = :id",
         }[change]
-        real_bucket = work_node_service._recorded_working_bucket
+        real_claim = work_node_service.WorkNodeService._claim_stop
 
-        async def change_then_bucket(db, node):
+        async def change_then_claim(db, node, **kw):
+            # The count is part of the claim's own guarded write: a row changed after it was selected is never
+            # claimed, so nothing is counted.
             async with async_session_factory() as other:
                 await other.execute(text(sql), {"id": node_id})
                 await other.commit()
-            return await real_bucket(db, node)
+            return await real_claim(db, node, **kw)
 
         with contextlib.ExitStack() as stack:
             for p in [
                 *_saved_then(),
                 patch.object(work_node_lifecycle, "runner_may_still_run", return_value=False),
-                patch.object(work_node_service, "_recorded_working_bucket", side_effect=change_then_bucket),
+                patch.object(work_node_service.WorkNodeService, "_claim_stop", side_effect=change_then_claim),
             ]:
                 stack.enter_context(p)
             with contextlib.suppress(Exception):
@@ -4055,7 +4058,6 @@ async def test_an_expired_claim_never_counts_an_attempt(
     """Round 17 item 7: the Stop's claim is no longer live (past the takeover window) when the expired attempt
     would be counted. The count uses the same live-claim guard as every Stop write: nothing is counted and the
     attempt is not marked finished."""
-    from datetime import timedelta
 
     from app.services import work_node_lifecycle, work_node_service
     from app.services.work_node_stop import ATTEMPT_BUDGET
@@ -4066,12 +4068,19 @@ async def test_an_expired_claim_never_counts_an_attempt(
             session, "aws", fake, comp_bio_user, seed_environment["ready_version"].id, seed_project.id
         )
         await _competing_attempt(node_id, started_ago=ATTEMPT_BUDGET * 2)
-        real_settle = work_node_service.WorkNodeService._settle_expired_attempt
+        real_claim = work_node_service.WorkNodeService._claim_stop
 
-        async def settle_once_stale(db, node, **kwargs):
-            # The claim this Stop just won is already past the takeover window when the count is written.
-            with patch.object(work_node_service, "STOP_CLAIM_TTL", timedelta(0)):
-                return await real_settle(db, node, **kwargs)
+        from app.database import async_session_factory
+
+        async def claim_while_live(db, node, **kwargs):
+            # The competing Stop's claim is live again when this one would claim: the count is part of the claim's
+            # own write (one statement), so nothing lands.
+            async with async_session_factory() as other:
+                await other.execute(
+                    text("UPDATE compute_sessions SET stop_claimed_at = now() WHERE id = :id"), {"id": node_id}
+                )
+                await other.commit()
+            return await real_claim(db, node, **kwargs)
 
         with contextlib.ExitStack() as stack:
             for p in [
@@ -4079,8 +4088,8 @@ async def test_an_expired_claim_never_counts_an_attempt(
                 patch.object(work_node_lifecycle, "runner_may_still_run", return_value=False),
                 patch.object(
                     work_node_service.WorkNodeService,
-                    "_settle_expired_attempt",
-                    AsyncMock(side_effect=settle_once_stale),
+                    "_claim_stop",
+                    AsyncMock(side_effect=claim_while_live),
                 ),
             ]:
                 stack.enter_context(p)

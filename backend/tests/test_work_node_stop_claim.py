@@ -277,7 +277,6 @@ async def test_background_stops_run_bounded_and_never_hold_up_the_report_round(s
 @pytest.mark.asyncio
 async def test_an_expired_attempt_is_counted_once_and_a_background_stop_never_exceeds_the_bound(session, comp_bio_user):
     """Review round 3: starting from two failures, the expired attempt is the third; no fourth starts."""
-    from app.database import async_session_factory
     from app.services import work_node_stop
     from app.services.work_node_service import STOP_CLAIM_TTL, WorkNodeService
     from app.services.work_node_stop import ATTEMPT_BUDGET
@@ -298,9 +297,7 @@ async def test_an_expired_attempt_is_counted_once_and_a_background_stop_never_ex
         patch.object(work_node_stop, "release", release),
     ):
         await WorkNodeService._background_stop(node.id, node.organization_id, "stopping")
-        async with async_session_factory() as db:
-            row = (await db.execute(select(ComputeSession).where(ComputeSession.id == node.id))).scalar_one()
-            await WorkNodeService._settle_expired_attempt(db, row, actor_user_id=comp_bio_user.id)  # repeated
+        await WorkNodeService._background_stop(node.id, node.organization_id, "stop_failed")  # repeated
     row = await _fresh(node.id)
     assert row.stop_attempts == 3
     assert row.status == "stop_failed"
@@ -347,9 +344,10 @@ async def test_a_displaced_worker_never_settles_an_expired_attempt(session, comp
         metadata={"stop": {"attempt": {"id": "old", "started_at": started.isoformat()}}},
     )
     async with async_session_factory() as db:
+        # Another worker's claim is live: this worker's claim, and with it any count of the expired attempt (one
+        # statement), never lands.
         row = (await db.execute(select(ComputeSession).where(ComputeSession.id == node.id))).scalar_one()
-        stale = datetime.now(timezone.utc) - timedelta(minutes=1)  # the claim this worker held, since displaced
-        await WorkNodeService._settle_expired_attempt(db, row, actor_user_id=comp_bio_user.id, held=stale)
+        assert await WorkNodeService._claim_stop(db, row, background=True) is None
     assert not (await _fresh(node.id)).stop_attempts
 
 
@@ -728,7 +726,6 @@ async def test_a_vm_replaced_while_a_recorded_release_is_recovered_is_never_mark
     """Round 10 item 2: recovery of an existing release proof is recorded only for the binding it began on;
     a replacement bound meanwhile is never marked stopped and keeps its sync credential."""
     from app.database import async_session_factory
-    from app.services import work_node_stop
     from app.services.work_node_service import STOP_CLAIM_TTL, WorkNodeService
 
     node = await _row(
@@ -749,16 +746,16 @@ async def test_a_vm_replaced_while_a_recorded_release_is_recovered_is_never_mark
             )
             await db.commit()
 
-    real_begin = work_node_stop.begin_attempt
+    real_claim = WorkNodeService._claim_stop
 
-    async def begin_then_rebind(n, claim, *, resuming):
-        attempt = await real_begin(n, claim, resuming=resuming)
+    async def claim_then_rebind(db, n, **kw):
+        prior = await real_claim(db, n, **kw)
         await rebind_now()  # the replacement is bound while this Stop recovers the old VM's release
-        return attempt
+        return prior
 
     with (
         patch("app.services.work_node_service.get_work_node_adapter") as adapter,
-        patch.object(work_node_stop, "begin_attempt", side_effect=begin_then_rebind),
+        patch.object(WorkNodeService, "_claim_stop", side_effect=claim_then_rebind),
         patch.object(WorkNodeService, "bounded_file_work", AsyncMock()),
     ):
         adapter.return_value.is_local = False

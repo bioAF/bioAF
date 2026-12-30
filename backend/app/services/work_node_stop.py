@@ -1250,26 +1250,15 @@ def _files(save: dict) -> tuple[SavedFile, ...]:
 # -- One attempt --------------------------------------------------------------------------------------
 
 
-async def begin_attempt(node, claim: StopClaim, *, resuming: bool) -> dict:
-    """The attempt this Stop runs: the interrupted one resumed (its original start, so its deadlines hold)
-    when a successor takes over within its time, otherwise a new one with fresh time. Recorded under the
-    claim before anything else happens."""
-    import uuid
-
+def begin_attempt(node, claim: StopClaim) -> dict:
+    """The attempt this Stop runs, as its claim recorded it in the claim's own write
+    (``work_node_service.plan_attempt``): resumed with its original start, so its deadlines hold, or new with fresh
+    time. Adopted here; never written separately."""
     from app.platform.work_node_journal import parse_time
 
-    state = dict((node.provider_metadata or {}).get("stop") or {})
-    current = dict(state.get("attempt") or {})
-    started = parse_time(current.get("started_at")) if current else None
-    if resuming and current and not current.get("finished") and started and _now() < started + ATTEMPT_BUDGET:
-        attempt = {**current, "resumed": int(current.get("resumed") or 0) + 1}
-        claim.started_at = started
-    else:
-        attempt = {"id": uuid.uuid4().hex, "started_at": _now().isoformat()}
-        claim.started_at = _now()
-    await claim.store({**state, "attempt": attempt})
-    claim.attempt_id = attempt["id"]
-    # Never assigned to the loaded row: the caller re-reads it, so no stale document is flushed later.
+    attempt = dict((((node.provider_metadata or {}).get("stop") or {}).get("attempt")) or {})
+    claim.started_at = parse_time(attempt.get("started_at")) or _now()
+    claim.attempt_id = attempt.get("id")
     return attempt
 
 

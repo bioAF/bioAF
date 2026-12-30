@@ -1473,18 +1473,19 @@ async def test_a_binding_changed_after_the_stop_attempt_began_is_never_released(
         '\'{launch_journal,target,storage}\', \'{"generation": "g1", "working_bucket": "elsewhere"}\') '
         "WHERE id = :id",
     }[change]
-    real_begin = work_node_stop.begin_attempt
+    real_claim = WorkNodeService._claim_stop
 
     async def apply_change():
         async with async_session_factory() as db:
             await db.execute(text(sql), {"iid": replacement["InstanceId"], "id": row.id})
             await db.commit()
 
-    async def begin_then_change(n, claim, *, resuming):
-        attempt = await real_begin(n, claim, resuming=resuming)
+    async def claim_then_change(db, n):
+        # The attempt is begun by the claim's own write: "after_begin" is right after the claim.
+        prior = await real_claim(db, n)
         if when == "after_begin":
             await apply_change()
-        return attempt
+        return prior
 
     async def save(*args, **kwargs):
         if when == "during_save":
@@ -1506,7 +1507,7 @@ async def test_a_binding_changed_after_the_stop_attempt_began_is_never_released(
         for p in [
             *patches,
             patch("app.services.work_node_service.get_work_node_adapter", return_value=provider),
-            patch.object(work_node_stop, "begin_attempt", side_effect=begin_then_change),
+            patch.object(WorkNodeService, "_claim_stop", side_effect=claim_then_change),
             patch.object(work_node_stop, "release", side_effect=release_then_change),
             patch.object(work_node_stop, "save_with_recovery", saver),
             patch.object(work_node_stop, "revalidate_save", AsyncMock(return_value=None)),

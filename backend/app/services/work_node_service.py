@@ -8,6 +8,7 @@ import asyncio
 import logging
 import secrets
 import uuid
+from dataclasses import dataclass
 from datetime import datetime, timezone
 
 from datetime import timedelta
@@ -386,20 +387,35 @@ class _RetriesExhausted(Exception):
     """A background Stop reached its retry bound under its claim: recorded only by the claim's holder."""
 
 
-def _resumable_attempt(node) -> bool:
-    """Whether the node's recorded Stop attempt is unfinished and still inside its time: resuming it is not a new
-    attempt, so the background bound (which limits new attempts) does not apply."""
-    from app.platform.work_node_journal import parse_time
-    from app.services.work_node_stop import ATTEMPT_BUDGET
+@dataclass(frozen=True)
+class AttemptPlan:
+    """What a Stop claim does to its attempt (``plan_attempt``), written by the claim in the same statement."""
 
-    attempt = ((node.provider_metadata or {}).get("stop") or {}).get("attempt") or {}
-    started = parse_time(attempt.get("started_at"))
-    return (
-        bool(attempt)
-        and not attempt.get("finished")
-        and started is not None
-        and (datetime.now(timezone.utc) < started + ATTEMPT_BUDGET)
-    )
+    attempt: dict  # the row's attempt once claimed: resumed, new, or (exhausted) the settled one, finished
+    expired: bool = False  # the interrupted attempt ran out of its time and is counted as failed by this claim
+    exhausted: bool = False  # background work may not start another attempt: the node waits for Retry stop
+
+
+def plan_attempt(node, *, takeover: bool, background: bool, now: datetime) -> AttemptPlan:
+    """The one decision of a Stop attempt's lifecycle, made under the claim's row lock on the row as committed: an
+    interrupted attempt (``takeover``) still inside its time is resumed (its original start, so its deadlines hold);
+    one past its time is a failed attempt, counted; then background work past ``MAX_BACKGROUND_STOP_ATTEMPTS`` starts
+    none, otherwise a new attempt has fresh time. A VM already proven gone (a valid recorded release proof) is a
+    finished release whatever the attempts before it: never counted or exhausted."""
+    from app.platform.work_node_journal import parse_time
+    from app.services.work_node_stop import ATTEMPT_BUDGET, recorded_release
+
+    current = dict((((node.provider_metadata or {}).get("stop") or {}).get("attempt")) or {})
+    started = parse_time(current.get("started_at")) if current else None
+    unfinished = bool(current) and not current.get("finished") and started is not None
+    if takeover and unfinished and now < started + ATTEMPT_BUDGET:  # type: ignore[operator]
+        return AttemptPlan({**current, "resumed": int(current.get("resumed") or 0) + 1})
+    released = recorded_release(node, prefix="") is not None
+    expired = takeover and unfinished and not released
+    settled = {**current, "finished": True, "expired": True} if expired else current
+    if background and not released and (node.stop_attempts or 0) + int(expired) >= MAX_BACKGROUND_STOP_ATTEMPTS:
+        return AttemptPlan({**settled, "finished": True} if settled else {"finished": True}, expired, True)
+    return AttemptPlan({"id": uuid.uuid4().hex, "started_at": now.isoformat()}, expired)
 
 
 class _FileWorkPassLost(Exception):
@@ -1012,32 +1028,55 @@ class WorkNodeService:
         return compute_session
 
     @staticmethod
-    async def _claim_stop(session: AsyncSession, node: ComputeSession) -> str | None:
+    async def _claim_stop(session: AsyncSession, node: ComputeSession, *, background: bool = False) -> str | None:
         """Atomically mark the node 'stopping' unless another Stop holds a fresh claim. Commits. Returns the status
         the claim replaced (read under the row's lock in the same transaction, so a Stop begun by another worker
         just before is seen and taken over), or None when not claimed.
+
+        The claim and its attempt are one write: the attempt this Stop runs (``plan_attempt``, decided on the row
+        read under that lock: resumed, new, or none once background retries are exhausted) and any interrupted
+        attempt it counts as failed are recorded in the same statement, so no crash can leave a claim without its
+        attempt or grant a resumed Stop fresh time.
 
         The claim write requires the complete binding ``node`` was selected with (``binding_guard``): a VM replaced
         (or any launch evidence changed) between the selection and the claim is never claimed. ``node`` becomes
         the row exactly as this claim write left it (``RETURNING``, in the same statement): its claim
         (``stop_claimed_at``) and binding are the ones this Stop won, never a later reader's view of a successor's
         claim or a replaced VM."""
+        from sqlalchemy import bindparam, literal_column
+        from sqlalchemy.dialects.postgresql import JSONB
+
         from app.platform.work_node_inventory import binding_of
         from app.services.work_node_records import binding_guard
 
         selected = binding_guard(binding_of(node))
         now = datetime.now(timezone.utc)
-        prior = (
+        locked = (
             await session.execute(
-                select(ComputeSession.status)
+                select(ComputeSession)
                 .where(
                     ComputeSession.id == node.id,
                     ComputeSession.organization_id == node.organization_id,
                     ComputeSession.session_type == "ssh",
                 )
                 .with_for_update()
+                .execution_options(populate_existing=True)
             )
         ).scalar_one_or_none()
+        if locked is None:
+            await session.commit()
+            return None
+        prior = locked.status
+        plan = plan_attempt(locked, takeover=prior == "stopping", background=background, now=now)
+        empty = literal_column("'{}'::jsonb")
+        metadata = func.coalesce(ComputeSession.provider_metadata, empty).op("||")(
+            func.jsonb_build_object(
+                "stop",
+                func.coalesce(ComputeSession.provider_metadata["stop"], empty).op("||")(
+                    func.jsonb_build_object("attempt", bindparam("attempt", plan.attempt, type_=JSONB))
+                ),
+            )
+        )
         claim = await session.execute(
             update(ComputeSession)
             .where(
@@ -1052,11 +1091,31 @@ class WorkNodeService:
                 ),
                 selected,
             )
-            .values(status="stopping", stop_claimed_at=now)
+            .values(
+                status="stopping",
+                stop_claimed_at=now,
+                provider_metadata=metadata,
+                stop_attempts=func.coalesce(ComputeSession.stop_attempts, 0) + int(plan.expired),
+            )
             .returning(ComputeSession)
             .execution_options(synchronize_session=False, populate_existing=True)
         )
         claimed = claim.scalars().first()
+        if claimed is not None and plan.expired:
+            await log_action(
+                session,
+                user_id=claimed.user_id,  # the node's owner: the interrupted attempt's, whoever claims after it
+                entity_type="work_node",
+                entity_id=claimed.id,
+                action="stop_failed",
+                details={
+                    "reason": "attempt_expired",
+                    "attempt": claimed.stop_attempts,
+                    "attempt_id": plan.attempt.get("id"),
+                },
+                previous_value={"status": "stopping"},
+            )
+            logger.warning("Work node %d: an interrupted Stop attempt ran out of time; counted as failed", claimed.id)
         await session.commit()
         return prior if claimed is not None else None
 
@@ -1192,22 +1251,14 @@ class WorkNodeService:
         outcome = released or work_node_stop.StopResult(None)
         # One decision for a lost guard anywhere in this Stop (the expired attempt's record, the new attempt,
         # settlement, release): every guarded write requires the claim and binding this Stop's claim write won.
+        claimed_attempt = dict((((node.provider_metadata or {}).get("stop") or {}).get("attempt")) or {})
         try:
-            if claim.takeover and released is None:
-                await WorkNodeService._settle_expired_attempt(
-                    session, node, actor_user_id=actor_user_id, held=claim.held, binding=claim.binding
-                )
-            if (
-                released is None
-                and background
-                and (node.stop_attempts or 0) >= MAX_BACKGROUND_STOP_ATTEMPTS
-                and not _resumable_attempt(node)
-            ):
-                # The bound is rechecked under the claim, after any expired attempt was counted: background work
-                # never starts another attempt past it. The node waits for its owner's Retry stop, recorded like
-                # every other Stop outcome: only while this worker still holds the claim (``_still_claimed``).
+            if released is None and claimed_attempt.get("finished"):
+                # The claim found background retries exhausted (``plan_attempt``) and started no attempt: the node
+                # waits for its owner's Retry stop, recorded like every other Stop outcome, only while this worker
+                # still holds the claim (``_still_claimed``).
                 raise _RetriesExhausted()
-            attempt = await work_node_stop.begin_attempt(node, claim, resuming=old_status == "stopping")
+            attempt = work_node_stop.begin_attempt(node, claim)
             # The claim's binding changes only to the exact binding a settlement this Stop itself made recorded
             # (returned by its guarded write); any other binding found later ends the Stop without touching a VM.
             settled: dict | None = None
@@ -1309,8 +1360,17 @@ class WorkNodeService:
             if not await WorkNodeService._still_claimed(session, node, claim):
                 logger.warning("Stop of work node %d was taken over; leaving it to its new owner", claim.node_id)
                 return False
+            # Why it waits: the attempt this claim counted as expired is decided on the row like every expired
+            # attempt (``decided_on_row``); otherwise the last attempt's recorded outcome stands.
+            kept = work_node_stop.decided_on_row(
+                node,
+                work_node_stop.StopResult(
+                    node.stop_failure or STOP_STATE_UNKNOWN, expired=bool(claimed_attempt.get("expired"))
+                ),
+                prefix=prefix,
+            )
             node.status = "stop_failed"
-            node.stop_failure = node.stop_failure or STOP_STATE_UNKNOWN
+            node.stop_failure = kept.stop_failure or node.stop_failure or STOP_STATE_UNKNOWN
             node.stop_claimed_at = None
             await session.commit()
             logger.warning("Work node %d: background Stop attempts exhausted; left for Retry stop", claim.node_id)
@@ -1328,6 +1388,12 @@ class WorkNodeService:
             else:
                 logger.warning("Stop of work node %d was taken over; leaving it to its new owner", claim.node_id)
                 return False
+        except Exception:
+            # Any other failure of a step (a settlement, a removal's accounting, a write whose reply was lost): the
+            # same guarded finalization below decides on the row what it committed.
+            logger.exception("Stopping work node %d raised; deciding on its recorded state", claim.node_id)
+            await session.rollback()
+            outcome = work_node_stop.StopResult(STOP_STATE_UNKNOWN)
 
         # Every outcome is recorded only while this worker still holds the claim.
         node_id = claim.node_id  # never read from the row after a rollback expired it
@@ -1433,57 +1499,6 @@ class WorkNodeService:
             session, node.id, organization_id=node.organization_id, budget=INLINE_FILE_WORK_BUDGET
         )
         return True
-
-    @staticmethod
-    async def _settle_expired_attempt(
-        session: AsyncSession, node: ComputeSession, *, actor_user_id: int, held=None, binding: dict | None = None
-    ) -> None:
-        """Before a takeover starts fresh: an interrupted attempt that ran out of its time is a failed attempt.
-
-        Counted and recorded (``stop_failed``, reason ``attempt_expired``) under the new claim, so the
-        background retries' bound holds across interruptions and the history shows it. Commits."""
-        from app.platform.work_node_journal import parse_time
-        from app.services.work_node_stop import ATTEMPT_BUDGET
-
-        attempt = ((node.provider_metadata or {}).get("stop") or {}).get("attempt") or {}
-        started = parse_time(attempt.get("started_at"))
-        if attempt.get("finished") or started is None or datetime.now(timezone.utc) < started + ATTEMPT_BUDGET:
-            return
-        import json
-
-        # One statement: counted and marked settled together, only while that attempt is still unsettled, so
-        # a repeated or concurrent settlement never counts it twice.
-        from app.services.work_node_records import count_expired_attempt
-
-        # The Stop's own guarded write: this Work Node row, this claim and the complete binding it claimed.
-        now = datetime.now(timezone.utc)
-        count = await count_expired_attempt(
-            session,
-            node_id=node.id,
-            org_id=node.organization_id,
-            held=held if held is not None else node.stop_claimed_at,
-            now=now,
-            fresh_after=now - STOP_CLAIM_TTL,
-            attempt_id=str(attempt.get("id") or ""),
-            settled=json.dumps({**attempt, "finished": True, "expired": True}),
-            binding=binding,
-        )
-        if count is None:
-            await session.rollback()
-            await session.refresh(node)
-            return
-        await log_action(
-            session,
-            user_id=actor_user_id,
-            entity_type="work_node",
-            entity_id=node.id,
-            action="stop_failed",
-            details={"reason": "attempt_expired", "attempt": count, "attempt_id": attempt.get("id")},
-            previous_value={"status": "stopping"},
-        )
-        await session.commit()
-        await session.refresh(node)
-        logger.warning("Work node %d: an interrupted Stop attempt ran out of time; counted as failed", node.id)
 
     @staticmethod
     async def _still_claimed(session: AsyncSession, node: ComputeSession, claim) -> bool:
@@ -2045,11 +2060,10 @@ class WorkNodeService:
                     return
                 if (
                     old_status == "stop_failed"
-                    and (node.stop_attempts or 0) >= MAX_BACKGROUND_STOP_ATTEMPTS
-                    and not _resumable_attempt(node)
+                    and plan_attempt(node, takeover=False, background=True, now=datetime.now(timezone.utc)).exhausted
                 ):
-                    return  # rechecked when the Stop runs, not only when it was scheduled
-                prior = await WorkNodeService._claim_stop(session, node)
+                    return  # rechecked when the Stop runs (the claim's own decision), not only when scheduled
+                prior = await WorkNodeService._claim_stop(session, node, background=True)
                 if prior is not None:
                     await WorkNodeService._finish_stop(
                         session, node, actor_user_id=node.user_id, old_status=prior, background=True
