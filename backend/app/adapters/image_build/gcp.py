@@ -212,9 +212,11 @@ build {
 
   provisioner "shell" {
     inline = [
-      "export PATH=/opt/conda/bin:$PATH",
-      "conda env create -f /tmp/environment.yml",
-      "conda clean -afy",
+      # As root into the shared install (an unprivileged create falls back to the build user's own home, which no
+      # node user can read), then readable by every user.
+      "sudo env CONDA_ENVS_PATH=/opt/conda/envs /opt/conda/bin/conda env create -f /tmp/environment.yml",
+      "sudo /opt/conda/bin/conda clean -afy",
+      "sudo chmod -R a+rX /opt/conda/envs",
       "rm /tmp/environment.yml",
     ]
   }

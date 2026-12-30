@@ -79,3 +79,17 @@ def test_each_new_image_records_its_base_os():
     assert re.fullmatch(r"[a-z0-9_-]{1,63}", "ubuntu-2604")
     aws = re.search(r"\n  tags\s*=\s*\{(.*?)\}", ebs.PACKER_VM_TEMPLATE_AWS, re.S).group(1)
     assert '"bioaf:base-os" = "ubuntu-26.04"' in aws
+
+
+@pytest.mark.parametrize("template", ["PACKER_VM_TEMPLATE", "PACKER_VM_TEMPLATE_AWS"])
+def test_the_template_environment_is_built_where_every_node_user_can_use_it(template):
+    """Live (both clouds): an unprivileged ``conda env create`` on the builder fell back to the build user's own
+    home (/home/ubuntu or /home/packer/.conda/envs), which a scientist cannot read, so a node had only the base
+    install. The environment is created as root under the shared install and made readable by every user."""
+    text = getattr(ebs, template)
+    lines = [line.strip().strip('",') for line in text.splitlines()]
+    creates = [line for line in lines if "conda env create" in line]
+    assert creates == ["sudo env CONDA_ENVS_PATH=/opt/conda/envs /opt/conda/bin/conda env create -f /tmp/environment.yml"]
+    assert "sudo chmod -R a+rX /opt/conda/envs" in lines
+    assert lines.index("sudo chmod -R a+rX /opt/conda/envs") > lines.index(creates[0])
+    assert not any(line.startswith("conda ") for line in lines)  # nothing conda-managed runs as the build user
