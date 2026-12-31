@@ -155,7 +155,7 @@ def test_the_schema_is_rendered_into_both_collectors():
     assert tuple(policy.APP_KEYS) == ("time", "severity", "logger", "message", "exception", "stack", "fields")
     processors = yaml.safe_load(ops)["logging"]["processors"]
     shape = processors["bioaf_application_shape"]["fields"]["jsonPayload.bioaf_app"]["omit_if"]
-    assert policy.app_record_regex(posix=True) in shape.replace('\\"', '"').replace("\\\\", "\\")
+    assert shape == "NOT jsonPayload.bioaf_app =~ " + policy._qre(policy.app_record_regex(posix=True))
 
 
 def test_the_regression_cases_fail_on_the_previous_policy():
