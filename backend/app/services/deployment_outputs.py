@@ -124,6 +124,8 @@ COMPUTE_TEARDOWN_CLEARED_KEYS: tuple[str, ...] = (
     "gke_cluster_ca_cert",
     # The location goes with the cluster: terminal setup must refuse, not name a torn-down cluster's region.
     "gke_cluster_location",
+    # The workload log collector's binding goes with the cluster (its log group and history stay).
+    "workload_log_collector_role_arn",
 )
 
 # Set to "null" by storage destroy. The storage generation (storage_stack_uid) is

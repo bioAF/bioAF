@@ -1441,5 +1441,7 @@ def test_the_logging_fixtures_run_on_their_own_runners_without_credentials(workf
     [run] = [s for s in job["steps"] if "fixture.sh" in s.get("run", "")]
     for script in ("ops_agent_fixture.sh", "fluent_bit_fixture.sh", "kind_fixture.sh"):
         assert f"tests/integration/" in run["run"] and script in run["run"]
-    assert any(s.get("uses", "").startswith("actions/upload-artifact@") and s.get("if") == "always()" for s in job["steps"])
+    assert any(
+        s.get("uses", "").startswith("actions/upload-artifact@") and s.get("if") == "always()" for s in job["steps"]
+    )
     assert "logging-integration" in workflow["jobs"]["coverage-comment"]["needs"]

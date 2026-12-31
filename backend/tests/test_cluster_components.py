@@ -270,3 +270,72 @@ async def test_a_confirmed_update_reconciles_after_the_outputs_are_recorded(sess
         assert "compute" in baselines
         if outcome == "autoscaler_failed":
             assert "cluster autoscaler install failed" in op.message
+
+
+def test_a_component_definition_change_marks_compute_pending(monkeypatch, tmp_path):
+    """A release that changes only the in-cluster components (no Terraform) must still show as an update."""
+    from app.services import infrastructure_definitions as definitions
+
+    before = definitions.manifest("aws", ["compute"])["compute"]
+    fake = tmp_path / "log_collector.py"
+    fake.write_text((definitions.COMPONENT_DEFINITIONS[0]).read_text() + "\n# changed\n")
+    monkeypatch.setattr(definitions, "COMPONENT_DEFINITIONS", (fake, *definitions.COMPONENT_DEFINITIONS[1:]))
+    after = definitions.manifest("aws", ["compute"])["compute"]
+    assert before != after
+    assert definitions.manifest("aws", ["storage"]) == definitions.manifest("aws", ["storage"])
+
+
+def test_a_compute_teardown_clears_the_collector_binding():
+    from app.services.deployment_outputs import COMPUTE_TEARDOWN_CLEARED_KEYS
+
+    assert "workload_log_collector_role_arn" in COMPUTE_TEARDOWN_CLEARED_KEYS
+
+
+@pytest.mark.asyncio
+async def test_the_adapter_reads_the_outputs_the_deploy_recorded_from_its_own_session(session):
+    """The deploy commits the compute outputs before the reconciliation, which reads them in a separate session."""
+    from tests.test_stack_deployment import _make_progress_event, _seed_org_and_user, _set_config
+
+    from app.database import async_session_factory
+    from app.platform.platform_config_service import PlatformConfigService
+    from app.services.stack_deployment import deploy_stack
+
+    _, user_id = await _seed_org_and_user(session)
+    for key, value in {
+        "cloud_provider": "aws",
+        "aws_account_id": "043671579834",
+        "aws_region": "us-west-1",
+        "terraform_initialized": "true",
+        "compute_deployed": "false",
+        "storage_deployed": "true",
+    }.items():
+        await _set_config(session, key, value)
+    await session.commit()
+    role = "arn:aws:iam::043671579834:role/bioaf/bioaf-x-workload-log-collector"
+
+    async def run_module(sess, uid, module_name, retryable=None):
+        yield _make_progress_event(
+            "apply_complete",
+            f"{module_name} done",
+            extra={
+                "outputs": {"cluster_name": {"value": "bioaf-x"}, "workload_log_collector_role_arn": {"value": role}}
+            }
+            if module_name == "compute"
+            else {},
+        )
+
+    seen: list = []
+    adapter = MagicMock()
+
+    async def reconcile():
+        async with async_session_factory() as separate:
+            seen.append(await PlatformConfigService.get(separate, "workload_log_collector_role_arn"))
+        return []
+
+    adapter.reconcile_cluster_components = reconcile
+    with (
+        patch("app.services.stack_deployment._run_module", side_effect=run_module),
+        patch("app.adapters.registry.get_compute_adapter", return_value=adapter),
+    ):
+        [e async for e in deploy_stack(session, "kubernetes", user_id=user_id)]
+    assert seen == [role]

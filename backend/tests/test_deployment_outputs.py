@@ -82,11 +82,13 @@ def test_storage_destroy_clears_every_supported_name():
 
 def test_compute_teardown_clearing_contract_is_only_cluster_identity():
     # The location goes with the cluster, so terminal setup can never name a torn-down cluster's region.
+    # Owner-approved change (plan step 12): the workload log collector's binding goes with the cluster too.
     assert set(COMPUTE_TEARDOWN_CLEARED_KEYS) == {
         "gke_cluster_name",
         "gke_cluster_endpoint",
         "gke_cluster_ca_cert",
         "gke_cluster_location",
+        "workload_log_collector_role_arn",
     }
 
 

@@ -76,12 +76,27 @@ def fingerprint_module(path: Path) -> str | None:
     return digest.hexdigest()
 
 
+# The in-cluster components a compute reconciliation installs (plan step 12). Their definitions are part of the
+# compute fingerprint, so a release that changes only them is reported as an infrastructure update and the
+# confirmed check reconciles it.
+_APP = Path(__file__).resolve().parents[1]
+COMPONENT_DEFINITIONS: tuple[Path, ...] = (
+    _APP / "adapters" / "compute" / "log_collector.py",
+    _APP / "adapters" / "compute" / "cluster_autoscaler.py",
+)
+
+
 def manifest(cloud: str, modules: tuple[str, ...] | list[str] = CANDIDATE_MODULES) -> dict[str, str]:
     root = modules_root(cloud)
     out = {}
     for module in modules:
         fp = fingerprint_module(root / module)
         if fp is not None:
+            if module == "compute":
+                digest = hashlib.sha256(fp.encode())
+                for path in COMPONENT_DEFINITIONS:
+                    digest.update(path.name.encode() + b"\0" + path.read_bytes() + b"\0")
+                fp = digest.hexdigest()
             out[module] = fp
     return out
 
