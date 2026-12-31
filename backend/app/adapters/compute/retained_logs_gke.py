@@ -1,4 +1,9 @@
-"""GKE's retained container logs: Cloud Logging entries for the head container of a recorded Job."""
+"""GKE's retained container logs: Cloud Logging entries for the head container of a recorded Job.
+
+Mechanics only: the scoped query, pages fetched as the shared reader consumes them (``PAGE_END`` after each), and
+each entry's line with the identity Cloud Logging recorded with it (the container's resource labels and the pod's
+Job labels). The shared reader decides whether every entry proves the recorded launch.
+"""
 
 from __future__ import annotations
 
@@ -7,11 +12,18 @@ from datetime import datetime
 from typing import Any
 
 from app.adapters.compute.retained_logs import (
+    PAGE_END,
+    RecordedLaunch,
+    RetainedEntry,
     RetainedLogFailure,
     RetainedLogScope,
     RetainedLogSource,
     RetainedLogUnavailable,
+    _PageEnd,
 )
+
+# The Job controller labels its pods with its UID under one of these names (the older one first).
+_UID_LABELS = ("k8s-pod/controller-uid", "k8s-pod/batch_kubernetes_io/controller-uid")
 
 
 def _configured(value: Any) -> str:
@@ -22,18 +34,30 @@ def _configured(value: Any) -> str:
 class GkeRetainedLogs(RetainedLogSource):
     """Cloud Logging in the recorded project, scoped to this installation's cluster and location."""
 
-    def scope(
-        self, config: Mapping[str, Any], job_name: str, namespace: str, job_uid: str | None, since: datetime
-    ) -> RetainedLogScope | None:
+    # What Cloud Logging records with every k8s_container entry of a Job's pod. The installation and the pod UID
+    # are not recorded there; the query's project, cluster and location bind the installation.
+    proves = frozenset({"cluster", "location", "namespace", "container", "job", "job_uid", "pod"})
+
+    def scope(self, config: Mapping[str, Any], launch: RecordedLaunch, since: datetime) -> RetainedLogScope | None:
         # A Job label alone does not tell same-named Jobs in two clusters of one project apart: the query names
         # this installation's cluster and location, and is skipped when the project, cluster or location is unknown.
         if not _configured(config.get("gcp_project_id")):
             return None
         cluster = _configured(config.get("gke_cluster_name"))
         location = _configured(config.get("gke_cluster_location"))
-        if not cluster or not location:
+        if not cluster or not location or not launch.consistent:
             return None
-        return RetainedLogScope(cluster, location, namespace, job_name, job_uid, since)
+        return RetainedLogScope(
+            cluster,
+            location,
+            launch.namespace,
+            launch.job_name,
+            launch.job_uid,
+            since,
+            run_id=launch.run_id,
+            launch_id=launch.launch_id,
+            pod_uid=launch.pod_uid,
+        )
 
     @staticmethod
     def query(scope: RetainedLogScope) -> str:
@@ -58,7 +82,7 @@ class GkeRetainedLogs(RetainedLogSource):
 
     def entries(
         self, config: Mapping[str, Any], scope: RetainedLogScope, page_size: int, context: Any = None
-    ) -> Iterator[str | None]:
+    ) -> Iterator[RetainedEntry | _PageEnd]:
         import google.cloud.logging
 
         from app.adapters.compute import kubernetes
@@ -74,12 +98,36 @@ class GkeRetainedLogs(RetainedLogSource):
                 page_size=page_size,
                 max_results=kubernetes.CLOUD_LOGGING_MAX_ENTRIES + 1,
             )
-            for entry in listed:
-                yield self._text(entry.payload)
+            for page in listed.pages:
+                for entry in page:
+                    yield RetainedEntry(self._text(entry.payload), self._evidence(entry))
+                yield PAGE_END
         except RetainedLogUnavailable:
             raise
         except Exception as exc:
             raise RetainedLogUnavailable(RetainedLogFailure.UNAVAILABLE, type(exc).__name__) from None
+
+    @staticmethod
+    def _evidence(entry: Any) -> dict[str, str | None]:
+        resource = getattr(getattr(entry, "resource", None), "labels", None)
+        resource = resource if isinstance(resource, Mapping) else {}
+        labels = getattr(entry, "labels", None)
+        labels = labels if isinstance(labels, Mapping) else {}
+
+        def text(value: Any) -> str | None:
+            return value if isinstance(value, str) else None
+
+        uids = {labels[key] for key in _UID_LABELS if isinstance(labels.get(key), str) and labels[key]}
+        return {
+            "cluster": text(resource.get("cluster_name")),
+            "location": text(resource.get("location")),
+            "namespace": text(resource.get("namespace_name")),
+            "container": text(resource.get("container_name")),
+            "pod": text(resource.get("pod_name")),
+            "job": text(labels.get("k8s-pod/job-name")),
+            # Both labels, when present, must name one UID.
+            "job_uid": next(iter(uids)) if len(uids) == 1 else None,
+        }
 
     @staticmethod
     def _text(payload: Any) -> str | None:

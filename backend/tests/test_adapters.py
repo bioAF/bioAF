@@ -227,7 +227,13 @@ class TestCloudLoggingFallback:
         mock_entry_2.payload = "Process STARSOLO completed"
 
         mock_client = MagicMock()
-        mock_client.list_entries.return_value = [mock_entry_1, mock_entry_2]
+        # Owner-approved change (review round 1, findings 7 and 8): Cloud Logging's pages of entries, each with the
+        # resource and pod labels it records, as the retained reader now checks them.
+        from tests.test_cloud_logging_scope import _entry, _Listed
+
+        mock_client.list_entries.return_value = _Listed(
+            [[_entry(e.payload, job="bioaf-pipeline-9") for e in (mock_entry_1, mock_entry_2)]]
+        )
 
         with (
             patch("google.cloud.logging.Client", return_value=mock_client),
@@ -268,7 +274,9 @@ class TestCloudLoggingFallback:
         }
 
         mock_client = MagicMock()
-        mock_client.list_entries.return_value = []
+        from tests.test_cloud_logging_scope import _Listed
+
+        mock_client.list_entries.return_value = _Listed([[]])  # owner-approved change (review round 1, finding 8)
 
         with (
             patch("google.cloud.logging.Client", return_value=mock_client),
@@ -296,7 +304,9 @@ class TestCloudLoggingFallback:
         }
 
         mock_client = MagicMock()
-        mock_client.list_entries.return_value = []
+        from tests.test_cloud_logging_scope import _Listed
+
+        mock_client.list_entries.return_value = _Listed([[]])  # owner-approved change (review round 1, finding 8)
 
         with (
             patch("google.cloud.logging.Client", return_value=mock_client),

@@ -2,11 +2,14 @@
 
 The collector (``app.adapters.compute.log_collector``) writes one stream per head pod, named
 ``<cluster>.<namespace>.<pod>``, into this installation's workload group; each event's message is a JSON object
-with the opaque line and the trusted identity the collector took from Kubernetes (cluster, namespace, pod and its
-UID, container, controlling Job and its UID). The query is scoped by the stream prefix of the recorded Job's pods
-and a filter on the recorded Job UID; every returned event is then checked against the whole scope, so a stream
-or event that does not prove it belongs to the recorded head container makes the read ambiguous rather than
-partial. A run without a recorded Job UID is not read here (it keeps its saved copy and pod details).
+with the opaque line and the trusted identity the collector took from Kubernetes (cluster, installation,
+namespace, pod and its UID, container, controlling Job and its UID). The query is scoped by the stream prefix of
+the recorded Job's pods and a filter on the recorded Job UID. This source only fetches and converts: each page is
+requested when the shared reader has consumed the previous one, each event becomes its line and that identity
+(the pod only when the event's stream is that pod's), and the shared reader decides whether every event proves
+the recorded launch. Events are passed on in the order CloudWatch returns them; one earlier than the event before
+it makes the read incomplete, never reordered. A run without a recorded Job UID is not read here (it keeps its
+saved copy and pod details).
 """
 
 from __future__ import annotations
@@ -17,10 +20,14 @@ from datetime import datetime
 from typing import Any
 
 from app.adapters.compute.retained_logs import (
+    PAGE_END,
+    RecordedLaunch,
+    RetainedEntry,
     RetainedLogFailure,
     RetainedLogScope,
     RetainedLogSource,
     RetainedLogUnavailable,
+    _PageEnd,
 )
 
 
@@ -30,17 +37,32 @@ def _configured(value: Any) -> str:
 
 
 class EksRetainedLogs(RetainedLogSource):
-    def scope(
-        self, config: Mapping[str, Any], job_name: str, namespace: str, job_uid: str | None, since: datetime
-    ) -> RetainedLogScope | None:
-        from app.platform.aws_installation import log_group_name
+    # Everything the collector records with a line: a missing field is as unusable as a different one.
+    proves = frozenset({"cluster", "installation", "namespace", "container", "job", "job_uid", "pod", "pod_uid"})
+
+    def scope(self, config: Mapping[str, Any], launch: RecordedLaunch, since: datetime) -> RetainedLogScope | None:
+        from app.platform.aws_installation import installation_id, log_group_name
 
         account = _configured(config.get("aws_account_id"))
         region = _configured(config.get("aws_region"))
         cluster = _configured(config.get("gke_cluster_name"))
-        if not job_uid or not cluster or not log_group_name(account, region, "workload"):
+        installation = installation_id(account or None, region or None)
+        if not launch.job_uid or not launch.consistent or not cluster or not installation:
             return None
-        return RetainedLogScope(cluster, region, namespace, job_name, job_uid, since)
+        if not log_group_name(account, region, "workload"):
+            return None
+        return RetainedLogScope(
+            cluster,
+            region,
+            launch.namespace,
+            launch.job_name,
+            launch.job_uid,
+            since,
+            installation=installation,
+            run_id=launch.run_id,
+            launch_id=launch.launch_id,
+            pod_uid=launch.pod_uid,
+        )
 
     async def prepare(self, config: Mapping[str, Any]) -> Any:
         from app.adapters.credentials.aws import AwsCredentialsProvider
@@ -60,7 +82,7 @@ class EksRetainedLogs(RetainedLogSource):
 
     def entries(
         self, config: Mapping[str, Any], scope: RetainedLogScope, page_size: int, context: Any = None
-    ) -> Iterator[str | None]:
+    ) -> Iterator[RetainedEntry | _PageEnd]:
         from botocore import exceptions as boto
 
         from app.platform.aws_installation import log_group_name
@@ -77,9 +99,9 @@ class EksRetainedLogs(RetainedLogSource):
             "filterPattern": '{ $.job_uid = "' + scope.job_uid + '" }',
             "limit": page_size,
         }
-        events: list[tuple[int, int, str]] = []
         seen: set[str] = set()
         token: str | None = None
+        last = -1
         while True:
             try:
                 page = client.filter_log_events(**request, **({"nextToken": token} if token else {}))
@@ -92,37 +114,41 @@ class EksRetainedLogs(RetainedLogSource):
             except Exception as exc:
                 raise RetainedLogUnavailable(RetainedLogFailure.UNAVAILABLE, type(exc).__name__) from None
             for event in page.get("events") or []:
-                events.append((int(event.get("timestamp") or 0), len(events), self._verified(event, scope, prefix)))
+                stamp = int(event.get("timestamp") or 0)
+                if stamp < last:
+                    raise RetainedLogUnavailable(RetainedLogFailure.INCOMPLETE)
+                last = stamp
+                yield self._entry(event, scope, prefix)
+            yield PAGE_END
             token = page.get("nextToken")
             if not token:
-                break
+                return
             # Continuation is followed through short and empty pages; a token seen before would loop.
             if token in seen:
                 raise RetainedLogUnavailable(RetainedLogFailure.INCOMPLETE)
             seen.add(token)
-        for _, _, text in sorted(events):
-            yield text
 
     @staticmethod
-    def _verified(event: Mapping[str, Any], scope: RetainedLogScope, prefix: str) -> str:
-        """The line, once the event proves it is the recorded Job's head container on this cluster."""
+    def _entry(event: Mapping[str, Any], scope: RetainedLogScope, prefix: str) -> RetainedEntry:
+        """The event's line and the identity the collector recorded with it (the pod only when the stream is its)."""
         try:
             record = json.loads(event.get("message") or "")
         except ValueError:
             raise RetainedLogUnavailable(RetainedLogFailure.AMBIGUOUS) from None
-        stream = str(event.get("logStreamName") or "")
-        proven = (
-            isinstance(record, dict)
-            and stream.startswith(prefix)
-            and record.get("cluster") == scope.cluster
-            and record.get("namespace") == scope.namespace
-            and record.get("container") == scope.container
-            and record.get("job") == scope.job_name
-            and record.get("job_uid") == scope.job_uid
-            and isinstance(record.get("pod"), str)
-            and stream == f"{scope.cluster}.{scope.namespace}.{record['pod']}"
-            and isinstance(record.get("log"), str)
-        )
-        if not proven:
+        if not isinstance(record, dict) or not isinstance(record.get("log"), str):
             raise RetainedLogUnavailable(RetainedLogFailure.AMBIGUOUS)
-        return record["log"]
+        stream = str(event.get("logStreamName") or "")
+        pod = record.get("pod")
+        own_stream = (
+            isinstance(pod, str) and stream.startswith(prefix) and stream == f"{scope.cluster}.{scope.namespace}.{pod}"
+        )
+
+        def text(key: str) -> str | None:
+            value = record.get(key)
+            return value if isinstance(value, str) else None
+
+        evidence = {
+            key: text(key) for key in ("cluster", "installation", "namespace", "container", "job", "job_uid", "pod_uid")
+        }
+        evidence["pod"] = pod if own_stream else None
+        return RetainedEntry(record["log"], evidence)

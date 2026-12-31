@@ -24,8 +24,43 @@ CFG = {
 }
 
 
+UID = "0f8b2c1e-7d3a-4b5e-9c6f-123456789abc"
+
+
+class _Listed:
+    """What ``list_entries`` returns: an iterator over pages of entries, fetched as they are iterated.
+
+    Owner-approved change (review round 1, finding 7 and 8): entries carry the resource and pod labels Cloud
+    Logging records for a Job's head container (the earlier double had a payload only), and pages are visible.
+    """
+
+    def __init__(self, pages):
+        self._pages = pages
+        self.fetched = 0
+
+    @property
+    def pages(self):
+        for page in self._pages:
+            self.fetched += 1
+            yield iter(page)
+
+    def __iter__(self):
+        for page in self.pages:
+            yield from page
+
+
+def _entry(payload, *, job=None, uid=UID, **resource):
+    labels = {"cluster_name": "bioaf-cluster", "location": "us-east1", "namespace_name": "bioaf-pipelines"}
+    labels.update({"container_name": "pipeline", "pod_name": f"{job or JOB}-x7k2p"})
+    labels.update(resource)
+    pod_labels = {"k8s-pod/job-name": job or JOB}
+    if uid is not None:
+        pod_labels["k8s-pod/batch_kubernetes_io/controller-uid"] = uid
+    return MagicMock(payload=payload, resource=MagicMock(labels=labels), labels=pod_labels)
+
+
 def _entries(*payloads):
-    return [MagicMock(payload=p) for p in payloads]
+    return _Listed([[_entry(p) for p in payloads]])
 
 
 def _read(cfg, entries, monkeypatch=None):
@@ -82,9 +117,6 @@ def test_the_read_is_bounded_in_time(monkeypatch):
     assert result is None
 
 
-UID = "0f8b2c1e-7d3a-4b5e-9c6f-123456789abc"
-
-
 def test_a_run_with_a_recorded_uid_reads_only_its_own_launchs_entries():
     provider = KubernetesComputeProvider()
     provider._cluster_config = dict(CFG)
@@ -116,9 +148,12 @@ async def test_the_deadline_bounds_the_whole_call_including_a_slow_first_page(mo
     provider = KubernetesComputeProvider()
     provider._cluster_config = dict(CFG)
 
-    def slow_pages(**_kw):
+    def slow_page():
         time.sleep(0.5)  # the first page takes far longer than the budget
-        yield MagicMock(payload="late line")
+        yield _entry("late line")
+
+    def slow_pages(**_kw):
+        return _Listed([slow_page()])
 
     client = MagicMock()
     client.list_entries.side_effect = slow_pages
@@ -127,7 +162,10 @@ async def test_the_deadline_bounds_the_whole_call_including_a_slow_first_page(mo
         patch("app.adapters.compute.kubernetes._load_gcp_credentials", return_value=MagicMock()),
     ):
         started = asyncio.get_running_loop().time()
-        result = await provider._cloud_logging(JOB, "bioaf-pipelines", UID)
+        # Owner-approved change (review round 1, finding 7): the read carries the recorded launch.
+        from app.adapters.compute.retained_logs import RecordedLaunch
+
+        result = await provider._cloud_logging(RecordedLaunch(job_name=JOB, namespace="bioaf-pipelines", job_uid=UID))
         elapsed = asyncio.get_running_loop().time() - started
     assert result is None
     assert elapsed < 0.4
@@ -186,7 +224,7 @@ async def test_every_log_source_shows_exactly_the_same_text(source):
     pod = MagicMock()
     head = ("bioaf-pipeline-9-abc", pod, UID) if source == "live pod" else None
     client = MagicMock()
-    client.list_entries.return_value = _as_entries(POD_LOG) if source == "Cloud Logging" else []
+    client.list_entries.return_value = _as_entries(POD_LOG) if source == "Cloud Logging" else _Listed([[]])
     with (
         patch.object(provider, "_head_pod", AsyncMock(return_value=head)),
         patch.object(provider, "_read_head_log", AsyncMock(return_value=POD_LOG)),
@@ -197,3 +235,91 @@ async def test_every_log_source_shows_exactly_the_same_text(source):
     ):
         shown = await provider._k8s_get_job_logs(JOB, run_id=9, job_uid=UID)
     assert shown == POD_LOG
+
+
+# --- Review round 1, finding 7: every entry proves the recorded head ----------------------------------------
+
+
+def _read_uid(entries, job_uid=UID):
+    provider = KubernetesComputeProvider()
+    provider._cluster_config = dict(CFG)
+    client = MagicMock()
+    client.list_entries.return_value = entries
+    with (
+        patch("google.cloud.logging.Client", return_value=client),
+        patch("app.adapters.compute.kubernetes._load_gcp_credentials", return_value=MagicMock()),
+    ):
+        return provider._read_cloud_logging(JOB, job_uid=job_uid)
+
+
+@pytest.mark.parametrize(
+    "changed",
+    [
+        {"cluster_name": "another-cluster"},
+        {"location": "europe-west1"},
+        {"namespace_name": "elsewhere"},
+        {"container_name": "task"},
+        {"pod_name": ""},
+    ],
+)
+def test_an_entry_from_another_resource_makes_the_read_unusable(changed):
+    assert _read_uid(_Listed([[_entry("mine"), _entry("changed secret", **changed)]])) is None
+
+
+def test_an_entry_of_another_launch_or_without_its_uid_makes_the_read_unusable():
+    assert _read_uid(_Listed([[_entry("mine"), _entry("other launch", uid="another-uid")]])) is None
+    assert _read_uid(_Listed([[_entry("mine"), _entry("no uid", uid=None)]])) is None
+    assert _read_uid(_Listed([[_entry("mine"), _entry("other job", job="bioaf-pipeline-8-1")]])) is None
+
+
+def test_a_run_from_before_uids_still_reads_only_its_own_job_and_resource():
+    """Owner decision (2026-12-14): the legacy name-scoped read stays, and its entries are still checked."""
+    assert _read_uid(_Listed([[_entry("older run", uid="any-uid")]]), job_uid=None) == "older run\n"
+    assert _read_uid(_Listed([[_entry("older run"), _entry("x", cluster_name="other")]]), job_uid=None) is None
+
+
+# --- Review round 1, finding 8: limits stop the paging where they are reached --------------------------------
+
+
+def test_an_entry_over_the_byte_limit_stops_the_read_on_its_first_page(monkeypatch):
+    monkeypatch.setattr(kubernetes, "CLOUD_LOGGING_MAX_BYTES", 4)
+    listed = _Listed([[_entry(f"longer-than-four-bytes-{i}")] for i in range(12)])
+    assert _read_uid(listed) is None
+    assert listed.fetched == 1
+
+
+def test_the_deadline_is_checked_between_empty_pages(monkeypatch):
+    import time
+
+    monkeypatch.setattr(kubernetes, "CLOUD_LOGGING_DEADLINE_SECONDS", 0.05)
+
+    class SlowEmpty(_Listed):
+        @property
+        def pages(self):
+            for page in self._pages:
+                time.sleep(0.02)
+                self.fetched += 1
+                yield iter(page)
+
+    listed = SlowEmpty([[] for _ in range(40)] + [[_entry("late")]])
+    assert _read_uid(listed) is None
+    assert listed.fetched < 10
+
+
+@pytest.mark.asyncio
+async def test_a_launch_recorded_without_its_job_uid_is_never_read():
+    """Review round 1, finding 7: a launch id binds the run to a Job UID; without one the record is inconsistent."""
+    from app.adapters.compute.retained_logs import RecordedLaunch
+
+    provider = KubernetesComputeProvider()
+    provider._cluster_config = dict(CFG)
+    client = MagicMock()
+    client.list_entries.return_value = _entries("someone else's line")
+    with (
+        patch("google.cloud.logging.Client", return_value=client),
+        patch("app.adapters.compute.kubernetes._load_gcp_credentials", return_value=MagicMock()),
+        patch("app.adapters.compute.kubernetes._on_eks", return_value=False),
+    ):
+        launch = RecordedLaunch(job_name=JOB, namespace="bioaf-pipelines", run_id=9, launch_id="a" * 32)
+        assert await provider._cloud_logging(launch) is None
+    assert client.list_entries.call_count == 0

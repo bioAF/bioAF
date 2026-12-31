@@ -48,16 +48,22 @@ The run page asks for the system log and bioAF tries, in order, stopping at the 
    within 30 seconds (credential acquisition and every page included) and within bioAF's entry (200,000) and byte
    (64 MiB) limits; otherwise the saved copy answers, never a partial log. One entry is one line, blank lines
    included; bioAF rebuilds the text with every line and its line ending, so it matches the pod's own log and the
-   saved copy (and also has any lines the pod printed after the copy was saved). At most four such reads run at
-   once; a read that is still waiting on the provider keeps its place until it settles.
+   saved copy (and also has any lines the pod printed after the copy was saved). The limits and the deadline are
+   checked as each entry and each page arrives, so a read over a limit or past its time stops fetching at once.
+   At most four such reads run at once; one the page has stopped waiting for ends at its next page and frees its
+   place. Every entry must prove it is the recorded launch's head container, by the identity the provider recorded
+   with it: one entry that is missing any of it or names anything else makes the whole read unusable, as does a
+   run whose launch was recorded without its Job UID.
    - **GKE**: Cloud Logging. The query names this installation's cluster and location, the namespace, the
-     `pipeline` container and the Job's own pod label (and its UID when recorded); it is skipped when the project,
-     cluster name or location setting is missing.
+     `pipeline` container and the Job's own pod label (and its UID when recorded), and every entry's resource and
+     pod labels must name them too; it is skipped when the project, cluster name or location setting is missing.
    - **EKS**: CloudWatch Logs `/bioaf/<account>-<region>/workload`, written by bioAF's workload collector (AWS for
      Fluent Bit on the pipeline-head nodes, installed by deploy and **Check for Infrastructure Updates**). The
      query names the recorded Job's streams (`<cluster>.<namespace>.<job>-...`) and its recorded UID. Every event
-     must carry this cluster, the namespace, the `pipeline` container, the Job and its UID, which the collector
-     takes from Kubernetes, never from the log text; one that does not makes the whole read unusable. A run
+     must carry this cluster, this installation, the namespace, the `pipeline` container, the Job and its UID, and
+     its pod (matching its stream) and pod UID (one UID per pod, and the head pod's own when it was still seen),
+     which the collector takes from Kubernetes, never from the log text; events are shown in the order CloudWatch
+     returns them, and one out of time order makes the read unusable rather than reordered. A run
      without a recorded Job UID (launched before UIDs were recorded) is not read here. In the pipeline namespace
      only the Job controller may create a pod that claims a Job's ownership or labels or has a container named
      `pipeline`, and no service account of that namespace (the pipeline runner, and every task pod, which runs as

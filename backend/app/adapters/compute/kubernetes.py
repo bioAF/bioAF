@@ -55,7 +55,7 @@ from app.platform.node_capacity import (
 )
 from app.platform.work_dir_layout import work_dir_key
 from app.adapters.compute.cluster_autoscaler import build_cluster_autoscaler_manifests
-from app.adapters.compute.retained_logs import RetainedLogLimits, RetainedLogSource, read_retained
+from app.adapters.compute.retained_logs import RecordedLaunch, RetainedLogLimits, RetainedLogSource, read_retained
 from app.adapters.credentials.blocking import SingleFlightBlocking
 from app.adapters.kubernetes.cluster_location import (
     DISCOVERY_TIMEOUT_SECONDS,
@@ -2838,10 +2838,7 @@ class KubernetesComputeProvider(ComputeProvider):
                     if exc.status == 404:
                         return None
                     raise
-                labels = getattr(job.metadata, "labels", None) or {}
-                uid = getattr(job.metadata, "uid", None)
-                if labels.get(PIPELINE_RUN_LABEL) != str(run_id) or not uid or (job_uid and uid != job_uid):
-                    raise _JobIdentityMismatch(job_id)
+                uid = self._verified_uid(job, job_id, run_id, job_uid)
             pod_list = await k8s_call(
                 core_client.list_namespaced_pod, namespace=namespace, label_selector=f"job-name={job_id}"
             )
@@ -2901,7 +2898,15 @@ class KubernetesComputeProvider(ComputeProvider):
             if logs is not None:
                 return logs
 
-        cloud_logs = await self._cloud_logging(job_id, namespace, job_uid)
+        launch = RecordedLaunch(
+            job_name=job_id,
+            namespace=namespace,
+            run_id=run_id,
+            job_uid=job_uid,
+            launch_id=launch_id,
+            pod_uid=getattr(getattr(head[1], "metadata", None), "uid", None) if head is not None else None,
+        )
+        cloud_logs = await self._cloud_logging(launch)
         if cloud_logs:
             return cloud_logs
 
@@ -3029,23 +3034,24 @@ class KubernetesComputeProvider(ComputeProvider):
         report = await self._read_retained(report_key, job_id, launch_id=launch_id)
         return report.text if report.usable and report.text is not None else ""
 
-    async def _cloud_logging(self, job_id: str, namespace: str, job_uid: str | None) -> str | None:
-        """The retained read, bounded as a whole: past the deadline the run page falls back.
+    async def _cloud_logging(self, launch: RecordedLaunch) -> str | None:
+        """The retained read, bounded as a whole by one absolute deadline: past it the run page falls back.
 
-        Credentials are acquired first (bounded, single-flight in the credential BAL); the blocking read then runs
-        in a worker thread and the wait for it (every page, including the first) is bounded here. A worker still
-        waiting on the provider is abandoned, not trusted, and keeps its slot until it settles, so at most
-        ``RETAINED_READ_WORKERS`` reads are ever outstanding.
+        Credentials are acquired first (bounded, single-flight in the credential BAL) within the same deadline the
+        read then uses; the blocking read runs in a worker thread that checks that deadline and a stop signal at
+        every entry and page, so a read the caller gave up on (timed out or cancelled) stops at its next page and
+        frees its slot. At most ``RETAINED_READ_WORKERS`` reads are ever outstanding.
         """
         from app.adapters.compute.retained_logs import RetainedLogUnavailable
 
+        job_id = launch.job_name
         source = self._retained_log_source()
         if source is None:
             return None
         if not _RETAINED_READS.acquire(blocking=False):
             logger.warning("Retained workload log for job %s not read (outcome=busy)", job_id)
             return None
-        started = time.monotonic()
+        deadline = time.monotonic() + CLOUD_LOGGING_DEADLINE_SECONDS
         try:
             context = await asyncio.wait_for(
                 source.prepare(dict(self._cluster_config or {})), CLOUD_LOGGING_DEADLINE_SECONDS
@@ -3058,20 +3064,32 @@ class KubernetesComputeProvider(ComputeProvider):
         except BaseException:
             _RETAINED_READS.release()
             raise
+        stop = threading.Event()
 
         def read() -> str | None:
             try:
-                return self._read_cloud_logging(job_id, namespace, job_uid, context=context)
+                return self._read_cloud_logging(
+                    job_id,
+                    launch.namespace,
+                    launch.job_uid,
+                    context=context,
+                    launch=launch,
+                    deadline=deadline,
+                    stop=stop,
+                )
             finally:
                 _RETAINED_READS.release()
 
-        remaining = max(0.0, CLOUD_LOGGING_DEADLINE_SECONDS - (time.monotonic() - started))
         try:
             # Owned work under a key of its own: distinct authorized reads are never coalesced.
-            return await _RETAINED_READERS.run(object(), read, timeout=remaining)
+            return await _RETAINED_READERS.run(object(), read, timeout=max(0.0, deadline - time.monotonic()))
         except TimeoutError:
+            stop.set()
             logger.warning("Retained workload log for job %s did not answer in time; not used", job_id)
             return None
+        except BaseException:
+            stop.set()
+            raise
 
     def _retained_log_source(self) -> RetainedLogSource | None:
         """This installation's retained-log source, bound once from the resolved cluster backend.
@@ -3087,7 +3105,15 @@ class KubernetesComputeProvider(ComputeProvider):
         return self._retained_source
 
     def _read_cloud_logging(
-        self, job_id: str, namespace: str = "bioaf-pipelines", job_uid: str | None = None, *, context=None
+        self,
+        job_id: str,
+        namespace: str = "bioaf-pipelines",
+        job_uid: str | None = None,
+        *,
+        context=None,
+        launch: RecordedLaunch | None = None,
+        deadline: float | None = None,
+        stop: threading.Event | None = None,
     ) -> str | None:
         """Read the head container's retained log from the cluster's log service (blocking, run off the loop).
 
@@ -3101,13 +3127,16 @@ class KubernetesComputeProvider(ComputeProvider):
             return None
         cfg = self._cluster_config or {}
         since = datetime.now(timezone.utc) - timedelta(days=CLOUD_LOGGING_LOOKBACK_DAYS)
+        launch = launch or RecordedLaunch(job_name=job_id, namespace=namespace, job_uid=job_uid)
         read = read_retained(
             source,
             cfg,
-            source.scope(cfg, job_id, namespace, job_uid, since),
+            source.scope(cfg, launch, since),
             RetainedLogLimits(CLOUD_LOGGING_DEADLINE_SECONDS, CLOUD_LOGGING_MAX_ENTRIES, CLOUD_LOGGING_MAX_BYTES),
             page_size=CLOUD_LOGGING_PAGE_SIZE,
             context=context,
+            deadline=deadline,
+            stop=stop,
         )
         if read.text is None and read.outcome not in ("empty", "unconfigured"):
             logger.warning("Retained workload log for job %s not used (outcome=%s)", job_id, read.outcome)
