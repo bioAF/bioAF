@@ -794,7 +794,9 @@ jobs:
   # capture and no cloud credentials. host: the pinned Ops Agent package's engine and collector, and the pinned
   # AWS for Fluent Bit image behind Docker's fluentd driver (Docker-in-Docker). kind: a disposable Kubernetes
   # v1.36 cluster for the collector reconciliation, its admission policy and the retained read. Each entry has its
-  # own runner and fails on missing tools, failed preparation, a check that did not run, or failed cleanup.
+  # own runner and fails on missing tools, failed preparation, a check that did not run, or failed cleanup. The host
+# entry also installs the EC2 collector through the shipped ./bioaf on the runner's real systemd and starts stand-in
+# services through compose_up with the rendered override.
   logging-integration:
     name: Logging Integration (${{ matrix.fixture }})
     needs: changes
@@ -837,7 +839,9 @@ jobs:
           case "$FIXTURE" in
             host)
               tests/integration/host_logging/ops_agent_fixture.sh logging-evidence
-              tests/integration/host_logging/fluent_bit_fixture.sh logging-evidence ;;
+              tests/integration/host_logging/fluent_bit_fixture.sh logging-evidence
+              # The shipped EC2 install path on this runner's own systemd, Docker and Compose.
+              BIOAF_SYSTEMD_TEST_HOST=disposable tests/integration/host_logging/ec2_install_systemd.sh logging-evidence ;;
             kind)
               BIOAF_FIXTURE_PYTHON="$PWD/backend/.venv/bin/python" tests/integration/kubernetes/kind_fixture.sh logging-evidence ;;
           esac
