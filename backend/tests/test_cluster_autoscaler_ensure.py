@@ -36,7 +36,28 @@ def _clients(adapter):
     version = MagicMock()
     version.get_code.return_value = MagicMock(git_version="v1.36.2-eks-0000000")
     adapter._get_k8s_version_client = MagicMock(return_value=version)
+    # A fresh cluster: no autoscaler object exists yet.
+    for read in _reads(core, rbac, apps):
+        read.side_effect = ApiException(status=404, reason="Not Found")
     return core, rbac, apps
+
+
+def _reads(core, rbac, apps):
+    return (
+        core.read_namespaced_service_account,
+        rbac.read_cluster_role,
+        rbac.read_cluster_role_binding,
+        rbac.read_namespaced_role,
+        rbac.read_namespaced_role_binding,
+        apps.read_namespaced_deployment,
+    )
+
+
+def _existing(core, rbac, apps, labels):
+    """Every autoscaler object already exists with ``labels``."""
+    for read in _reads(core, rbac, apps):
+        read.side_effect = None
+        read.return_value = MagicMock(metadata=MagicMock(labels=labels))
 
 
 async def _ensure(adapter):
@@ -77,24 +98,32 @@ async def test_ensure_reloads_cluster_config(adapter):
 
 
 @pytest.mark.asyncio
-async def test_ensure_is_idempotent_on_conflict(adapter):
+async def test_an_existing_managed_autoscaler_is_patched_never_recreated(adapter):
+    # Owner-approved change (plan step 12): every object is read first; one bioAF manages is patched, and a create
+    # that would conflict is never attempted (a name or an HTTP 409 alone grants no authority).
     core, rbac, apps = _clients(adapter)
-    conflict = ApiException(status=409, reason="Conflict")
-    for m in (
-        core.create_namespaced_service_account,
-        rbac.create_cluster_role,
-        rbac.create_cluster_role_binding,
-        rbac.create_namespaced_role,
-        rbac.create_namespaced_role_binding,
-        apps.create_namespaced_deployment,
-    ):
-        m.side_effect = conflict
+    _existing(core, rbac, apps, {"bioaf.io/managed": "true"})
 
-    # Must not raise; mutable objects get patched instead.
     await _ensure(adapter)
 
     core.patch_namespaced_service_account.assert_called_once()
     apps.patch_namespaced_deployment.assert_called_once()
+    core.create_namespaced_service_account.assert_not_called()
+    apps.create_namespaced_deployment.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_a_same_named_object_bioaf_does_not_manage_stops_before_any_write(adapter):
+    from app.adapters.compute.kubernetes import ClusterComponentOwnership
+
+    core, rbac, apps = _clients(adapter)
+    _existing(core, rbac, apps, {"bioaf.io/managed": "true"})
+    apps.read_namespaced_deployment.return_value = MagicMock(metadata=MagicMock(labels={"team": "ops"}))
+
+    with pytest.raises(ClusterComponentOwnership):
+        await _ensure(adapter)
+    for write in (core.patch_namespaced_service_account, rbac.patch_cluster_role, apps.patch_namespaced_deployment):
+        write.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -104,16 +133,7 @@ async def test_an_existing_clusters_autoscaler_rbac_is_brought_up_to_date(adapte
     from app.adapters.compute.cluster_autoscaler import build_cluster_autoscaler_manifests
 
     core, rbac, apps = _clients(adapter)
-    conflict = ApiException(status=409, reason="Conflict")
-    for m in (
-        core.create_namespaced_service_account,
-        rbac.create_cluster_role,
-        rbac.create_cluster_role_binding,
-        rbac.create_namespaced_role,
-        rbac.create_namespaced_role_binding,
-        apps.create_namespaced_deployment,
-    ):
-        m.side_effect = conflict
+    _existing(core, rbac, apps, {"bioaf.io/managed": "true"})
 
     await _ensure(adapter)
 
@@ -186,3 +206,27 @@ async def test_lazy_ensure_swallows_failure_and_retries_next_launch(adapter, mon
 
     assert adapter._autoscaler_ready is False  # not cached -> retried next launch
     adapter.ensure_cluster_autoscaler.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_a_repair_is_current_only_for_its_cluster_and_competing_launches_repair_once(adapter, monkeypatch):
+    import asyncio
+
+    monkeypatch.setattr("app.adapters.compute.kubernetes._on_eks", lambda: True)
+    adapter._cluster_config = {
+        "cluster_autoscaler_role_arn": ROLE_ARN,
+        "gke_cluster_name": "bioaf-bioaf-8ec3ba",
+        "gke_cluster_endpoint": "https://one",
+        "aws_region": "us-west-1",
+    }
+
+    async def slow(**kwargs):
+        await asyncio.sleep(0.05)
+
+    adapter.ensure_cluster_autoscaler = AsyncMock(side_effect=slow)
+    await asyncio.gather(*(adapter._ensure_autoscaler_if_aws() for _ in range(5)))
+    assert adapter.ensure_cluster_autoscaler.await_count == 1
+    # A cluster replaced under the same name (a new endpoint) is repaired again, not trusted from the cache.
+    adapter._cluster_config = dict(adapter._cluster_config, gke_cluster_endpoint="https://two")
+    await adapter._ensure_autoscaler_if_aws()
+    assert adapter.ensure_cluster_autoscaler.await_count == 2

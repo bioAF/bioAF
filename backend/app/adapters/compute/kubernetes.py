@@ -196,6 +196,10 @@ LOG_COLLECTOR_ROLLOUT_SECONDS = 120.0
 LOG_COLLECTOR_POLL_SECONDS = 2.0
 
 
+class ClusterComponentOwnership(Exception):
+    """An object with a component's name exists that bioAF does not manage; nothing was written."""
+
+
 class _CollectorOwnership(Exception):
     """An object with a collector object's name exists that bioAF does not manage."""
 
@@ -1068,6 +1072,8 @@ class KubernetesComputeProvider(ComputeProvider):
             )
         except AutoscalerVersionUnknown:
             failure = ClusterComponentFailure.VERSION
+        except ClusterComponentOwnership:
+            failure = ClusterComponentFailure.OWNERSHIP
         except ApiException as exc:
             failure = (
                 ClusterComponentFailure.DENIED if exc.status in (401, 403) else ClusterComponentFailure.UNAVAILABLE
@@ -1128,66 +1134,67 @@ class KubernetesComputeProvider(ComputeProvider):
         core_v1, rbac_v1, apps_v1 = handle.core, handle.rbac, handle.apps
         ns = "kube-system"
 
-        def _apply(create, kind: str, replace=None) -> None:
-            try:
-                create()
-                logger.info("Created cluster-autoscaler %s", kind)
-            except ApiException as e:
-                if e.status == 409:
-                    # Already present (redeploy / repair). Update every object (SA annotation, the RBAC
-                    # rules a newer release needs, Deployment image/args) so the refresh takes.
-                    if replace is not None:
-                        replace()
-                        logger.info("Updated cluster-autoscaler %s", kind)
-                    else:
-                        logger.info("cluster-autoscaler %s already exists", kind)
-                else:
-                    raise
+        name = "cluster-autoscaler"
+        objects = [
+            (
+                "service account",
+                lambda: core_v1.read_namespaced_service_account(name=name, namespace=ns),
+                lambda: core_v1.create_namespaced_service_account(namespace=ns, body=m["service_account"]),
+                lambda: core_v1.patch_namespaced_service_account(name=name, namespace=ns, body=m["service_account"]),
+            ),
+            (
+                "cluster role",
+                lambda: rbac_v1.read_cluster_role(name=name),
+                lambda: rbac_v1.create_cluster_role(body=m["cluster_role"]),
+                lambda: rbac_v1.patch_cluster_role(name=name, body=m["cluster_role"]),
+            ),
+            (
+                "cluster role binding",
+                lambda: rbac_v1.read_cluster_role_binding(name=name),
+                lambda: rbac_v1.create_cluster_role_binding(body=m["cluster_role_binding"]),
+                lambda: rbac_v1.patch_cluster_role_binding(name=name, body=m["cluster_role_binding"]),
+            ),
+            (
+                "role",
+                lambda: rbac_v1.read_namespaced_role(name=name, namespace=ns),
+                lambda: rbac_v1.create_namespaced_role(namespace=ns, body=m["role"]),
+                lambda: rbac_v1.patch_namespaced_role(name=name, namespace=ns, body=m["role"]),
+            ),
+            (
+                "role binding",
+                lambda: rbac_v1.read_namespaced_role_binding(name=name, namespace=ns),
+                lambda: rbac_v1.create_namespaced_role_binding(namespace=ns, body=m["role_binding"]),
+                lambda: rbac_v1.patch_namespaced_role_binding(name=name, namespace=ns, body=m["role_binding"]),
+            ),
+            (
+                "deployment",
+                lambda: apps_v1.read_namespaced_deployment(name=name, namespace=ns),
+                lambda: apps_v1.create_namespaced_deployment(namespace=ns, body=m["deployment"]),
+                lambda: apps_v1.patch_namespaced_deployment(name=name, namespace=ns, body=m["deployment"]),
+            ),
+        ]
 
-        await asyncio.to_thread(
-            _apply,
-            lambda: core_v1.create_namespaced_service_account(namespace=ns, body=m["service_account"]),
-            "service account",
-            replace=lambda: core_v1.patch_namespaced_service_account(
-                name="cluster-autoscaler", namespace=ns, body=m["service_account"]
-            ),
-        )
-        await asyncio.to_thread(
-            _apply,
-            lambda: rbac_v1.create_cluster_role(body=m["cluster_role"]),
-            "cluster role",
-            replace=lambda: rbac_v1.patch_cluster_role(name="cluster-autoscaler", body=m["cluster_role"]),
-        )
-        await asyncio.to_thread(
-            _apply,
-            lambda: rbac_v1.create_cluster_role_binding(body=m["cluster_role_binding"]),
-            "cluster role binding",
-            replace=lambda: rbac_v1.patch_cluster_role_binding(
-                name="cluster-autoscaler", body=m["cluster_role_binding"]
-            ),
-        )
-        await asyncio.to_thread(
-            _apply,
-            lambda: rbac_v1.create_namespaced_role(namespace=ns, body=m["role"]),
-            "role",
-            replace=lambda: rbac_v1.patch_namespaced_role(name="cluster-autoscaler", namespace=ns, body=m["role"]),
-        )
-        await asyncio.to_thread(
-            _apply,
-            lambda: rbac_v1.create_namespaced_role_binding(namespace=ns, body=m["role_binding"]),
-            "role binding",
-            replace=lambda: rbac_v1.patch_namespaced_role_binding(
-                name="cluster-autoscaler", namespace=ns, body=m["role_binding"]
-            ),
-        )
-        await asyncio.to_thread(
-            _apply,
-            lambda: apps_v1.create_namespaced_deployment(namespace=ns, body=m["deployment"]),
-            "deployment",
-            replace=lambda: apps_v1.patch_namespaced_deployment(
-                name="cluster-autoscaler", namespace=ns, body=m["deployment"]
-            ),
-        )
+        def _plan() -> list[tuple[str, Callable[[], object]]]:
+            # One ownership check before any write: every object is read first. A name, or an HTTP 409 on create,
+            # grants no authority; only bioAF's managed label does. An object without it stops the pass unchanged.
+            writes = []
+            for kind, read, create, replace in objects:
+                try:
+                    existing = read()
+                except ApiException as e:
+                    if e.status != 404:
+                        raise
+                    writes.append((f"Created cluster-autoscaler {kind}", create))
+                    continue
+                labels = getattr(getattr(existing, "metadata", None), "labels", None) or {}
+                if labels.get("bioaf.io/managed") != "true":
+                    raise ClusterComponentOwnership(f"cluster-autoscaler {kind}")
+                writes.append((f"Updated cluster-autoscaler {kind}", replace))
+            return writes
+
+        for message, write in await asyncio.to_thread(_plan):
+            await asyncio.to_thread(write)
+            logger.info(message)
         logger.info("Cluster autoscaler ensured for cluster %s", cluster_name)
 
     async def _autoscaler_image_for_cluster(self) -> str:
@@ -1220,6 +1227,14 @@ class KubernetesComputeProvider(ComputeProvider):
         return client.VersionApi(api_client=self._gke.get_api_client())
 
     _autoscaler_ready = False
+    _autoscaler_ready_for: tuple | None = None
+    _autoscaler_repair: asyncio.Lock | None = None
+
+    def _autoscaler_lock(self) -> asyncio.Lock:
+        if self._autoscaler_repair is None:
+            self._autoscaler_repair = asyncio.Lock()
+        return self._autoscaler_repair
+
     _retained_source_backend: str | None = None
     _retained_source: RetainedLogSource | None = None
 
@@ -1236,11 +1251,30 @@ class KubernetesComputeProvider(ComputeProvider):
         it does today), so it is logged, not raised; a retry happens on the next
         launch since the ready flag is only set on success.
         """
-        if self._autoscaler_ready or not _on_eks():
+        if not _on_eks():
             return
-        result = await self._reconcile_autoscaler(dict(self._cluster_config or {}))
+        cfg = dict(self._cluster_config or {})
+        # A repair is current for one cluster (its endpoint) and one desired autoscaler (role and image), never
+        # for whatever cluster this process talks to next.
+        target = tuple(
+            _configured_value(cfg.get(k))
+            for k in (
+                "gke_cluster_endpoint",
+                "gke_cluster_name",
+                "cluster_autoscaler_role_arn",
+                "cluster_autoscaler_image",
+            )
+        )
+        if self._autoscaler_ready and self._autoscaler_ready_for == target:
+            return
+        async with self._autoscaler_lock():
+            # Competing launches repair once; a later one rechecks after the first settled.
+            if self._autoscaler_ready and self._autoscaler_ready_for == target:
+                return
+            result = await self._reconcile_autoscaler(cfg)
         if result.state is ClusterComponentState.CURRENT:
             self._autoscaler_ready = True
+            self._autoscaler_ready_for = target
         elif result.state is ClusterComponentState.FAILED:
             logger.warning(
                 "Lazy cluster-autoscaler install failed (failure=%s); pipeline pods may stay Pending",

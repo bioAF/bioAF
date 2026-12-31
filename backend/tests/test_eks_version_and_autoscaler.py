@@ -66,9 +66,21 @@ def adapter(mode_adapter_factory):
     provider = mode_adapter_factory(KubernetesComputeProvider, mode=ComputeMode.KUBERNETES)
     provider._pod_identity_provider = EksIrsaPodIdentityProvider()
     provider._gke.load_cluster_config = AsyncMock(return_value={})
-    apps = MagicMock()
-    provider._get_k8s_core_client = MagicMock(return_value=MagicMock())
-    provider._get_k8s_rbac_client = MagicMock(return_value=MagicMock())
+    from kubernetes.client.rest import ApiException
+
+    core, rbac, apps = MagicMock(), MagicMock(), MagicMock()
+    # A fresh cluster: the autoscaler's objects are read before anything is written (plan step 12).
+    for read in (
+        core.read_namespaced_service_account,
+        rbac.read_cluster_role,
+        rbac.read_cluster_role_binding,
+        rbac.read_namespaced_role,
+        rbac.read_namespaced_role_binding,
+        apps.read_namespaced_deployment,
+    ):
+        read.side_effect = ApiException(status=404)
+    provider._get_k8s_core_client = MagicMock(return_value=core)
+    provider._get_k8s_rbac_client = MagicMock(return_value=rbac)
     provider._get_k8s_apps_client = MagicMock(return_value=apps)
     return provider, apps
 
