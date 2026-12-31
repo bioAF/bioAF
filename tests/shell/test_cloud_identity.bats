@@ -208,3 +208,75 @@ secrets_env() {
     perms="$(stat -c '%a' "$ENV_FILE" 2>/dev/null || stat -f '%Lp' "$ENV_FILE")"
     [ "$perms" = "600" ]
 }
+
+# ---------------------------------------------------------------------------
+# The verified host a managed log collector is bound to (plan step 12): GCE by its metadata project, EC2 by its
+# IMDSv2 identity document; docker/.env's identity mirrors must agree; anything else collects nothing.
+# ---------------------------------------------------------------------------
+
+metadata_host() {  # metadata_host gce|ec2|none [account] [region]: a curl stand-in answering like that host
+    mkdir -p "$TEST_DIR/bin"
+    cat > "$TEST_DIR/bin/curl" <<STUB
+#!/usr/bin/env bash
+echo "curl \$*" >> "$TEST_DIR/curl.log"
+case "\$*" in
+    *-m\ [0-9]*) ;;
+    *) echo "unbounded metadata request" >&2; exit 2 ;;
+esac
+case "$1" in
+    gce) case "\$*" in *computeMetadata/v1/project/project-id*) printf 'my-lab-project' ;; *) exit 22 ;; esac ;;
+    ec2) case "\$*" in
+            *-X\ PUT*api/token*) printf 'TOKEN' ;;
+            *instance-identity/document*) printf '{"accountId" : "${2-043671579834}", "region" : "${3-us-west-2}", "instanceId" : "i-1"}' ;;
+            *) exit 22 ;;
+         esac ;;
+    *) exit 7 ;;
+esac
+STUB
+    chmod +x "$TEST_DIR/bin/curl"
+    export PATH="$TEST_DIR/bin:$PATH"
+}
+
+@test "a GCE host is bound to its metadata project" {
+    metadata_host gce
+    : > "$ENV_FILE"
+    run cloud_identity_host "$ENV_FILE"
+    [ "$status" -eq 0 ] && [ "$output" = "gce gcp-my-lab-project" ]
+}
+
+@test "an EC2 host is bound to the account and region of its identity document" {
+    metadata_host ec2
+    printf 'BIOAF_CLOUD_PROVIDER=aws\nBIOAF_AWS_ACCOUNT_ID=043671579834\nBIOAF_AWS_REGION=us-west-2\n' > "$ENV_FILE"
+    run cloud_identity_host "$ENV_FILE"
+    [ "$status" -eq 0 ] && [ "$output" = "ec2 aws-043671579834-us-west-2" ]
+    grep -q -- "-H X-aws-ec2-metadata-token: TOKEN" "$TEST_DIR/curl.log"
+}
+
+@test "a local host collects nothing" {
+    metadata_host none
+    : > "$ENV_FILE"
+    run cloud_identity_host "$ENV_FILE"
+    [ "$status" -eq 0 ] && [ "$output" = "none" ]
+}
+
+@test "a host that contradicts the configured cloud, account or region authorizes nothing" {
+    metadata_host ec2 111111111111 us-west-2
+    printf 'BIOAF_CLOUD_PROVIDER=aws\nBIOAF_AWS_ACCOUNT_ID=043671579834\n' > "$ENV_FILE"
+    run cloud_identity_host "$ENV_FILE"
+    [ "$status" -ne 0 ] && [[ "$output" == *"account"* ]]
+    metadata_host ec2 043671579834 eu-west-1
+    printf 'BIOAF_AWS_REGION=us-west-2\n' > "$ENV_FILE"
+    run cloud_identity_host "$ENV_FILE"
+    [ "$status" -ne 0 ] && [[ "$output" == *"region"* ]]
+    metadata_host gce
+    printf 'BIOAF_CLOUD_PROVIDER=aws\n' > "$ENV_FILE"
+    run cloud_identity_host "$ENV_FILE"
+    [ "$status" -ne 0 ] && [[ "$output" == *"BIOAF_CLOUD_PROVIDER"* ]]
+}
+
+@test "an incomplete identity document authorizes nothing" {
+    metadata_host ec2 "" us-west-2
+    : > "$ENV_FILE"
+    run cloud_identity_host "$ENV_FILE"
+    [ "$status" -ne 0 ]
+}

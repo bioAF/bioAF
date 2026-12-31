@@ -91,3 +91,70 @@ cloud_identity_stage() {
         echo "Staged ${name} from the setup prefill."
     done
 }
+
+# ---------------------------------------------------------------------------
+# The verified host a managed log collector is bound to (plan step 12).
+#
+#   cloud_identity_host <env_file>    print "gce gcp-<project>", "ec2 aws-<account>-<region>" or "none"
+#
+# GCE is identified by its metadata project, EC2 by its IMDSv2 instance identity document; every metadata request
+# is bounded (2 s). docker/.env's identity mirrors (BIOAF_CLOUD_PROVIDER, BIOAF_AWS_ACCOUNT_ID, BIOAF_AWS_REGION),
+# when set, must agree with the host: a contradiction or an incomplete answer fails (reason on stderr) and
+# authorizes no collection. A host that is neither collects nothing. The application's own stored cloud is not
+# read or changed here.
+# ---------------------------------------------------------------------------
+CLOUD_IDENTITY_METADATA="${CLOUD_IDENTITY_METADATA:-http://169.254.169.254}"
+
+_cloud_identity_env() {  # _cloud_identity_env <env_file> <NAME>: the last value set, or empty
+    [ -f "$1" ] || return 0
+    awk -F= -v name="$2" '$1 == name { sub(/^[^=]*=/, ""); value = $0 } END { print value }' "$1"
+}
+
+cloud_identity_host() {
+    local env_file="$1" configured account region project token document
+    configured="$(_cloud_identity_env "$env_file" BIOAF_CLOUD_PROVIDER | tr '[:upper:]' '[:lower:]')"
+    if project="$(curl -sf -m 2 -H "Metadata-Flavor: Google" \
+        "${CLOUD_IDENTITY_METADATA}/computeMetadata/v1/project/project-id" 2>/dev/null)"; then
+        if [ -n "$configured" ] && [ "$configured" != gcp ]; then
+            echo "This host is a GCE VM, but BIOAF_CLOUD_PROVIDER in docker/.env is ${configured}." >&2
+            return 1
+        fi
+        if ! [[ "$project" =~ ^[a-z][a-z0-9-]{4,61}[a-z0-9]$ ]]; then
+            echo "The GCE metadata server returned no valid project id." >&2
+            return 1
+        fi
+        printf 'gce gcp-%s\n' "$project"
+        return 0
+    fi
+    if token="$(curl -sf -m 2 -X PUT -H "X-aws-ec2-metadata-token-ttl-seconds: 60" \
+        "${CLOUD_IDENTITY_METADATA}/latest/api/token" 2>/dev/null)" && [ -n "$token" ]; then
+        if [ -n "$configured" ] && [ "$configured" != aws ]; then
+            echo "This host is an EC2 instance, but BIOAF_CLOUD_PROVIDER in docker/.env is ${configured}." >&2
+            return 1
+        fi
+        if ! document="$(curl -sf -m 2 -H "X-aws-ec2-metadata-token: ${token}" \
+            "${CLOUD_IDENTITY_METADATA}/latest/dynamic/instance-identity/document" 2>/dev/null)"; then
+            echo "The EC2 instance identity document could not be read." >&2
+            return 1
+        fi
+        account="$(printf '%s' "$document" | sed -n 's/.*"accountId"[[:space:]]*:[[:space:]]*"\([0-9]*\)".*/\1/p' | head -1)"
+        region="$(printf '%s' "$document" | sed -n 's/.*"region"[[:space:]]*:[[:space:]]*"\([a-z0-9-]*\)".*/\1/p' | head -1)"
+        if ! _cloud_identity_valid aws_account_id "$account" || ! _cloud_identity_valid aws_region "$region"; then
+            echo "The EC2 instance identity document has no valid account and region." >&2
+            return 1
+        fi
+        configured="$(_cloud_identity_env "$env_file" BIOAF_AWS_ACCOUNT_ID)"
+        if [ -n "$configured" ] && [ "$configured" != "$account" ]; then
+            echo "This instance's account differs from BIOAF_AWS_ACCOUNT_ID in docker/.env." >&2
+            return 1
+        fi
+        configured="$(_cloud_identity_env "$env_file" BIOAF_AWS_REGION)"
+        if [ -n "$configured" ] && [ "$configured" != "$region" ]; then
+            echo "This instance's region differs from BIOAF_AWS_REGION in docker/.env." >&2
+            return 1
+        fi
+        printf 'ec2 aws-%s-%s\n' "$account" "$region"
+        return 0
+    fi
+    echo none
+}
