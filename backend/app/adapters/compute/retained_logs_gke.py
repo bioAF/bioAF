@@ -1,7 +1,7 @@
 """GKE's retained container logs: Cloud Logging entries for the head container of a recorded Job.
 
-Mechanics only: the scoped query, pages fetched as the shared reader consumes them (``PAGE_END`` after each), and
-each entry's line with the identity Cloud Logging recorded with it (the container's resource labels and the pod's
+Mechanics only: the scoped query through the SDK's supported ``Client.list_entries`` (a generator of entries that
+fetches its pages as it is consumed; page boundaries are the SDK's own and not visible here), and each entry's line with the identity Cloud Logging recorded with it (the container's resource labels and the pod's
 Job labels). The shared reader decides whether every entry proves the recorded launch.
 """
 
@@ -12,7 +12,6 @@ from datetime import datetime
 from typing import Any
 
 from app.adapters.compute.retained_logs import (
-    PAGE_END,
     RecordedLaunch,
     RetainedEntry,
     RetainedLogFailure,
@@ -98,10 +97,11 @@ class GkeRetainedLogs(RetainedLogSource):
                 page_size=page_size,
                 max_results=kubernetes.CLOUD_LOGGING_MAX_ENTRIES + 1,
             )
-            for page in listed.pages:
-                for entry in page:
-                    yield RetainedEntry(self._text(entry.payload), self._evidence(entry))
-                yield PAGE_END
+            # Review round 2, finding 1: the supported interface is the generator itself (it has no ``pages``).
+            # The SDK follows continuation through short and empty pages; the shared reader checks its deadline
+            # and stop signal at every entry and closes the generator once it has its answer.
+            for entry in listed:
+                yield RetainedEntry(self._text(entry.payload), self._evidence(entry))
         except RetainedLogUnavailable:
             raise
         except Exception as exc:

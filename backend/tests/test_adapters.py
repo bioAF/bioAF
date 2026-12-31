@@ -209,7 +209,6 @@ class TestCloudLoggingFallback:
 
     def test_read_cloud_logging_returns_log_entries(self):
         """_read_cloud_logging returns joined log text from Cloud Logging."""
-        from unittest.mock import MagicMock, patch
 
         from app.adapters.compute.kubernetes import KubernetesComputeProvider
 
@@ -221,33 +220,23 @@ class TestCloudLoggingFallback:
             "gke_cluster_location": "us-east1",
         }
 
-        mock_entry_1 = MagicMock()
-        mock_entry_1.payload = "Launching nf-core/scrnaseq"
-        mock_entry_2 = MagicMock()
-        mock_entry_2.payload = "Process STARSOLO completed"
+        # Owner-approved change (review round 2, finding 1): the installed SDK over a simulated transport, not a
+        # double with an invented ``pages`` interface.
+        from tests.support.cloud_logging import cloud_logging, log_entry
 
-        mock_client = MagicMock()
-        # Owner-approved change (review round 1, findings 7 and 8): Cloud Logging's pages of entries, each with the
-        # resource and pod labels it records, as the retained reader now checks them.
-        from tests.test_cloud_logging_scope import _entry, _Listed
-
-        mock_client.list_entries.return_value = _Listed(
-            [[_entry(e.payload, job="bioaf-pipeline-9") for e in (mock_entry_1, mock_entry_2)]]
-        )
-
-        with (
-            patch("google.cloud.logging.Client", return_value=mock_client),
-            patch(
-                "app.adapters.compute.kubernetes._load_gcp_credentials",
-                return_value=MagicMock(),
-            ),
-        ):
+        pages = [
+            [
+                log_entry(t, job="bioaf-pipeline-9", uid="0f8b2c1e-7d3a-4b5e-9c6f-123456789abc")
+                for t in ("Launching nf-core/scrnaseq", "Process STARSOLO completed")
+            ]
+        ]
+        with cloud_logging(pages) as simulated:
             result = provider._read_cloud_logging("bioaf-pipeline-9")
 
         assert result is not None
         assert "Launching nf-core/scrnaseq" in result
         assert "Process STARSOLO completed" in result
-        mock_client.list_entries.assert_called_once()
+        assert simulated.fetched == 1
 
     def test_read_cloud_logging_returns_none_without_project_id(self):
         """_read_cloud_logging returns None when no GCP project ID is configured."""
@@ -261,7 +250,6 @@ class TestCloudLoggingFallback:
 
     def test_read_cloud_logging_returns_none_on_empty_results(self):
         """_read_cloud_logging returns None when Cloud Logging has no entries."""
-        from unittest.mock import MagicMock, patch
 
         from app.adapters.compute.kubernetes import KubernetesComputeProvider
 
@@ -273,25 +261,16 @@ class TestCloudLoggingFallback:
             "gke_cluster_location": "us-east1",
         }
 
-        mock_client = MagicMock()
-        from tests.test_cloud_logging_scope import _Listed
+        # Owner-approved change (review round 2, finding 1): the installed SDK over a simulated transport.
+        from tests.support.cloud_logging import cloud_logging
 
-        mock_client.list_entries.return_value = _Listed([[]])  # owner-approved change (review round 1, finding 8)
-
-        with (
-            patch("google.cloud.logging.Client", return_value=mock_client),
-            patch(
-                "app.adapters.compute.kubernetes._load_gcp_credentials",
-                return_value=MagicMock(),
-            ),
-        ):
+        with cloud_logging([[]]):
             result = provider._read_cloud_logging("bioaf-pipeline-9")
 
         assert result is None
 
     def test_read_cloud_logging_filters_by_pod_name(self):
         """_read_cloud_logging uses the correct filter for the job's pod."""
-        from unittest.mock import MagicMock, patch
 
         from app.adapters.compute.kubernetes import KubernetesComputeProvider
 
@@ -303,22 +282,13 @@ class TestCloudLoggingFallback:
             "gke_cluster_location": "us-east1",
         }
 
-        mock_client = MagicMock()
-        from tests.test_cloud_logging_scope import _Listed
+        # Owner-approved change (review round 2, finding 1): the installed SDK over a simulated transport.
+        from tests.support.cloud_logging import cloud_logging
 
-        mock_client.list_entries.return_value = _Listed([[]])  # owner-approved change (review round 1, finding 8)
-
-        with (
-            patch("google.cloud.logging.Client", return_value=mock_client),
-            patch(
-                "app.adapters.compute.kubernetes._load_gcp_credentials",
-                return_value=MagicMock(),
-            ),
-        ):
+        with cloud_logging([[]]) as simulated:
             provider._read_cloud_logging("bioaf-pipeline-9")
 
-        call_kwargs = mock_client.list_entries.call_args
-        filter_str = call_kwargs.kwargs.get("filter_") or call_kwargs[1].get("filter_", "")
+        filter_str = simulated.bodies[0]["filter"]
         assert "bioaf-pipeline-9" in filter_str
         assert "k8s_container" in filter_str
         assert 'container_name="pipeline"' in filter_str

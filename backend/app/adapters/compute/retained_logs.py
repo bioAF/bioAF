@@ -139,8 +139,10 @@ class RetainedLogSource(ABC):
     def entries(
         self, config: Mapping[str, Any], scope: RetainedLogScope, page_size: int, context: Any = None
     ) -> Iterator[RetainedEntry | _PageEnd]:
-        """Each matching entry as the provider returns it, page by page, fetching a page only when the previous one
-        has been consumed, with ``PAGE_END`` after each page. Raises ``RetainedLogUnavailable`` on any failure."""
+        """Each matching entry as the provider returns it, fetching a page only when the previous one has been
+        consumed, through the provider SDK's supported interface. ``PAGE_END`` follows each page where that interface
+        shows pages (CloudWatch Logs); where it does not (Cloud Logging's ``list_entries`` generator), the SDK follows
+        continuation itself. Raises ``RetainedLogUnavailable`` on any failure."""
 
 
 @dataclass(frozen=True)
