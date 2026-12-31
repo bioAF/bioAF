@@ -79,7 +79,18 @@ def render(config: Path, service: str) -> Path:
     env = dict(os.environ, GCE_METADATA_HOST="127.0.0.1:8099")
     engine = AGENT / "libexec/google_cloud_ops_agent_engine"
     result = subprocess.run(
-        [str(engine), f"-service={service}", "-in", str(config), "-out", str(out), "-logs", str(out), "-state", str(out)],
+        [
+            str(engine),
+            f"-service={service}",
+            "-in",
+            str(config),
+            "-out",
+            str(out),
+            "-logs",
+            str(out),
+            "-state",
+            str(out),
+        ],
         env=env,
         capture_output=True,
         text=True,
@@ -185,7 +196,9 @@ def main() -> None:
     ).start()
     WORK.mkdir(parents=True, exist_ok=True)
     config = WORK / "config.yaml"
-    config.write_text((REPO / "docker/ops-agent-config.yaml").read_text().replace("@BIOAF_LOG_INSTALLATION@", INSTALLATION))
+    config.write_text(
+        (REPO / "docker/ops-agent-config.yaml").read_text().replace("@BIOAF_LOG_INSTALLATION@", INSTALLATION)
+    )
 
     # Routing: the pipeline renders into the OpenTelemetry collector and not into Fluent Bit.
     otel_dir = render(config, "otel")
@@ -204,7 +217,10 @@ def main() -> None:
     local = WORK / "otel-local.yaml"
     local.write_text(yaml.safe_dump(localize(otel, pipeline, logs, out, storage)))
 
-    want = sorted(json.dumps({k: v for k, v in row.items() if k != "name"}, sort_keys=True) for row in corpus.expected(INSTALLATION))
+    want = sorted(
+        json.dumps({k: v for k, v in row.items() if k != "name"}, sort_keys=True)
+        for row in corpus.expected(INSTALLATION)
+    )
     rows = run_collector(local, out, len(want))
     if os.environ.get("BIOAF_FIXTURE_DEBUG"):
         for row in rows:
@@ -215,7 +231,12 @@ def main() -> None:
         fail("a withheld body reached the export", leaked=[r for r in got if corpus.SECRET in r][:5])
     if got != want:
         detail = {"rows": rows} if os.environ.get("BIOAF_FIXTURE_DEBUG") else {}
-        fail("the export differs from the policy", missing=[w for w in want if w not in got], unexpected=[g for g in got if g not in want], **detail)
+        fail(
+            "the export differs from the policy",
+            missing=[w for w in want if w not in got],
+            unexpected=[g for g in got if g not in want],
+            **detail,
+        )
     labels = {row["attributes"].get("bioaf/service") for row in rows}
     if labels != {json.loads(w)["service"] for w in want}:
         fail("the service label is not set from the envelope", labels=sorted(map(str, labels)))
@@ -226,7 +247,17 @@ def main() -> None:
     cid = corpus.container_id(backend["labels"])
     with (logs / cid / f"{cid}-json.log").open("a") as handle:
         line = corpus._app("WARNING", "corpus-after-restart")
-        handle.write(json.dumps({"log": line + "\n", "stream": "stdout", "attrs": backend["labels"], "time": "2026-12-30T10:05:00.000000000Z"}) + "\n")
+        handle.write(
+            json.dumps(
+                {
+                    "log": line + "\n",
+                    "stream": "stdout",
+                    "attrs": backend["labels"],
+                    "time": "2026-12-30T10:05:00.000000000Z",
+                }
+            )
+            + "\n"
+        )
     out2 = WORK / "export-after-restart.json"
     restarted = yaml.safe_load(local.read_text())
     restarted["exporters"]["file/capture"]["path"] = str(out2)
@@ -236,7 +267,17 @@ def main() -> None:
     after = [canonical(r) for r in rows]
     if len(after) != 1 or "corpus-after-restart" not in after[0]:
         fail("a restart replayed or lost records", after=after)
-    print(json.dumps({"result": "pass", "collector": "ops-agent-otel", "exported": first, "cases": len(want), "after_restart": len(after)}))
+    print(
+        json.dumps(
+            {
+                "result": "pass",
+                "collector": "ops-agent-otel",
+                "exported": first,
+                "cases": len(want),
+                "after_restart": len(after),
+            }
+        )
+    )
 
 
 if __name__ == "__main__":

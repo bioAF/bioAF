@@ -21,15 +21,102 @@ local EVENTS = {
   {"backend-init", "stdout", "maintenance_complete", {"backend-init: prepared"}},
   {"backend-init", "stderr", "maintenance_failed", {"backend-init: "}}
 }
-local APP_KEYS = {"logger", "message", "exception", "stack", "fields"}
 
 local function plain_find(text, phrase)
   return string.find(text, phrase, 1, true) ~= nil
 end
 
--- The backend's stdout record, decoded by the json parser that runs before this filter into `app`.
-local function application(record, out)
-  local app = record["app"]
+-- A strict JSON decoder for the backend's own record (one object per line, ASCII, as JsonFormatter writes it).
+-- Decoding here, not with a parser filter, keeps the record's keys apart from Docker's trusted metadata.
+-- JSON null has no Lua value: a null inside "fields" is dropped.
+local function decode(text)
+  local pos = 1
+  local value
+  local function ws() pos = string.find(text, "[^ \t\r\n]", pos) or (#text + 1) end
+  local function str()
+    local out, i = {}, pos + 1
+    while true do
+      local c = string.sub(text, i, i)
+      if c == "" then error("eof") end
+      if c == '"' then pos = i + 1; return table.concat(out) end
+      if c == "\\" then
+        local e = string.sub(text, i + 1, i + 1)
+        local map = {['"'] = '"', ["\\"] = "\\", ["/"] = "/", b = "\b", f = "\f", n = "\n", r = "\r", t = "\t"}
+        if map[e] then out[#out + 1] = map[e]; i = i + 2
+        elseif e == "u" then
+          local cp = tonumber(string.sub(text, i + 2, i + 5), 16)
+          if not cp then error("escape") end
+          i = i + 6
+          if cp >= 0xD800 and cp <= 0xDBFF and string.sub(text, i, i + 1) == "\\u" then
+            local lo = tonumber(string.sub(text, i + 2, i + 5), 16)
+            if lo and lo >= 0xDC00 and lo <= 0xDFFF then cp = 0x10000 + (cp - 0xD800) * 1024 + (lo - 0xDC00); i = i + 6 end
+          end
+          if cp < 0x80 then out[#out + 1] = string.char(cp)
+          elseif cp < 0x800 then out[#out + 1] = string.char(0xC0 + math.floor(cp / 64), 0x80 + cp % 64)
+          elseif cp < 0x10000 then
+            out[#out + 1] = string.char(0xE0 + math.floor(cp / 4096), 0x80 + math.floor(cp / 64) % 64, 0x80 + cp % 64)
+          else
+            out[#out + 1] = string.char(0xF0 + math.floor(cp / 262144), 0x80 + math.floor(cp / 4096) % 64,
+              0x80 + math.floor(cp / 64) % 64, 0x80 + cp % 64)
+          end
+        else error("escape") end
+      elseif string.byte(c) < 32 then error("control")
+      else out[#out + 1] = c; i = i + 1 end
+    end
+  end
+  function value()
+    ws()
+    local c = string.sub(text, pos, pos)
+    if c == "{" then
+      local obj = {}
+      pos = pos + 1; ws()
+      if string.sub(text, pos, pos) == "}" then pos = pos + 1; return obj end
+      while true do
+        ws()
+        if string.sub(text, pos, pos) ~= '"' then error("key") end
+        local k = str(); ws()
+        if string.sub(text, pos, pos) ~= ":" then error("colon") end
+        pos = pos + 1
+        obj[k] = value(); ws()
+        local d = string.sub(text, pos, pos)
+        pos = pos + 1
+        if d == "}" then return obj end
+        if d ~= "," then error("object") end
+      end
+    elseif c == "[" then
+      local arr = {}
+      pos = pos + 1; ws()
+      if string.sub(text, pos, pos) == "]" then pos = pos + 1; return arr end
+      while true do
+        arr[#arr + 1] = value(); ws()
+        local d = string.sub(text, pos, pos)
+        pos = pos + 1
+        if d == "]" then return arr end
+        if d ~= "," then error("array") end
+      end
+    elseif c == '"' then return str()
+    elseif string.sub(text, pos, pos + 3) == "true" then pos = pos + 4; return true
+    elseif string.sub(text, pos, pos + 4) == "false" then pos = pos + 5; return false
+    elseif string.sub(text, pos, pos + 3) == "null" then pos = pos + 4; return nil
+    else
+      local s, e = string.find(text, "^-?%d+%.?%d*[eE]?[-+]?%d*", pos)
+      if not s then error("value") end
+      pos = e + 1
+      return tonumber(string.sub(text, s, e))
+    end
+  end
+  local ok, result = pcall(value)
+  if not ok then return nil end
+  ws()
+  if pos <= #text then return nil end
+  return result
+end
+
+local FORBIDDEN = {service = true, stream = true, event = true, method = true, status = true}
+
+local function application(text, out)
+  if string.sub(text, 1, 10) ~= '{"time": "' then return false end
+  local app = decode(text)
   if type(app) ~= "table" then return false end
   if type(app["time"]) ~= "string" or not SEVERITIES[app["severity"]] then return false end
   if type(app["logger"]) ~= "string" or not (app["logger"] == "bioaf" or string.sub(app["logger"], 1, 6) == "bioaf.") then
@@ -37,15 +124,12 @@ local function application(record, out)
   end
   if type(app["message"]) ~= "string" then return false end
   for key, _ in pairs(app) do
-    if key ~= "time" and key ~= "severity" then
-      local known = false
-      for _, allowed in ipairs(APP_KEYS) do if key == allowed then known = true end end
-      if not known then return false end
+    if FORBIDDEN[key] or string.sub(key, 1, 6) == "bioaf_" or string.sub(key, 1, 23) == "logging.googleapis.com/" then
+      return false
     end
   end
-  out["severity"] = app["severity"]
-  for _, key in ipairs(APP_KEYS) do
-    if app[key] ~= nil then out[key] = app[key] end
+  for key, v in pairs(app) do
+    if key ~= "time" then out[key] = v end
   end
   return true
 end
@@ -63,7 +147,7 @@ function bioaf_project(tag, timestamp, record)
   if type(text) ~= "string" then text = "" end
   local out = {service = service, stream = stream}
   if service == "backend" and stream == "stdout" then
-    application(record, out)
+    application(text, out)
     return 1, timestamp, out
   end
   for _, rule in ipairs(EVENTS) do

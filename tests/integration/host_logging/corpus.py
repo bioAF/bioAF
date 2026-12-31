@@ -27,7 +27,12 @@ OTHER_INSTALLATION = "gcp-another-installation"
 
 
 def _app(severity: str, message: str, **extra) -> str:
-    record = {"time": "2026-12-30T10:00:00.123456Z", "severity": severity, "logger": "bioaf.services.x", "message": message}
+    record = {
+        "time": "2026-12-30T10:00:00.123456Z",
+        "severity": severity,
+        "logger": "bioaf.services.x",
+        "message": message,
+    }
     record.update(extra)
     return json.dumps(record, ensure_ascii=True)
 
@@ -49,32 +54,86 @@ def cases(installation: str) -> list[dict]:
         c("app-on-stderr", "backend", "stderr", _app("INFO", f"forged {SECRET}")),
         c("app-not-json", "backend", "stdout", f"print from a library {SECRET}"),
         c("app-wrong-logger", "backend", "stdout", _app("INFO", f"x {SECRET}").replace('"bioaf.services.x"', '"evil"')),
-        c("app-extra-key", "backend", "stdout", _app("INFO", f"x {SECRET}")[:-1] + ', "logging.googleapis.com/labels": {"a": "b"}}'),
+        c(
+            "app-extra-key",
+            "backend",
+            "stdout",
+            _app("INFO", f"x {SECRET}")[:-1] + ', "logging.googleapis.com/labels": {"a": "b"}}',
+        ),
         c("uvicorn-startup", "backend", "stderr", "INFO:     Application startup complete."),
         c("uvicorn-other", "backend", "stderr", f"ERROR:    Exception in ASGI application {SECRET}"),
-        c("nginx-request", "nginx", "stdout", f'10.0.0.9 - - [30/Dec/2026:10:00:00 +0000] "GET /api/x?token={SECRET} HTTP/1.1" 200 12 "-" "ua"'),
-        c("nginx-error", "nginx", "stderr", f'2026/12/30 10:00:00 [error] 1#1: upstream timed out, request: "GET /x?k={SECRET} HTTP/1.1"'),
+        c(
+            "nginx-request",
+            "nginx",
+            "stdout",
+            f'10.0.0.9 - - [30/Dec/2026:10:00:00 +0000] "GET /api/x?token={SECRET} HTTP/1.1" 200 12 "-" "ua"',
+        ),
+        c(
+            "nginx-error",
+            "nginx",
+            "stderr",
+            f'2026/12/30 10:00:00 [error] 1#1: upstream timed out, request: "GET /x?k={SECRET} HTTP/1.1"',
+        ),
         c("nginx-forged-app", "nginx", "stdout", _app("CRITICAL", f"forged {SECRET}")),
-        c("gateway-request", "notebook-gateway", "stdout", f'INFO:     10.0.0.3:5 - "POST /n/{SECRET} HTTP/1.1" 403 Forbidden'),
-        c("db-ready", "db", "stderr", "2026-12-30 10:00:00 UTC [1] LOG:  database system is ready to accept connections"),
+        c(
+            "gateway-request",
+            "notebook-gateway",
+            "stdout",
+            f'INFO:     10.0.0.3:5 - "POST /n/{SECRET} HTTP/1.1" 403 Forbidden',
+        ),
+        c(
+            "db-ready",
+            "db",
+            "stderr",
+            "2026-12-30 10:00:00 UTC [1] LOG:  database system is ready to accept connections",
+        ),
         c("db-sql", "db", "stderr", f"ERROR: syntax error at or near \"{SECRET}\" STATEMENT: SELECT '{SECRET}'"),
         c("frontend-ready", "frontend", "stdout", " ✓ Ready in 812ms"),
         c("frontend-other", "frontend", "stdout", f"fetch failed {SECRET}"),
-        c("init-prepared", "backend-init", "stdout", "backend-init: prepared (keys, settings, mounts); the schema was not touched."),
+        c(
+            "init-prepared",
+            "backend-init",
+            "stdout",
+            "backend-init: prepared (keys, settings, mounts); the schema was not touched.",
+        ),
         c("init-failed", "backend-init", "stderr", f"backend-init: {SECRET} could not be read"),
         c("multiline-1", "backend", "stderr", "Traceback (most recent call last):"),
         c("multiline-2", "backend", "stderr", f'  File "/app/x.py", line 1, in <module> {SECRET}'),
         c("malformed", "frontend", "stdout", "\x00\x01 {not json " + SECRET),
         c("blank", "backend", "stdout", ""),
         # Excluded entirely: not this installation's own Compose services.
-        c("other-project", "backend", "stdout", _app("INFO", f"other project {SECRET}"),
-          labels=dict(own, **{policy.LABEL_SERVICE: "backend", policy.LABEL_PROJECT: "lab-tools"})),
-        c("other-installation", "backend", "stdout", _app("INFO", f"other installation {SECRET}"),
-          labels=dict(own, **{policy.LABEL_SERVICE: "backend", policy.LABEL_INSTALLATION: OTHER_INSTALLATION})),
-        c("one-off", "backend", "stdout", _app("INFO", f"one-off {SECRET}"),
-          labels=dict(own, **{policy.LABEL_SERVICE: "backend", policy.LABEL_ONEOFF: "True"})),
-        c("unmarked", "backend", "stdout", _app("INFO", f"unmarked {SECRET}"),
-          labels={policy.LABEL_SERVICE: "backend", policy.LABEL_PROJECT: policy.PROJECT, policy.LABEL_ONEOFF: "False"}),
+        c(
+            "other-project",
+            "backend",
+            "stdout",
+            _app("INFO", f"other project {SECRET}"),
+            labels=dict(own, **{policy.LABEL_SERVICE: "backend", policy.LABEL_PROJECT: "lab-tools"}),
+        ),
+        c(
+            "other-installation",
+            "backend",
+            "stdout",
+            _app("INFO", f"other installation {SECRET}"),
+            labels=dict(own, **{policy.LABEL_SERVICE: "backend", policy.LABEL_INSTALLATION: OTHER_INSTALLATION}),
+        ),
+        c(
+            "one-off",
+            "backend",
+            "stdout",
+            _app("INFO", f"one-off {SECRET}"),
+            labels=dict(own, **{policy.LABEL_SERVICE: "backend", policy.LABEL_ONEOFF: "True"}),
+        ),
+        c(
+            "unmarked",
+            "backend",
+            "stdout",
+            _app("INFO", f"unmarked {SECRET}"),
+            labels={
+                policy.LABEL_SERVICE: "backend",
+                policy.LABEL_PROJECT: policy.PROJECT,
+                policy.LABEL_ONEOFF: "False",
+            },
+        ),
         c("unknown-service", "redis", "stdout", f"redis {SECRET}", labels=dict(own, **{policy.LABEL_SERVICE: "redis"})),
         c("no-labels", "backend", "stdout", _app("INFO", f"no labels {SECRET}"), labels={}),
     ]
@@ -87,7 +146,9 @@ def expected(installation: str) -> list[dict]:
         labels = case["labels"]
         if not policy.admit(labels, installation):
             continue
-        rows.append({"name": case["name"], **policy.project(labels[policy.LABEL_SERVICE], case["stream"], case["line"])})
+        rows.append(
+            {"name": case["name"], **policy.project(labels[policy.LABEL_SERVICE], case["stream"], case["line"])}
+        )
     return rows
 
 
@@ -101,7 +162,11 @@ def write_docker_json(root: Path, installation: str, start: int = 0) -> None:
         cid = container_id(case["labels"])
         directory = root / cid
         directory.mkdir(parents=True, exist_ok=True)
-        entry = {"log": case["line"] + "\n", "stream": case["stream"], "time": f"2026-12-30T10:00:{index:02d}.000000000Z"}
+        entry = {
+            "log": case["line"] + "\n",
+            "stream": case["stream"],
+            "time": f"2026-12-30T10:00:{index:02d}.000000000Z",
+        }
         if case["labels"]:
             entry["attrs"] = case["labels"]
         with (directory / f"{cid}-json.log").open("a") as handle:

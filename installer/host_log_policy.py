@@ -47,7 +47,11 @@ SEVERITIES = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
 # classes instead of backslashes. A record that also names a field the export sets itself (or one Cloud Logging
 # treats specially) at its top level is not an application record.
 SEVERITIES_ALT = "(DEBUG|INFO|WARNING|ERROR|CRITICAL)"
-APP_PREFIX = '^[{]"time": "[0-9T:.-]+Z", "severity": "' + SEVERITIES_ALT + '", "logger": "bioaf([.][A-Za-z0-9_.]+)?", "message": "'
+APP_PREFIX = (
+    '^[{]"time": "[0-9T:.-]+Z", "severity": "'
+    + SEVERITIES_ALT
+    + '", "logger": "bioaf([.][A-Za-z0-9_.]+)?", "message": "'
+)
 APP_SUFFIX_POSIX = "[}][[:space:]]*$"
 APP_SUFFIX_PY = r"\}\s*$"
 APP_FORBIDDEN = '([{]|, )"(service|stream|event|method|status|bioaf_[A-Za-z0-9_]*|logging[.]googleapis[.]com/[^"]*)": '
@@ -231,8 +235,16 @@ def render_ops_agent() -> str:
         "      time_key: time",
         '      time_format: "%Y-%m-%dT%H:%M:%S.%LZ"',
     ]
-    names = ["parse_docker_json", "bioaf_admit", "bioaf_candidate_app", "bioaf_candidate_text", "bioaf_candidates",
-             "bioaf_drop_envelope", "bioaf_application_shape", "bioaf_application"]
+    names = [
+        "parse_docker_json",
+        "bioaf_admit",
+        "bioaf_candidate_app",
+        "bioaf_candidate_text",
+        "bioaf_candidates",
+        "bioaf_drop_envelope",
+        "bioaf_application_shape",
+        "bioaf_application",
+    ]
     rule_fields: list[str] = []
     for index, (service, stream, event, phrases) in enumerate(EVENTS):
         field = f"jsonPayload.bioaf_event_{index}"
@@ -279,11 +291,23 @@ def render_ops_agent() -> str:
     names.append("bioaf_request_event")
     for index, field in enumerate([*rule_fields, "jsonPayload.bioaf_event_request"]):
         name = f"bioaf_event_{index}"
-        lines += [f"    {name}:", "      type: modify_fields", "      fields:", "        jsonPayload.event:", f"          copy_from: {field}"]
+        lines += [
+            f"    {name}:",
+            "      type: modify_fields",
+            "      fields:",
+            "        jsonPayload.event:",
+            f"          copy_from: {field}",
+        ]
         names.append(name)
     cleanup = ["jsonPayload.bioaf_text", "jsonPayload.bioaf_app", *rule_fields, "jsonPayload.bioaf_event_request"]
     cleanup += [f"jsonPayload.bioaf_request_{i}" for i, _ in enumerate(HTTP_SERVICES)]
-    lines += ["    bioaf_finish:", "      type: modify_fields", "      fields:", "        severity:", "          copy_from: jsonPayload.severity"]
+    lines += [
+        "    bioaf_finish:",
+        "      type: modify_fields",
+        "      fields:",
+        "        severity:",
+        "          copy_from: jsonPayload.severity",
+    ]
     for field in cleanup:
         lines += [f"        {field}:", f"          omit_if: {_ALWAYS}"]
     names.append("bioaf_finish")
@@ -306,12 +330,125 @@ def _lua_str(value: str) -> str:
     return json.dumps(value)
 
 
+_LUA_APPLICATION = r"""-- A strict JSON decoder for the backend's own record (one object per line, ASCII, as JsonFormatter writes it).
+-- Decoding here, not with a parser filter, keeps the record's keys apart from Docker's trusted metadata.
+-- JSON null has no Lua value: a null inside "fields" is dropped.
+local function decode(text)
+  local pos = 1
+  local value
+  local function ws() pos = string.find(text, "[^ \t\r\n]", pos) or (#text + 1) end
+  local function str()
+    local out, i = {}, pos + 1
+    while true do
+      local c = string.sub(text, i, i)
+      if c == "" then error("eof") end
+      if c == '"' then pos = i + 1; return table.concat(out) end
+      if c == "\\" then
+        local e = string.sub(text, i + 1, i + 1)
+        local map = {['"'] = '"', ["\\"] = "\\", ["/"] = "/", b = "\b", f = "\f", n = "\n", r = "\r", t = "\t"}
+        if map[e] then out[#out + 1] = map[e]; i = i + 2
+        elseif e == "u" then
+          local cp = tonumber(string.sub(text, i + 2, i + 5), 16)
+          if not cp then error("escape") end
+          i = i + 6
+          if cp >= 0xD800 and cp <= 0xDBFF and string.sub(text, i, i + 1) == "\\u" then
+            local lo = tonumber(string.sub(text, i + 2, i + 5), 16)
+            if lo and lo >= 0xDC00 and lo <= 0xDFFF then cp = 0x10000 + (cp - 0xD800) * 1024 + (lo - 0xDC00); i = i + 6 end
+          end
+          if cp < 0x80 then out[#out + 1] = string.char(cp)
+          elseif cp < 0x800 then out[#out + 1] = string.char(0xC0 + math.floor(cp / 64), 0x80 + cp % 64)
+          elseif cp < 0x10000 then
+            out[#out + 1] = string.char(0xE0 + math.floor(cp / 4096), 0x80 + math.floor(cp / 64) % 64, 0x80 + cp % 64)
+          else
+            out[#out + 1] = string.char(0xF0 + math.floor(cp / 262144), 0x80 + math.floor(cp / 4096) % 64,
+              0x80 + math.floor(cp / 64) % 64, 0x80 + cp % 64)
+          end
+        else error("escape") end
+      elseif string.byte(c) < 32 then error("control")
+      else out[#out + 1] = c; i = i + 1 end
+    end
+  end
+  function value()
+    ws()
+    local c = string.sub(text, pos, pos)
+    if c == "{" then
+      local obj = {}
+      pos = pos + 1; ws()
+      if string.sub(text, pos, pos) == "}" then pos = pos + 1; return obj end
+      while true do
+        ws()
+        if string.sub(text, pos, pos) ~= '"' then error("key") end
+        local k = str(); ws()
+        if string.sub(text, pos, pos) ~= ":" then error("colon") end
+        pos = pos + 1
+        obj[k] = value(); ws()
+        local d = string.sub(text, pos, pos)
+        pos = pos + 1
+        if d == "}" then return obj end
+        if d ~= "," then error("object") end
+      end
+    elseif c == "[" then
+      local arr = {}
+      pos = pos + 1; ws()
+      if string.sub(text, pos, pos) == "]" then pos = pos + 1; return arr end
+      while true do
+        arr[#arr + 1] = value(); ws()
+        local d = string.sub(text, pos, pos)
+        pos = pos + 1
+        if d == "]" then return arr end
+        if d ~= "," then error("array") end
+      end
+    elseif c == '"' then return str()
+    elseif string.sub(text, pos, pos + 3) == "true" then pos = pos + 4; return true
+    elseif string.sub(text, pos, pos + 4) == "false" then pos = pos + 5; return false
+    elseif string.sub(text, pos, pos + 3) == "null" then pos = pos + 4; return nil
+    else
+      local s, e = string.find(text, "^-?%d+%.?%d*[eE]?[-+]?%d*", pos)
+      if not s then error("value") end
+      pos = e + 1
+      return tonumber(string.sub(text, s, e))
+    end
+  end
+  local ok, result = pcall(value)
+  if not ok then return nil end
+  ws()
+  if pos <= #text then return nil end
+  return result
+end
+
+local FORBIDDEN = {service = true, stream = true, event = true, method = true, status = true}
+
+local function application(text, out)
+  if string.sub(text, 1, 10) ~= '{"time": "' then return false end
+  local app = decode(text)
+  if type(app) ~= "table" then return false end
+  if type(app["time"]) ~= "string" or not SEVERITIES[app["severity"]] then return false end
+  if type(app["logger"]) ~= "string" or not (app["logger"] == "bioaf" or string.sub(app["logger"], 1, 6) == "bioaf.") then
+    return false
+  end
+  if type(app["message"]) ~= "string" then return false end
+  for key, _ in pairs(app) do
+    if FORBIDDEN[key] or string.sub(key, 1, 6) == "bioaf_" or string.sub(key, 1, 23) == "logging.googleapis.com/" then
+      return false
+    end
+  end
+  for key, v in pairs(app) do
+    if key ~= "time" then out[key] = v end
+  end
+  return true
+end
+
+"""
+
+
 def render_fluent_bit_lua() -> str:
     services = ", ".join(f"[{_lua_str(s)}] = true" for s in SERVICES)
     severities = ", ".join(f"[{_lua_str(s)}] = true" for s in SEVERITIES)
     methods = ", ".join(f"[{_lua_str(m)}] = true" for m in HTTP_METHODS)
     events = ",\n".join(
-        "  {" + ", ".join([_lua_str(svc), _lua_str(strm), _lua_str(ev), "{" + ", ".join(_lua_str(p) for p in ph) + "}"]) + "}"
+        "  {"
+        + ", ".join([_lua_str(svc), _lua_str(strm), _lua_str(ev), "{" + ", ".join(_lua_str(p) for p in ph) + "}"])
+        + "}"
         for svc, strm, ev, ph in EVENTS
     )
     http = ", ".join("[" + _lua_str(f"{svc}/{strm}") + "] = true" for svc, strm in HTTP_SERVICES)
@@ -329,36 +466,12 @@ local HTTP = {{{http}}}
 local EVENTS = {{
 {events}
 }}
-local APP_KEYS = {{"logger", "message", "exception", "stack", "fields"}}
 
 local function plain_find(text, phrase)
   return string.find(text, phrase, 1, true) ~= nil
 end
 
--- The backend's stdout record, decoded by the json parser that runs before this filter into `app`.
-local function application(record, out)
-  local app = record["app"]
-  if type(app) ~= "table" then return false end
-  if type(app["time"]) ~= "string" or not SEVERITIES[app["severity"]] then return false end
-  if type(app["logger"]) ~= "string" or not (app["logger"] == "bioaf" or string.sub(app["logger"], 1, 6) == "bioaf.") then
-    return false
-  end
-  if type(app["message"]) ~= "string" then return false end
-  for key, _ in pairs(app) do
-    if key ~= "time" and key ~= "severity" then
-      local known = false
-      for _, allowed in ipairs(APP_KEYS) do if key == allowed then known = true end end
-      if not known then return false end
-    end
-  end
-  out["severity"] = app["severity"]
-  for _, key in ipairs(APP_KEYS) do
-    if app[key] ~= nil then out[key] = app[key] end
-  end
-  return true
-end
-
-function bioaf_project(tag, timestamp, record)
+{_LUA_APPLICATION}function bioaf_project(tag, timestamp, record)
   if record[{_lua_str(LABEL_INSTALLATION)}] ~= INSTALLATION or record[{_lua_str(LABEL_PROJECT)}] ~= PROJECT
     or record[{_lua_str(LABEL_ONEOFF)}] ~= "False" then
     return -1, timestamp, record
@@ -371,7 +484,7 @@ function bioaf_project(tag, timestamp, record)
   if type(text) ~= "string" then text = "" end
   local out = {{service = service, stream = stream}}
   if service == "backend" and stream == "stdout" then
-    application(record, out)
+    application(text, out)
     return 1, timestamp, out
   end
   for _, rule in ipairs(EVENTS) do
@@ -425,14 +538,6 @@ def render_fluent_bit_conf() -> str:
     storage.type      filesystem
 
 [FILTER]
-    Name              parser
-    Match             bioaf.host
-    Key_Name          log
-    Parser            bioaf_application_json
-    Reserve_Data      On
-    Preserve_Key      On
-
-[FILTER]
     Name              lua
     Match             bioaf.host
     script            /etc/bioaf-log-collector/fluent-bit-host.lua
@@ -450,18 +555,6 @@ def render_fluent_bit_conf() -> str:
     retry_limit       3
     workers           1
     storage.total_limit_size 256M
-"""
-
-
-def render_fluent_bit_parsers() -> str:
-    return f"""# bioAF host log parsers (managed by ./bioaf; schema v{VERSION}). Generated by installer/host_log_policy.py.
-# The backend's application record is decoded into `app` only when it matches JsonFormatter's exact shape; the Lua
-# filter then exports it only for the backend's stdout.
-[PARSER]
-    Name        bioaf_application_json
-    Format      regex
-    Regex       ^(?<app>{APP_PREFIX[1:]}.*[}}])[[:space:]]*$
-    Decode_Field json app
 """
 
 
@@ -489,27 +582,29 @@ def render_compose(driver: str) -> str:
             "    labels:",
             f'      {LABEL_INSTALLATION}: "${{BIOAF_LOG_INSTALLATION:?the verified host installation is required}}"',
         ]
-    return "\n".join(
-        [
-            f"# bioAF host log collection, {header} (managed by ./bioaf; schema v{VERSION}).",
-            "# Generated by installer/host_log_policy.py; do not edit by hand. Applied only for BIOAF_LOG_DELIVERY=stdout",
-            "# on a verified cloud host. Docker records only the labels named below with each line: never the environment.",
-            "x-bioaf-logging: &bioaf-logging",
-            f"  driver: {driver}",
-            "  options:",
-            *options,
-            "",
-            "services:",
-            *services,
-        ]
-    ) + "\n"
+    return (
+        "\n".join(
+            [
+                f"# bioAF host log collection, {header} (managed by ./bioaf; schema v{VERSION}).",
+                "# Generated by installer/host_log_policy.py; do not edit by hand. Applied only for BIOAF_LOG_DELIVERY=stdout",
+                "# on a verified cloud host. Docker records only the labels named below with each line: never the environment.",
+                "x-bioaf-logging: &bioaf-logging",
+                f"  driver: {driver}",
+                "  options:",
+                *options,
+                "",
+                "services:",
+                *services,
+            ]
+        )
+        + "\n"
+    )
 
 
 def render() -> dict[str, str]:
     return {
         "docker/ops-agent-config.yaml": render_ops_agent(),
         "docker/fluent-bit-host.conf": render_fluent_bit_conf(),
-        "docker/fluent-bit-host-parsers.conf": render_fluent_bit_parsers(),
         "docker/fluent-bit-host.lua": render_fluent_bit_lua(),
         "docker/docker-compose.logging-gce.yml": render_compose("json-file"),
         "docker/docker-compose.logging-ec2.yml": render_compose("fluentd"),
