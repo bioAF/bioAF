@@ -226,7 +226,7 @@ _mf_undo_unfinished() {
     local -a recorded=()
     local i
     local line
-    while IFS= read -r line; do recorded+=("$line"); done < <(${MF_PRIV:-} cat "$marker")  # no mapfile: Bash 3 too
+    while IFS= read -r line; do recorded+=("$line"); done < <(${MF_PRIV:-} cat "$marker")  # Bash 3 as well (no Bash 4 array readers)
     if [ "${#recorded[@]}" -ne "$n" ]; then
         echo "An unfinished update of ${dests[0]} left a record that does not match this file set; nothing was changed."
         return 1
