@@ -29,6 +29,10 @@ end
 -- A strict JSON decoder for the backend's own record (one object per line, ASCII, as JsonFormatter writes it).
 -- Decoding here, not with a parser filter, keeps the record's keys apart from Docker's trusted metadata.
 -- JSON null has no Lua value: a null inside "fields" is dropped.
+local KIND = setmetatable({}, {__mode = "k"})
+local KEYS = setmetatable({}, {__mode = "k"})
+local FIELDS_DEPTH = 3
+
 local function decode(text)
   local pos = 1
   local value
@@ -68,13 +72,17 @@ local function decode(text)
     ws()
     local c = string.sub(text, pos, pos)
     if c == "{" then
-      local obj = {}
+      local obj, keys = {}, {}
+      KIND[obj] = "object"; KEYS[obj] = keys
       pos = pos + 1; ws()
       if string.sub(text, pos, pos) == "}" then pos = pos + 1; return obj end
       while true do
         ws()
         if string.sub(text, pos, pos) ~= '"' then error("key") end
         local k = str(); ws()
+        if KEYS[obj] and obj[k] ~= nil then error("duplicate") end
+        for _, seen in ipairs(keys) do if seen == k then error("duplicate") end end
+        keys[#keys + 1] = k
         if string.sub(text, pos, pos) ~= ":" then error("colon") end
         pos = pos + 1
         obj[k] = value(); ws()
@@ -85,6 +93,7 @@ local function decode(text)
       end
     elseif c == "[" then
       local arr = {}
+      KIND[arr] = "array"
       pos = pos + 1; ws()
       if string.sub(text, pos, pos) == "]" then pos = pos + 1; return arr end
       while true do
@@ -112,24 +121,50 @@ local function decode(text)
   return result
 end
 
-local FORBIDDEN = {service = true, stream = true, event = true, method = true, status = true}
+-- Exactly JsonFormatter's schema (installer/host_log_policy.py APP_KEYS): keys in order, the first four required,
+-- strings except fields, an object nested at most FIELDS_DEPTH levels; anything else withholds the body.
+local ORDER = {"time", "severity", "logger", "message", "exception", "stack", "fields"}
+local REQUIRED = 4
+
+local function depth(v)
+  if type(v) ~= "table" then return 0 end
+  local deepest = 0
+  for _, item in pairs(v) do
+    local d = depth(item)
+    if d > deepest then deepest = d end
+  end
+  return 1 + deepest
+end
 
 local function application(text, out)
-  if string.sub(text, 1, 10) ~= '{"time": "' then return false end
   local app = decode(text)
-  if type(app) ~= "table" then return false end
-  if type(app["time"]) ~= "string" or not SEVERITIES[app["severity"]] then return false end
-  if type(app["logger"]) ~= "string" or not (app["logger"] == "bioaf" or string.sub(app["logger"], 1, 6) == "bioaf.") then
-    return false
+  if type(app) ~= "table" or KIND[app] ~= "object" then return false end
+  local keys = KEYS[app]
+  if #keys < REQUIRED then return false end
+  local position = 1
+  for index, key in ipairs(keys) do
+    if index <= REQUIRED then
+      if key ~= ORDER[index] then return false end
+      position = index + 1
+    else
+      while ORDER[position] ~= nil and ORDER[position] ~= key do position = position + 1 end
+      if ORDER[position] == nil then return false end
+      position = position + 1
+    end
   end
-  if type(app["message"]) ~= "string" then return false end
-  for key, _ in pairs(app) do
-    if FORBIDDEN[key] or string.sub(key, 1, 6) == "bioaf_" or string.sub(key, 1, 23) == "logging.googleapis.com/" then
+  for _, key in ipairs(keys) do
+    local v = app[key]
+    if key == "fields" then
+      if type(v) ~= "table" or KIND[v] ~= "object" or depth(v) > FIELDS_DEPTH then return false end
+    elseif type(v) ~= "string" then
       return false
     end
   end
-  for key, v in pairs(app) do
-    if key ~= "time" then out[key] = v end
+  if not SEVERITIES[app["severity"]] then return false end
+  local logger = app["logger"]
+  if not (logger == "bioaf" or string.find(logger, "^bioaf%.[%w_.]+$")) then return false end
+  for _, key in ipairs(keys) do
+    if key ~= "time" then out[key] = app[key] end
   end
   return true
 end

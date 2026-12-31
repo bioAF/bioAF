@@ -60,6 +60,22 @@ def cases(installation: str) -> list[dict]:
             "stdout",
             _app("INFO", f"x {SECRET}")[:-1] + ', "logging.googleapis.com/labels": {"a": "b"}}',
         ),
+        # Review round 1, finding 3: one schema violation each; the marker in the violating field must never export.
+        c("app-unapproved-field", "backend", "stdout", _app("INFO", "schema-1")[:-1] + f', "unapproved": "{SECRET}"}}'),
+        c(
+            "app-field-after-fields",
+            "backend",
+            "stdout",
+            _app("INFO", "schema-2", fields={"a": 1})[:-1] + f', "unapproved": "{SECRET}"}}',
+        ),
+        c("app-deep-fields", "backend", "stdout", _app("INFO", "schema-3", fields={"a": {"b": {"c": {"d": SECRET}}}})),
+        c(
+            "app-non-string",
+            "backend",
+            "stdout",
+            _app("INFO", "schema-4")[:-1] + f', "exception": {{"x": "{SECRET}"}}}}',
+        ),
+        c("app-duplicate", "backend", "stdout", _app("INFO", "schema-5")[:-1] + f', "message": "{SECRET}"}}'),
         c("uvicorn-startup", "backend", "stderr", "INFO:     Application startup complete."),
         c("uvicorn-other", "backend", "stderr", f"ERROR:    Exception in ASGI application {SECRET}"),
         c(

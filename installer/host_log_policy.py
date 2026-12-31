@@ -42,23 +42,86 @@ LOG_LABELS = (LABEL_INSTALLATION, LABEL_PROJECT, LABEL_SERVICE, LABEL_ONEOFF)
 
 SEVERITIES = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
 
-# The backend's stdout record: JsonFormatter's fixed key order and ASCII-only JSON, one object per line. The
-# collectors' filter languages keep backslash escapes other than \" literally, so these patterns use bracket
-# classes instead of backslashes. A record that also names a field the export sets itself (or one Cloud Logging
-# treats specially) at its top level is not an application record.
-SEVERITIES_ALT = "(DEBUG|INFO|WARNING|ERROR|CRITICAL)"
-APP_PREFIX = (
-    '^[{]"time": "[0-9T:.-]+Z", "severity": "'
-    + SEVERITIES_ALT
-    + '", "logger": "bioaf([.][A-Za-z0-9_.]+)?", "message": "'
-)
-APP_SUFFIX_POSIX = "[}][[:space:]]*$"
-APP_SUFFIX_PY = r"\}\s*$"
-APP_FORBIDDEN = '([{]|, )"(service|stream|event|method|status|bioaf_[A-Za-z0-9_]*|logging[.]googleapis[.]com/[^"]*)": '
+# The backend's stdout record: exactly JsonFormatter's schema (backend/app/logging_config.py). Keys in this order,
+# the first four required: time, severity, logger, message, then optionally exception, stack, fields. Every value
+# is a JSON string except fields, an object nested at most FIELDS_DEPTH levels. Any other key, type, order, a
+# duplicate key or deeper nesting is not an application record: its body is withheld. One schema, rendered as the
+# reference check below, the Ops Agent's regex and the EC2 Lua check.
+APP_REQUIRED = ("time", "severity", "logger", "message")
+APP_OPTIONAL_STRINGS = ("exception", "stack")
+APP_FIELDS = "fields"
+APP_KEYS = (*APP_REQUIRED, *APP_OPTIONAL_STRINGS, APP_FIELDS)
+FIELDS_DEPTH = 3
+SEVERITIES_ALT = "(?:" + "|".join(SEVERITIES) + ")"
+LOGGER_PATTERN = r"bioaf(?:[.][A-Za-z0-9_.]+)?"
+
+
+def app_record_regex(*, posix: bool) -> str:
+    """The schema as one full-line regex (RE2 and Python syntax; ``posix`` for the agent's whitespace class)."""
+    ws = "[[:space:]]*" if posix else r"[ \t\n\r]*"
+    string = r'"(?:[^"\\\x00-\x1f]|\\["\\/bfnrt]|\\u[0-9a-fA-F]{4})*"'
+    number = r"-?(?:0|[1-9][0-9]*)(?:[.][0-9]+)?(?:[eE][-+]?[0-9]+)?"
+    scalar = f"(?:{string}|{number}|true|false|null)"
+
+    def obj(inner: str) -> str:
+        member = f"{string}{ws}:{ws}{inner}"
+        return f"[{{]{ws}(?:{member}(?:{ws},{ws}{member})*)?{ws}[}}]"
+
+    def arr(inner: str) -> str:
+        return rf"\[{ws}(?:{inner}(?:{ws},{ws}{inner})*)?{ws}\]"
+
+    value = scalar
+    for _ in range(FIELDS_DEPTH - 1):
+        value = f"(?:{scalar}|{obj(value)}|{arr(value)})"
+    fields = obj(value)
+
+    def key(name: str, val: str) -> str:
+        return f'"{name}"{ws}:{ws}{val}'
+
+    head = f"{ws},{ws}".join(
+        [
+            key("time", string),
+            key("severity", f'"{SEVERITIES_ALT}"'),
+            key("logger", f'"{LOGGER_PATTERN}"'),
+            key("message", string),
+        ]
+    )
+    tail = "".join(f"(?:{ws},{ws}{key(name, string)})?" for name in APP_OPTIONAL_STRINGS)
+    tail += f"(?:{ws},{ws}{key(APP_FIELDS, fields)})?"
+    return f"^{ws}[{{]{ws}{head}{tail}{ws}[}}]{ws}$"
+
+
+_APP_RECORD_PY = re.compile(app_record_regex(posix=False))
+
+
+def _depth(value) -> int:
+    if isinstance(value, dict):
+        return 1 + max((_depth(v) for v in value.values()), default=0)
+    if isinstance(value, list):
+        return 1 + max((_depth(v) for v in value), default=0)
+    return 0
+
+
+def application_record(text: str) -> dict | None:
+    """The decoded application record when ``text`` is exactly JsonFormatter's schema, else None."""
+    if not _APP_RECORD_PY.match(text):
+        return None
+
+    def pairs(items):
+        keys = [k for k, _ in items]
+        if len(keys) != len(set(keys)):
+            raise ValueError("duplicate key")
+        return dict(items)
+
+    try:
+        record = json.loads(text, object_pairs_hook=pairs)
+    except ValueError:
+        return None
+    return record if _depth(record.get(APP_FIELDS, {})) <= FIELDS_DEPTH else None
 
 
 def is_application_record(text: str) -> bool:
-    return bool(re.match(APP_PREFIX, text) and re.search(APP_SUFFIX_PY, text) and not re.search(APP_FORBIDDEN, text))
+    return application_record(text) is not None
 
 
 # Recognized events: (service, stream, event, literal phrases). A line containing a phrase is that event; only the
@@ -101,12 +164,7 @@ def project(service: str, stream: str, line: str) -> dict:
     """The exported fields for an admitted line (without time, which both collectors take from the envelope)."""
     out: dict = {"service": service, "stream": stream}
     text = line.rstrip("\n")
-    record = None
-    if service == "backend" and stream == "stdout" and is_application_record(text):
-        try:
-            record = json.loads(text)
-        except ValueError:
-            record = None
+    record = application_record(text) if service == "backend" and stream == "stdout" else None
     if isinstance(record, dict):
         out.update({key: value for key, value in record.items() if key != "time"})
         return out
@@ -130,13 +188,19 @@ def _q(value: str) -> str:
     return json.dumps(value)
 
 
+def _qre(regex: str) -> str:
+    """A regex as a filter string literal. The agent's filter grammar passes backslash sequences to the regex
+    unchanged and only needs the quote escaped (checked against the 2.76 engine's generated OTel config)."""
+    return '"' + regex.replace('"', '\\"') + '"'
+
+
 def _oa_field(label: str) -> str:
     return f"jsonPayload.attrs.{_q(label)}"
 
 
 def _oa_is(field: str, value: str) -> str:
     """Case-sensitive exact match (the agent's ``=`` compares without regard to case)."""
-    return f"{field} =~ {_q('^' + _lit(value) + '$')}"
+    return f"{field} =~ {_qre('^' + _lit(value) + '$')}"
 
 
 def _oa_in(service: str, stream: str, *, envelope: bool = False) -> str:
@@ -164,10 +228,10 @@ def render_ops_agent() -> str:
     services = "^(" + "|".join(SERVICES) + ")$"
     admitted = (
         # The placeholder is replaced by ./bioaf with a verified installation (only [a-z0-9-]).
-        f"{_oa_field(LABEL_INSTALLATION)} =~ {_q('^' + INSTALLATION_PLACEHOLDER + '$')}"
+        f"{_oa_field(LABEL_INSTALLATION)} =~ {_qre('^' + INSTALLATION_PLACEHOLDER + '$')}"
         f" AND {_oa_is(_oa_field(LABEL_PROJECT), PROJECT)}"
         f" AND {_oa_is(_oa_field(LABEL_ONEOFF), 'False')}"
-        f" AND {_oa_field(LABEL_SERVICE)} =~ {_q(services)}"
+        f" AND {_oa_field(LABEL_SERVICE)} =~ {_qre(services)}"
     )
     app_scope = _oa_in("backend", "stdout", envelope=True)
     lines = [
@@ -228,7 +292,7 @@ def render_ops_agent() -> str:
         "      type: modify_fields",
         "      fields:",
         "        jsonPayload.bioaf_app:",
-        f"          omit_if: {_q('NOT (jsonPayload.bioaf_app =~ ' + _q(APP_PREFIX) + ' AND jsonPayload.bioaf_app =~ ' + _q(APP_SUFFIX_POSIX) + ') OR jsonPayload.bioaf_app =~ ' + _q(APP_FORBIDDEN))}",
+        f"          omit_if: {_q('NOT jsonPayload.bioaf_app =~ ' + _qre(app_record_regex(posix=True)))}",
         "    bioaf_application:",
         "      type: parse_json",
         "      field: jsonPayload.bioaf_app",
@@ -249,7 +313,7 @@ def render_ops_agent() -> str:
     for index, (service, stream, event, phrases) in enumerate(EVENTS):
         field = f"jsonPayload.bioaf_event_{index}"
         rule_fields.append(field)
-        match = _oa_in(service, stream) + " AND jsonPayload.bioaf_text =~ " + _q(_re_alt(phrases))
+        match = _oa_in(service, stream) + " AND jsonPayload.bioaf_text =~ " + _qre(_re_alt(phrases))
         lines += [
             f"    bioaf_rule_{index}:",
             "      type: modify_fields",
@@ -333,6 +397,10 @@ def _lua_str(value: str) -> str:
 _LUA_APPLICATION = r"""-- A strict JSON decoder for the backend's own record (one object per line, ASCII, as JsonFormatter writes it).
 -- Decoding here, not with a parser filter, keeps the record's keys apart from Docker's trusted metadata.
 -- JSON null has no Lua value: a null inside "fields" is dropped.
+local KIND = setmetatable({}, {__mode = "k"})
+local KEYS = setmetatable({}, {__mode = "k"})
+local FIELDS_DEPTH = @FIELDS_DEPTH@
+
 local function decode(text)
   local pos = 1
   local value
@@ -372,13 +440,17 @@ local function decode(text)
     ws()
     local c = string.sub(text, pos, pos)
     if c == "{" then
-      local obj = {}
+      local obj, keys = {}, {}
+      KIND[obj] = "object"; KEYS[obj] = keys
       pos = pos + 1; ws()
       if string.sub(text, pos, pos) == "}" then pos = pos + 1; return obj end
       while true do
         ws()
         if string.sub(text, pos, pos) ~= '"' then error("key") end
         local k = str(); ws()
+        if KEYS[obj] and obj[k] ~= nil then error("duplicate") end
+        for _, seen in ipairs(keys) do if seen == k then error("duplicate") end end
+        keys[#keys + 1] = k
         if string.sub(text, pos, pos) ~= ":" then error("colon") end
         pos = pos + 1
         obj[k] = value(); ws()
@@ -389,6 +461,7 @@ local function decode(text)
       end
     elseif c == "[" then
       local arr = {}
+      KIND[arr] = "array"
       pos = pos + 1; ws()
       if string.sub(text, pos, pos) == "]" then pos = pos + 1; return arr end
       while true do
@@ -416,24 +489,50 @@ local function decode(text)
   return result
 end
 
-local FORBIDDEN = {service = true, stream = true, event = true, method = true, status = true}
+-- Exactly JsonFormatter's schema (installer/host_log_policy.py APP_KEYS): keys in order, the first four required,
+-- strings except fields, an object nested at most FIELDS_DEPTH levels; anything else withholds the body.
+local ORDER = {"time", "severity", "logger", "message", "exception", "stack", "fields"}
+local REQUIRED = 4
+
+local function depth(v)
+  if type(v) ~= "table" then return 0 end
+  local deepest = 0
+  for _, item in pairs(v) do
+    local d = depth(item)
+    if d > deepest then deepest = d end
+  end
+  return 1 + deepest
+end
 
 local function application(text, out)
-  if string.sub(text, 1, 10) ~= '{"time": "' then return false end
   local app = decode(text)
-  if type(app) ~= "table" then return false end
-  if type(app["time"]) ~= "string" or not SEVERITIES[app["severity"]] then return false end
-  if type(app["logger"]) ~= "string" or not (app["logger"] == "bioaf" or string.sub(app["logger"], 1, 6) == "bioaf.") then
-    return false
+  if type(app) ~= "table" or KIND[app] ~= "object" then return false end
+  local keys = KEYS[app]
+  if #keys < REQUIRED then return false end
+  local position = 1
+  for index, key in ipairs(keys) do
+    if index <= REQUIRED then
+      if key ~= ORDER[index] then return false end
+      position = index + 1
+    else
+      while ORDER[position] ~= nil and ORDER[position] ~= key do position = position + 1 end
+      if ORDER[position] == nil then return false end
+      position = position + 1
+    end
   end
-  if type(app["message"]) ~= "string" then return false end
-  for key, _ in pairs(app) do
-    if FORBIDDEN[key] or string.sub(key, 1, 6) == "bioaf_" or string.sub(key, 1, 23) == "logging.googleapis.com/" then
+  for _, key in ipairs(keys) do
+    local v = app[key]
+    if key == "fields" then
+      if type(v) ~= "table" or KIND[v] ~= "object" or depth(v) > FIELDS_DEPTH then return false end
+    elseif type(v) ~= "string" then
       return false
     end
   end
-  for key, v in pairs(app) do
-    if key ~= "time" then out[key] = v end
+  if not SEVERITIES[app["severity"]] then return false end
+  local logger = app["logger"]
+  if not (logger == "bioaf" or string.find(logger, "^bioaf%.[%w_.]+$")) then return false end
+  for _, key in ipairs(keys) do
+    if key ~= "time" then out[key] = app[key] end
   end
   return true
 end
@@ -471,7 +570,7 @@ local function plain_find(text, phrase)
   return string.find(text, phrase, 1, true) ~= nil
 end
 
-{_LUA_APPLICATION}function bioaf_project(tag, timestamp, record)
+{_LUA_APPLICATION.replace("@FIELDS_DEPTH@", str(FIELDS_DEPTH))}function bioaf_project(tag, timestamp, record)
   if record[{_lua_str(LABEL_INSTALLATION)}] ~= INSTALLATION or record[{_lua_str(LABEL_PROJECT)}] ~= PROJECT
     or record[{_lua_str(LABEL_ONEOFF)}] ~= "False" then
     return -1, timestamp, record

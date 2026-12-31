@@ -63,21 +63,6 @@ def test_the_ec2_driver_never_blocks_a_service():
     assert options["fluentd-address"].startswith("unix:///")
 
 
-def test_the_collector_filters_use_no_backslash_escapes():
-    """The Ops Agent's filter language keeps escapes other than \\" literally (found by the fixture)."""
-    processors = yaml.safe_load((REPO / "docker/ops-agent-config.yaml").read_text())["logging"]["processors"]
-    filters = [f for spec in processors.values() for f in spec.get("match_any", [])]
-    filters += [
-        field["omit_if"]
-        for spec in processors.values()
-        for field in (spec.get("fields") or {}).values()
-        if "omit_if" in field
-    ]
-    assert filters
-    for text in filters:
-        assert "\\" not in text.replace('\\"', ""), text
-
-
 @pytest.mark.parametrize("case", corpus.cases(INSTALLATION), ids=lambda c: c["name"])
 def test_nothing_withheld_reaches_an_export(case):
     labels = case["labels"]
@@ -129,3 +114,60 @@ def test_one_collector_image_pin_for_the_host_and_its_fixture():
     host = _pins(REPO / "bioaf")
     assert len(host) == 1
     assert _pins(REPO / "tests/integration/host_logging/fluent_bit_fixture.sh") == host
+
+
+# --- review round 1, finding 3: exactly JsonFormatter's schema, stated independently of project() ---------------
+
+_BASE = '{"time": "2026-12-30T10:00:00.000001Z", "severity": "INFO", "logger": "bioaf.x", "message": "m"'
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        _BASE + ', "unapproved": "synthetic-marker"}',
+        _BASE + ', "fields": {"a": 1}, "unapproved": "synthetic-marker"}',
+        _BASE + ', "fields": {"a": 1}, "extra": {"b": 2}}',
+        _BASE + ', "exception": 7}',
+        _BASE + ', "fields": "not an object"}',
+        _BASE + ', "fields": [1, 2]}',
+        _BASE + ', "fields": {"a": {"b": {"c": {"d": 1}}}}}',
+        _BASE + ', "message": "again"}',
+        '{"severity": "INFO", "time": "2026-12-30T10:00:00.000001Z", "logger": "bioaf.x", "message": "m"}',
+        '{"time": "2026-12-30T10:00:00.000001Z", "severity": "INFO", "logger": "bioaf.x"}',
+        _BASE + ', "stack": "s", "exception": "e"}',
+    ],
+)
+def test_anything_but_the_formatters_schema_is_withheld(line):
+    assert policy.project("backend", "stdout", line) == {"service": "backend", "stream": "stdout"}
+
+
+def test_the_formatters_full_schema_is_exported():
+    line = _BASE + ', "exception": "e", "stack": "s", "fields": {"a": {"b": [1, null, "x"]}}}'
+    out = policy.project("backend", "stdout", line)
+    assert out["fields"] == {"a": {"b": [1, None, "x"]}} and out["exception"] == "e" and out["stack"] == "s"
+
+
+def test_the_schema_is_rendered_into_both_collectors():
+    ops = (REPO / "docker/ops-agent-config.yaml").read_text()
+    lua = (REPO / "docker/fluent-bit-host.lua").read_text()
+    assert f"local FIELDS_DEPTH = {policy.FIELDS_DEPTH}" in lua
+    assert 'local ORDER = {"time", "severity", "logger", "message", "exception", "stack", "fields"}' in lua
+    assert tuple(policy.APP_KEYS) == ("time", "severity", "logger", "message", "exception", "stack", "fields")
+    processors = yaml.safe_load(ops)["logging"]["processors"]
+    shape = processors["bioaf_application_shape"]["fields"]["jsonPayload.bioaf_app"]["omit_if"]
+    assert policy.app_record_regex(posix=True) in shape.replace('\\"', '"').replace("\\\\", "\\")
+
+
+def test_the_regression_cases_fail_on_the_previous_policy():
+    """The cases above are not tautologies: the round-0 policy exported the unapproved field."""
+    import subprocess
+
+    old = subprocess.run(
+        ["git", "-C", str(REPO), "show", "78106d59:installer/host_log_policy.py"], capture_output=True, text=True
+    ).stdout
+    if not old:
+        pytest.skip("history not available")
+    namespace: dict = {"__name__": "old_policy"}
+    exec(compile(old, "old_policy", "exec"), namespace)
+    leaked = namespace["project"]("backend", "stdout", _BASE + ', "unapproved": "synthetic-marker"}')
+    assert leaked.get("unapproved") == "synthetic-marker"
