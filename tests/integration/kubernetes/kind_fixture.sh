@@ -89,6 +89,10 @@ for image in "$COLLECTOR_IMAGE" "$WORKLOAD_IMAGE"; do
     docker exec "$name-worker" crictl pull "$image" >/dev/null
 done
 
+# The backend's launcher identity: on EKS its access entry carries the launcher group and the cluster admin access
+# policy; here the group is bound to cluster-admin, and the checks impersonate a role-session user in it.
+"$KUBECTL" create clusterrolebinding bioaf-launchers --clusterrole=cluster-admin --group=bioaf:launchers >/dev/null
+
 status=0
 # The app code runs as a throwaway process: a fresh keyring and no installation metrics.
 fixture_key="$("$PYTHON" -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())')"

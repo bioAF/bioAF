@@ -239,17 +239,64 @@ def _foreign_collector(daemon_set) -> bool:
     return False
 
 
-def _apply_log_collector(handle, admission, manifests: dict) -> bool:
+class _NoLaunchAuthority(Exception):
+    """The bound handle is not bioAF's launcher identity (its access entry lacks the launcher group)."""
+
+
+def _identity_groups(handle) -> list[str]:
+    """The groups the bound handle authenticates with, as the API server sees them (SelfSubjectReview)."""
+    review = client.AuthenticationV1Api(api_client=handle.api_client).create_self_subject_review(
+        {"apiVersion": "authentication.k8s.io/v1", "kind": "SelfSubjectReview"}, _request_timeout=(10, 30)
+    )
+    user = getattr(getattr(review, "status", None), "user_info", None)
+    return list(getattr(user, "groups", None) or [])
+
+
+def _apply_log_collector(handle, admission, build: Callable[[str], dict]) -> tuple[bool, dict]:
     """Refuse overlap, then reconcile every collector object through the one owner (``managed_objects``).
 
-    Blocking (run off the loop). Returns whether anything was written.
+    Every object is checked for ownership first. The admission policy and its binding are reconciled before the
+    rest: the binding's UID is the launch authority the collector's projection requires (review round 2, finding 8),
+    so the configuration is built from it. Blocking (run off the loop). Returns whether anything was written and the
+    manifests applied.
     """
     from app.adapters.compute import log_collector as lc
     from app.adapters.compute import managed_objects
 
-    core, rbac, apps = handle.core, handle.rbac, handle.apps
+    apps = handle.apps
     if any(_foreign_collector(ds) for ds in apps.list_daemon_set_for_all_namespaces(_request_timeout=(10, 30)).items):
         raise _CollectorOverlap()
+    owned = managed_objects.owned_by({"bioaf.io/managed": "true", "bioaf.io/component": lc.COMPONENT})
+
+    def authority() -> str:
+        try:
+            binding = managed_objects.plain(admission.read_validating_admission_policy_binding(lc.POLICY_NAME))
+        except ApiException as exc:
+            if exc.status == 404:
+                return ""
+            raise
+        return str((binding.get("metadata") or {}).get("uid") or "")
+
+    # An existing binding's UID builds the first phase too, so a healthy pass's manifests are the same throughout.
+    current = authority()
+    managed_objects.refuse_foreign(_collector_objects(handle, admission, build(current)), owned=owned)
+    admission_kinds = ("ValidatingAdmissionPolicy", "ValidatingAdmissionPolicyBinding")
+    first = [o for o in _collector_objects(handle, admission, build(current)) if o.kind in admission_kinds]
+    writes = managed_objects.reconcile_managed(first, owned=owned)
+    bound = authority()
+    if not bound:
+        raise ManagedObjectConflict("ValidatingAdmissionPolicyBinding")
+    manifests = build(bound)
+    writes += managed_objects.reconcile_managed(_collector_objects(handle, admission, manifests), owned=owned)
+    return writes > 0, manifests
+
+
+def _collector_objects(handle, admission, manifests: dict):
+    """The collector's objects on one bound handle, in reconcile order."""
+    from app.adapters.compute import log_collector as lc
+    from app.adapters.compute import managed_objects
+
+    core, rbac, apps = handle.core, handle.rbac, handle.apps
     ns = lc.NAMESPACE
     pipeline_ns = manifests["role"]["metadata"]["namespace"]
     M = managed_objects.ManagedObject
@@ -313,8 +360,7 @@ def _apply_log_collector(handle, admission, manifests: dict) -> bool:
             restart_for=frozenset({"ConfigMap", "ServiceAccount"}),
         ),
     ]
-    owned = managed_objects.owned_by({"bioaf.io/managed": "true", "bioaf.io/component": lc.COMPONENT})
-    return managed_objects.reconcile_managed(objects, owned=owned) > 0
+    return objects
 
 
 # The settings that name the cluster a reconcile pass writes to, and the identities and inputs its manifests carry:
@@ -1066,29 +1112,41 @@ class KubernetesComputeProvider(ComputeProvider):
         if not (role_arn and cluster and group and _configured_value(cfg.get("pipeline_runner_role_arn"))):
             return ClusterComponentResult(component=component, state=ClusterComponentState.NOT_CONFIGURED)
         namespace = "bioaf-pipelines"
-        manifests = lc.build_log_collector_manifests(
-            role_arn=role_arn,
-            cluster=cluster,
-            region=region,
-            installation=installation_id(account, region) or "",
-            group=group,
-            pipeline_namespace=namespace,
-            sa_annotations=self._pod_identity.pod_identity_annotations(role_arn),
-        )
-        desired = manifests["daemon_set"]["metadata"]["annotations"][lc.REVISION_ANNOTATION]
+
+        def build(authority: str) -> dict:
+            return lc.build_log_collector_manifests(
+                role_arn=role_arn,
+                cluster=cluster,
+                region=region,
+                installation=installation_id(account, region) or "",
+                group=group,
+                pipeline_namespace=namespace,
+                sa_annotations=self._pod_identity.pod_identity_annotations(role_arn),
+                launch_authority=authority,
+            )
+
+        desired = None
         try:
             # The pipeline namespace's existing owner creates it (and the runner's identity) when it is missing.
-            handle = await (target or _BoundTarget(self, cfg))()
+            handle = await target()
+            # Launch authority first (review round 2, finding 8): the bound handle must be bioAF's backend, in the
+            # launcher group its access entry grants. Otherwise nothing is written and export stays off.
+            if lc.LAUNCHER_GROUP not in await asyncio.to_thread(_identity_groups, handle):
+                raise _NoLaunchAuthority()
             # The runner identity of the bound configuration, never the provider's current settings.
             await self.ensure_pipeline_namespace(
                 namespace, gcp_sa_email=_configured_value(cfg.get("pipeline_runner_role_arn")), handle=handle
             )
             admission = client.AdmissionregistrationV1Api(api_client=handle.api_client)
-            changed = await asyncio.to_thread(_apply_log_collector, handle, admission, manifests)
+            changed, manifests = await asyncio.to_thread(_apply_log_collector, handle, admission, build)
+            desired = manifests["daemon_set"]["metadata"]["annotations"][lc.REVISION_ANNOTATION]
             state, eligible, ready = await self._log_collector_rollout(handle, desired)
+        except _NoLaunchAuthority:
+            failure = ClusterComponentFailure.LAUNCH_AUTHORITY
         except (_CollectorOwnership, ManagedObjectOwnership):
             failure = ClusterComponentFailure.OWNERSHIP
-        except ManagedObjectConflict:
+        except ManagedObjectConflict as exc:
+            logger.warning("Workload log collector: %s changed or was not kept as written", exc.kind)
             failure = ClusterComponentFailure.TARGET_CHANGED
         except _CollectorOverlap:
             failure = ClusterComponentFailure.OVERLAP
@@ -2570,7 +2628,11 @@ class KubernetesComputeProvider(ComputeProvider):
         job_manifest = build_job_manifest(
             spec,
             ManifestInputs(
-                job_name=job_name, has_gcs_secret=has_gcs_secret, staging_image=staging_image, nextflow=nextflow
+                job_name=job_name,
+                has_gcs_secret=has_gcs_secret,
+                staging_image=staging_image,
+                nextflow=nextflow,
+                launch_authority=await self._launch_authority(),
             ),
         )
 
@@ -2592,6 +2654,33 @@ class KubernetesComputeProvider(ComputeProvider):
         if isinstance(job_uid, str) and job_uid:
             result["job_uid"] = job_uid
         return result
+
+    async def _launch_authority(self) -> str | None:
+        """The workload log collector's launch authority for a new Job (review round 2, finding 8): bioAF's
+        admission policy binding's UID on EKS, else None (GKE collects natively; without bioAF's binding the Job is
+        launched unlabeled and its head log is simply not exported)."""
+        if not _on_eks():
+            return None
+        from app.adapters.compute import log_collector as lc
+        from app.adapters.compute import managed_objects
+
+        try:
+            admission = client.AdmissionregistrationV1Api(api_client=await k8s_call(self._gke.get_api_client))
+            binding = managed_objects.plain(
+                await k8s_call(admission.read_validating_admission_policy_binding, name=lc.POLICY_NAME)
+            )
+        except Exception as exc:
+            if not (isinstance(exc, ApiException) and exc.status == 404):
+                logger.warning(
+                    "Launch authority not read (error_type=%s); the head log is not exported", type(exc).__name__
+                )
+            return None
+        metadata = binding.get("metadata") or {}
+        labels = metadata.get("labels") or {}
+        if labels.get("bioaf.io/managed") != "true" or labels.get("bioaf.io/component") != lc.COMPONENT:
+            return None
+        uid = metadata.get("uid")
+        return uid if isinstance(uid, str) and uid else None
 
     def _resolve_nextflow_launch(
         self,

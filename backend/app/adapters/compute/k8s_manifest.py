@@ -38,6 +38,8 @@ class ManifestInputs:
     staging_image: str
     # Set exactly when the spec is a Nextflow job the backend builds (no command override).
     nextflow: NextflowLaunch | None = None
+    # The workload log collector's launch authority (the admission policy binding's UID) on EKS, else None.
+    launch_authority: str | None = None
 
 
 def sanitize_label_value(value: str) -> str:
@@ -196,6 +198,19 @@ def build_job_manifest(spec: JobSpec, inputs: ManifestInputs) -> dict[str, Any]:
     if init_containers:
         pod_spec["initContainers"] = init_containers
 
+    template_metadata: dict[str, Any] = {
+        # Pin the head pod to its node. Without this, the cluster autoscaler treats
+        # Nextflow's coordinator pod as "movable" (it requests no resources) and scales
+        # down its node mid-pipeline, killing the workflow and any task pods it's
+        # coordinating.
+        "annotations": {"cluster-autoscaler.kubernetes.io/safe-to-evict": "false"},
+    }
+    if inputs.launch_authority:
+        from app.adapters.compute.log_collector import AUTHORITY_LABEL
+
+        # The Job controller copies it onto the head pod; only bioAF's backend can create the Job (finding 8).
+        template_metadata["labels"] = {AUTHORITY_LABEL: inputs.launch_authority}
+
     return {
         "apiVersion": "batch/v1",
         "kind": "Job",
@@ -212,13 +227,7 @@ def build_job_manifest(spec: JobSpec, inputs: ManifestInputs) -> dict[str, Any]:
             "backoffLimit": 0,
             "ttlSecondsAfterFinished": 3600,
             "template": {
-                "metadata": {
-                    # Pin the head pod to its node. Without this, the cluster autoscaler treats
-                    # Nextflow's coordinator pod as "movable" (it requests no resources) and scales
-                    # down its node mid-pipeline, killing the workflow and any task pods it's
-                    # coordinating.
-                    "annotations": {"cluster-autoscaler.kubernetes.io/safe-to-evict": "false"},
-                },
+                "metadata": template_metadata,
                 "spec": pod_spec,
             },
         },

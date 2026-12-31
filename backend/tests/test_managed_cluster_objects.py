@@ -53,6 +53,8 @@ def cluster(monkeypatch, mode_adapter_factory):
     version.get_code.return_value = MagicMock(git_version="v1.36.2-eks-0000000")
     provider._get_k8s_version_client = MagicMock(return_value=version)
     monkeypatch.setattr(k8s_module.client, "AdmissionregistrationV1Api", lambda api_client=None: api)
+    # Owner-approved change (review round 2, finding 8): the reconcile reads its own identity first.
+    monkeypatch.setattr(k8s_module.client, "AuthenticationV1Api", lambda api_client=None: api)
     monkeypatch.setattr(k8s_module, "_on_eks", lambda: True)
     monkeypatch.setattr(k8s_module, "LOG_COLLECTOR_ROLLOUT_SECONDS", 0.2)
     monkeypatch.setattr(k8s_module, "LOG_COLLECTOR_POLL_SECONDS", 0.01)
@@ -234,8 +236,10 @@ async def test_both_components_go_through_the_one_owner(cluster, monkeypatch):
 
     monkeypatch.setattr(managed_objects, "reconcile_managed", record)
     await _pass(cluster)
-    assert len(seen) == 2
-    assert "Deployment" in seen[0] and "DaemonSet" in seen[1]
+    # Owner-approved change (review round 2, finding 8): the collector reconciles its admission objects first.
+    assert len(seen) == 3
+    assert "Deployment" in seen[0]
+    assert seen[1] == ["ValidatingAdmissionPolicy", "ValidatingAdmissionPolicyBinding"] and "DaemonSet" in seen[2]
 
 
 async def test_a_cluster_replaced_during_the_pass_is_a_target_change(cluster, monkeypatch):

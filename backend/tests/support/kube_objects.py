@@ -91,6 +91,9 @@ class KubeObjects:
         self.foreign_daemon_sets: list = []
         self.on_write: Callable[[str, str, str, dict], None] | None = None
         self._version = 0
+        # Who the bound handle authenticates as (SelfSubjectReview): bioAF's backend, in the launcher group.
+        self.identity_groups = ["bioaf:launchers", "system:authenticated"]
+        self.identity_error: Exception | None = None
 
     # --- what a test reads and changes ---------------------------------------------------------------------
 
@@ -104,7 +107,7 @@ class KubeObjects:
         self.objects[(kind, namespace, body["metadata"]["name"])] = body
 
     def writes(self) -> list[tuple[str, str, str]]:
-        return [c for c in self.calls if c[0] != "read"]
+        return [c for c in self.calls if c[0] not in ("read", "review")]
 
     def client(self) -> SimpleNamespace:
         return SimpleNamespace(api=self)
@@ -140,6 +143,7 @@ class KubeObjects:
             if key in self.objects:
                 raise ApiException(status=409, reason="AlreadyExists")
             stored = copy.deepcopy(body)
+            stored.setdefault("metadata", {})["uid"] = f"uid-{kind.lower()}-{self._version + 1}"
         else:
             if key not in self.objects:
                 raise ApiException(status=404, reason="Not Found")
@@ -157,6 +161,13 @@ class KubeObjects:
     def list_daemon_set_for_all_namespaces(self, **_kwargs: Any) -> SimpleNamespace:
         return SimpleNamespace(items=list(self.foreign_daemon_sets))
 
+    def create_self_subject_review(self, body: Any = None, **_kwargs: Any) -> SimpleNamespace:
+        self.calls.append(("review", "SelfSubjectReview", ""))
+        if self.identity_error is not None:
+            raise self.identity_error
+        user = SimpleNamespace(username="bioaf-backend", groups=list(self.identity_groups))
+        return SimpleNamespace(status=SimpleNamespace(user_info=user))
+
 
 class Api:
     """One API group's client over a shared ``KubeObjects`` store."""
@@ -165,8 +176,8 @@ class Api:
         self._store = store
 
     def __getattr__(self, method: str) -> Callable[..., Any]:
-        if method == "list_daemon_set_for_all_namespaces":
-            return self._store.list_daemon_set_for_all_namespaces
+        if method in ("list_daemon_set_for_all_namespaces", "create_self_subject_review"):
+            return getattr(self._store, method)
         verb, _, rest = method.partition("_")
         if verb not in ("read", "create", "patch"):
             raise AttributeError(method)

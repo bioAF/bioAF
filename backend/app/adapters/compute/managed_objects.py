@@ -9,7 +9,9 @@ of one bound cluster handle) and brings them to the desired state:
    field the manifest sets, compared with what the cluster holds, not a revision annotation alone), so a second
    healthy pass writes nothing.
 3. A patch names the resourceVersion that was read: an object replaced or changed since is refused by the API
-   server (409) and never overwritten; a create that finds the object already there is refused too.
+   server (409) and never overwritten; a create that finds the object already there is refused too. When only the
+   version moved (a controller's status write; the content read is unchanged), the patch is rebuilt from a fresh
+   read and retried, at most ``PATCH_ATTEMPTS`` times.
 4. Every object is read back afterwards and must be owned and carry the desired fields; one the cluster did not
    keep (a mutating webhook, a concurrent writer) fails the pass.
 5. Fields the manifest owns for routing and security (``EXACT``: where pods may run and as whom, what their
@@ -26,6 +28,7 @@ Blocking (run off the loop). Provider exceptions other than the conflicts above 
 from __future__ import annotations
 
 import copy
+import functools
 import hashlib
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -60,6 +63,39 @@ class ManagedObject:
     patch: Callable[[dict], Any]
     # The kinds of this pass's objects whose repair restarts this workload's pods (rule 6).
     restart_for: frozenset[str] = frozenset()
+
+
+PATCH_ATTEMPTS = 3
+
+# Fields a status writer or the API server changes without changing what bioAF read.
+_VOLATILE_METADATA = ("resourceVersion", "managedFields")
+
+
+def _content(obj: dict) -> dict:
+    body = {k: v for k, v in obj.items() if k != "status"}
+    body["metadata"] = {k: v for k, v in (obj.get("metadata") or {}).items() if k not in _VOLATILE_METADATA}
+    return body
+
+
+def _patch_for(obj: "ManagedObject", now: dict) -> dict:
+    return _patch_body(now, obj.desired, obj.kind)
+
+
+def _guarded(obj: "ManagedObject", read: dict, body_for: Callable[[dict], dict]) -> None:
+    """Patch ``obj`` from what was read; on a conflict retry only while the content read is unchanged."""
+    current = read
+    for _attempt in range(PATCH_ATTEMPTS):
+        try:
+            obj.patch(body_for(current))
+            return
+        except ApiException as exc:
+            if exc.status != 409:
+                raise
+        fresh = _read(obj)
+        if fresh is None or _content(fresh) != _content(current):
+            raise ManagedObjectConflict(obj.kind)  # replaced or changed by someone else: never overwritten
+        current = fresh
+    raise ManagedObjectConflict(obj.kind)
 
 
 # The pod-template annotation a restart sets: a digest of the repaired inputs' resource versions.
@@ -122,7 +158,7 @@ def drifted(actual: Any, desired: Any) -> bool:
 
 
 def _empty(value: Any) -> bool:
-    return value is None or value == {} or value == []
+    return value is None or value == "" or value == {} or value == []
 
 
 def _same(actual: Any, desired: Any) -> bool:
@@ -220,6 +256,15 @@ def _read(obj: ManagedObject) -> dict | None:
         raise
 
 
+def refuse_foreign(objects: list[ManagedObject], *, owned: Callable[[dict], bool]) -> None:
+    """Rule 1 alone, for a component reconciled in phases: read every object and refuse one bioAF does not own,
+    before any phase writes."""
+    for obj in objects:
+        existing = _read(obj)
+        if existing is not None and not owned(existing):
+            raise ManagedObjectOwnership(obj.kind)
+
+
 def reconcile_managed(objects: list[ManagedObject], *, owned: Callable[[dict], bool]) -> int:
     """Bring ``objects`` to their desired state (module docstring); returns how many writes were made."""
     found = []
@@ -235,7 +280,7 @@ def reconcile_managed(objects: list[ManagedObject], *, owned: Callable[[dict], b
             if existing is None:
                 obj.create(obj.desired)
             elif out_of_date(existing, obj.desired, obj.kind):
-                obj.patch(_patch_body(existing, obj.desired, obj.kind))
+                _guarded(obj, existing, functools.partial(_patch_for, obj))
             else:
                 continue
         except ApiException as exc:
@@ -266,14 +311,12 @@ def _restart(workload: ManagedObject, inputs: list[ManagedObject]) -> int:
     if current is None:
         raise ManagedObjectConflict(workload.kind)
     digest = hashlib.sha256("\n".join(sorted(versions)).encode()).hexdigest()[:16]
-    body = {
-        "metadata": {"resourceVersion": (current.get("metadata") or {}).get("resourceVersion")},
-        "spec": {"template": {"metadata": {"annotations": {RESTART_ANNOTATION: digest}}}},
-    }
-    try:
-        workload.patch(body)
-    except ApiException as exc:
-        if exc.status == 409:
-            raise ManagedObjectConflict(workload.kind) from None
-        raise
+
+    def body(now: dict) -> dict:
+        return {
+            "metadata": {"resourceVersion": (now.get("metadata") or {}).get("resourceVersion")},
+            "spec": {"template": {"metadata": {"annotations": {RESTART_ANNOTATION: digest}}}},
+        }
+
+    _guarded(workload, current, body)
     return 1

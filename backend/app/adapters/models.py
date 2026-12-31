@@ -1182,6 +1182,7 @@ class ClusterComponentFailure(str, Enum):
     UNAVAILABLE = "unavailable"  # the cluster could not be reached or answered with an error
     NOT_READY = "not_ready"  # applied, but eligible nodes did not become ready before the deadline
     TARGET_CHANGED = "target_changed"  # the cluster instance changed during the operation
+    LAUNCH_AUTHORITY = "launch_authority"  # bioAF's cluster identity is not the launcher its access entry grants
 
 
 class ClusterComponentResult(BaseModel):

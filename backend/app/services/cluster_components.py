@@ -34,6 +34,10 @@ _FAILURE_TEXT = {
     ClusterComponentFailure.UNAVAILABLE: "the cluster could not be reached",
     ClusterComponentFailure.NOT_READY: "it did not become ready on its nodes in time",
     ClusterComponentFailure.TARGET_CHANGED: "the cluster changed during the operation",
+    ClusterComponentFailure.LAUNCH_AUTHORITY: (
+        "bioAF's cluster identity is not in the launcher group its access entry grants, so it cannot be the only "
+        "launcher of pipeline Jobs and their logs are not collected"
+    ),
 }
 INCOMPLETE_CATEGORY = "components_incomplete"
 

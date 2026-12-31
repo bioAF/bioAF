@@ -14,6 +14,14 @@ JSON summary line is printed and the exit status is 0 only when every check hold
    the node (the rotated files are observed, not assumed); a collector restart with its cursor; a changed
    configuration rolled out (new pods, the new identity) with delivery continuing; every marker once, in order.
 5. The collector's own rights: pod reads in the pipeline namespace only, no Secrets, no writes.
+7. Launch authority (review round 2, finding 8): the backend authenticates as a launcher-group identity (the EKS
+   access entry's group, bound to cluster-admin here as the access policy is there); without that group the
+   reconcile writes nothing. Jobs created before the policy (one still running through the rollout), another
+   authorized writer (the cluster admin, with or without a copied authority label) and a launcher Job without the
+   label contribute nothing; a rotated launcher session keeps launching and exporting.
+8. Drift (review round 2, finding 7): an added node selector, a changed configuration and a changed identity are
+   each corrected, the collector's pods are replaced onto the repaired input and still deliver, and the next
+   healthy pass writes nothing.
 6. The reader (``kind_checks.py readback FILE``, run by kind_fixture.sh after the cluster is deleted): the captured
    records, served by the loopback CloudWatch receiver, give back exactly the head container's text.
 """
@@ -38,7 +46,7 @@ from app.adapters.compute import kubernetes as kmod  # noqa: E402
 from app.adapters.compute import log_collector as lc  # noqa: E402
 from app.adapters.compute.kubernetes import KubernetesComputeProvider  # noqa: E402
 from app.adapters.kubernetes.connection import ClusterHandle  # noqa: E402
-from app.adapters.models import ClusterComponentState  # noqa: E402
+from app.adapters.models import ClusterComponentFailure, ClusterComponentState  # noqa: E402
 from app.adapters.pod_identity.aws import EksIrsaPodIdentityProvider  # noqa: E402
 from app.settings_contract import ComputeMode  # noqa: E402
 
@@ -78,17 +86,47 @@ def fail(message: str, **detail) -> None:
     sys.exit(1)
 
 
-def kubectl(*args: str, user: str | None = None, stdin: str | None = None, check: bool = True):
-    command = [KUBECTL, *(["--as", user] if user else []), *args]
+LAUNCHERS = lc.LAUNCHER_GROUP
+BACKEND_USER = "bioaf-backend-session-1"  # an EKS role session username: it changes when credentials rotate
+
+
+def kubectl(*args: str, user: str | None = None, stdin: str | None = None, check: bool = True, groups: tuple = ()):
+    command = [KUBECTL, *(["--as", user] if user else []), *[f"--as-group={g}" for g in groups], *args]
     result = subprocess.run(command, input=stdin, capture_output=True, text=True)
     if check and result.returncode != 0:
         fail("kubectl failed", command=" ".join(args), stderr=result.stderr[-1500:])
     return result
 
 
-api = config.new_client_from_config(os.environ["KUBECONFIG"])
-core, apps, rbac, batch = client.CoreV1Api(api), client.AppsV1Api(api), client.RbacAuthorizationV1Api(api), client.BatchV1Api(api)
-handle = ClusterHandle(instance="kind", core=core, apps=apps, rbac=rbac, batch=batch, api_client=api, config=CFG)
+def backend_client(user: str | None):
+    """The backend's API client: the launcher identity (impersonated: ``user`` in the launcher group), or the
+    cluster admin itself when ``user`` is None (an identity without the launcher group)."""
+    api = config.new_client_from_config(os.environ["KUBECONFIG"])
+    if user:
+        api.set_default_header("Impersonate-User", user)
+        api.set_default_header("Impersonate-Group", LAUNCHERS)
+    return api
+
+
+handle: ClusterHandle
+CURRENT = {"cfg": dict(CFG)}
+
+
+def bind(user: str | None) -> None:
+    global handle, api
+    api = backend_client(user)
+    handle = ClusterHandle(
+        instance="kind",
+        core=client.CoreV1Api(api),
+        apps=client.AppsV1Api(api),
+        rbac=client.RbacAuthorizationV1Api(api),
+        batch=client.BatchV1Api(api),
+        api_client=api,
+        config=dict(CURRENT["cfg"]),
+    )
+
+
+bind(BACKEND_USER)
 
 
 def provider() -> KubernetesComputeProvider:
@@ -104,7 +142,14 @@ def provider() -> KubernetesComputeProvider:
 
     p._acquire = acquire
     p._gke.load_cluster_config = load
+    p._gke.get_api_client = lambda: handle.api_client
     return p
+
+
+async def reconcile(p, cfg=None):
+    """One collector pass through the shipped entry point, bound to the current backend identity."""
+    cfg = dict(cfg or CURRENT["cfg"])
+    return await p._reconcile_workload_log_collector(cfg, target=kmod._BoundTarget(p, cfg))
 
 
 kmod._on_eks = lambda: True
@@ -211,38 +256,62 @@ def launch(label: str) -> dict:
     return outcome
 
 
-def run_production_head(run_id: int, marker: str) -> tuple[str, str]:
-    """A head Job built by the backend's own manifest builder, created with the cluster's admin (bioAF's) identity."""
+async def run_production_head(p, run_id: int, marker: str) -> tuple[str, str]:
+    """A head Job built by the backend's own manifest builder with the authority the backend's launch reads,
+    created as the backend (the launcher identity)."""
     from app.adapters.compute.k8s_manifest import ManifestInputs, build_job_manifest
     from app.adapters.job_specs import CustomCommandJobSpec
 
     name = f"bioaf-pipeline-{run_id}-1"
+    authority = await p._launch_authority()
+    if not authority:
+        fail("the backend's launch read no launch authority")
     spec = CustomCommandJobSpec(run_id=run_id, pipeline_name="kind", container_image=IMAGE, command=("sh", "-c", f"echo {marker}"))
-    manifest = build_job_manifest(spec, ManifestInputs(job_name=name, has_gcs_secret=False, staging_image=""))
-    kubectl("apply", "-n", NS, "-f", "-", stdin=json.dumps(manifest))
+    manifest = build_job_manifest(
+        spec, ManifestInputs(job_name=name, has_gcs_secret=False, staging_image="", launch_authority=authority)
+    )
+    kubectl("apply", "-n", NS, "-f", "-", stdin=json.dumps(manifest), user=launcher(), groups=(LAUNCHERS,))
     kubectl("wait", "-n", NS, f"job/{name}", "--for=condition=complete", "--timeout=180s")
     return name, kubectl("get", "job", "-n", NS, name, "-o", "jsonpath={.metadata.uid}").stdout.strip()
 
 
-def run_job(name: str, script: str, *, wait: float = 180) -> str:
-    job = {
+AUTHORITY: dict = {"uid": ""}
+SESSION = {"user": BACKEND_USER}
+
+
+def launcher() -> str:
+    return SESSION["user"]
+
+
+def job_body(name: str, script: str, *, authority: str | None) -> dict:
+    template_meta = {"labels": {lc.AUTHORITY_LABEL: authority}} if authority else {}
+    return {
         "apiVersion": "batch/v1",
         "kind": "Job",
         "metadata": {"name": name, "namespace": NS, "labels": {"bioaf.io/pipeline-run": "1"}},
         "spec": {
             "backoffLimit": 0,
             "template": {
+                "metadata": template_meta,
                 "spec": {
                     "restartPolicy": "Never",
                     "serviceAccountName": "bioaf-pipeline-runner",
                     "nodeSelector": {"bioaf.io/pool": "pipeline-head"},
                     "tolerations": [{"key": "bioaf.io/pool", "value": "pipeline-head", "effect": "NoSchedule"}],
                     "containers": [{"name": "pipeline", "image": IMAGE, "command": ["sh", "-c", script]}],
-                }
+                },
             },
         },
     }
-    kubectl("apply", "-f", "-", stdin=json.dumps(job))
+
+
+def run_job(name: str, script: str, *, wait: float = 180, authority: str | None = "current", as_launcher: bool = True) -> str:
+    """A head Job as bioAF launches it: by the launcher identity, labeled with the current authority."""
+    label = AUTHORITY["uid"] if authority == "current" else authority
+    kubectl(
+        "apply", "-f", "-", stdin=json.dumps(job_body(name, script, authority=label)),
+        **({"user": launcher(), "groups": (LAUNCHERS,)} if as_launcher else {}),
+    )
     kubectl("wait", "-n", NS, f"job/{name}", "--for=condition=complete", f"--timeout={int(wait)}s")
     return kubectl("get", "job", "-n", NS, name, "-o", "jsonpath={.metadata.uid}").stdout.strip()
 
@@ -274,14 +343,34 @@ async def main() -> None:
     summary["before_policy_launch"] = launch("before")
     if summary["before_policy_launch"].get("Job") != "accepted":
         fail("the baseline did not reproduce a runner-created Job", outcome=summary["before_policy_launch"])
-    kubectl("delete", "cronjob,job", "-n", NS, "--all", "--wait=true")
-    kubectl("delete", "pod", "-n", NS, "--all", "--wait=true")
+    # The runner's Job stays (a pre-policy Job whose finished pod's log is still on the node). The CronJob goes, so
+    # it does not keep making Jobs; a pre-policy head made by the cluster admin keeps running through the rollout.
+    kubectl("delete", "cronjob", "-n", NS, "--all", "--wait=true")
+    kubectl(
+        "apply", "-f", "-",
+        stdin=json.dumps(job_body("pre-policy-head", "i=0; while [ $i -lt 150 ]; do echo pre-policy-marker-$i; i=$((i+1)); sleep 2; done", authority=None)),
+    )
+
+    # 7a. Without the launcher group (the cluster admin's own identity) the reconcile writes nothing.
+    bind(None)
+    refused = await reconcile(p)
+    summary["without_authority"] = [refused.state.value, refused.failure.value if refused.failure else None]
+    if refused.failure is not ClusterComponentFailure.LAUNCH_AUTHORITY:
+        fail("a reconcile without launch authority was not refused", result=refused.model_dump())
+    if kubectl("get", "namespace", lc.NAMESPACE, "--ignore-not-found", "-o", "name").stdout.strip() or kubectl(
+        "get", "validatingadmissionpolicy", lc.POLICY_NAME, "--ignore-not-found", "-o", "name"
+    ).stdout.strip():
+        fail("a reconcile without launch authority wrote objects")
+    bind(BACKEND_USER)
 
     # 2. Zero eligible nodes: configured, delivery unobserved.
-    first = await p._reconcile_workload_log_collector(dict(CFG))
+    first = await reconcile(p)
     summary["first_pass"] = first.state.value
     if first.state is not ClusterComponentState.AWAITING_NODES or not first.changed:
         fail("a cluster without eligible nodes did not report configured and awaiting nodes", result=first.model_dump())
+    AUTHORITY["uid"] = kubectl("get", "validatingadmissionpolicybinding", lc.POLICY_NAME, "-o", "jsonpath={.metadata.uid}").stdout.strip()
+    if not AUTHORITY["uid"] or await p._launch_authority() != AUTHORITY["uid"]:
+        fail("the launch authority is not the binding's UID", authority=AUTHORITY["uid"])
 
     # The API server enforces a new policy once its admission informer has it (seconds): probe until it does.
     wanted = {"owner": "refused", "labels": "refused", "container": "refused", "task": "accepted"}
@@ -290,18 +379,34 @@ async def main() -> None:
         summary["after_policy"] = forge("after")
         if summary["after_policy"] == wanted or time.monotonic() >= deadline:
             break
-        kubectl("delete", "pod", "-n", NS, "--all", "--wait=true")
+        after = ("forge-owner-after", "forge-labels-after", "forge-container-after", "task-after")
+        kubectl("delete", "pod", "-n", NS, *after, "--ignore-not-found", "--wait=true")
         time.sleep(2)
     if summary["after_policy"] != wanted:
         fail("the admission policy did not refuse every head identity claim", outcome=summary["after_policy"])
     summary["after_policy_launch"] = launch("after")
     if summary["after_policy_launch"] != {"Job": "refused", "CronJob": "refused"}:
         fail("the admission policy did not refuse the runner's own launches", outcome=summary["after_policy_launch"])
+    # 7b. Another authorized Job writer (the cluster admin), with or without a copied authority label, is refused.
+    others = {}
+    for label, authority in (("plain", None), ("copied", AUTHORITY["uid"])):
+        name = f"admin-{label}"
+        result = kubectl("apply", "-f", "-", stdin=json.dumps(job_body(name, f"echo admin-marker-{label}", authority=authority)), check=False)
+        stored = kubectl("get", "job", "-n", NS, name, "--ignore-not-found", "-o", "name", check=False).stdout.strip()
+        others[label] = "accepted" if result.returncode == 0 and stored else "refused"
+    summary["other_writer"] = others
+    if others != {"plain": "refused", "copied": "refused"}:
+        fail("a Job writer outside the launcher group was admitted", outcome=others)
 
     kubectl("label", "node", WORKER, "bioaf.io/pool=pipeline-head", "--overwrite")
     kubectl("taint", "node", WORKER, "bioaf.io/pool=pipeline-head:NoSchedule", "--overwrite")
-    second = await p._reconcile_workload_log_collector(dict(CFG))
-    third = await p._reconcile_workload_log_collector(dict(CFG))
+    second = await reconcile(p)
+    third = await reconcile(p)
+    summary["pre_policy_head_running_at_rollout"] = kubectl(
+        "get", "job", "-n", NS, "pre-policy-head", "-o", "jsonpath={.status.active}"
+    ).stdout.strip() == "1"
+    if not summary["pre_policy_head_running_at_rollout"]:
+        fail("the pre-policy head was not running through the rollout, so it was not exercised")
     summary["rollout"] = [second.state.value, third.state.value, third.changed]
     if second.state is not ClusterComponentState.CURRENT or third.state is not ClusterComponentState.CURRENT or third.changed:
         fail("the rollout did not become current, or a healthy pass wrote", second=second.model_dump(), third=third.model_dump())
@@ -322,7 +427,7 @@ async def main() -> None:
     if set(records[0]) - {"log", "stream", "cluster", "installation", "namespace", "pod", "pod_uid", "container", "job", "job_uid"}:
         fail("an export carried more than the projected fields", record=records[0])
 
-    production, production_uid = run_production_head(41, "production-head-marker")
+    production, production_uid = await run_production_head(p, 41, "production-head-marker")
     settle(lambda: lines_of(captured(), production) == ["production-head-marker"])
     made = [r for r in captured() if r.get("job") == production]
     summary["production_head"] = [r["log"] for r in made]
@@ -378,7 +483,9 @@ async def main() -> None:
 
     old_pods = collector_pods()
     changed = dict(CFG, workload_log_collector_role_arn=CFG["workload_log_collector_role_arn"] + "-2")
-    rolled = await p._reconcile_workload_log_collector(changed)
+    CURRENT["cfg"] = changed
+    bind(launcher())
+    rolled = await reconcile(p)
     annotation = kubectl(
         "get", "sa", "-n", lc.NAMESPACE, lc.SERVICE_ACCOUNT, "-o", "jsonpath={.metadata.annotations.eks\\.amazonaws\\.com/role-arn}"
     ).stdout
@@ -393,6 +500,72 @@ async def main() -> None:
         fail("the rolled collector did not deliver")
     if any(FORGED in json.dumps(r) for r in after):
         fail("a runner-created launch contributed records")
+
+    # 8. Drift: each corrected independently, the collector replaced onto the repaired input, then no writes.
+    def patch(kind: str, namespace: str, name: str, body: dict) -> None:
+        kubectl("patch", kind, name, "-n", namespace, "--type=merge", "-p", json.dumps(body))
+
+    def collector_spec() -> dict:
+        return json.loads(kubectl("get", "daemonset", "-n", lc.NAMESPACE, lc.NAME, "-o", "json").stdout)["spec"]["template"]["spec"]
+
+    wanted_selector = collector_spec()["nodeSelector"]
+    wanted_lua = kubectl("get", "configmap", "-n", lc.NAMESPACE, lc.NAME, "-o", "jsonpath={.data.workload\\.lua}").stdout
+    role = CURRENT["cfg"]["workload_log_collector_role_arn"]
+    drifts = {
+        "node_selector": (
+            lambda: patch("daemonset", lc.NAMESPACE, lc.NAME, {"spec": {"template": {"spec": {"nodeSelector": {"kubernetes.io/hostname": "nowhere"}}}}}),
+            lambda: collector_spec()["nodeSelector"] == wanted_selector,
+        ),
+        "configuration": (
+            lambda: patch("configmap", lc.NAMESPACE, lc.NAME, {"data": {"workload.lua": wanted_lua + "\n-- edited in place\n"}}),
+            lambda: kubectl("get", "configmap", "-n", lc.NAMESPACE, lc.NAME, "-o", "jsonpath={.data.workload\\.lua}").stdout == wanted_lua,
+        ),
+        "identity": (
+            lambda: patch("serviceaccount", lc.NAMESPACE, lc.SERVICE_ACCOUNT, {"metadata": {"annotations": {"eks.amazonaws.com/role-arn": "arn:aws:iam::1:role/other"}}}),
+            lambda: kubectl("get", "sa", "-n", lc.NAMESPACE, lc.SERVICE_ACCOUNT, "-o", "jsonpath={.metadata.annotations.eks\\.amazonaws\\.com/role-arn}").stdout == role,
+        ),
+    }
+    summary["drift"] = {}
+    for label, (mutate, restored) in drifts.items():
+        before = collector_pods()
+        mutate()
+        fixed = await reconcile(p)
+        settle(lambda: not (collector_pods() & before))
+        healthy = await reconcile(p)
+        replaced = not (collector_pods() & before)
+        summary["drift"][label] = [fixed.state.value, fixed.changed, restored(), replaced, healthy.changed]
+        if fixed.state is not ClusterComponentState.CURRENT or not fixed.changed or not restored():
+            fail(f"the {label} drift was not corrected", result=fixed.model_dump())
+        if not replaced:
+            fail(f"the collector's pods were not replaced after the {label} repair")
+        if healthy.state is not ClusterComponentState.CURRENT or healthy.changed:
+            fail(f"a healthy pass after the {label} repair wrote", result=healthy.model_dump())
+    run_job("head-after-drift", "echo after-drift")
+    settle(lambda: lines_of(captured(), "head-after-drift") == ["after-drift"])
+    if lines_of(captured(), "head-after-drift") != ["after-drift"]:
+        fail("the repaired collector did not deliver")
+
+    # 7c. A rotated launcher session (the same access entry, a new session username) keeps launching and exporting;
+    # a launcher Job without the authority label is admitted but never exported.
+    SESSION["user"] = "bioaf-backend-session-2"
+    bind(launcher())
+    rotated_pass = await reconcile(p)
+    if rotated_pass.state is not ClusterComponentState.CURRENT or rotated_pass.changed:
+        fail("a rotated launcher session's healthy pass was not current without writes", result=rotated_pass.model_dump())
+    rotated, rotated_uid = await run_production_head(p, 42, "rotated-session-marker")
+    settle(lambda: lines_of(captured(), rotated) == ["rotated-session-marker"])
+    run_job("unlabeled-head", "echo unlabeled-marker", authority=None)
+    kubectl("wait", "-n", NS, "job/pre-policy-head", "--for=condition=complete", "--timeout=300s")
+    run_job("last-head", "echo last-marker")  # every earlier line has been read once this one arrives
+    settle(lambda: lines_of(captured(), "last-head") == ["last-marker"])
+    final = captured()
+    summary["rotated_session"] = lines_of(final, rotated)
+    if lines_of(final, rotated) != ["rotated-session-marker"]:
+        fail("a rotated launcher session's head was not exported")
+    leaked = [m for m in ("pre-policy-marker", "admin-marker", "unlabeled-marker", FORGED) if m in json.dumps(final)]
+    summary["unauthorized_exports"] = leaked
+    if leaked:
+        fail("a Job without launch authority contributed records", markers=leaked)
 
     # 5. The collector's own rights.
     def can(verb, resource, namespace):

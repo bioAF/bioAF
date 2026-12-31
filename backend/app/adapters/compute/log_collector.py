@@ -37,21 +37,39 @@ JOB_WRITERS = (
     "system:serviceaccount:kube-system:job-controller",
     "system:serviceaccount:kube-system:generic-garbage-collector",
 )
-JOB_LABELS = ("job-name", "controller-uid", "batch.kubernetes.io/job-name", "batch.kubernetes.io/controller-uid")
+# Launch authority (review round 2, finding 8; owner disposition: backend identity only). The group bioAF's EKS
+# access entry gives the backend (terraform/aws/modules/compute: kubernetes_groups): the only identity that may create
+# or change a Job or CronJob in the pipeline namespace. The label every bioAF head pod carries: the admission policy
+# binding's UID, assigned by the API server when the binding was created, so a Job made before it cannot carry it.
+LAUNCHER_GROUP = "bioaf:launchers"
+AUTHORITY_LABEL = "bioaf.io/launch-authority"
+JOB_LABELS = (
+    "job-name",
+    "controller-uid",
+    "batch.kubernetes.io/job-name",
+    "batch.kubernetes.io/controller-uid",
+    AUTHORITY_LABEL,
+)
 # The pod rules' guard: the same policy also admits Jobs and CronJobs, which carry a pod template, not a pod.
 POD_ONLY = "request.kind.kind != 'Pod' || "
 
 
-def _lua(installation: str, cluster: str, namespace: str) -> str:
+def _lua(installation: str, cluster: str, namespace: str, authority: str) -> str:
     return f"""-- bioAF workload log projection (managed by bioAF; plan step 12). The head container's line stays opaque.
 local CLUSTER = {json.dumps(cluster)}
 local INSTALLATION = {json.dumps(installation)}
 local NAMESPACE = {json.dumps(namespace)}
+local AUTHORITY = {json.dumps(authority)}
 
 function bioaf_workload(tag, timestamp, record)
   local k = record["kubernetes"]
   if type(k) ~= "table" then return -1, timestamp, record end
   if k["namespace_name"] ~= NAMESPACE or k["container_name"] ~= {json.dumps(HEAD_CONTAINER)} then
+    return -1, timestamp, record
+  end
+  -- Only a pod of a Job bioAF launched under this policy binding: the label is the binding's UID.
+  local labels = k["labels"]
+  if AUTHORITY == "" or type(labels) ~= "table" or labels["{AUTHORITY_LABEL}"] ~= AUTHORITY then
     return -1, timestamp, record
   end
   local owners = k["ownerReferences"] or k["owner_references"]
@@ -113,7 +131,7 @@ def _conf(region: str, group: str, namespace: str) -> str:
     Kube_Tag_Prefix   kube.var.log.containers.
     Merge_Log         Off
     Keep_Log          On
-    Labels            Off
+    Labels            On
     Annotations       Off
     Owner_References  On
     K8S-Logging.Parser  Off
@@ -155,8 +173,12 @@ def build_log_collector_manifests(
     group: str,
     pipeline_namespace: str,
     sa_annotations: dict[str, str],
+    launch_authority: str,
 ) -> dict:
-    """Every object of the collector, keyed by role, each carrying the bioAF ownership labels."""
+    """Every object of the collector, keyed by role, each carrying the bioAF ownership labels.
+
+    ``launch_authority`` is the admission policy binding's UID (empty before the binding exists: nothing exported).
+    """
     meta = {"labels": dict(LABELS)}
     objects: dict = {
         "namespace": {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": NAMESPACE, **meta}},
@@ -186,7 +208,7 @@ def build_log_collector_manifests(
             "metadata": {"name": NAME, "namespace": NAMESPACE, **meta},
             "data": {
                 "fluent-bit.conf": _conf(region, group, pipeline_namespace),
-                "workload.lua": _lua(installation, cluster, pipeline_namespace),
+                "workload.lua": _lua(installation, cluster, pipeline_namespace, launch_authority),
             },
         },
         "admission_policy": {
@@ -235,10 +257,9 @@ def build_log_collector_manifests(
                         "message": "Only a pipeline's head pod may run a container named pipeline.",
                     },
                     {
-                        "expression": "request.kind.group != 'batch' || "
-                        f"!request.userInfo.username.startsWith('system:serviceaccount:{pipeline_namespace}:')",
-                        "message": "Only bioAF launches Jobs in the pipeline namespace; its service accounts may not "
-                        "create or change a Job or CronJob.",
+                        "expression": f"request.kind.group != 'batch' || '{LAUNCHER_GROUP}' in request.userInfo.groups",
+                        "message": "Only bioAF's backend launches Jobs in the pipeline namespace; no other identity "
+                        "may create or change a Job or CronJob there.",
                     },
                 ],
             },
@@ -308,7 +329,11 @@ def build_log_collector_manifests(
         },
     }
     desired = revision(objects)
-    for item in objects.values():
-        item["metadata"].setdefault("annotations", {})[REVISION_ANNOTATION] = desired
+    # The admission objects carry their own revision: they do not depend on the launch authority (their binding's
+    # UID), so the phase that writes them first and the phase built from that UID agree on them.
+    admission = revision({key: objects[key] for key in ("admission_policy", "admission_binding")})
+    for key, item in objects.items():
+        stamp = admission if key in ("admission_policy", "admission_binding") else desired
+        item["metadata"].setdefault("annotations", {})[REVISION_ANNOTATION] = stamp
     objects["daemon_set"]["spec"]["template"]["metadata"]["annotations"][REVISION_ANNOTATION] = desired
     return objects

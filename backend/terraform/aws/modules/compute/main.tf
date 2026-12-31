@@ -701,7 +701,10 @@ resource "aws_eks_access_entry" "app" {
   cluster_name  = aws_eks_cluster.this.name
   principal_arn = var.app_role_arn
   type          = "STANDARD"
-  tags          = local.tags
+  # The stable launcher identity (backend/app/adapters/compute/log_collector.py LAUNCHER_GROUP): the workload log
+  # collector's admission policy accepts pipeline Jobs only from this group, never from a session username.
+  kubernetes_groups = ["bioaf:launchers"]
+  tags              = local.tags
 }
 
 resource "aws_eks_access_policy_association" "app_admin" {

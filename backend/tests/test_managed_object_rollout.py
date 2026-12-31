@@ -136,3 +136,33 @@ async def test_an_rbac_only_repair_needs_no_restart(cluster):
     cluster.get("Role", "bioaf-pipelines", lc.NAME)["rules"] = []
     await _pass(cluster)
     assert cluster.writes() == [("patch", "Role", lc.NAME)]
+
+
+async def test_the_api_servers_empty_defaults_in_owned_fields_are_not_drift(cluster):
+    """Found in kind: the API server stores ``apiGroup: ""`` on a ServiceAccount subject the manifest leaves out."""
+    await _healthy(cluster)
+    binding = cluster.get("RoleBinding", "bioaf-pipelines", lc.NAME)
+    binding["subjects"][0]["apiGroup"] = ""
+    cluster.get(*DS)["spec"]["template"]["spec"]["securityContext"] = {}
+    _, collector = await _pass(cluster)
+    assert cluster.writes() == [] and not collector.changed
+
+
+async def test_a_status_write_between_reading_and_patching_is_not_a_conflict(cluster):
+    """Found in kind: the DaemonSet controller's status writes move the resourceVersion between bioAF's read and
+    its patch. Only the version moved (the content bioAF read is unchanged), so the patch is retried once re-read;
+    a content change is still refused (``test_an_object_replaced_between_read_and_write_is_never_overwritten``)."""
+    await _healthy(cluster)
+    sa = cluster.get("ServiceAccount", lc.NAMESPACE, lc.SERVICE_ACCOUNT)
+    sa["metadata"]["annotations"]["eks.amazonaws.com/role-arn"] = "arn:aws:iam::1:role/other"
+    _pod_spec(cluster)["nodeSelector"] = {"bioaf.io/pool": "pipeline-head", "extra": "x"}
+
+    def status_writer(verb, kind, name, body):
+        if kind == "ServiceAccount" and cluster.on_write is status_writer:
+            cluster.on_write = None
+            cluster.put("DaemonSet", lc.NAMESPACE, cluster.get(*DS))  # same content, a new resourceVersion
+
+    cluster.on_write = status_writer
+    _, collector = await _pass(cluster)
+    assert collector.state is ClusterComponentState.CURRENT
+    assert _pod_spec(cluster)["nodeSelector"] == {"bioaf.io/pool": "pipeline-head"}

@@ -53,6 +53,8 @@ def cluster(monkeypatch, mode_adapter_factory):
     handle = SimpleNamespace(core=core, rbac=rbac, apps=apps, api_client=object())
     provider._acquire = AsyncMock(return_value=handle)
     monkeypatch.setattr(k8s_module.client, "AdmissionregistrationV1Api", lambda api_client=None: admission)
+    # Owner-approved change (review round 2, finding 8): the reconcile reads its own identity first.
+    monkeypatch.setattr(k8s_module.client, "AuthenticationV1Api", lambda api_client=None: admission)
     monkeypatch.setattr(k8s_module, "_on_eks", lambda: True)
     monkeypatch.setattr(k8s_module, "LOG_COLLECTOR_ROLLOUT_SECONDS", 0.2)
     monkeypatch.setattr(k8s_module, "LOG_COLLECTOR_POLL_SECONDS", 0.01)
@@ -77,14 +79,16 @@ async def test_a_fresh_cluster_gets_every_object_then_waits_for_its_first_eligib
     result = await _reconcile(cluster)
     assert (result.state, result.changed) == (ClusterComponentState.AWAITING_NODES, True)
     created = [kind for verb, kind, _ in cluster.writes() if verb == "create"]
+    # Owner-approved change (review round 2, finding 8): the admission policy and its binding come first, since
+    # the binding's UID is the launch authority the collector's configuration is built from.
     assert created == [
+        "ValidatingAdmissionPolicy",
+        "ValidatingAdmissionPolicyBinding",
         "Namespace",
         "ServiceAccount",
         "Role",
         "RoleBinding",
         "ConfigMap",
-        "ValidatingAdmissionPolicy",
-        "ValidatingAdmissionPolicyBinding",
         "DaemonSet",
     ]
     sa = cluster.get("ServiceAccount", lc.NAMESPACE, lc.SERVICE_ACCOUNT)
@@ -181,6 +185,7 @@ def test_the_admission_policy_lets_only_the_job_controller_claim_a_head_pod():
         group="g",
         pipeline_namespace="bioaf-pipelines",
         sa_annotations={},
+        launch_authority="binding-uid",
     )
     spec = manifests["admission_policy"]["spec"]
     assert spec["failurePolicy"] == "Fail"
@@ -206,15 +211,19 @@ def test_no_pipeline_namespace_identity_may_create_or_change_a_job():
         group="g",
         pipeline_namespace="bioaf-pipelines",
         sa_annotations={},
+        launch_authority="binding-uid",
     )
     spec = manifests["admission_policy"]["spec"]
     rules = {(tuple(r["apiGroups"]), tuple(r["resources"])): r for r in spec["matchConstraints"]["resourceRules"]}
     batch = rules[(("batch",), ("jobs", "cronjobs"))]
     assert batch["operations"] == ["CREATE", "UPDATE"] and batch["apiVersions"] == ["v1"]
     assert rules[(("",), ("pods",))]["operations"] == ["CREATE", "UPDATE"]
-    launch = [v for v in spec["validations"] if "startsWith" in v["expression"]]
+    # Owner-approved change (review round 2, finding 8): positive authority. Only the launcher group bioAF's access
+    # entry grants may create or change a Job or CronJob there, so every other identity (the namespace's service
+    # accounts included) is refused.
+    launch = [v for v in spec["validations"] if "userInfo.groups" in v["expression"]]
     assert len(launch) == 1
-    assert "request.userInfo.username.startsWith('system:serviceaccount:bioaf-pipelines:')" in launch[0]["expression"]
+    assert f"'{lc.LAUNCHER_GROUP}' in request.userInfo.groups" in launch[0]["expression"]
     assert "request.kind.group != 'batch'" in launch[0]["expression"]
     # The pod rules apply to pods only, so a bioAF Job (whose template names the pipeline container) is admitted.
     for v in spec["validations"]:
