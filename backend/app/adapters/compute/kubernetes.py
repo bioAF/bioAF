@@ -14,6 +14,7 @@ from collections.abc import Callable
 import logging
 import os
 import shlex
+import threading
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -185,6 +186,10 @@ def _configured_value(value: object) -> str:
     return "" if text == "null" else text
 
 
+# Retained reads outstanding at once, abandoned ones included (a worker keeps its slot until it settles).
+RETAINED_READ_WORKERS = 4
+_RETAINED_READS = threading.BoundedSemaphore(RETAINED_READ_WORKERS)
+
 LOG_COLLECTOR_ROLLOUT_SECONDS = 120.0
 LOG_COLLECTOR_POLL_SECONDS = 2.0
 
@@ -299,6 +304,10 @@ def _retained_log_source_for(cluster_backend: str) -> RetainedLogSource | None:
         from app.adapters.compute.retained_logs_gke import GkeRetainedLogs
 
         return GkeRetainedLogs()
+    if cluster_backend == "eks":
+        from app.adapters.compute.retained_logs_eks import EksRetainedLogs
+
+        return EksRetainedLogs()
     return None
 
 
@@ -2985,19 +2994,49 @@ class KubernetesComputeProvider(ComputeProvider):
         return report.text if report.usable and report.text is not None else ""
 
     async def _cloud_logging(self, job_id: str, namespace: str, job_uid: str | None) -> str | None:
-        """The Cloud Logging read, bounded as a whole: past the deadline the run page falls back.
+        """The retained read, bounded as a whole: past the deadline the run page falls back.
 
-        The blocking client runs in a worker thread; the wait for it (every page, including the
-        first) is bounded here. A thread still waiting on the provider is abandoned, not trusted.
+        Credentials are acquired first (bounded, single-flight in the credential BAL); the blocking read then runs
+        in a worker thread and the wait for it (every page, including the first) is bounded here. A worker still
+        waiting on the provider is abandoned, not trusted, and keeps its slot until it settles, so at most
+        ``RETAINED_READ_WORKERS`` reads are ever outstanding.
         """
-        try:
-            return await asyncio.wait_for(
-                asyncio.to_thread(self._read_cloud_logging, job_id, namespace, job_uid),
-                timeout=CLOUD_LOGGING_DEADLINE_SECONDS,
-            )
-        except asyncio.TimeoutError:
-            logger.warning("Cloud Logging for job %s did not answer in time; not used", job_id)
+        from app.adapters.compute.retained_logs import RetainedLogUnavailable
+
+        source = self._retained_log_source()
+        if source is None:
             return None
+        if not _RETAINED_READS.acquire(blocking=False):
+            logger.warning("Retained workload log for job %s not read (outcome=busy)", job_id)
+            return None
+        started = time.monotonic()
+        try:
+            context = await asyncio.wait_for(
+                source.prepare(dict(self._cluster_config or {})), CLOUD_LOGGING_DEADLINE_SECONDS
+            )
+        except (asyncio.TimeoutError, RetainedLogUnavailable) as exc:
+            _RETAINED_READS.release()
+            category = getattr(getattr(exc, "category", None), "value", "timeout")
+            logger.warning("Retained workload log for job %s not used (outcome=%s)", job_id, category)
+            return None
+        except BaseException:
+            _RETAINED_READS.release()
+            raise
+
+        def read() -> str | None:
+            try:
+                return self._read_cloud_logging(job_id, namespace, job_uid, context=context)
+            finally:
+                _RETAINED_READS.release()
+
+        task = asyncio.ensure_future(asyncio.to_thread(read))
+        remaining = max(0.0, CLOUD_LOGGING_DEADLINE_SECONDS - (time.monotonic() - started))
+        done, _ = await asyncio.wait({task}, timeout=remaining)
+        if not done:
+            task.add_done_callback(lambda t: t.cancelled() or t.exception())
+            logger.warning("Retained workload log for job %s did not answer in time; not used", job_id)
+            return None
+        return task.result()
 
     def _retained_log_source(self) -> RetainedLogSource | None:
         """This installation's retained-log source, bound once from the resolved cluster backend.
@@ -3013,7 +3052,7 @@ class KubernetesComputeProvider(ComputeProvider):
         return self._retained_source
 
     def _read_cloud_logging(
-        self, job_id: str, namespace: str = "bioaf-pipelines", job_uid: str | None = None
+        self, job_id: str, namespace: str = "bioaf-pipelines", job_uid: str | None = None, *, context=None
     ) -> str | None:
         """Read the head container's retained log from the cluster's log service (blocking, run off the loop).
 
@@ -3033,6 +3072,7 @@ class KubernetesComputeProvider(ComputeProvider):
             source.scope(cfg, job_id, namespace, job_uid, since),
             RetainedLogLimits(CLOUD_LOGGING_DEADLINE_SECONDS, CLOUD_LOGGING_MAX_ENTRIES, CLOUD_LOGGING_MAX_BYTES),
             page_size=CLOUD_LOGGING_PAGE_SIZE,
+            context=context,
         )
         if read.text is None and read.outcome not in ("empty", "unconfigured"):
             logger.warning("Retained workload log for job %s not used (outcome=%s)", job_id, read.outcome)

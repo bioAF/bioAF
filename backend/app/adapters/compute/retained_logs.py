@@ -60,6 +60,13 @@ class RetainedLogLimits:
 class RetainedLogSource(ABC):
     """Provider mechanics for one cluster backend's retained container logs (blocking; run off the loop)."""
 
+    async def prepare(self, config: Mapping[str, Any]) -> Any:
+        """Acquire what ``entries`` needs before the blocking read (credentials, bounded and single-flight).
+
+        Raises ``RetainedLogUnavailable`` when they cannot be acquired. None by default.
+        """
+        return None
+
     @abstractmethod
     def scope(
         self, config: Mapping[str, Any], job_name: str, namespace: str, job_uid: str | None, since: datetime
@@ -67,7 +74,9 @@ class RetainedLogSource(ABC):
         """The scoped query for this installation's cluster, or None when retention is not configured here."""
 
     @abstractmethod
-    def entries(self, config: Mapping[str, Any], scope: RetainedLogScope, page_size: int) -> Iterator[str | None]:
+    def entries(
+        self, config: Mapping[str, Any], scope: RetainedLogScope, page_size: int, context: Any = None
+    ) -> Iterator[str | None]:
         """Each matching entry's text, oldest first, across every page (None for an entry with no text payload
         the source cannot represent, which is skipped). Raises ``RetainedLogUnavailable`` on any failure."""
 
@@ -87,6 +96,7 @@ def read_retained(
     limits: RetainedLogLimits,
     *,
     page_size: int,
+    context: Any = None,
 ) -> RetainedRead:
     """Read the whole retained log for ``scope`` within ``limits``, or nothing.
 
@@ -99,7 +109,7 @@ def read_retained(
     lines: list[str] = []
     total = 0
     try:
-        for count, text in enumerate(source.entries(config, scope, page_size), start=1):
+        for count, text in enumerate(source.entries(config, scope, page_size, context), start=1):
             if time.monotonic() >= deadline:
                 return RetainedRead(None, "timeout")
             if count > limits.max_entries:

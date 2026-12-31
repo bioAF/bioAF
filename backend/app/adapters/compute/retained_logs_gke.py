@@ -56,7 +56,9 @@ class GkeRetainedLogs(RetainedLogSource):
             + f'timestamp>="{scope.since.strftime("%Y-%m-%dT%H:%M:%SZ")}"'
         )
 
-    def entries(self, config: Mapping[str, Any], scope: RetainedLogScope, page_size: int) -> Iterator[str | None]:
+    def entries(
+        self, config: Mapping[str, Any], scope: RetainedLogScope, page_size: int, context: Any = None
+    ) -> Iterator[str | None]:
         import google.cloud.logging
 
         from app.adapters.compute import kubernetes
