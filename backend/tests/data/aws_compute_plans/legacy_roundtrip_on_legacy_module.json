@@ -1180,7 +1180,7 @@
  ],
  "existing_state": null,
  "legacy_ref": "951415e6",
- "module_digest": "420afc19b775f7b176162e26c250ae1e0a136c449663f5c71b2dd4d2c9751f3d",
+ "module_digest": "74fc4f599089d5bd6a084e84049f509e766d62717956c217522092ec0a4ae6f0",
  "named_outputs": {},
  "provider_selections": {
   "registry.terraform.io/hashicorp/aws": "5.100.0",

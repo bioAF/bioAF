@@ -426,9 +426,56 @@
   },
   {
    "actions": [
-    "no-op"
+    "update"
    ],
    "address": "aws_eks_access_entry.app[0]",
+   "after": {
+    "access_entry_arn": "arn:aws:iam::123456789012:harness/aws_eks_access_entry-app-access_entry_arn",
+    "cluster_name": "bioaf-acme-c0ffee",
+    "created_at": "harness-aws_eks_access_entry-app-created_at",
+    "id": "harness-aws_eks_access_entry-app-id",
+    "kubernetes_groups": [
+     "bioaf:launchers"
+    ],
+    "modified_at": "harness-aws_eks_access_entry-app-modified_at",
+    "principal_arn": "arn:aws:iam::123456789012:role/bioaf-app",
+    "tags": {
+     "managed_by": "bioaf",
+     "org": "acme"
+    },
+    "tags_all": {
+     "bioaf:installation": "123456789012-us-east-1",
+     "managed_by": "bioaf",
+     "org": "acme"
+    },
+    "timeouts": null,
+    "type": "STANDARD",
+    "user_name": "harness-aws_eks_access_entry-app-user_name"
+   },
+   "after_unknown": {},
+   "before": {
+    "access_entry_arn": "arn:aws:iam::123456789012:harness/aws_eks_access_entry-app-access_entry_arn",
+    "cluster_name": "bioaf-acme-c0ffee",
+    "created_at": "harness-aws_eks_access_entry-app-created_at",
+    "id": "harness-aws_eks_access_entry-app-id",
+    "kubernetes_groups": [
+     "harness-aws_eks_access_entry-app-kubernetes_groups"
+    ],
+    "modified_at": "harness-aws_eks_access_entry-app-modified_at",
+    "principal_arn": "arn:aws:iam::123456789012:role/bioaf-app",
+    "tags": {
+     "managed_by": "bioaf",
+     "org": "acme"
+    },
+    "tags_all": {
+     "bioaf:installation": "123456789012-us-east-1",
+     "managed_by": "bioaf",
+     "org": "acme"
+    },
+    "timeouts": null,
+    "type": "STANDARD",
+    "user_name": "harness-aws_eks_access_entry-app-user_name"
+   },
    "replace_paths": [],
    "type": "aws_eks_access_entry"
   },
@@ -1311,7 +1358,7 @@
  ],
  "existing_state": "legacy",
  "legacy_ref": "951415e6",
- "module_digest": "420afc19b775f7b176162e26c250ae1e0a136c449663f5c71b2dd4d2c9751f3d",
+ "module_digest": "74fc4f599089d5bd6a084e84049f509e766d62717956c217522092ec0a4ae6f0",
  "named_outputs": {
   "workload_log_group_name": "/bioaf/123456789012-us-east-1/workload"
  },

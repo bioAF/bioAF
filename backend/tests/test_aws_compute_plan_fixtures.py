@@ -50,11 +50,25 @@ def _changes(name: str) -> dict[str, dict]:
 COLLECTOR_IDENTITY = ("aws_iam_role.workload_log_collector", "aws_iam_role_policy_attachment.workload_log_collector")
 
 
+# Review round 2, finding 8 (owner disposition: backend identity only): the app's access entry carries the launcher
+# group; an existing installation's upgrade updates that entry in place to add it, and nothing else about it.
+ACCESS_ENTRY = "aws_eks_access_entry.app[0]"
+
+
 def _changed(name: str) -> dict[str, dict]:
     changed = {address: c for address, c in _changes(name).items() if c["actions"] != ["no-op"]}
     for address in COLLECTOR_IDENTITY:
         if address in changed:
             assert changed.pop(address)["actions"] == ["create"], f"{name}: {address}"
+    if ACCESS_ENTRY in changed and changed[ACCESS_ENTRY]["actions"] == ["update"]:
+        entry = changed.pop(ACCESS_ENTRY)
+        before, after = entry["before"], entry["after"]
+        # Before: no groups (the harness fills a value known only after apply with its placeholder).
+        assert all(g.startswith("harness-") for g in before.get("kubernetes_groups") or []), name
+        assert after["kubernetes_groups"] == ["bioaf:launchers"], name
+        assert {k: v for k, v in before.items() if k != "kubernetes_groups"} == {
+            k: v for k, v in after.items() if k != "kubernetes_groups"
+        }, f"{name}: the access entry changes only its groups"
     return changed
 
 

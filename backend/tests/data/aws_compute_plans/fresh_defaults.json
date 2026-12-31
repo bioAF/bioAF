@@ -389,6 +389,9 @@
    "address": "aws_eks_access_entry.app[0]",
    "after": {
     "cluster_name": "bioaf-acme-c0ffee",
+    "kubernetes_groups": [
+     "bioaf:launchers"
+    ],
     "principal_arn": "arn:aws:iam::123456789012:role/bioaf-app",
     "tags": {
      "managed_by": "bioaf",
@@ -406,7 +409,9 @@
     "access_entry_arn": true,
     "created_at": true,
     "id": true,
-    "kubernetes_groups": true,
+    "kubernetes_groups": [
+     false
+    ],
     "modified_at": true,
     "tags": {},
     "tags_all": {},
@@ -2021,7 +2026,7 @@
  ],
  "existing_state": null,
  "legacy_ref": "951415e6",
- "module_digest": "420afc19b775f7b176162e26c250ae1e0a136c449663f5c71b2dd4d2c9751f3d",
+ "module_digest": "74fc4f599089d5bd6a084e84049f509e766d62717956c217522092ec0a4ae6f0",
  "named_outputs": {
   "workload_log_group_name": "/bioaf/123456789012-us-east-1/workload"
  },
