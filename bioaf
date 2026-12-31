@@ -235,6 +235,12 @@ ops_agent_activate() {
     done
 }
 
+ops_agent_unsafe_predecessor() {
+    # A config that reads Docker's container logs without this release's admission filter (a v1 or v2 bioAF config,
+    # the unmarked legacy one, or any copy of them) forwards every container's raw output: never reactivated.
+    sudo grep -q '/var/lib/docker/containers' "$1" && ! sudo grep -q 'bioaf_admit' "$1"
+}
+
 ops_agent_healthy() {
     sudo systemctl is-active --quiet google-cloud-ops-agent-opentelemetry-collector \
         && sudo systemctl is-active --quiet google-cloud-ops-agent-fluent-bit
@@ -323,44 +329,42 @@ _render_with() {
     fi
 }
 
-log_collector_validate_config() {
-    # The pinned collector parses the candidate (with the shipped Lua filter beside it) without starting.
-    local dir status=0
+log_collector_validate_set() {
+    # The staged config, filter and unit, together and under their real names: the pinned collector parses the
+    # config with the filter beside it without starting, and systemd verifies the unit as bioaf-log-collector.service.
+    local conf="$1" lua="$2" unit="$3" dir status=0
     dir=$(mktemp -d)
-    cp "$1" "$dir/fluent-bit.conf"
-    cp "$LOG_COLLECTOR_STAGED_LUA" "$dir/fluent-bit-host.lua"
+    cp "$conf" "$dir/fluent-bit.conf" && cp "$lua" "$dir/fluent-bit-host.lua" || { rm -rf "$dir"; return 1; }
     sudo docker run --rm --log-driver none -v "$dir:/etc/bioaf-log-collector:ro" "$LOG_COLLECTOR_IMAGE" \
         /fluent-bit/bin/fluent-bit --dry-run -c /etc/bioaf-log-collector/fluent-bit.conf || status=$?
+    if [ "$status" -eq 0 ]; then
+        mkdir -p "$dir/unit" && cp "$unit" "$dir/unit/bioaf-log-collector.service" \
+            && sudo systemd-analyze verify "$dir/unit/bioaf-log-collector.service" >/dev/null || status=1
+    fi
     rm -rf "$dir"
     return "$status"
-}
-
-log_collector_validate_lua() {
-    # Lua syntax as the collector loads it: a dry run of the shipped config with the candidate script.
-    local dir status=0
-    dir=$(mktemp -d)
-    cp "$1" "$dir/fluent-bit-host.lua"
-    cp "$LOG_COLLECTOR_STAGED_CONF" "$dir/fluent-bit.conf"
-    sudo docker run --rm --log-driver none -v "$dir:/etc/bioaf-log-collector:ro" "$LOG_COLLECTOR_IMAGE" \
-        /fluent-bit/bin/fluent-bit --dry-run -c /etc/bioaf-log-collector/fluent-bit.conf || status=$?
-    rm -rf "$dir"
-    return "$status"
-}
-
-log_collector_validate_unit() {
-    sudo systemd-analyze verify "$1" >/dev/null
 }
 
 log_collector_activate() {
-    # (Re)start the collector on the installed files, then require its socket.
-    local waited=0
+    # Load and (re)start the collector on the installed set; readiness is log_collector_verify's.
     sudo systemctl daemon-reload || return 1
     sudo systemctl enable bioaf-log-collector.service >/dev/null 2>&1 || return 1
-    sudo systemctl restart bioaf-log-collector.service || return 1
-    until sudo test -S "$LOG_COLLECTOR_SOCKET"; do
+    sudo systemctl restart bioaf-log-collector.service
+}
+
+log_collector_verify() {
+    # The collector is running and listening on its socket within LOG_COLLECTOR_ACTIVE_WAIT seconds.
+    local waited=0
+    until log_collector_healthy; do
         [ "$waited" -ge "$LOG_COLLECTOR_ACTIVE_WAIT" ] && return 1
         sleep 1; waited=$((waited + 1))
     done
+}
+
+log_collector_deactivate() {
+    # A fresh install that was rolled back: nothing of the collector may keep running or restarting.
+    sudo systemctl disable --now bioaf-log-collector.service >/dev/null 2>&1 || true
+    sudo systemctl daemon-reload >/dev/null 2>&1 || true
 }
 
 log_collector_healthy() {
@@ -395,7 +399,11 @@ _reconcile_gce_collection() {
     fi
     rendered=$(mktemp)
     _render_with "$SCRIPT_DIR/docker/ops-agent-config.yaml" "$rendered" "BIOAF_LOG_INSTALLATION=$installation" || { rm -f "$rendered"; return 1; }
-    MF_PRIV=sudo managed_file_reconcile ops-agent-config/v3 "$rendered" "$OPS_AGENT_CONFIG" \
+    # Sealed: a release before this one does not take the v3 file for its own, so a downgrade cannot replace it
+    # with its wildcard collection. A failed activation never reactivates such a predecessor (installer/managed_file.sh).
+    MF_PRIV=sudo MF_SEALED=1 MF_UNSAFE_FN=ops_agent_unsafe_predecessor \
+        MF_FALLBACK_TEMPLATE="$SCRIPT_DIR/docker/ops-agent-config-fallback.yaml" \
+        managed_file_reconcile ops-agent-config/v3 "$rendered" "$OPS_AGENT_CONFIG" \
         "$OPS_AGENT_LEGACY_SHA256" ops_agent_validate ops_agent_activate "$detail" || status=$?
     rm -f "$rendered"
     _mf_report "Ops Agent config"
@@ -420,24 +428,22 @@ _reconcile_ec2_collection() {
         rm -f "$conf" "$lua" "$unit"
         return 1
     fi
-    LOG_COLLECTOR_STAGED_CONF="$conf"; LOG_COLLECTOR_STAGED_LUA="$lua"
-    MF_PRIV=sudo managed_file_reconcile log-collector-lua/v1 "$lua" "$LOG_COLLECTOR_DIR/fluent-bit-host.lua" "" \
-        log_collector_validate_lua log_collector_activate "$detail" || status=$?
-    _mf_report "Log collector filter"
-    if [ "$status" -eq 0 ]; then
-        MF_PRIV=sudo managed_file_reconcile log-collector-config/v1 "$conf" "$LOG_COLLECTOR_DIR/fluent-bit.conf" "" \
-            log_collector_validate_config log_collector_activate "$detail" || status=$?
-        _mf_report "Log collector config"
-    fi
-    if [ "$status" -eq 0 ]; then
-        MF_PRIV=sudo managed_file_reconcile log-collector-unit/v1 "$unit" "$LOG_COLLECTOR_UNIT" "" \
-            log_collector_validate_unit log_collector_activate "$detail" || status=$?
-        _mf_report "Log collector unit"
-    fi
+    # One file set (installer/managed_file.sh): validated together, installed together, activated once, verified,
+    # and restored together; a rolled-back fresh install is stopped and removed.
+    MF_PRIV=sudo MF_DEACTIVATE_FN=log_collector_deactivate managed_files_reconcile "$detail" \
+        log_collector_validate_set log_collector_activate log_collector_verify \
+        -- log-collector-config/v1 "$conf" "$LOG_COLLECTOR_DIR/fluent-bit.conf" "" \
+        -- log-collector-lua/v1 "$lua" "$LOG_COLLECTOR_DIR/fluent-bit-host.lua" "" \
+        -- log-collector-unit/v1 "$unit" "$LOG_COLLECTOR_UNIT" "" || status=$?
+    _mf_report "Log collector"
     rm -f "$conf" "$lua" "$unit"
     [ "$status" -eq 0 ] || return "$status"
-    if ! log_collector_healthy; then
-        log_collector_activate || { red "The log collector is not running; see: sudo systemctl status bioaf-log-collector"; return 1; }
+    # A current set proves nothing about the service: an unhealthy collector is restarted once and must come back.
+    if [ "$MF_OUTCOME" = unchanged ] && ! log_collector_healthy; then
+        if ! log_collector_activate || ! log_collector_verify; then
+            red "The log collector is not running; see: sudo systemctl status bioaf-log-collector"
+            return 1
+        fi
     fi
 }
 

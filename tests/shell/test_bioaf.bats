@@ -1225,12 +1225,15 @@ STUB
     grep -q ENGINE-DETAIL-MARKER "$tmp/host-only/ops-agent-config-v3.log"
 }
 
-@test "an agent that does not come back on the parser config is restored to the previous config" {
+@test "an agent that does not come back on the parser config is restored to a safe config, never the wildcard one" {
+    # Owner-approved change (plan step 12 review round 1, finding 2): the legacy config forwards every container's
+    # raw output, so it is kept aside (config.yaml.bioaf-unsafe) and the safe fallback is reactivated instead.
     tmp="$(mktemp -d)"; cloud_env "$tmp"
     cp "$LEGACY_OPS_CONFIG" "$tmp/etc/config.yaml"
     run env FAKE_LOG="$tmp/log" FAKE_ACTIVE_STATUS=1 bash -c "source '$tmp/cloud.sh'; ensure_cloud_logging" </dev/null
     [ "$status" -ne 0 ]
-    cmp -s "$tmp/etc/config.yaml" "$LEGACY_OPS_CONFIG"
+    cmp -s "$tmp/etc/config.yaml.bioaf-unsafe" "$LEGACY_OPS_CONFIG"
+    ! grep -q '/var/lib/docker/containers' "$tmp/etc/config.yaml"
     [ "$(grep -c '^systemctl restart' "$tmp/log")" -eq 2 ]
 }
 
@@ -2924,14 +2927,27 @@ echo "docker $*" >> "$FAKE_LOG"
 case "$*" in *--dry-run*) echo "DRYRUN-DETAIL-MARKER"; exit "${FAKE_DRYRUN_STATUS:-0}" ;; esac
 exit 0
 STUB
+    # systemctl behaves like systemd for the collector: enable and restart need the unit file, and the collector
+    # starts (creating its socket) only when its config and filter are in place too. Review round 1: the earlier
+    # double accepted an activation with the unit or config still missing.
     cat > "$tmp/bin/systemctl" <<STUB
 #!/bin/sh
 echo "systemctl \$*" >> "\$FAKE_LOG"
+unit='$tmp/etc/systemd/bioaf-log-collector.service'
+dir='$tmp/etc/bioaf-log-collector'
 case "\$1" in
-    restart) [ "\${FAKE_RESTART_STATUS:-0}" = 0 ] || exit "\$FAKE_RESTART_STATUS"
-        [ "\${FAKE_NO_SOCKET:-0}" = 1 ] || python3 -c "import socket; s = socket.socket(socket.AF_UNIX); s.bind('$tmp/run/forward.sock')" 2>/dev/null; exit 0 ;;
-    is-active) exit "\${FAKE_ACTIVE_STATUS:-0}" ;;
+    enable) [ -f "\$unit" ] || { echo "Unit file bioaf-log-collector.service does not exist." >&2; exit 1; } ;;
+    restart) [ -f "\$unit" ] || { echo "Unit bioaf-log-collector.service not found." >&2; exit 5; }
+        [ "\${FAKE_RESTART_STATUS:-0}" = 0 ] || exit "\$FAKE_RESTART_STATUS"
+        rm -f '$tmp/run/forward.sock'
+        if [ -f "\$dir/fluent-bit.conf" ] && [ -f "\$dir/fluent-bit-host.lua" ] && [ "\${FAKE_NO_SOCKET:-0}" != 1 ]; then
+            python3 -c "import socket; s = socket.socket(socket.AF_UNIX); s.bind('$tmp/run/forward.sock')" 2>/dev/null
+        fi
+        exit 0 ;;
+    disable) rm -f '$tmp/run/forward.sock'; exit 0 ;;
+    is-active) [ -S '$tmp/run/forward.sock' ] || exit 3; exit "\${FAKE_ACTIVE_STATUS:-0}" ;;
 esac
+exit 0
 STUB
     printf '#!/bin/sh\necho "systemd-analyze $*" >> "$FAKE_LOG"\nexit "${FAKE_UNIT_STATUS:-0}"\n' > "$tmp/bin/systemd-analyze"
     chmod +x "$tmp/bin/docker" "$tmp/bin/systemctl" "$tmp/bin/systemd-analyze"
@@ -3140,4 +3156,77 @@ STUB
     run env BIOAF_UPDATE_GATE=caller BIOAF_HOST_LOG_COLLECTION=caller-v2 FAKE_LOG="$tmp/log" bash "$tmp/install.sh" ensure-encryption-key
     [ "$status" -eq 0 ]
     ! grep -q 'host-log-collection-mode\|ensure-cloud-logging' "$tmp/log"
+}
+
+
+@test "a fresh EC2 collector activates once, with its unit, config and filter all in place" {
+    tmp="$(mktemp -d)"; ec2_env "$tmp"
+    ec2_run "$tmp"
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [ "$(grep -c '^systemctl restart bioaf-log-collector.service' "$tmp/log")" -eq 1 ]
+    ! grep -q 'does not exist\|not found' "$tmp/log"
+    # The unit is verified under its real name, never as a staged file.
+    grep -q '^systemd-analyze verify .*/bioaf-log-collector.service$' "$tmp/log"
+}
+
+@test "a fresh EC2 collector that does not come up is removed whole and stopped" {
+    tmp="$(mktemp -d)"; ec2_env "$tmp"
+    ec2_run "$tmp" FAKE_NO_SOCKET=1
+    [ "$status" -ne 0 ]
+    [ ! -e "$tmp/etc/bioaf-log-collector/fluent-bit.conf" ] && [ ! -e "$tmp/etc/bioaf-log-collector/fluent-bit-host.lua" ]
+    [ ! -e "$tmp/etc/systemd/bioaf-log-collector.service" ]
+    grep -q '^systemctl disable --now bioaf-log-collector.service' "$tmp/log"
+    # A retry once the collector can start installs the whole set.
+    ec2_run "$tmp"
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+}
+
+@test "a rejected EC2 unit installs none of the collector's files" {
+    tmp="$(mktemp -d)"; ec2_env "$tmp"
+    ec2_run "$tmp" FAKE_UNIT_STATUS=1
+    [ "$status" -ne 0 ]
+    [ ! -e "$tmp/etc/bioaf-log-collector/fluent-bit.conf" ] && [ ! -e "$tmp/etc/systemd/bioaf-log-collector.service" ]
+    ! grep -q '^systemctl restart' "$tmp/log"
+}
+
+# Review round 1, finding 2: a failed v3 migration never reactivates a broader predecessor, and a downgrade to a
+# release before step 12 cannot replace the narrow config with its own wildcard one.
+@test "a failed v3 migration from the wildcard config reactivates a safe fallback, never the wildcard" {
+    tmp="$(mktemp -d)"; cloud_env "$tmp"
+    git -C "$REPO_ROOT" show 703b76ac:docker/ops-agent-config.yaml > "$tmp/v2.yaml"
+    (source "$REPO_ROOT/installer/managed_file.sh"; managed_file_render ops-agent-config/v2 "$tmp/v2.yaml") > "$tmp/etc/config.yaml"
+    # The agent does not come back on v3; restarts after that succeed.
+    cat > "$tmp/bin/systemctl" <<STUB
+#!/bin/sh
+echo "systemctl \$*" >> "\$FAKE_LOG"
+case "\$1" in
+    restart) n=\$(grep -c '^systemctl restart' "\$FAKE_LOG"); [ "\$n" -gt 1 ] || touch '$tmp/failing'; exit 0 ;;
+    is-active) [ -e '$tmp/failing' ] && { rm -f '$tmp/failing'; exit 3; }; exit 0 ;;
+esac
+STUB
+    chmod +x "$tmp/bin/systemctl"
+    run env FAKE_LOG="$tmp/log" bash -c "source '$tmp/cloud.sh'; ensure_cloud_logging" </dev/null
+    [ "$status" -ne 0 ]
+    ! grep -q '/var/lib/docker/containers' "$tmp/etc/config.yaml" || { cat "$tmp/etc/config.yaml"; false; }
+    grep -q '/var/lib/docker/containers' "$tmp/etc/config.yaml.bioaf-unsafe"
+    [[ "$output" == *"not restored"* ]]
+    [ "$(grep -c '^systemctl restart google-cloud-ops-agent$' "$tmp/log")" -eq 2 ]
+}
+
+@test "the v2026.12.36 release leaves a v3 config alone instead of reinstalling its wildcard one" {
+    tmp="$(mktemp -d)"; cloud_env "$tmp"
+    run env FAKE_LOG="$tmp/log" bash -c "source '$tmp/cloud.sh'; ensure_cloud_logging" </dev/null
+    [ "$status" -eq 0 ]
+    cp "$tmp/etc/config.yaml" "$tmp/v3.before"
+    old="$tmp/bioaf.old"; cp "$BATS_TEST_DIRNAME/fixtures/bioaf.v2026.12.36" "$old"
+    mkdir -p "$tmp/oldrepo/installer" "$tmp/oldrepo/docker"
+    for f in managed_file.sh host_prereqs.sh output.sh deployments.sh; do
+        git -C "$REPO_ROOT" show "703b76ac:installer/$f" > "$tmp/oldrepo/installer/$f"
+    done
+    git -C "$REPO_ROOT" show 703b76ac:docker/ops-agent-config.yaml > "$tmp/oldrepo/docker/ops-agent-config.yaml"
+    cp "$old" "$tmp/oldrepo/bioaf"
+    sed "s|source '$BIOAF_SCRIPT'|source '$tmp/oldrepo/bioaf'|; /^cloud_identity_host()/d; /^compose_commands()/d" "$tmp/cloud.sh" > "$tmp/old-cloud.sh"
+    echo 'is_gce() { return 0; }' >> "$tmp/old-cloud.sh"
+    run env FAKE_LOG="$tmp/log" bash -c "source '$tmp/old-cloud.sh'; SCRIPT_DIR='$tmp/oldrepo'; ensure_cloud_logging" </dev/null
+    cmp -s "$tmp/etc/config.yaml" "$tmp/v3.before" || { echo "the older release replaced the v3 config"; false; }
 }

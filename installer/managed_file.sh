@@ -39,8 +39,11 @@ _mf_sha256() {
 }
 
 managed_file_render() {
-    local identity="$1" template="$2"
-    printf '# bioaf-managed: %s sha256=%s\n' "$identity" "$(_mf_sha256 < "$template")"
+    # MF_SEALED=1 adds " sealed" to the marker: releases before plan step 12 do not recognize such a file as theirs
+    # (their marker pattern ends at the hash), so a downgrade never replaces it with an older, broader version.
+    local identity="$1" template="$2" seal=""
+    [ "${MF_SEALED:-0}" = 1 ] && seal=" sealed"
+    printf '# bioaf-managed: %s sha256=%s%s\n' "$identity" "$(_mf_sha256 < "$template")" "$seal"
     cat "$template"
 }
 
@@ -51,7 +54,7 @@ _mf_state() {
     if ${MF_PRIV:-} cmp -s "$dest" "$rendered"; then echo current; return; fi
     if ${MF_PRIV:-} grep -qx '# bioaf-managed: operator' "$dest"; then echo operator; return; fi
     first=$(${MF_PRIV:-} head -n 1 "$dest")
-    if [[ "$first" =~ ^#\ bioaf-managed:\ [^[:space:]]+\ sha256=([0-9a-f]{64})$ ]]; then
+    if [[ "$first" =~ ^#\ bioaf-managed:\ [^[:space:]]+\ sha256=([0-9a-f]{64})(\ sealed)?$ ]]; then
         marked_sha="${BASH_REMATCH[1]}"
         body_sha=$(${MF_PRIV:-} tail -n +2 "$dest" | _mf_sha256)
         if [ "$body_sha" = "$marked_sha" ]; then echo known; return; fi
@@ -73,96 +76,189 @@ _mf_quiet() {
     "$@" >> "$log" 2>&1
 }
 
-# shellcheck disable=SC2034  # MF_OUTCOME is read by the caller.
+# managed_file_reconcile <identity> <template> <dest> <legacy_sha256s> <validate_fn> <activate_fn> <detail_dir>
+#     One file: managed_files_reconcile with a single entry (validate gets the staged file; activate runs once).
 managed_file_reconcile() {
-    local identity="$1" template="$2" dest="$3" legacy="$4" validate_fn="$5" activate_fn="$6" detail_dir="$7"
-    local name="${identity//\//-}" rendered state staged previous had_previous=false log
+    MF_REACTIVATE_WITHOUT_PREVIOUS="${MF_REACTIVATE_WITHOUT_PREVIOUS:-1}" \
+        managed_files_reconcile "$7" "$5" "$6" - -- "$1" "$2" "$3" "$4"
+}
+
+# managed_files_reconcile <detail_dir> <validate_fn> <activate_fn> <verify_fn|-> -- <identity> <template> <dest> <legacy> [-- ...]
+#     A set of files that are only ever active together (a collector's config, filter and unit). Every file is
+#     classified first; any custom file stops the set unchanged (its candidate saved), an operator-managed one
+#     leaves the whole set to the operator, and a set that is entirely current changes nothing. Otherwise every
+#     file is rendered and staged, <validate_fn> gets every staged path at once (in entry order), each known file
+#     is backed up, all are installed, then <activate_fn> runs once with every destination and <verify_fn> (when
+#     not -) must confirm the running service. On any failure the whole previous set is restored (new files
+#     removed) and reactivated; with no previous file at all nothing is reactivated unless
+#     MF_REACTIVATE_WITHOUT_PREVIOUS=1 (a service that runs without the file, like the Ops Agent); MF_DEACTIVATE_FN,
+#     when set, is then called with every destination to stop what the failed activation started.
+#     MF_UNSAFE_FN, when set, is called with each previous file before it is reactivated: a 0 status means that
+#     predecessor must never run again (for example an older, broader collector config). Its replacement is then
+#     MF_FALLBACK_TEMPLATE rendered with the same identity (safe until the next reconcile), or, without one, the
+#     file is removed; the outcome is rolled_back_safe and the predecessor is kept at <dest>.bioaf-unsafe.
+#     Outcomes in MF_OUTCOME as for one file, plus rolled_back_safe; status 0 for unchanged, installed, migrated
+#     and operator_managed.
+# shellcheck disable=SC2034  # MF_OUTCOME is read by the caller.
+managed_files_reconcile() {
+    local detail_dir="$1" validate_fn="$2" activate_fn="$3" verify_fn="$4"
+    shift 4
+    local -a ids=() templates=() dests=() legacies=() states=() rendered=()
+    while [ "$#" -gt 0 ]; do
+        [ "$1" = -- ] && shift
+        ids+=("$1"); templates+=("$2"); dests+=("$3"); legacies+=("$4")
+        shift 4
+    done
+    local n="${#ids[@]}" i name log state any_previous=false all_current=true changed_known=false
     MF_OUTCOME=""
     ( umask 077; mkdir -p "$detail_dir" )
-    log="$detail_dir/$name.log"
-    if ! rendered=$(mktemp) || ! managed_file_render "$identity" "$template" > "$rendered"; then
-        MF_OUTCOME=install_failed
-        echo "Could not render $template, so $dest was not changed."
-        return 1
-    fi
-    state=$(_mf_state "$dest" "$rendered" "$legacy")
-
-    case "$state" in
-        current) MF_OUTCOME=unchanged; rm -f "$rendered"; return 0 ;;
-        operator)
-            MF_OUTCOME=operator_managed
-            echo "$dest is marked operator-managed; bioAF left it unchanged. It must stay compatible with what this release expects."
-            rm -f "$rendered"; return 0 ;;
-        custom)
-            MF_OUTCOME=custom
-            echo "$dest is not a file bioAF recognizes, so it was left unchanged."
-            if ( umask 077; cp "$rendered" "$detail_dir/$name.candidate" ) && chmod 600 "$detail_dir/$name.candidate"; then
-                if [ -t 1 ]; then ${MF_PRIV:-} diff -u "$dest" "$detail_dir/$name.candidate" || true; fi
-                echo "Merge $detail_dir/$name.candidate into it (or replace it), then rerun."
-            else
-                echo "The candidate could not be saved to $detail_dir; render it with managed_file_render, merge it, then rerun."
-            fi
-            echo "To keep your own file, add the line '# bioaf-managed: operator' to it."
-            rm -f "$rendered"; return 1 ;;
-    esac
-
-    staged="$dest.bioaf-staged"
-    previous="$dest.bioaf-previous"
-    # Every file operation is checked explicitly: callers run this on the left of `||`, where Bash
-    # ignores errexit, so a failed step must never fall through to activation or a success report.
-    if ! { ${MF_PRIV:-} mkdir -p "$(dirname "$dest")" \
-        && ${MF_PRIV:-} cp "$rendered" "$staged" \
-        && ${MF_PRIV:-} chmod 644 "$staged"; }; then
-        ${MF_PRIV:-} rm -f "$staged" 2>/dev/null || true
-        rm -f "$rendered"
-        MF_OUTCOME=install_failed
-        echo "Could not stage the new $dest, so nothing was changed."
-        return 1
-    fi
-    rm -f "$rendered"
-    if ! _mf_quiet "$log" "$validate_fn" "$staged"; then
-        ${MF_PRIV:-} rm -f "$staged"
-        MF_OUTCOME=invalid
-        echo "The new $dest did not pass validation, so nothing was changed. Details: $log"
-        return 1
-    fi
-    if [ "$state" = known ]; then
-        if ! ${MF_PRIV:-} cp -p "$dest" "$previous"; then
-            ${MF_PRIV:-} rm -f "$staged" 2>/dev/null || true
+    log="$detail_dir/${ids[0]//\//-}.log"
+    for ((i = 0; i < n; i++)); do
+        rendered[i]=$(mktemp) || { MF_OUTCOME=install_failed; echo "Could not render ${templates[i]}, so nothing was changed."; return 1; }
+        if ! managed_file_render "${ids[i]}" "${templates[i]}" > "${rendered[i]}"; then
+            rm -f "${rendered[@]}"
             MF_OUTCOME=install_failed
-            echo "Could not keep a copy of the current $dest, so nothing was changed."
+            echo "Could not render ${templates[i]}, so ${dests[i]} was not changed."
             return 1
         fi
-        had_previous=true
+        states[i]=$(_mf_state "${dests[i]}" "${rendered[i]}" "${legacies[i]}")
+        [ "${states[i]}" = current ] || all_current=false
+    done
+    if [ "$all_current" = true ]; then
+        MF_OUTCOME=unchanged; rm -f "${rendered[@]}"; return 0
     fi
-    if ! ${MF_PRIV:-} mv -f "$staged" "$dest"; then
-        ${MF_PRIV:-} rm -f "$staged" 2>/dev/null || true
-        MF_OUTCOME=install_failed
-        echo "Could not install the new $dest; the current one is unchanged and still active."
+    for ((i = 0; i < n; i++)); do
+        if [ "${states[i]}" = operator ]; then
+            MF_OUTCOME=operator_managed
+            echo "${dests[i]} is marked operator-managed; bioAF left it unchanged. It must stay compatible with what this release expects."
+            rm -f "${rendered[@]}"; return 0
+        fi
+    done
+    for ((i = 0; i < n; i++)); do
+        [ "${states[i]}" = custom ] || continue
+        name="${ids[i]//\//-}"
+        MF_OUTCOME=custom
+        echo "${dests[i]} is not a file bioAF recognizes, so it was left unchanged."
+        if ( umask 077; cp "${rendered[i]}" "$detail_dir/$name.candidate" ) && chmod 600 "$detail_dir/$name.candidate"; then
+            if [ -t 1 ]; then ${MF_PRIV:-} diff -u "${dests[i]}" "$detail_dir/$name.candidate" || true; fi
+            echo "Merge $detail_dir/$name.candidate into it (or replace it), then rerun."
+        else
+            echo "The candidate could not be saved to $detail_dir; render it with managed_file_render, merge it, then rerun."
+        fi
+        echo "To keep your own file, add the line '# bioaf-managed: operator' to it."
+        rm -f "${rendered[@]}"; return 1
+    done
+
+    # Stage every file (each checked: callers run this on the left of `||`, where Bash ignores errexit).
+    local -a staged=()
+    for ((i = 0; i < n; i++)); do
+        staged[i]="${dests[i]}.bioaf-staged"
+        if ! { ${MF_PRIV:-} mkdir -p "$(dirname "${dests[i]}")" \
+            && ${MF_PRIV:-} cp "${rendered[i]}" "${staged[i]}" \
+            && ${MF_PRIV:-} chmod 644 "${staged[i]}"; }; then
+            ${MF_PRIV:-} rm -f "${staged[@]}" 2>/dev/null || true
+            rm -f "${rendered[@]}"
+            MF_OUTCOME=install_failed
+            echo "Could not stage the new ${dests[i]}, so nothing was changed."
+            return 1
+        fi
+    done
+    rm -f "${rendered[@]}"
+    if ! _mf_quiet "$log" "$validate_fn" "${staged[@]}"; then
+        ${MF_PRIV:-} rm -f "${staged[@]}"
+        MF_OUTCOME=invalid
+        if [ "$n" -eq 1 ]; then
+            echo "The new ${dests[0]} did not pass validation, so nothing was changed. Details: $log"
+        else
+            echo "The new ${ids[0]%%/*} files did not pass validation, so nothing was changed. Details: $log"
+        fi
         return 1
     fi
-    if _mf_quiet "$log" "$activate_fn" "$dest"; then
-        [ "$state" = known ] && MF_OUTCOME=migrated || MF_OUTCOME=installed
+    for ((i = 0; i < n; i++)); do
+        [ "${states[i]}" = known ] || continue
+        any_previous=true
+        if ! ${MF_PRIV:-} cp -p "${dests[i]}" "${dests[i]}.bioaf-previous"; then
+            ${MF_PRIV:-} rm -f "${staged[@]}" 2>/dev/null || true
+            MF_OUTCOME=install_failed
+            echo "Could not keep a copy of the current ${dests[i]}, so nothing was changed."
+            return 1
+        fi
+        changed_known=true
+    done
+    local installed=0
+    for ((i = 0; i < n; i++)); do
+        if ! ${MF_PRIV:-} mv -f "${staged[i]}" "${dests[i]}"; then
+            ${MF_PRIV:-} rm -f "${staged[@]}" 2>/dev/null || true
+            MF_OUTCOME=install_failed
+            if [ "$installed" -eq 0 ]; then
+                echo "Could not install the new ${dests[i]}; the current one is unchanged and still active."
+                return 1
+            fi
+            echo "Could not install the new ${dests[i]}; restoring the files already replaced."
+            _mf_restore "$installed" || { MF_OUTCOME=rollback_failed; return 1; }
+            return 1
+        fi
+        installed=$((i + 1))
+    done
+    if _mf_quiet "$log" "$activate_fn" "${dests[@]}" \
+        && { [ "$verify_fn" = - ] || _mf_quiet "$log" "$verify_fn" "${dests[@]}"; }; then
+        [ "$changed_known" = true ] && MF_OUTCOME=migrated || MF_OUTCOME=installed
         return 0
     fi
 
-    echo "Activating the new $dest failed; restoring the previous one. Details: $log"
-    local restored=true
-    if [ "$had_previous" = true ]; then
-        ${MF_PRIV:-} mv -f "$previous" "$dest" || restored=false
+    if [ "$n" -eq 1 ]; then
+        echo "Activating the new ${dests[0]} failed; restoring the previous one. Details: $log"
     else
-        ${MF_PRIV:-} rm -f "$dest" || restored=false
+        echo "Activating the new ${ids[0]%%/*} files failed; restoring the previous ones. Details: $log"
     fi
-    if [ "$restored" = false ]; then
-        MF_OUTCOME=rollback_failed
-        echo "Could not restore the previous $dest; the new, failing one is still in place."
+    _mf_restore "$n" || { MF_OUTCOME=rollback_failed; return 1; }
+    if [ "$any_previous" = false ] && [ "${MF_REACTIVATE_WITHOUT_PREVIOUS:-0}" != 1 ]; then
+        MF_OUTCOME=activation_failed
+        # Nothing to go back to: MF_DEACTIVATE_FN (when set) stops whatever the failed activation started.
+        if [ -n "${MF_DEACTIVATE_FN:-}" ]; then _mf_quiet "$log" "$MF_DEACTIVATE_FN" "${dests[@]}" || true; fi
         return 1
     fi
-    if _mf_quiet "$log" "$activate_fn" "$dest"; then
-        MF_OUTCOME=activation_failed
+    if _mf_quiet "$log" "$activate_fn" "${dests[@]}"; then
+        [ "$MF_OUTCOME" = rolled_back_safe ] || MF_OUTCOME=activation_failed
     else
         MF_OUTCOME=rollback_failed
-        echo "Reactivating the previous $dest also failed. Details: $log"
+        echo "Reactivating the previous file set also failed. Details: $log"
     fi
     return 1
+}
+
+# _mf_restore <count>: put back the previous version of the first <count> entries of the running reconcile (or
+# remove a file that had none). An unsafe predecessor (MF_UNSAFE_FN) is replaced by its safe fallback instead,
+# and MF_OUTCOME becomes rolled_back_safe. Fails when any file could not be put back.
+_mf_restore() {
+    local count="$1" i dest previous ok=true fallback
+    for ((i = 0; i < count; i++)); do
+        dest="${dests[i]}"
+        previous="$dest.bioaf-previous"
+        if [ "${states[i]}" = known ]; then
+            if [ -n "${MF_UNSAFE_FN:-}" ] && "$MF_UNSAFE_FN" "$previous"; then
+                ${MF_PRIV:-} mv -f "$previous" "$dest.bioaf-unsafe" || ok=false
+                if [ -n "${MF_FALLBACK_TEMPLATE:-}" ]; then
+                    fallback=$(mktemp)
+                    if managed_file_render "${ids[i]}" "$MF_FALLBACK_TEMPLATE" > "$fallback" \
+                        && ${MF_PRIV:-} cp "$fallback" "$dest.bioaf-staged" && ${MF_PRIV:-} chmod 644 "$dest.bioaf-staged" \
+                        && ${MF_PRIV:-} mv -f "$dest.bioaf-staged" "$dest"; then :; else ok=false; fi
+                    rm -f "$fallback"
+                else
+                    ${MF_PRIV:-} rm -f "$dest" || ok=false
+                fi
+                MF_OUTCOME=rolled_back_safe
+                echo "The previous $dest collected more than this release allows, so it was not restored (kept at $dest.bioaf-unsafe)."
+                continue
+            fi
+            ${MF_PRIV:-} mv -f "$previous" "$dest" || ok=false
+        elif [ "${states[i]}" = absent ]; then
+            ${MF_PRIV:-} rm -f "$dest" || ok=false
+        fi
+        # A current file was reinstalled byte for byte: it is already the previous version.
+    done
+    if [ "$ok" = false ]; then
+        echo "Could not restore the previous file set; the new, failing files may still be in place."
+        return 1
+    fi
 }

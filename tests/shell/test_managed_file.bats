@@ -238,3 +238,129 @@ PRIV
     [[ "$output" == *"outcome=rollback_failed rc=1"* ]]
     [ "$(grep -c '^activate' "$T/calls")" -eq 1 ]
 }
+
+# ---------------------------------------------------------------------------
+# A file set (plan step 12, review round 1): validated together, installed together, activated once, verified,
+# and restored together. The activation double refuses to run unless every file of the set is in place, as
+# systemd does for a unit whose config is missing.
+# ---------------------------------------------------------------------------
+
+set_files() {
+    mkdir -p "$T/set"
+    printf 'conf: 2\n' > "$T/set/conf.tpl"; printf 'lua: 2\n' > "$T/set/lua.tpl"; printf 'unit: 2\n' > "$T/set/unit.tpl"
+}
+
+# run_set [validate_status] [verify_status] [activate statuses...]
+run_set() {
+    local validate_status="${1:-0}" verify_status="${2:-0}"; shift 2 || true
+    printf '%s\n' "$@" > "$T/activate_plan"
+    run bash -c "
+        source '$HELPER'
+        validate() {
+            echo \"validate \$#\" >> '$T/calls'
+            for f in \"\$@\"; do [ -s \"\$f\" ] || { echo 'missing staged file' >> '$T/calls'; return 9; }; done
+            return $validate_status
+        }
+        activate() {
+            local s; s=\$(head -1 '$T/activate_plan'); sed -i.bak 1d '$T/activate_plan'
+            for f in '$T/etc/c.conf' '$T/etc/c.lua' '$T/etc/c.service'; do
+                [ -e \"\$f\" ] || { echo 'activate with an incomplete set' >> '$T/calls'; return 5; }
+            done
+            echo \"activate \$(tail -1 '$T/etc/c.conf')\" >> '$T/calls'
+            return \${s:-0}
+        }
+        verify() { echo verify >> '$T/calls'; return $verify_status; }
+        MF_PRIV=''
+        managed_files_reconcile '$T/detail' validate activate verify \
+            -- c-config/v1 '$T/set/conf.tpl' '$T/etc/c.conf' '' \
+            -- c-lua/v1 '$T/set/lua.tpl' '$T/etc/c.lua' '' \
+            -- c-unit/v1 '$T/set/unit.tpl' '$T/etc/c.service' ''
+        rc=\$?
+        echo \"outcome=\$MF_OUTCOME rc=\$rc\"
+        exit \$rc
+    " </dev/null
+}
+
+@test "a fresh set is validated whole, installed whole and activated once" {
+    set_files
+    run_set 0 0
+    [ "$status" -eq 0 ] && [[ "$output" == *"outcome=installed"* ]]
+    [ "$(cat "$T/calls")" = "$(printf 'validate 3\nactivate conf: 2\nverify')" ]
+}
+
+@test "a set whose last file is rejected installs nothing and activates nothing" {
+    set_files
+    run_set 1 0
+    [ "$status" -ne 0 ] && [[ "$output" == *"outcome=invalid"* ]]
+    [ ! -e "$T/etc/c.conf" ] && [ ! -e "$T/etc/c.lua" ] && [ ! -e "$T/etc/c.service" ]
+    ! grep -q '^activate' "$T/calls"
+}
+
+@test "a fresh set whose activation fails is removed whole and never reactivated half-installed" {
+    set_files
+    run_set 0 0 1
+    [ "$status" -ne 0 ] && [[ "$output" == *"outcome=activation_failed"* ]]
+    [ ! -e "$T/etc/c.conf" ] && [ ! -e "$T/etc/c.lua" ] && [ ! -e "$T/etc/c.service" ]
+    ! grep -q 'incomplete set' "$T/calls"
+    [ "$(grep -c '^activate' "$T/calls")" -eq 1 ]
+}
+
+@test "a running service that fails verification restores the whole previous set and reactivates it" {
+    set_files
+    run_set 0 0
+    printf 'conf: 3\n' > "$T/set/conf.tpl"; printf 'unit: 3\n' > "$T/set/unit.tpl"; : > "$T/calls"
+    run_set 0 1 0 0
+    [ "$status" -ne 0 ] && [[ "$output" == *"outcome=activation_failed"* ]] || { echo "$output"; cat "$T/calls"; false; }
+    [ "$(tail -1 "$T/etc/c.conf")" = "conf: 2" ] && [ "$(tail -1 "$T/etc/c.service")" = "unit: 2" ]
+    [ "$(grep -c '^activate' "$T/calls")" -eq 2 ]
+    [ "$(sed -n 4p "$T/calls")" = "activate conf: 2" ]
+}
+
+@test "a failed set is retried cleanly and a healthy second pass changes nothing" {
+    set_files
+    run_set 0 0 1
+    : > "$T/calls"
+    run_set 0 0 0
+    [ "$status" -eq 0 ] && [[ "$output" == *"outcome=installed"* ]]
+    : > "$T/calls"
+    run_set 0 0
+    [[ "$output" == *"outcome=unchanged"* ]] && [ ! -s "$T/calls" ]
+}
+
+@test "an unsafe predecessor is never reactivated: the safe fallback is, and the predecessor is kept aside" {
+    printf 'collect: everything\n' > "$T/broad.yaml"
+    cp "$T/broad.yaml" "$DEST"
+    BROAD_SHA="$(shasum -a 256 < "$T/broad.yaml" | cut -d' ' -f1)"
+    printf 'collect: nothing\n' > "$T/fallback.yaml"
+    printf '%s\n' 1 0 > "$T/activate_plan"
+    run bash -c "
+        source '$HELPER'
+        validate() { return 0; }
+        activate() {
+            local s; s=\$(head -1 '$T/activate_plan'); sed -i.bak 1d '$T/activate_plan'
+            echo \"activate \$(tail -1 '$DEST')\" >> '$T/calls'; return \${s:-0}
+        }
+        unsafe() { grep -q 'everything' \"\$1\"; }
+        MF_PRIV='' MF_UNSAFE_FN=unsafe MF_FALLBACK_TEMPLATE='$T/fallback.yaml'
+        managed_file_reconcile test-config/v2 '$T/template.yaml' '$DEST' '$BROAD_SHA' validate activate '$T/detail'
+        echo \"outcome=\$MF_OUTCOME\"
+    " </dev/null
+    [[ "$output" == *"outcome=rolled_back_safe"* ]]
+    [ "$(cat "$T/calls")" = "$(printf 'activate   version: 2\nactivate collect: nothing')" ]
+    ! grep -q everything "$DEST"
+    grep -q everything "$DEST.bioaf-unsafe"
+    # The fallback carries this identity's marker: the next reconcile replaces it like any managed file.
+    head -1 "$DEST" | grep -q '^# bioaf-managed: test-config/v2 sha256='
+}
+
+@test "a sealed file is not recognized as their own by releases before step 12" {
+    run bash -c "source '$HELPER'; MF_SEALED=1 managed_file_render test-config/v3 '$T/template.yaml'"
+    printf '%s\n' "$output" > "$DEST"
+    head -1 "$DEST" | grep -q ' sealed$'
+    old="$T/old_managed_file.sh"
+    git -C "$BATS_TEST_DIRNAME/../.." show 703b76ac:installer/managed_file.sh > "$old"
+    run bash -c "source '$old'; _mf_state '$DEST' /dev/null ''"
+    [ "$output" = custom ]
+    run bash -c "source '$HELPER'; _mf_state '$DEST' /dev/null ''"
+    [ "$output" = known ]
+}
