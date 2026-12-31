@@ -55,6 +55,8 @@ def cluster(monkeypatch, mode_adapter_factory):
     monkeypatch.setattr(k8s_module.client, "AdmissionregistrationV1Api", lambda api_client=None: admission)
     # Owner-approved change (review round 2, finding 8): the reconcile reads its own identity first.
     monkeypatch.setattr(k8s_module.client, "AuthenticationV1Api", lambda api_client=None: admission)
+    # Owner-approved change (review round 3, finding 3): the Job enforcement probe, as a non-launcher.
+    monkeypatch.setattr(k8s_module, "_job_probe_client", lambda handle, user: admission)
     monkeypatch.setattr(k8s_module, "_on_eks", lambda: True)
     monkeypatch.setattr(k8s_module, "LOG_COLLECTOR_ROLLOUT_SECONDS", 0.2)
     monkeypatch.setattr(k8s_module, "LOG_COLLECTOR_POLL_SECONDS", 0.01)

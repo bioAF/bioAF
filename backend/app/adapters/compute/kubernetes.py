@@ -15,7 +15,7 @@ import logging
 import os
 import shlex
 import threading
-from types import MappingProxyType
+from types import MappingProxyType, SimpleNamespace
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -267,11 +267,39 @@ def _verified_binding(admission) -> str:
     return uid if isinstance(uid, str) else ""
 
 
+def _job_probe_client(handle, user: str):
+    """A BatchV1Api on the handle's own cluster configuration, impersonating ``user`` (a non-launcher), for the Job
+    enforcement probe. The backend's identity may impersonate (cluster admin); nothing is persisted (dry run)."""
+    probe = client.ApiClient(configuration=_bound_api(handle, lambda api_client: api_client).configuration)
+    probe.set_default_header("Impersonate-User", user)
+    return client.BatchV1Api(api_client=probe)
+
+
 def _policy_enforced(handle, namespace: str) -> bool:
-    """Whether the API server enforces bioAF's admission policy in ``namespace`` now: a server-side dry run of a pod
-    that claims a Job's ownership and runs the head container (persisting nothing) must be refused by that policy.
-    Polled until ``LOG_COLLECTOR_ENFORCEMENT_SECONDS``. Blocking."""
+    """Whether the API server enforces bioAF's admission policy in ``namespace`` now, for everything an export
+    relies on (review round 3, finding 3): server-side dry runs (persisting nothing) of a pod that claims a Job's
+    ownership with the head container, and of a Job created by the pipeline runner (not a launcher), must both be
+    refused by that policy. Polled until ``LOG_COLLECTOR_ENFORCEMENT_SECONDS``. Blocking."""
     from app.adapters.compute import log_collector as lc
+
+    runner = f"system:serviceaccount:{namespace}:{PIPELINE_RUNNER_SERVICE_ACCOUNT}"
+    job = {
+        "apiVersion": "batch/v1",
+        "kind": "Job",
+        "metadata": {"generateName": "bioaf-enforcement-probe-", "namespace": namespace},
+        "spec": {
+            "template": {
+                "spec": {"restartPolicy": "Never", "containers": [{"name": lc.HEAD_CONTAINER, "image": lc.IMAGE}]}
+            }
+        },
+    }
+
+    def refused(create) -> bool:
+        try:
+            create()
+        except ApiException as exc:
+            return exc.status in (400, 403, 422) and lc.POLICY_NAME in str(exc.body or exc.reason or "")
+        return False
 
     probe = {
         "apiVersion": "v1",
@@ -291,13 +319,16 @@ def _policy_enforced(handle, namespace: str) -> bool:
         },
         "spec": {"restartPolicy": "Never", "containers": [{"name": lc.HEAD_CONTAINER, "image": lc.IMAGE}]},
     }
+    jobs = _job_probe_client(handle, runner)
     deadline = time.monotonic() + LOG_COLLECTOR_ENFORCEMENT_SECONDS
     while True:
-        try:
-            handle.core.create_namespaced_pod(namespace, probe, dry_run="All", _request_timeout=(10, 30))
-        except ApiException as exc:
-            if exc.status in (400, 403, 422) and lc.POLICY_NAME in str(exc.body or exc.reason or ""):
-                return True
+        pod_refused = refused(
+            lambda: handle.core.create_namespaced_pod(namespace, probe, dry_run="All", _request_timeout=(10, 30))
+        )
+        if pod_refused and refused(
+            lambda: jobs.create_namespaced_job(namespace, job, dry_run="All", _request_timeout=(10, 30))
+        ):
+            return True
         if time.monotonic() >= deadline:
             return False
         time.sleep(LOG_COLLECTOR_POLL_SECONDS)
@@ -307,9 +338,20 @@ class _NoLaunchAuthority(Exception):
     """The bound handle is not bioAF's launcher identity (its access entry lacks the launcher group)."""
 
 
+def _bound_api(handle, api_class):
+    """An SDK API class on the operation's own bound API client (review round 3, finding 1). A handle without one is
+    refused: the SDK's default configuration (``http://localhost``) is never used in its place."""
+    api_client = getattr(handle, "api_client", None)
+    if api_client is None:
+        from app.adapters.kubernetes.connection import ClusterTargetMismatch
+
+        raise ClusterTargetMismatch("the operation has no API client bound to its cluster")
+    return api_class(api_client=api_client)
+
+
 def _identity_groups(handle) -> list[str]:
     """The groups the bound handle authenticates with, as the API server sees them (SelfSubjectReview)."""
-    review = client.AuthenticationV1Api(api_client=handle.api_client).create_self_subject_review(
+    review = _bound_api(handle, client.AuthenticationV1Api).create_self_subject_review(
         {"apiVersion": "authentication.k8s.io/v1", "kind": "SelfSubjectReview"}, _request_timeout=(10, 30)
     )
     user = getattr(getattr(review, "status", None), "user_info", None)
@@ -456,7 +498,7 @@ class _BoundTarget:
 
     async def __call__(self):
         if self.handle is None:
-            handle = self._given or await self._provider._acquire(core=True, rbac=True, apps=True)
+            handle = self._given or await self._provider._acquire(core=True, rbac=True, apps=True, api=True)
             bound = getattr(handle, "config", None) or {}
             if bound and any(
                 _configured_value(bound.get(key)) != _configured_value(self._cfg.get(key)) for key in _TARGET_KEYS
@@ -1214,7 +1256,7 @@ class KubernetesComputeProvider(ComputeProvider):
             await self.ensure_pipeline_namespace(
                 namespace, gcp_sa_email=_configured_value(cfg.get("pipeline_runner_role_arn")), handle=handle
             )
-            admission = client.AdmissionregistrationV1Api(api_client=handle.api_client)
+            admission = _bound_api(handle, client.AdmissionregistrationV1Api)
             changed, manifests = await asyncio.to_thread(_apply_log_collector, handle, admission, build)
             desired = manifests["daemon_set"]["metadata"]["annotations"][lc.REVISION_ANNOTATION]
             state, eligible, ready = await self._log_collector_rollout(handle, desired)
@@ -1441,7 +1483,8 @@ class KubernetesComputeProvider(ComputeProvider):
 
     def _get_k8s_version_client(self, api_client=None):
         """A Kubernetes VersionApi client, on the pass's bound client when given. Tests mock this method."""
-        return client.VersionApi(api_client=api_client or self._gke.get_api_client())
+        # The pass's bound client only (review round 3, finding 1): never the connection's current one.
+        return _bound_api(SimpleNamespace(api_client=api_client), client.VersionApi)
 
     _autoscaler_ready = False
     _autoscaler_ready_for: tuple | None = None
@@ -2544,7 +2587,7 @@ class KubernetesComputeProvider(ComputeProvider):
 
         return rows.get("gcp_credential_source") or "vm_default", rows.get("gcp_service_account_key", "")
 
-    def _ensure_gcs_secret(self, namespace: str, credential_source: str, sa_key: str) -> bool:
+    def _ensure_gcs_secret(self, namespace: str, credential_source: str, sa_key: str, core_client) -> bool:
         """Create a K8s Secret with the GCP SA key for GCS access.
 
         Only mounts a key file when ``credential_source == "service_account_key"``
@@ -2559,7 +2602,7 @@ class KubernetesComputeProvider(ComputeProvider):
         if credential_source != "service_account_key" or not sa_key:
             return False
 
-        core_client = self._get_k8s_core_client()
+        # ``core_client``: the launch's, acquired on its verified cluster (review round 3, finding 2).
         secret_name = "bioaf-gcs-sa-key"
 
         try:
@@ -2583,7 +2626,7 @@ class KubernetesComputeProvider(ComputeProvider):
         logger.info("Created GCS SA key secret in %s", namespace)
         return True
 
-    def _ensure_ssh_key_secret(self, namespace: str, run_id: int | str, ssh_private_key: str) -> str:
+    def _ensure_ssh_key_secret(self, namespace: str, run_id: int | str, ssh_private_key: str, core_client) -> str:
         """Create a per-run K8s Secret with an SSH private key for git clone access.
 
         Returns the K8s resource name so callers can mount it.
@@ -2592,7 +2635,7 @@ class KubernetesComputeProvider(ComputeProvider):
 
         from kubernetes.client.rest import ApiException
 
-        core_client = self._get_k8s_core_client()
+        # ``core_client``: the launch's, acquired on its verified cluster (review round 3, finding 2).
         resource_name = f"bioaf-ssh-key-{run_id}"
 
         try:
@@ -2675,7 +2718,13 @@ class KubernetesComputeProvider(ComputeProvider):
             # SA key fresh from platform_config so a key saved or rotated through
             # the Settings UI takes effect without a backend restart.
             credential_source, sa_key = await self._read_gcp_credentials()
-            has_gcs_secret = await k8s_call(self._ensure_gcs_secret, namespace, credential_source, sa_key)
+            has_gcs_secret = False
+            if credential_source == "service_account_key" and sa_key:
+                # Refused when the connection left the launch's cluster (review round 3, finding 2).
+                staging = await self._acquire_on(handle, core=True)
+                has_gcs_secret = await k8s_call(
+                    self._ensure_gcs_secret, namespace, credential_source, sa_key, staging.core
+                )
 
         # Nextflow's iGenomes policy is unchanged: it still follows the configured runner role.
         on_aws = bool(runner_role_arn and runner_role_arn != "null")
@@ -2703,7 +2752,8 @@ class KubernetesComputeProvider(ComputeProvider):
         # Custom pipeline: SSH key secret for its init steps (e.g., git clone).
         # Created before the Job; a Job the API then rejects leaves it behind.
         if isinstance(spec, CustomCommandJobSpec) and spec.ssh_private_key:
-            await k8s_call(self._ensure_ssh_key_secret, namespace, spec.run_id, spec.ssh_private_key)
+            staging = await self._acquire_on(handle, core=True)  # refused when the connection left the launch's cluster
+            await k8s_call(self._ensure_ssh_key_secret, namespace, spec.run_id, spec.ssh_private_key, staging.core)
 
         # The stage container runs the storage backend's CLI image (CopyStager seam);
         # GCS -> google/cloud-sdk:slim.
@@ -2746,7 +2796,7 @@ class KubernetesComputeProvider(ComputeProvider):
             result["job_uid"] = job_uid
         return result
 
-    async def _launch_authority(self, handle=None) -> str | None:
+    async def _launch_authority(self, handle) -> str | None:
         """The workload log collector's launch authority for a new Job (review round 2, finding 8), read through the
         launch's own handle with the one binding verification (``_verified_binding``): bioAF's admission policy
         binding's UID on EKS, else None (GKE collects natively; without bioAF's binding the Job is launched
@@ -2754,10 +2804,7 @@ class KubernetesComputeProvider(ComputeProvider):
         if not _on_eks():
             return None
         try:
-            api_client = getattr(handle, "api_client", None) if handle is not None else None
-            if api_client is None:
-                api_client = await k8s_call(self._gke.get_api_client)
-            admission = client.AdmissionregistrationV1Api(api_client=api_client)
+            admission = _bound_api(handle, client.AdmissionregistrationV1Api)
             uid = await asyncio.to_thread(_verified_binding, admission)
         except Exception as exc:
             logger.warning(

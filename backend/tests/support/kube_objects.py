@@ -96,8 +96,10 @@ class KubeObjects:
         # Who the bound handle authenticates as (SelfSubjectReview): bioAF's backend, in the launcher group.
         self.identity_groups = ["bioaf:launchers", "system:authenticated"]
         self.identity_error: Exception | None = None
-        # A server-side dry run of a pod the admission policy forbids: refused once the policy is enforced.
+        # A server-side dry run of a pod, or of a Job by a non-launcher, the admission policy forbids: refused once the
+        # policy is enforced for that kind.
         self.policy_enforced = True
+        self.jobs_enforced = True
 
     # --- what a test reads and changes ---------------------------------------------------------------------
 
@@ -146,7 +148,7 @@ class KubeObjects:
             values["dry_run"] = kwargs["dry_run"]
         if verb == "create" and values.get("dry_run"):
             self.calls.append(("dry-run", kind, name or ""))
-            if kind == "Pod" and self.policy_enforced:
+            if (kind == "Pod" and self.policy_enforced) or (kind == "Job" and self.jobs_enforced):
                 exc = ApiException(status=422, reason="Invalid")
                 exc.body = (
                     '{"message": "ValidatingAdmissionPolicy \'bioaf-pipeline-head-identity\' with binding '

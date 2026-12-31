@@ -292,3 +292,52 @@ async def test_the_autoscaler_takes_its_input_revision_on_every_pass(cluster):
     before = _restart(cluster, AUTOSCALER)
     await _pass(cluster)
     assert _restart(cluster, AUTOSCALER) != before
+
+
+# --- Review round 3, findings 3 and 4: effective Job scope; no rollout from an unverified input ----------------
+
+
+async def test_a_policy_that_excludes_jobs_is_drift_and_is_repaired(cluster):
+    await _healthy(cluster)
+    key = ("ValidatingAdmissionPolicy", None, lc.POLICY_NAME)
+    constraints = cluster.get(*key)["spec"]["matchConstraints"]
+    batch = next(r for r in constraints["resourceRules"] if "jobs" in r["resources"])
+    constraints["excludeResourceRules"] = [copy.deepcopy(batch)]
+    _, result = await _pass(cluster)
+    assert not cluster.get(*key)["spec"]["matchConstraints"].get("excludeResourceRules"), cluster.writes()
+    assert result.state is ClusterComponentState.CURRENT
+
+
+async def test_a_policy_rule_narrowed_to_fewer_operations_is_drift(cluster):
+    await _healthy(cluster)
+    key = ("ValidatingAdmissionPolicy", None, lc.POLICY_NAME)
+    rules = cluster.get(*key)["spec"]["matchConstraints"]["resourceRules"]
+    wanted = copy.deepcopy(rules)
+    next(r for r in rules if "jobs" in r["resources"])["operations"] = ["CREATE"]
+    for rule in rules:
+        rule["scope"] = "*"  # the API server's default, allowed
+    await _pass(cluster)
+    stored = cluster.get(*key)["spec"]["matchConstraints"]["resourceRules"]
+    assert [{k: v for k, v in r.items() if k != "scope"} for r in stored] == wanted
+
+
+@pytest.mark.parametrize("fresh", [False, True], ids=["existing", "new"])
+async def test_no_rollout_from_an_input_already_replaced_before_the_write(cluster, fresh):
+    """The reviewer's probe: the ConfigMap is replaced by another owner right after bioAF repaired it; neither an
+    existing DaemonSet is patched nor a missing one created from it."""
+    await _healthy(cluster)
+    if fresh:
+        del cluster.objects[DS]
+    cluster.get("ConfigMap", lc.NAMESPACE, lc.NAME)["data"]["fluent-bit.conf"] = "fixture drift"
+
+    def replace_config(verb, kind, name, body):
+        if kind == "ConfigMap":
+            other = copy.deepcopy(body)
+            other["metadata"].update(uid="replacement", labels={"team": "ops"})
+            other["data"]["fluent-bit.conf"] = "foreign input"
+            cluster.put(kind, lc.NAMESPACE, other)
+
+    cluster.on_write = replace_config
+    _, result = await _pass(cluster)
+    assert result.state is ClusterComponentState.FAILED
+    assert not [w for w in cluster.writes() if w[1] == "DaemonSet"]

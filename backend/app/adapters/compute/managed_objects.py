@@ -131,6 +131,9 @@ EXACT: dict[str, tuple[tuple[str, ...], ...]] = {
         ("spec", "failurePolicy"),
         ("spec", "matchConstraints", "namespaceSelector"),
         ("spec", "matchConstraints", "objectSelector"),
+        # Exclusions take precedence over inclusions (review round 3, finding 3): both are owned exactly.
+        ("spec", "matchConstraints", "resourceRules"),
+        ("spec", "matchConstraints", "excludeResourceRules"),
     ),
     "ValidatingAdmissionPolicyBinding": (
         ("spec", "policyName"),
@@ -173,7 +176,8 @@ def _empty(value: Any) -> bool:
 
 def _normalized(actual: Any, kind: str) -> Any:
     """``actual`` without the API server's known defaults inside owned exact fields: a ServiceAccount subject's
-    ``apiGroup: ""`` (found in kind). Nothing else is excused; an empty string elsewhere is a value."""
+    ``apiGroup: ""`` (found in kind) and an admission rule's ``scope: "*"``. Nothing else is excused; an empty string
+    elsewhere is a value."""
     if kind in ("RoleBinding", "ClusterRoleBinding") and isinstance(actual, Mapping):
         subjects = actual.get("subjects")
         if isinstance(subjects, list):
@@ -183,6 +187,14 @@ def _normalized(actual: Any, kind: str) -> Any:
                 if isinstance(s, Mapping)
                 else s
                 for s in subjects
+            ]
+    if kind == "ValidatingAdmissionPolicy" and isinstance(actual, Mapping):
+        constraints = (actual.get("spec") or {}).get("matchConstraints")
+        if isinstance(constraints, Mapping) and isinstance(constraints.get("resourceRules"), list):
+            actual = copy.deepcopy(dict(actual))
+            actual["spec"]["matchConstraints"]["resourceRules"] = [
+                {k: v for k, v in r.items() if not (k == "scope" and v == "*")} if isinstance(r, Mapping) else r
+                for r in constraints["resourceRules"]
             ]
     return actual
 
@@ -303,7 +315,7 @@ def reconcile_managed(objects: list[ManagedObject], *, owned: Callable[[dict], b
     writes = 0
     effective: list[dict] = []
     for obj, existing in zip(objects, found):
-        desired = _with_inputs(obj, objects) if obj.restart_for else obj.desired
+        desired = _with_inputs(obj, objects, owned) if obj.restart_for else obj.desired
         effective.append(desired)
         try:
             if existing is None:
@@ -324,14 +336,19 @@ def reconcile_managed(objects: list[ManagedObject], *, owned: Callable[[dict], b
     return writes
 
 
-def _with_inputs(workload: ManagedObject, objects: list[ManagedObject]) -> dict:
+def _with_inputs(workload: ManagedObject, objects: list[ManagedObject], owned: Callable[[dict], bool]) -> dict:
     """Rule 6: the workload's desired state with its inputs' revision on the pod template, from the inputs as the
-    cluster holds them now (earlier in ``objects``, so already reconciled in this pass)."""
+    cluster holds them now (earlier in ``objects``, so already reconciled in this pass). Each input must still be
+    bioAF's and as desired before the workload is written from it (review round 3, finding 4): one replaced or changed
+    since its reconcile stops the pass before the workload is touched."""
     versions = []
     for obj in objects:
         if obj is workload or obj.kind not in workload.restart_for:
             continue
-        meta = ((_read(obj) or {}).get("metadata")) or {}
+        now = _read(obj)
+        if now is None or not owned(now) or out_of_date(now, obj.desired, obj.kind):
+            raise ManagedObjectConflict(obj.kind)
+        meta = now.get("metadata") or {}
         versions.append(f"{obj.kind}/{meta.get('name')}={meta.get('uid')}:{meta.get('resourceVersion')}")
     desired = copy.deepcopy(workload.desired)
     template = desired.setdefault("spec", {}).setdefault("template", {}).setdefault("metadata", {})

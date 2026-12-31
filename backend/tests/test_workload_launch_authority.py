@@ -152,7 +152,9 @@ async def test_an_eks_launch_reads_the_bindings_uid(monkeypatch):
     monkeypatch.setattr(k8s_module, "_on_eks", lambda: True)
     monkeypatch.setattr(k8s_module.client, "AdmissionregistrationV1Api", lambda api_client=None: admission)
     provider._gke = SimpleNamespace(get_api_client=lambda: object())
-    assert await provider._launch_authority() == "binding-uid"
+    assert (
+        await provider._launch_authority(SimpleNamespace(api_client=object())) == "binding-uid"
+    )  # owner-approved (round 3): the launch's handle
 
 
 @pytest.mark.asyncio
@@ -172,7 +174,9 @@ async def test_without_bioafs_binding_a_launch_carries_no_authority(monkeypatch,
     monkeypatch.setattr(k8s_module, "_on_eks", lambda: True)
     monkeypatch.setattr(k8s_module.client, "AdmissionregistrationV1Api", lambda api_client=None: admission)
     provider._gke = SimpleNamespace(get_api_client=lambda: object())
-    assert await provider._launch_authority() is None
+    assert (
+        await provider._launch_authority(SimpleNamespace(api_client=object())) is None
+    )  # owner-approved (round 3): the launch's handle
 
 
 @pytest.mark.asyncio
@@ -182,7 +186,9 @@ async def test_a_gke_launch_reads_nothing(monkeypatch):
     provider = KubernetesComputeProvider.__new__(KubernetesComputeProvider)
     monkeypatch.setattr(k8s_module, "_on_eks", lambda: False)
     monkeypatch.setattr(k8s_module.client, "AdmissionregistrationV1Api", AsyncMock(side_effect=AssertionError))
-    assert await provider._launch_authority() is None
+    assert (
+        await provider._launch_authority(SimpleNamespace(api_client=object())) is None
+    )  # owner-approved (round 3): the launch's handle
 
 
 def test_the_manifest_builder_labels_the_head_pod_with_the_authority():
@@ -231,3 +237,15 @@ async def test_the_collector_is_configured_only_once_the_policy_is_enforced(clus
     result = await _reconcile(cluster)
     assert result.state is not ClusterComponentState.FAILED
     assert ("create", "DaemonSet", lc.NAME) in cluster.writes()
+
+
+@pytest.mark.asyncio
+async def test_a_policy_not_enforced_for_jobs_is_not_trusted(cluster, monkeypatch):
+    """Review round 3, finding 3: the probe covers what the policy guards for exports: Job launches as well."""
+    monkeypatch.setattr(k8s_module, "LOG_COLLECTOR_ENFORCEMENT_SECONDS", 0.05)
+    monkeypatch.setattr(k8s_module, "LOG_COLLECTOR_POLL_SECONDS", 0.01)
+    cluster.jobs_enforced = False
+    result = await _reconcile(cluster)
+    assert result.failure is ClusterComponentFailure.LAUNCH_AUTHORITY
+    assert ("create", "DaemonSet", lc.NAME) not in cluster.writes()
+    assert {kind for verb, kind, _ in cluster.calls if verb == "dry-run"} == {"Pod", "Job"}

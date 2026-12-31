@@ -126,3 +126,56 @@ async def test_a_handle_naming_other_component_identities_is_a_target_change(clu
     assert autoscaler.state is ClusterComponentState.FAILED
     assert autoscaler.failure is ClusterComponentFailure.TARGET_CHANGED
     assert cluster.writes() == []
+
+
+# --- Review round 3, finding 1: the installed SDK's clients are the bound cluster's, never its defaults ----------
+
+import socket  # noqa: E402
+
+from kubernetes import client as k8s_client  # noqa: E402
+
+from app.adapters.compute import kubernetes as k8s_module  # noqa: E402
+from app.adapters.compute.kubernetes import KubernetesComputeProvider  # noqa: E402
+from app.adapters.kubernetes.connection import ClusterTargetMismatch  # noqa: E402
+from app.settings_contract import ComputeMode  # noqa: E402
+
+
+@pytest.fixture
+def sdk_provider(monkeypatch, mode_adapter_factory):
+    """Production acquisition over the installed SDK, intercepted before any network traffic (the reviewer's probe)."""
+
+    def refuse(*args, **kwargs):
+        pytest.fail("a network operation in an offline check")
+
+    monkeypatch.setattr(socket.socket, "connect", refuse)
+    provider = mode_adapter_factory(KubernetesComputeProvider, mode=ComputeMode.KUBERNETES)
+    provider._cluster_config = dict(CFG)
+    api = k8s_client.ApiClient(k8s_client.Configuration(host="https://fixture.invalid"))
+    provider._gke._entry = (api, ("", ""))
+    monkeypatch.setattr(provider._gke, "get_api_client", lambda: api)
+    calls = []
+
+    def intercept(selected, resource_path, method, *args, **kwargs):
+        calls.append((resource_path, selected.configuration.host, selected is api))
+        raise k8s_client.ApiException(status=403)
+
+    monkeypatch.setattr(k8s_client.ApiClient, "call_api", intercept)
+    return provider, api, calls
+
+
+async def test_a_component_pass_reads_identity_and_admission_through_its_bound_client(sdk_provider):
+    provider, api, calls = sdk_provider
+    handle = await k8s_module._BoundTarget(provider, CFG)()
+    assert handle.core.api_client is api and handle.api_client is api
+    with pytest.raises(k8s_client.ApiException):
+        k8s_module._identity_groups(handle)
+    with pytest.raises(k8s_client.ApiException):
+        k8s_module._verified_binding(k8s_module._bound_api(handle, k8s_client.AdmissionregistrationV1Api))
+    assert len(calls) == 2 and all(bound for _, _, bound in calls), calls
+
+
+async def test_a_handle_without_its_api_client_is_refused_never_given_the_sdk_default():
+    from app.adapters.kubernetes.connection import ClusterHandle
+
+    with pytest.raises(ClusterTargetMismatch):
+        k8s_module._bound_api(ClusterHandle(instance="x"), k8s_client.AuthenticationV1Api)

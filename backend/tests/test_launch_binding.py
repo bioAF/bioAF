@@ -153,3 +153,46 @@ async def test_a_binding_narrowed_to_some_resources_is_no_launch_authority(launc
     [key] = [k for k in launch.a.store.objects if k[0] == "Job"]
     labels = launch.a.store.get(*key)["spec"]["template"]["metadata"].get("labels") or {}
     assert lc.AUTHORITY_LABEL not in labels
+
+
+# --- Review round 3, finding 2: credentials are staged only on the launch's cluster ----------------------------
+
+from dataclasses import replace  # noqa: E402
+from unittest.mock import MagicMock  # noqa: E402
+
+from kubernetes import client as k8s_client  # noqa: E402
+
+
+@pytest.mark.parametrize("eks", [True, False], ids=["ssh", "gcs"])
+@pytest.mark.parametrize("swap", [False, True], ids=["stable", "refresh"])
+async def test_credentials_stay_on_the_launch_cluster(launch, monkeypatch, eks, swap):
+    """The reviewer's probe: the connection moves to B after the runner check; no Secret may be read or written
+    on B, and on a stable connection the Secret is staged once on A."""
+    p = launch.provider
+    monkeypatch.setattr(k8s_module, "_on_eks", lambda: eks)
+    connection = p._gke.acquire.__self__
+    clients = {name: MagicMock() for name in ("a", "b")}
+    for name, target in (("a", launch.a), ("b", launch.b)):
+        core = clients[name]
+        core.read_namespaced_secret.side_effect = k8s_client.ApiException(status=404)
+        target.api.read_namespaced_secret = core.read_namespaced_secret
+        target.api.create_namespaced_secret = core.create_namespaced_secret
+    monkeypatch.setattr(p, "_get_k8s_core_client", lambda: clients[connection.current.cfg["gke_cluster_name"]])
+
+    async def after_runner_check(**kwargs):
+        if swap:
+            connection.current = launch.b
+
+    p._ensure_autoscaler_if_aws = after_runner_check
+    p._read_gcp_credentials = AsyncMock(return_value=("service_account_key", "synthetic marker"))
+    spec = replace(_spec(), ssh_private_key="synthetic marker" if eks else None)
+    if swap:
+        with pytest.raises((PipelineRunnerIdentityError, ClusterTargetMismatch)):
+            await p._k8s_submit_job(spec)
+        assert not launch.b.store.writes()
+        assert not [w for w in launch.a.store.writes() if w[1] == "Job"]
+    else:
+        await p._k8s_submit_job(spec)
+        assert clients["a"].create_namespaced_secret.call_count == 1
+    assert clients["b"].create_namespaced_secret.call_count == 0
+    assert clients["b"].read_namespaced_secret.call_count == 0

@@ -130,24 +130,30 @@ bind(BACKEND_USER)
 
 
 def provider() -> KubernetesComputeProvider:
+    """The shipped provider over the production acquisition (review round 3, finding 1): only the connection's cached
+    client is the fixture's (the kind API client, as the current backend identity); every handle, its API client
+    included, is acquired by the provider's own code, never handed in."""
     p = KubernetesComputeProvider(mode=ComputeMode.KUBERNETES)
     p._pod_identity_provider = EksIrsaPodIdentityProvider()
-    p._cluster_config = dict(CFG)
-
-    async def acquire(**_kw):
-        return handle
 
     async def load(force=False):
-        return dict(CFG)
+        return dict(CURRENT["cfg"])
 
-    p._acquire = acquire
     p._gke.load_cluster_config = load
-    p._gke.get_api_client = lambda: handle.api_client
+    connect(p)
     return p
+
+
+def connect(p) -> None:
+    """Point the connection at the current backend identity's client and configuration."""
+    p._cluster_config = dict(CURRENT["cfg"])
+    p._gke._entry = (handle.api_client, ("", ""))
+    p._gke.get_api_client = lambda: handle.api_client
 
 
 async def reconcile(p, cfg=None):
     """One collector pass through the shipped entry point, bound to the current backend identity."""
+    connect(p)
     cfg = dict(cfg or CURRENT["cfg"])
     return await p._reconcile_workload_log_collector(cfg, target=kmod._BoundTarget(p, cfg))
 
@@ -263,7 +269,8 @@ async def run_production_head(p, run_id: int, marker: str) -> tuple[str, str]:
     from app.adapters.job_specs import CustomCommandJobSpec
 
     name = f"bioaf-pipeline-{run_id}-1"
-    authority = await p._launch_authority()
+    connect(p)
+    authority = await p._launch_authority(await p._acquire(batch=True, api=True))
     if not authority:
         fail("the backend's launch read no launch authority")
     spec = CustomCommandJobSpec(run_id=run_id, pipeline_name="kind", container_image=IMAGE, command=("sh", "-c", f"echo {marker}"))
@@ -372,7 +379,7 @@ async def main() -> None:
     if first.state is not ClusterComponentState.CURRENT or not first.changed:
         fail("the first install on a cluster with an eligible node did not become current", result=first.model_dump())
     AUTHORITY["uid"] = kubectl("get", "validatingadmissionpolicybinding", lc.POLICY_NAME, "-o", "jsonpath={.metadata.uid}").stdout.strip()
-    if not AUTHORITY["uid"] or await p._launch_authority() != AUTHORITY["uid"]:
+    if not AUTHORITY["uid"] or await p._launch_authority(await p._acquire(batch=True, api=True)) != AUTHORITY["uid"]:
         fail("the launch authority is not the binding's UID", authority=AUTHORITY["uid"])
 
     # The reconcile verified enforcement before configuring the collector: the very first attempt is refused.

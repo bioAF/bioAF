@@ -1,0 +1,10 @@
+{
+  "description": "The workload and host log collector: one pinned AWS for Fluent Bit image (by digest) and the CloudWatch Logs output settings both collectors share. Read by the EKS manifests (app/adapters/compute/log_collector.py), the host policy (installer/host_log_policy.py renders docker/fluent-bit-host.conf), ./bioaf (the host unit) and the fixtures.",
+  "image": "public.ecr.aws/aws-observability/aws-for-fluent-bit@sha256:940db66f2f06d89f11b32e45b1f7a655f0735bcd10a6ef3bdeec9a2bc3a008e7",
+  "version": "3.6.0",
+  "output": {
+    "retry_limit": 3,
+    "workers": 1,
+    "storage_total_limit_size": "256M"
+  }
+}
