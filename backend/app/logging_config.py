@@ -24,9 +24,13 @@ import threading
 import time
 import urllib.request
 from dataclasses import dataclass
+from pathlib import Path
 from datetime import datetime, timezone
 from collections.abc import Callable
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from app.adapters.observability.base import DirectLogHandler
 
 from app.config import settings
 
@@ -239,6 +243,28 @@ def get_app_logger(name: str) -> logging.Logger:
 _owned: dict[str, logging.Handler] = {}
 
 
+# The application record's one definition (review round 2, finding 10), read by the host collectors' policy too
+# (installer/host_log_policy.py): key order, required keys, the fields key and how deep fields may nest.
+_RECORD_SCHEMA = json.loads((Path(__file__).resolve().parent / "log_record_schema.json").read_text())
+RECORD_KEYS: tuple[str, ...] = tuple(_RECORD_SCHEMA["keys"])
+RECORD_FIELDS: str = _RECORD_SCHEMA["fields"]
+RECORD_FIELDS_DEPTH: int = int(_RECORD_SCHEMA["fields_depth"])
+
+
+def _within_depth(value: Any, depth: int) -> Any:
+    """``value`` nested at most ``depth`` levels; a container at the limit becomes its JSON text, so a diagnostic
+    deeper than the schema allows is kept (as text) instead of making the host withhold the whole record."""
+    if isinstance(value, dict):
+        if depth <= 0:
+            return _dumps(value)
+        return {key: _within_depth(item, depth - 1) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        if depth <= 0:
+            return _dumps(list(value))
+        return [_within_depth(item, depth - 1) for item in value]
+    return value
+
+
 class JsonFormatter(logging.Formatter):
     """One JSON object per record, on one physical line.
 
@@ -284,8 +310,10 @@ class JsonFormatter(logging.Formatter):
         if record.stack_info:
             entry["stack"] = self.formatStack(record.stack_info)
         if fields:
-            entry["fields"] = fields
-        return entry
+            # One level is the fields object itself; its contents get the rest of the schema's depth.
+            bounded = {key: _within_depth(value, RECORD_FIELDS_DEPTH - 1) for key, value in fields.items()}
+            entry[RECORD_FIELDS] = json.loads(_dumps(bounded))
+        return {key: entry[key] for key in RECORD_KEYS if key in entry}
 
 
 def _dumps(entry: dict[str, Any]) -> str:
@@ -571,7 +599,6 @@ class _DirectSinkListener(logging.handlers.QueueListener):
         self.admission = admission
         self.stopping = threading.Event()
         self.drain_until = 0.0
-        self.failed = threading.local()  # a plain handler's handleError during the current delivery
 
     def start(self) -> None:
         self._thread = threading.Thread(target=self._monitor, name=DIRECT_SINK_THREAD, daemon=True)
@@ -623,15 +650,9 @@ class _DirectSinkListener(logging.handlers.QueueListener):
                 admission.queued_bytes -= size
             admission.health.report()
 
-    def _deliver(self, inner: logging.Handler, record: logging.LogRecord):
-        from app.adapters.observability.base import DeliveryResult, DirectLogHandler
-
-        if isinstance(inner, DirectLogHandler):
-            return inner.deliver(record)
-        # A plain handler (the Google SDK's) reports a failure only through handleError.
-        self.failed.value = False
-        inner.handle(record)
-        return DeliveryResult(accepted=False, failure="handler_error") if self.failed.value else DeliveryResult(True)
+    def _deliver(self, inner, record: logging.LogRecord):
+        # The one delivery contract (review round 2, finding 9): every provider handler is a DirectLogHandler.
+        return inner.deliver(record)
 
     def stop(self) -> None:
         self.drain_until = time.monotonic() + DIRECT_SINK_DRAIN_SECONDS
@@ -667,7 +688,7 @@ def direct_sink_attached() -> bool:
 
 
 def attach_cloud_logging(
-    handler: logging.Handler, *, backend: str, limits: DirectSinkLimits | None = None
+    handler: "DirectLogHandler", *, backend: str, limits: DirectSinkLimits | None = None
 ) -> Callable[[], None] | None:
     """Admit a direct log handler built by the installation's LogSinkProvider; return its cleanup.
 
@@ -700,11 +721,6 @@ def attach_cloud_logging(
     _guard_emit(admission)
     listener = _DirectSinkListener(admission)
 
-    # A plain provider handler's own errors (handleError) fail that delivery; never printed with a traceback.
-    def counted(record: logging.LogRecord) -> None:
-        listener.failed.value = True
-
-    handler.handleError = counted  # type: ignore[method-assign]
     listener.start()
     _owned["direct"] = admission
     bioaf_logger.addHandler(admission)

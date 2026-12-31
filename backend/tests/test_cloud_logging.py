@@ -132,8 +132,12 @@ class TestAttachCloudLogging:
         from tests.support import log_sinks
 
         bioaf_logger = logging.getLogger("bioaf")
-        assert mock_handler in log_sinks.direct_handlers()
-        for registered in [h for h in bioaf_logger.handlers if getattr(h, "inner", None) is mock_handler]:
+        assert (
+            mock_handler in [getattr(h, "sdk", h) for h in log_sinks.direct_handlers()]
+        )  # owner-approved change (review round 2, finding 9): the provider returns the SDK handler under the one contract
+        for registered in [
+            h for h in bioaf_logger.handlers if getattr(getattr(h, "inner", None), "sdk", None) is mock_handler
+        ]:
             bioaf_logger.removeHandler(registered)
 
     def test_attaches_handler_with_application_default_credentials(self):
@@ -154,8 +158,12 @@ class TestAttachCloudLogging:
         from tests.support import log_sinks
 
         bioaf_logger = logging.getLogger("bioaf")
-        assert mock_handler in log_sinks.direct_handlers()
-        for registered in [h for h in bioaf_logger.handlers if getattr(h, "inner", None) is mock_handler]:
+        assert (
+            mock_handler in [getattr(h, "sdk", h) for h in log_sinks.direct_handlers()]
+        )  # owner-approved change (review round 2, finding 9): the provider returns the SDK handler under the one contract
+        for registered in [
+            h for h in bioaf_logger.handlers if getattr(getattr(h, "inner", None), "sdk", None) is mock_handler
+        ]:
             bioaf_logger.removeHandler(registered)
 
     def test_a_client_error_leaves_stdout_only(self):

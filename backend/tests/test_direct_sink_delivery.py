@@ -245,7 +245,7 @@ def test_a_failing_sink_is_reported_with_its_category_then_its_recovery_once(sin
     assert (
         ("last_failure=throttled" in failures[0])
         if sink.name == "aws"
-        else ("last_failure=ConnectionError" in failures[0])
+        else ("last_failure=unreachable" in failures[0])  # owner-approved change (round 2, finding 9): a category
     )
     assert messages.count("direct log sink recovered") == 1
     assert all(SMTP not in m and "while-failing" not in m for m in messages)

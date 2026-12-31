@@ -18,7 +18,8 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
-from google.cloud.logging_v2.handlers import CloudLoggingHandler
+
+from app.adapters.observability.gcp import CloudLoggingDelivery
 
 from app import logging_config
 from app.logging_config import attach_cloud_logging, configure_logging, get_app_logger
@@ -63,7 +64,9 @@ def _attach(handler=None):
 
 def _direct_handlers() -> list[logging.Handler]:
     # The provider handlers behind the attached direct sink (its bounded buffer is the registered handler).
-    return [h for h in log_sinks.direct_handlers() if isinstance(h, CloudLoggingHandler)]
+    return [
+        h for h in log_sinks.direct_handlers() if isinstance(h, CloudLoggingDelivery)
+    ]  # owner-approved change (review round 2, finding 9): the GCP handler is the SDK's under the one contract
 
 
 def _sent() -> list:
@@ -207,7 +210,8 @@ def test_a_failing_transport_does_not_break_the_caller_or_stdout(capsys):
     # count with its category, outside the logging caller.
     [diagnostic] = [json.loads(line) for line in captured.err.splitlines() if "direct log sink" in line]
     assert diagnostic["message"] == (
-        "direct log sink dropped records (send_failed=1; last_failure=ConnectionError); stdout has them"
+        # Owner-approved change (review round 2, finding 9): the provider reports the send failure's category.
+        "direct log sink dropped records (send_failed=1; last_failure=unreachable); stdout has them"
     )
     assert SMTP not in captured.err and "still logged" not in captured.err
 

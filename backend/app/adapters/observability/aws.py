@@ -17,9 +17,8 @@ import time
 from collections.abc import Mapping
 from typing import Any
 
-from app.adapters.models import LogSinkFailure, LogSinkUnavailable
+from app.adapters.models import DeliveryResult, LogSinkFailure, LogSinkUnavailable
 from app.adapters.observability.base import (
-    DeliveryResult,
     DirectLogHandler,
     LogSinkProvider,
     build_bounded,
@@ -100,7 +99,7 @@ class AwsLogSinkProvider(LogSinkProvider):
     backend = "aws"
     config_keys = ("aws_account_id", "aws_region")
 
-    async def build_handler(self, config: Mapping[str, Any], *, debug: bool = False) -> logging.Handler:
+    async def build_handler(self, config: Mapping[str, Any], *, debug: bool = False) -> DirectLogHandler:
         from app.adapters.credentials.aws import AwsCredentialsProvider
         from app.adapters.credentials.base import CredentialAcquisitionError
         from app.platform.aws_installation import log_group_name
@@ -111,13 +110,16 @@ class AwsLogSinkProvider(LogSinkProvider):
         if not group:
             raise LogSinkUnavailable(LogSinkFailure.CONFIGURATION)
         credentials = AwsCredentialsProvider()
-        try:
-            # Bounded and single-flight (the credential BAL's budget); the refreshable session, never a key snapshot.
-            context = await credentials.acquire({"aws_region": region})
-        except CredentialAcquisitionError as exc:
-            raise LogSinkUnavailable(LogSinkFailure.CREDENTIALS, exc.exception_type) from None
 
-        def build() -> logging.Handler:
+        async def acquire():
+            try:
+                # Single-flight in the credential BAL; bounded here by the build's one deadline as well
+                # (review round 2, finding 9). The refreshable session, never a key snapshot.
+                return await credentials.acquire({"aws_region": region})
+            except CredentialAcquisitionError as exc:
+                raise LogSinkUnavailable(LogSinkFailure.CREDENTIALS, exc.exception_type) from None
+
+        def build(context) -> CloudWatchLogsHandler:
             try:
                 client = credentials.client("logs", region, session=context.session)
             except Exception as exc:
@@ -126,4 +128,4 @@ class AwsLogSinkProvider(LogSinkProvider):
             handler.setLevel(logging.DEBUG if debug else logging.INFO)
             return handler
 
-        return await build_bounded(build)
+        return await build_bounded(build, prepare=acquire)

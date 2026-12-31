@@ -933,6 +933,11 @@
    ],
    "route": "committed_reset_candidate"
   },
+  "test_cluster_target_binding.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
   "test_cluster_transport_probe.py": {
    "category": "real_commit",
    "evidence": [
@@ -1530,6 +1535,11 @@
    "route": "none"
   },
   "test_direct_sink_accounting.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
+  "test_direct_sink_contract.py": {
    "category": "no_database",
    "evidence": [],
    "route": "none"
@@ -3607,6 +3617,11 @@
    "evidence": [],
    "route": "none"
   },
+  "test_log_record_schema.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
   "test_log_redaction.py": {
    "category": "no_database",
    "evidence": [],
@@ -3657,6 +3672,11 @@
    "route": "none"
   },
   "test_managed_cluster_objects.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
+  "test_managed_object_rollout.py": {
    "category": "no_database",
    "evidence": [],
    "route": "none"
@@ -7603,6 +7623,11 @@
    "route": "dedicated_schema"
   },
   "test_workflow_linters.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
+  "test_workload_launch_authority.py": {
    "category": "no_database",
    "evidence": [],
    "route": "none"

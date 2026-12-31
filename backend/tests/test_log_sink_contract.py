@@ -64,16 +64,19 @@ async def test_the_gcp_provider_requests_only_google_settings():
 
 async def test_a_configured_gcp_sink_builds_with_the_configured_credentials():
     handler = MagicMock(spec=logging.Handler)
+    handler.level = logging.NOTSET
     with (
         patch("app.adapters.observability.gcp.cloud_logging") as module,
         patch("app.adapters.credentials.credential_injector.load_gcp_credentials", return_value="creds") as load,
     ):
         module.Client.return_value.get_default_handler.return_value = handler
         built = await GcpLogSinkProvider().build_handler(GCP_CONFIG, debug=True)
-    assert built is handler
+    assert (
+        built.sdk is handler
+    )  # owner-approved change (review round 2, finding 9): the provider returns the SDK handler under the one contract
     module.Client.assert_called_once_with(project="proj-1", credentials="creds")
     assert load.call_args.args[0]["gcp_project_id"] == "proj-1"
-    handler.setLevel.assert_called_once_with(logging.DEBUG)
+    handler.setLevel.assert_called_with(logging.DEBUG)
 
 
 @pytest.mark.parametrize("project", [None, "", "null", "  "])
@@ -128,6 +131,7 @@ async def test_a_build_past_its_deadline_times_out_and_its_late_handler_is_close
     monkeypatch.setattr(base, "BUILD_SECONDS", 0.05)
     release = threading.Event()
     handler = MagicMock(spec=logging.Handler)
+    handler.level = logging.NOTSET
 
     def slow(*args, **kwargs):
         release.wait(5)

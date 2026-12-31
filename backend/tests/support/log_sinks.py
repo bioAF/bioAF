@@ -44,9 +44,17 @@ def reset() -> None:
     RecordingTransport.closed = 0
 
 
-def real_handler() -> CloudLoggingHandler:
+def real_sdk_handler() -> CloudLoggingHandler:
     client = Client(project="offline-project", credentials=AnonymousCredentials(), _use_grpc=False)
     return CloudLoggingHandler(client, resource=Resource(type="global", labels={}), transport=RecordingTransport)
+
+
+def real_handler():
+    """What the GCP LogSinkProvider returns: the SDK handler under the one delivery contract (review round 2,
+    finding 9; owner-approved change: it was the bare SDK handler)."""
+    from app.adapters.observability.gcp import CloudLoggingDelivery
+
+    return CloudLoggingDelivery(real_sdk_handler())
 
 
 def drain(timeout: float = 5.0) -> None:

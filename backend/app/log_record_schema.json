@@ -1,0 +1,9 @@
+{
+  "description": "The backend's application log record: the one definition JsonFormatter writes and the host collectors (installer/host_log_policy.py) admit. Keys in this order, the first `required` always present; every value a JSON string except `fields`, an object nested at most `fields_depth` levels (deeper values are written as JSON text at the limit).",
+  "keys": ["time", "severity", "logger", "message", "exception", "stack", "fields"],
+  "required": 4,
+  "fields": "fields",
+  "fields_depth": 3,
+  "severities": ["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"],
+  "logger_pattern": "bioaf(?:[.][A-Za-z0-9_.]+)?"
+}

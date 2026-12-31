@@ -19,6 +19,8 @@ from unittest.mock import patch
 import pytest
 from fastapi import FastAPI
 from google.cloud.logging_v2.handlers import CloudLoggingHandler
+
+from app.adapters.observability.gcp import CloudLoggingDelivery
 from pydantic import ValidationError
 
 import app.main as main_module
@@ -31,7 +33,9 @@ from tests.support.log_sinks import RecordingTransport
 
 def _direct_handlers() -> list[logging.Handler]:
     # The provider handlers behind the attached direct sink (its bounded buffer is the registered handler).
-    return [h for h in log_sinks.direct_handlers() if isinstance(h, CloudLoggingHandler)]
+    return [
+        h for h in log_sinks.direct_handlers() if isinstance(h, CloudLoggingDelivery)
+    ]  # owner-approved change (review round 2, finding 9): the GCP handler is the SDK's under the one contract
 
 
 def _sent() -> list:
@@ -135,14 +139,16 @@ async def test_direct_delivery_attaches_once_and_keeps_stdout(monkeypatch, offli
     from app.config import settings
 
     monkeypatch.setattr(settings, "log_delivery", "direct")
-    handler = log_sinks.real_handler()
+    handler = (
+        log_sinks.real_sdk_handler()
+    )  # owner-approved change (review round 2, finding 9): the provider returns the SDK handler under the one contract
     ctx = _ctx()
     with patch("app.adapters.observability.gcp.cloud_logging.Client") as client_cls:
         client_cls.return_value.get_default_handler.return_value = handler
         async with ctx.stack, ctx.subscriptions:
             await startup.cloud_logging(ctx)
             await startup.cloud_logging(ctx)
-            assert _direct_handlers() == [handler]
+            assert [h.sdk for h in _direct_handlers()] == [handler]
             stdout = [h for h in logging.getLogger("bioaf").handlers if not isinstance(h, CloudLoggingHandler)]
             assert stdout, "stdout stays an application sink in direct mode"
         await ctx.after_work.aclose()

@@ -23,6 +23,7 @@ sys.path.insert(0, str(_REPO / "installer"))
 import host_log_policy as policy  # noqa: E402
 
 SECRET = "corpus-secret-marker-5f2a"
+FORMATTER_RECORDS = Path(__file__).resolve().parent / "formatter_records.jsonl"
 OTHER_INSTALLATION = "gcp-another-installation"
 
 
@@ -153,6 +154,10 @@ def cases(installation: str) -> list[dict]:
         c("unknown-service", "redis", "stdout", f"redis {SECRET}", labels=dict(own, **{policy.LABEL_SERVICE: "redis"})),
         c("no-labels", "backend", "stdout", _app("INFO", f"no labels {SECRET}"), labels={}),
     ]
+    # The real RedactSecretsFilter and JsonFormatter's output (review round 2, finding 10), committed and kept current
+    # by backend/tests/test_log_record_schema.py: both collectors must export its message and fields.
+    for record in (json.loads(line) for line in FORMATTER_RECORDS.read_text().splitlines() if line.strip()):
+        out.append(c(record["name"], "backend", "stdout", record["line"]))
     return out
 
 

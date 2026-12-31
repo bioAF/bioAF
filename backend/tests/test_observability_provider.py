@@ -39,7 +39,9 @@ async def test_build_handler_returns_cloud_handler():
         mod.Client.return_value = mock_client
         handler = await create_log_sink_provider().build_handler(CONFIG, debug=False)
 
-    assert handler is mock_handler
+    assert (
+        handler.sdk is mock_handler
+    )  # owner-approved change (review round 2, finding 9): the provider returns the SDK handler under the one contract
     mod.Client.assert_called_once_with(project="proj", credentials="creds")
 
 

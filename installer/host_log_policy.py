@@ -53,20 +53,20 @@ HOST_LOG_MEMORY_BUDGET = 128 * 1024 * 1024
 # The Docker logging driver each host's Compose override selects; ./bioaf checks running containers against it.
 DRIVERS = {"gce": "json-file", "ec2": "fluentd"}
 
-SEVERITIES = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
-
-# The backend's stdout record: exactly JsonFormatter's schema (backend/app/logging_config.py). Keys in this order,
-# the first four required: time, severity, logger, message, then optionally exception, stack, fields. Every value
-# is a JSON string except fields, an object nested at most FIELDS_DEPTH levels. Any other key, type, order, a
-# duplicate key or deeper nesting is not an application record: its body is withheld. One schema, rendered as the
-# reference check below, the Ops Agent's regex and the EC2 Lua check.
-APP_REQUIRED = ("time", "severity", "logger", "message")
-APP_OPTIONAL_STRINGS = ("exception", "stack")
-APP_FIELDS = "fields"
-APP_KEYS = (*APP_REQUIRED, *APP_OPTIONAL_STRINGS, APP_FIELDS)
-FIELDS_DEPTH = 3
+# The backend's stdout record: exactly JsonFormatter's schema, read from its one definition
+# (backend/app/log_record_schema.json, which the formatter reads too; review round 2, finding 10). Keys in its order,
+# the first ``required`` always present; every value a JSON string except fields, an object nested at most
+# FIELDS_DEPTH levels. Any other key, type, order, a duplicate key or deeper nesting is not an application record:
+# its body is withheld. Rendered as the reference check below, the Ops Agent's regex and the EC2 Lua check.
+_SCHEMA = json.loads((Path(__file__).resolve().parents[1] / "backend" / "app" / "log_record_schema.json").read_text())
+SEVERITIES = tuple(_SCHEMA["severities"])
+APP_KEYS = tuple(_SCHEMA["keys"])
+APP_REQUIRED = APP_KEYS[: _SCHEMA["required"]]
+APP_FIELDS = _SCHEMA["fields"]
+APP_OPTIONAL_STRINGS = tuple(k for k in APP_KEYS[_SCHEMA["required"] :] if k != APP_FIELDS)
+FIELDS_DEPTH = int(_SCHEMA["fields_depth"])
 SEVERITIES_ALT = "(?:" + "|".join(SEVERITIES) + ")"
-LOGGER_PATTERN = r"bioaf(?:[.][A-Za-z0-9_.]+)?"
+LOGGER_PATTERN = _SCHEMA["logger_pattern"]
 
 
 def app_record_regex(*, posix: bool) -> str:
@@ -535,8 +535,8 @@ end
 
 -- Exactly JsonFormatter's schema (installer/host_log_policy.py APP_KEYS): keys in order, the first four required,
 -- strings except fields, an object nested at most FIELDS_DEPTH levels; anything else withholds the body.
-local ORDER = {"time", "severity", "logger", "message", "exception", "stack", "fields"}
-local REQUIRED = 4
+local ORDER = @ORDER@
+local REQUIRED = @REQUIRED@
 
 local function depth(v)
   if type(v) ~= "table" then return 0 end
@@ -584,6 +584,16 @@ end
 """
 
 
+def _lua_application() -> str:
+    """The Lua decoder and schema check, with the schema's order, required count and depth rendered in."""
+    order = "{" + ", ".join(json.dumps(key) for key in APP_KEYS) + "}"
+    return (
+        _LUA_APPLICATION.replace("@FIELDS_DEPTH@", str(FIELDS_DEPTH))
+        .replace("@ORDER@", order)
+        .replace("@REQUIRED@", str(len(APP_REQUIRED)))
+    )
+
+
 def render_fluent_bit_lua() -> str:
     services = ", ".join(f"[{_lua_str(s)}] = true" for s in SERVICES)
     severities = ", ".join(f"[{_lua_str(s)}] = true" for s in SEVERITIES)
@@ -623,7 +633,7 @@ local function plain_find(text, phrase)
   return string.find(text, phrase, 1, true) ~= nil
 end
 
-{_LUA_APPLICATION.replace("@FIELDS_DEPTH@", str(FIELDS_DEPTH))}function bioaf_project(tag, timestamp, record)
+{_lua_application()}function bioaf_project(tag, timestamp, record)
   if record[{_lua_str(LABEL_INSTALLATION)}] ~= INSTALLATION or record[{_lua_str(LABEL_PROJECT)}] ~= PROJECT
     or record[{_lua_str(LABEL_ONEOFF)}] ~= "False" then
     return -1, timestamp, record

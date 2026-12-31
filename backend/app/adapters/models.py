@@ -24,6 +24,7 @@ are left as strings.
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal
 from enum import Enum
@@ -1170,6 +1171,15 @@ class ClusterComponentState(str, Enum):
     NATIVE = "native"  # the cluster platform provides it; bioAF installs nothing
     NOT_CONFIGURED = "not_configured"  # its prerequisite output is not recorded (a cluster predating the component)
     FAILED = "failed"
+
+
+@dataclass(frozen=True)
+class DeliveryResult:
+    """What one direct-sink delivery of one record achieved (review round 2, finding 9: the one delivery contract
+    every LogSinkProvider's handler returns): the sink kept it, or why not (a category, never provider text)."""
+
+    accepted: bool
+    failure: str | None = None  # "rejected" (the sink answered but kept nothing), or a send failure category
 
 
 class ClusterComponentFailure(str, Enum):
