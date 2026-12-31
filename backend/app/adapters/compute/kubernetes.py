@@ -185,6 +185,114 @@ def _configured_value(value: object) -> str:
     return "" if text == "null" else text
 
 
+LOG_COLLECTOR_ROLLOUT_SECONDS = 120.0
+LOG_COLLECTOR_POLL_SECONDS = 2.0
+
+
+class _CollectorOwnership(Exception):
+    """An object with a collector object's name exists that bioAF does not manage."""
+
+
+class _CollectorOverlap(Exception):
+    """Another collector already reads this cluster's container logs."""
+
+
+def _owned_by_collector(obj) -> bool:
+    from app.adapters.compute import log_collector as lc
+
+    labels = getattr(getattr(obj, "metadata", None), "labels", None) or {}
+    return labels.get("bioaf.io/managed") == "true" and labels.get("bioaf.io/component") == lc.COMPONENT
+
+
+def _foreign_collector(daemon_set) -> bool:
+    """A DaemonSet bioAF does not manage that mounts the node's container logs."""
+    if _owned_by_collector(daemon_set):
+        return False
+    spec = getattr(getattr(daemon_set.spec, "template", None), "spec", None)
+    for volume in getattr(spec, "volumes", None) or []:
+        host = getattr(volume, "host_path", None)
+        if host is not None and str(getattr(host, "path", "")).rstrip("/") in (
+            "/var/log/containers",
+            "/var/log/pods",
+            "/var/log",
+        ):
+            return True
+    return False
+
+
+def _apply_log_collector(handle, admission, manifests: dict, desired: str) -> bool:
+    """Read every collector object, refuse foreign ones and overlap, then create or replace what is not current.
+
+    Blocking (run off the loop). Returns whether anything was written.
+    """
+    from app.adapters.compute import log_collector as lc
+
+    core, rbac, apps = handle.core, handle.rbac, handle.apps
+    if any(_foreign_collector(ds) for ds in apps.list_daemon_set_for_all_namespaces(_request_timeout=(10, 30)).items):
+        raise _CollectorOverlap()
+    ns = lc.NAMESPACE
+    pipeline_ns = manifests["role"]["metadata"]["namespace"]
+    ops = {
+        "namespace": (
+            lambda: core.read_namespace(lc.NAMESPACE),
+            lambda b: core.create_namespace(b),
+            lambda b: core.patch_namespace(lc.NAMESPACE, b),
+        ),
+        "service_account": (
+            lambda: core.read_namespaced_service_account(lc.SERVICE_ACCOUNT, ns),
+            lambda b: core.create_namespaced_service_account(ns, b),
+            lambda b: core.patch_namespaced_service_account(lc.SERVICE_ACCOUNT, ns, b),
+        ),
+        "role": (
+            lambda: rbac.read_namespaced_role(lc.NAME, pipeline_ns),
+            lambda b: rbac.create_namespaced_role(pipeline_ns, b),
+            lambda b: rbac.patch_namespaced_role(lc.NAME, pipeline_ns, b),
+        ),
+        "role_binding": (
+            lambda: rbac.read_namespaced_role_binding(lc.NAME, pipeline_ns),
+            lambda b: rbac.create_namespaced_role_binding(pipeline_ns, b),
+            lambda b: rbac.patch_namespaced_role_binding(lc.NAME, pipeline_ns, b),
+        ),
+        "config_map": (
+            lambda: core.read_namespaced_config_map(lc.NAME, ns),
+            lambda b: core.create_namespaced_config_map(ns, b),
+            lambda b: core.patch_namespaced_config_map(lc.NAME, ns, b),
+        ),
+        "admission_policy": (
+            lambda: admission.read_validating_admission_policy(lc.POLICY_NAME),
+            lambda b: admission.create_validating_admission_policy(b),
+            lambda b: admission.patch_validating_admission_policy(lc.POLICY_NAME, b),
+        ),
+        "admission_binding": (
+            lambda: admission.read_validating_admission_policy_binding(lc.POLICY_NAME),
+            lambda b: admission.create_validating_admission_policy_binding(b),
+            lambda b: admission.patch_validating_admission_policy_binding(lc.POLICY_NAME, b),
+        ),
+        "daemon_set": (
+            lambda: apps.read_namespaced_daemon_set(lc.NAME, ns),
+            lambda b: apps.create_namespaced_daemon_set(ns, b),
+            lambda b: apps.patch_namespaced_daemon_set(lc.NAME, ns, b),
+        ),
+    }
+    plan: list[tuple] = []
+    for role, (read, create, replace) in ops.items():
+        try:
+            existing = read()
+        except ApiException as exc:
+            if exc.status != 404:
+                raise
+            plan.append((create, manifests[role]))
+            continue
+        if not _owned_by_collector(existing):
+            raise _CollectorOwnership(role)
+        current = (existing.metadata.annotations or {}).get(lc.REVISION_ANNOTATION)
+        if current != desired:
+            plan.append((replace, manifests[role]))
+    for write, body in plan:
+        write(body)
+    return bool(plan)
+
+
 def _retained_log_source_for(cluster_backend: str) -> RetainedLogSource | None:
     """The retained-log source for a cluster backend (None where none is configured yet)."""
     if cluster_backend == "gke":
@@ -324,6 +432,8 @@ class KubernetesComputeProvider(ComputeProvider):
         # lazy ensure below is naturally gated by this key's presence.
         "cluster_autoscaler_role_arn",
         "cluster_autoscaler_image",
+        # Plan step 12: the EKS workload log collector's IRSA role.
+        "workload_log_collector_role_arn",
         "raw_bucket_name",
         "results_bucket_name",
         "k8s_pipeline_machine_type",
@@ -837,7 +947,95 @@ class KubernetesComputeProvider(ComputeProvider):
         """
         await self._gke.load_cluster_config(force=True)
         cfg = dict(self._cluster_config or {})
-        return [await self._reconcile_autoscaler(cfg)]
+        return [await self._reconcile_autoscaler(cfg), await self._reconcile_workload_log_collector(cfg)]
+
+    async def _reconcile_workload_log_collector(self, cfg: dict) -> ClusterComponentResult:
+        """Bring the EKS workload log collector to this release; GKE collects container output natively.
+
+        One cluster handle for every read and write. Every object is read before anything is written: one that
+        exists without bioAF's labels (or another collector already reading container logs) stops the pass with no
+        change. A current object (its revision annotation) is not written, so a second healthy pass writes nothing.
+        Then the rollout is observed on the eligible (pipeline-head) nodes: none yet is complete with delivery
+        unobserved; not ready within the deadline is a failure the next infrastructure check retries.
+        """
+        from app.adapters.compute import log_collector as lc
+        from app.platform.aws_installation import installation_id, log_group_name
+
+        component = "workload_log_collector"
+        if not _on_eks():
+            return ClusterComponentResult(component=component, state=ClusterComponentState.NATIVE)
+        role_arn = _configured_value(cfg.get("workload_log_collector_role_arn"))
+        account = _configured_value(cfg.get("aws_account_id"))
+        region = _configured_value(cfg.get("aws_region"))
+        cluster = _configured_value(cfg.get("gke_cluster_name"))
+        group = log_group_name(account, region, "workload")
+        if not (role_arn and cluster and group and _configured_value(cfg.get("pipeline_runner_role_arn"))):
+            return ClusterComponentResult(component=component, state=ClusterComponentState.NOT_CONFIGURED)
+        namespace = "bioaf-pipelines"
+        manifests = lc.build_log_collector_manifests(
+            role_arn=role_arn,
+            cluster=cluster,
+            region=region,
+            installation=installation_id(account, region) or "",
+            group=group,
+            pipeline_namespace=namespace,
+            sa_annotations=self._pod_identity.pod_identity_annotations(role_arn),
+        )
+        desired = manifests["daemon_set"]["metadata"]["annotations"][lc.REVISION_ANNOTATION]
+        try:
+            # The pipeline namespace's existing owner creates it (and the runner's identity) when it is missing.
+            await self.ensure_pipeline_namespace(namespace, gcp_sa_email=self._pipeline_runner_identity(True))
+            handle = await self._acquire(core=True, rbac=True, apps=True)
+            admission = client.AdmissionregistrationV1Api(api_client=handle.api_client)
+            changed = await asyncio.to_thread(_apply_log_collector, handle, admission, manifests, desired)
+            state, eligible, ready = await self._log_collector_rollout(handle, desired)
+        except _CollectorOwnership:
+            failure = ClusterComponentFailure.OWNERSHIP
+        except _CollectorOverlap:
+            failure = ClusterComponentFailure.OVERLAP
+        except ApiException as exc:
+            failure = (
+                ClusterComponentFailure.DENIED if exc.status in (401, 403) else ClusterComponentFailure.UNAVAILABLE
+            )
+        except Exception as exc:
+            logger.warning("Workload log collector reconcile failed (error_type=%s)", type(exc).__name__)
+            failure = ClusterComponentFailure.UNAVAILABLE
+        else:
+            return ClusterComponentResult(
+                component=component,
+                state=state,
+                failure=ClusterComponentFailure.NOT_READY if state is ClusterComponentState.FAILED else None,
+                desired_revision=desired,
+                observed_revision=desired if state is not ClusterComponentState.FAILED else None,
+                eligible_nodes=eligible,
+                ready_nodes=ready,
+                changed=changed,
+            )
+        return ClusterComponentResult(
+            component=component, state=ClusterComponentState.FAILED, failure=failure, desired_revision=desired
+        )
+
+    async def _log_collector_rollout(self, handle, desired: str) -> tuple[ClusterComponentState, int, int]:
+        """The DaemonSet's rollout on eligible nodes, observed until ready or ``LOG_COLLECTOR_ROLLOUT_SECONDS``."""
+        from app.adapters.compute import log_collector as lc
+
+        deadline = time.monotonic() + LOG_COLLECTOR_ROLLOUT_SECONDS
+        while True:
+            ds = await k8s_call(handle.apps.read_namespaced_daemon_set, name=lc.NAME, namespace=lc.NAMESPACE)
+            status = ds.status
+            want = int(getattr(status, "desired_number_scheduled", 0) or 0)
+            updated = int(getattr(status, "updated_number_scheduled", 0) or 0)
+            ready = int(getattr(status, "number_ready", 0) or 0)
+            observed = int(getattr(status, "observed_generation", 0) or 0)
+            generation = int(getattr(ds.metadata, "generation", 0) or 0)
+            current = (ds.metadata.annotations or {}).get(lc.REVISION_ANNOTATION) == desired and observed >= generation
+            if current and want == 0:
+                return ClusterComponentState.AWAITING_NODES, 0, 0
+            if current and updated == want and ready == want:
+                return ClusterComponentState.CURRENT, want, ready
+            if time.monotonic() >= deadline:
+                return ClusterComponentState.FAILED, want, ready
+            await asyncio.sleep(LOG_COLLECTOR_POLL_SECONDS)
 
     async def _reconcile_autoscaler(self, cfg: dict) -> ClusterComponentResult:
         """The autoscaler pass, from one interpretation of the recorded configuration (deploy, update, launch)."""

@@ -21,6 +21,11 @@ from app.settings_contract import ComputeMode
 ROLE_ARN = "arn:aws:iam::043671579834:role/bioaf-x-cluster-autoscaler"
 
 
+def _component(results, name):
+    [found] = [r for r in results if r.component == name]
+    return found
+
+
 def _result(component="cluster_autoscaler", state=ClusterComponentState.CURRENT, **kwargs):
     return ClusterComponentResult(component=component, state=state, **kwargs)
 
@@ -102,7 +107,10 @@ async def test_on_gke_the_autoscaler_is_native_and_nothing_is_installed(adapter)
     adapter.ensure_cluster_autoscaler = AsyncMock()
     with patch("app.adapters.compute.kubernetes._on_eks", return_value=False):
         results = await adapter.reconcile_cluster_components()
-    assert [(r.component, r.state) for r in results] == [("cluster_autoscaler", ClusterComponentState.NATIVE)]
+    assert [(r.component, r.state) for r in results] == [
+        ("cluster_autoscaler", ClusterComponentState.NATIVE),
+        ("workload_log_collector", ClusterComponentState.NATIVE),
+    ]
     adapter.ensure_cluster_autoscaler.assert_not_called()
 
 
@@ -122,7 +130,7 @@ async def test_on_eks_the_autoscaler_is_reconciled_from_freshly_read_configurati
 
     adapter._gke.load_cluster_config = fresh
     with patch("app.adapters.compute.kubernetes._on_eks", return_value=True):
-        [result] = await adapter.reconcile_cluster_components()
+        result = _component(await adapter.reconcile_cluster_components(), "cluster_autoscaler")
     assert result.state is ClusterComponentState.CURRENT
     assert adapter.ensure_cluster_autoscaler.await_args.kwargs == {
         "role_arn": ROLE_ARN,
@@ -136,7 +144,7 @@ async def test_on_eks_the_autoscaler_is_reconciled_from_freshly_read_configurati
 async def test_on_eks_without_a_recorded_role_nothing_is_installed(adapter):
     adapter.ensure_cluster_autoscaler = AsyncMock()
     with patch("app.adapters.compute.kubernetes._on_eks", return_value=True):
-        [result] = await adapter.reconcile_cluster_components()
+        result = _component(await adapter.reconcile_cluster_components(), "cluster_autoscaler")
     assert result.state is ClusterComponentState.NOT_CONFIGURED
     adapter.ensure_cluster_autoscaler.assert_not_called()
 
@@ -155,7 +163,7 @@ async def test_an_autoscaler_failure_is_a_typed_fact(adapter, error, failure):
     adapter._gke.load_cluster_config = AsyncMock(return_value=adapter._cluster_config)
     adapter.ensure_cluster_autoscaler = AsyncMock(side_effect=error)
     with patch("app.adapters.compute.kubernetes._on_eks", return_value=True):
-        [result] = await adapter.reconcile_cluster_components()
+        result = _component(await adapter.reconcile_cluster_components(), "cluster_autoscaler")
     assert (result.state, result.failure) == (ClusterComponentState.FAILED, failure)
 
 
