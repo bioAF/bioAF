@@ -137,7 +137,9 @@ class TestSubmitJobUniqueJobName:
 
         with patch.object(adapter, "_get_k8s_batch_client", return_value=mock_batch):
             with patch.object(adapter, "_get_k8s_core_client", return_value=mock_core):
-                with patch("time.time", side_effect=[1700000000.0, 1700000001.0]):
+                # Owner-approved change (review round 2): the launch's cluster acquisition reads the clock too, so
+                # the clock advances one second per call instead of answering exactly two calls.
+                with patch("time.time", side_effect=(1700000000.0 + i for i in __import__("itertools").count())):
                     result_a = await adapter._k8s_submit_job(job_spec)
                     adapter._namespace_ready = True  # avoid re-entry
                     result_b = await adapter._k8s_submit_job(job_spec)

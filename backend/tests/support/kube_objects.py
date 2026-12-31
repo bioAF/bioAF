@@ -30,6 +30,7 @@ _SNAKE_TO_KIND = {
     "cluster_role_binding": "ClusterRoleBinding",
     "daemon_set": "DaemonSet",
     "deployment": "Deployment",
+    "job": "Job",
     "validating_admission_policy": "ValidatingAdmissionPolicy",
     "validating_admission_policy_binding": "ValidatingAdmissionPolicyBinding",
 }

@@ -239,6 +239,31 @@ def _foreign_collector(daemon_set) -> bool:
     return False
 
 
+def _verified_binding(admission) -> str:
+    """The launch authority: bioAF's admission policy binding's UID when the binding is bioAF's (its ownership
+    labels) and binds bioAF's policy with Deny, else "" (no binding, or not one bioAF can rely on). The one
+    verification the collector's reconcile and every launch use. Blocking."""
+    from app.adapters.compute import log_collector as lc
+    from app.adapters.compute import managed_objects
+
+    try:
+        binding = managed_objects.plain(admission.read_validating_admission_policy_binding(lc.POLICY_NAME))
+    except ApiException as exc:
+        if exc.status == 404:
+            return ""
+        raise
+    metadata, spec = binding.get("metadata") or {}, binding.get("spec") or {}
+    labels = metadata.get("labels") or {}
+    if labels.get("bioaf.io/managed") != "true" or labels.get("bioaf.io/component") != lc.COMPONENT:
+        return ""
+    if spec.get("policyName") != lc.POLICY_NAME or "Deny" not in (spec.get("validationActions") or []):
+        return ""
+    if spec.get("matchResources"):
+        return ""  # narrowed to some resources: not the effective scope the policy needs (review round 2)
+    uid = metadata.get("uid")
+    return uid if isinstance(uid, str) else ""
+
+
 class _NoLaunchAuthority(Exception):
     """The bound handle is not bioAF's launcher identity (its access entry lacks the launcher group)."""
 
@@ -269,13 +294,7 @@ def _apply_log_collector(handle, admission, build: Callable[[str], dict]) -> tup
     owned = managed_objects.owned_by({"bioaf.io/managed": "true", "bioaf.io/component": lc.COMPONENT})
 
     def authority() -> str:
-        try:
-            binding = managed_objects.plain(admission.read_validating_admission_policy_binding(lc.POLICY_NAME))
-        except ApiException as exc:
-            if exc.status == 404:
-                return ""
-            raise
-        return str((binding.get("metadata") or {}).get("uid") or "")
+        return _verified_binding(admission)
 
     # An existing binding's UID builds the first phase too, so a healthy pass's manifests are the same throughout.
     current = authority()
@@ -386,14 +405,15 @@ class _BoundTarget:
     target changed). Every caller (deploy, update, launch repair) binds through this.
     """
 
-    def __init__(self, provider, cfg: dict) -> None:
+    def __init__(self, provider, cfg: dict, handle=None) -> None:
         self._provider = provider
         self._cfg = cfg
+        self._given = handle  # an operation's own handle (a launch), verified like an acquired one
         self.handle = None
 
     async def __call__(self):
         if self.handle is None:
-            handle = await self._provider._acquire(core=True, rbac=True, apps=True)
+            handle = self._given or await self._provider._acquire(core=True, rbac=True, apps=True)
             bound = getattr(handle, "config", None) or {}
             if bound and any(
                 _configured_value(bound.get(key)) != _configured_value(self._cfg.get(key)) for key in _TARGET_KEYS
@@ -846,7 +866,9 @@ class KubernetesComputeProvider(ComputeProvider):
         except ConnectionTargetInvalidError:
             return KUBECTL_SETUP_GUIDE
 
-    async def _acquire(self, *, core: bool = False, batch: bool = False, rbac: bool = False, apps: bool = False):
+    async def _acquire(
+        self, *, core: bool = False, batch: bool = False, rbac: bool = False, apps: bool = False, api: bool = False
+    ):
         """This operation's clients from the shared connection (``GkeConnection.acquire``), all built from one
         cached client, so an operation never mixes clients for two clusters across a refresh."""
         return await self._gke.acquire(
@@ -854,6 +876,18 @@ class KubernetesComputeProvider(ComputeProvider):
             refresh=False,
             core=self._get_k8s_core_client if core else None,
             batch=self._get_k8s_batch_client if batch else None,
+            rbac=self._get_k8s_rbac_client if rbac else None,
+            apps=self._get_k8s_apps_client if apps else None,
+            api=self._gke.get_api_client if api else None,
+        )
+
+    async def _acquire_on(self, handle, *, core: bool = False, rbac: bool = False, apps: bool = False):
+        """More clients for an operation bound to ``handle``: acquired against its cluster instance, so a client of
+        any other cluster is refused (``ClusterTargetMismatch``), and carrying the same configuration."""
+        return await self._gke.acquire(
+            getattr(handle, "instance", None),
+            refresh=False,
+            core=self._get_k8s_core_client if core else None,
             rbac=self._get_k8s_rbac_client if rbac else None,
             apps=self._get_k8s_apps_client if apps else None,
         )
@@ -1378,7 +1412,7 @@ class KubernetesComputeProvider(ComputeProvider):
     _retained_source_backend: str | None = None
     _retained_source: RetainedLogSource | None = None
 
-    async def _ensure_autoscaler_if_aws(self) -> None:
+    async def _ensure_autoscaler_if_aws(self, launch=None) -> None:
         """Lazily install the Cluster Autoscaler on first pipeline launch (EKS).
 
         Self-healing entry point: an EKS cluster deployed before this feature (or
@@ -1393,7 +1427,7 @@ class KubernetesComputeProvider(ComputeProvider):
         """
         if not _on_eks():
             return
-        cfg = dict(self._cluster_config or {})
+        cfg = dict((getattr(launch, "config", None) or self._cluster_config) or {})
         # A repair is current for one verified cluster instance and one desired autoscaler (role, image, cluster,
         # region), never for whatever cluster this process talks to next (review round 2, finding 3).
         desired = tuple(
@@ -1412,7 +1446,9 @@ class KubernetesComputeProvider(ComputeProvider):
                 return
             # The same bound target as deploy and update: one handle, verified to be this configuration's cluster
             # before anything is written; no configuration reload here.
-            target = _BoundTarget(self, cfg)
+            # Within a launch, the autoscaler's clients are acquired on the launch's cluster instance.
+            given = await self._acquire_on(launch, core=True, rbac=True, apps=True) if launch is not None else None
+            target = _BoundTarget(self, cfg, handle=given)
             result = await self._reconcile_autoscaler(cfg, target=target)
             if target.handle is not None and not self._still_targets(target.handle):
                 result = ClusterComponentResult(
@@ -1432,7 +1468,7 @@ class KubernetesComputeProvider(ComputeProvider):
     _namespace_ready = False
 
     async def ensure_pipeline_namespace(
-        self, namespace: str = "bioaf-pipelines", gcp_sa_email: str = "", *, handle=None
+        self, namespace: str = "bioaf-pipelines", gcp_sa_email: str = "", *, handle=None, on=None
     ) -> None:
         """Ensure the pipeline namespace, service account, and role binding exist.
 
@@ -1445,7 +1481,10 @@ class KubernetesComputeProvider(ComputeProvider):
         from kubernetes.client.rest import ApiException
 
         if handle is None:
-            handle = await self._acquire(core=True, rbac=True)
+            # ``on``: an operation's handle (a launch); the clients are acquired on its cluster instance.
+            handle = await (
+                self._acquire_on(on, core=True, rbac=True) if on is not None else self._acquire(core=True, rbac=True)
+            )
         core_v1, rbac_v1 = handle.core, handle.rbac
 
         # Check if namespace already exists
@@ -1526,14 +1565,14 @@ class KubernetesComputeProvider(ComputeProvider):
             desired=self._pod_identity.pod_identity_annotations(gcp_sa_email),
         )
 
-    def _pipeline_runner_identity(self, on_eks: bool) -> str:
+    def _pipeline_runner_identity(self, on_eks: bool, cfg=None) -> str:
         """The cloud identity the runner service account is bound to on this cluster.
 
         EKS: the IRSA role from the deployment outputs, required; there is no other identity a
         pipeline Job may use. GKE: the ``bioaf-pipeline-runner`` Google service account of the
         configured project (empty when none is configured, as before).
         """
-        cfg = self._cluster_config or {}
+        cfg = cfg if cfg is not None else (self._cluster_config or {})
         if on_eks:
             role = cfg.get("pipeline_runner_role_arn") or ""
             if role == "null" or not role:
@@ -1546,13 +1585,13 @@ class KubernetesComputeProvider(ComputeProvider):
         project_id = cfg.get("gcp_project_id", "")
         return f"{PIPELINE_RUNNER_SERVICE_ACCOUNT}@{project_id}.iam.gserviceaccount.com" if project_id else ""
 
-    def _require_runner_binding(self, namespace: str, identity: str) -> None:
+    def _require_runner_binding(self, namespace: str, identity: str, core_v1=None) -> None:
         """Bind the runner service account to ``identity`` and confirm it, or refuse the launch.
 
         A stale or missing binding is corrected first. If the correction is denied, or the account
         cannot be read, the pod would run as some other identity (or none), so nothing is submitted.
         """
-        core_v1 = self._get_k8s_core_client()
+        core_v1 = core_v1 if core_v1 is not None else self._get_k8s_core_client()
         desired = self._pod_identity.pod_identity_annotations(identity)
         try:
             confirm_service_account_annotations(
@@ -2563,21 +2602,26 @@ class KubernetesComputeProvider(ComputeProvider):
         #
         # The resolved cluster backend selects the credential path. A leftover setting from another
         # cloud (a project ID on EKS, a role ARN on GKE) never does.
-        cfg = self._cluster_config or {}
-        runner_role_arn = cfg.get("pipeline_runner_role_arn", "")
         on_eks = _on_eks()
-        pipeline_runner_identity = self._pipeline_runner_identity(on_eks)
+        # One verified cluster for the whole launch (review round 2, finding 3 and 8): the runner identity, the
+        # namespace, the autoscaler repair, the launch authority and the Job itself all use this handle and its own
+        # configuration, never clients or settings resolved again after a refresh.
+        handle = await self._acquire(batch=True, api=on_eks)
+        cfg = dict(getattr(handle, "config", None) or self._cluster_config or {})
+        runner_role_arn = cfg.get("pipeline_runner_role_arn", "")
+        pipeline_runner_identity = self._pipeline_runner_identity(on_eks, cfg)
         if not self._namespace_ready:
-            await self.ensure_pipeline_namespace(namespace, gcp_sa_email=pipeline_runner_identity)
+            await self.ensure_pipeline_namespace(namespace, gcp_sa_email=pipeline_runner_identity, on=handle)
         if on_eks:
             # Checked on every launch, cached namespace or not: the binding the pod gets is the one
             # on the service account when the Job is created.
-            await k8s_call(self._require_runner_binding, namespace, pipeline_runner_identity)
+            runner = await self._acquire_on(handle, core=True)
+            await k8s_call(self._require_runner_binding, namespace, pipeline_runner_identity, runner.core)
 
         # On EKS, make sure the Cluster Autoscaler is running before the head pod
         # goes Pending -- otherwise its scale-to-zero pool never gets a node and
         # the run hangs with empty logs. No-op on GCP (native autoscaling).
-        await self._ensure_autoscaler_if_aws()
+        await self._ensure_autoscaler_if_aws(launch=handle)
 
         if on_eks:
             # EKS pods authenticate through IRSA. No Google key is read, created or mounted, even
@@ -2632,12 +2676,16 @@ class KubernetesComputeProvider(ComputeProvider):
                 has_gcs_secret=has_gcs_secret,
                 staging_image=staging_image,
                 nextflow=nextflow,
-                launch_authority=await self._launch_authority(),
+                launch_authority=await self._launch_authority(handle),
             ),
         )
 
-        batch_client = await k8s_call(self._get_k8s_batch_client)
-        created = await k8s_call(batch_client.create_namespaced_job, namespace=namespace, body=job_manifest)
+        if not self._still_targets(handle):
+            # The connection moved to another cluster after this launch read its evidence: nothing is written.
+            raise PipelineRunnerIdentityError(
+                "The cluster connection changed while the Job was being prepared, so it was not submitted. Retry."
+            )
+        created = await k8s_call(handle.batch.create_namespaced_job, namespace=namespace, body=job_manifest)
 
         cost_estimate = self._cost_estimate_dict(spec)
 
@@ -2655,32 +2703,25 @@ class KubernetesComputeProvider(ComputeProvider):
             result["job_uid"] = job_uid
         return result
 
-    async def _launch_authority(self) -> str | None:
-        """The workload log collector's launch authority for a new Job (review round 2, finding 8): bioAF's
-        admission policy binding's UID on EKS, else None (GKE collects natively; without bioAF's binding the Job is
-        launched unlabeled and its head log is simply not exported)."""
+    async def _launch_authority(self, handle=None) -> str | None:
+        """The workload log collector's launch authority for a new Job (review round 2, finding 8), read through the
+        launch's own handle with the one binding verification (``_verified_binding``): bioAF's admission policy
+        binding's UID on EKS, else None (GKE collects natively; without bioAF's binding the Job is launched
+        unlabeled and its head log is simply not exported)."""
         if not _on_eks():
             return None
-        from app.adapters.compute import log_collector as lc
-        from app.adapters.compute import managed_objects
-
         try:
-            admission = client.AdmissionregistrationV1Api(api_client=await k8s_call(self._gke.get_api_client))
-            binding = managed_objects.plain(
-                await k8s_call(admission.read_validating_admission_policy_binding, name=lc.POLICY_NAME)
-            )
+            api_client = getattr(handle, "api_client", None) if handle is not None else None
+            if api_client is None:
+                api_client = await k8s_call(self._gke.get_api_client)
+            admission = client.AdmissionregistrationV1Api(api_client=api_client)
+            uid = await asyncio.to_thread(_verified_binding, admission)
         except Exception as exc:
-            if not (isinstance(exc, ApiException) and exc.status == 404):
-                logger.warning(
-                    "Launch authority not read (error_type=%s); the head log is not exported", type(exc).__name__
-                )
+            logger.warning(
+                "Launch authority not read (error_type=%s); the head log is not exported", type(exc).__name__
+            )
             return None
-        metadata = binding.get("metadata") or {}
-        labels = metadata.get("labels") or {}
-        if labels.get("bioaf.io/managed") != "true" or labels.get("bioaf.io/component") != lc.COMPONENT:
-            return None
-        uid = metadata.get("uid")
-        return uid if isinstance(uid, str) and uid else None
+        return uid or None
 
     def _resolve_nextflow_launch(
         self,

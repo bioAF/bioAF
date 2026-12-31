@@ -192,7 +192,9 @@ class TestSubmitJobBuildsPipelineRunnerEmail:
 
         captured: dict[str, str] = {}
 
-        async def _fake_ensure(namespace: str = "bioaf-pipelines", gcp_sa_email: str = "") -> None:
+        async def _fake_ensure(
+            namespace: str = "bioaf-pipelines", gcp_sa_email: str = "", on=None
+        ) -> None:  # owner-approved change (review round 2): the launch's handle is passed on
             captured["namespace"] = namespace
             captured["gcp_sa_email"] = gcp_sa_email
             adapter._namespace_ready = True

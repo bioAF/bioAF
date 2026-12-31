@@ -5,7 +5,7 @@ must create it (along with the service account and role binding) before
 submitting the first job. Without this, jobs fail with a 404 NotFound.
 """
 
-from unittest.mock import MagicMock, patch
+from unittest.mock import ANY, MagicMock, patch
 
 import pytest
 
@@ -49,7 +49,9 @@ class TestNamespaceEnsured:
                     }
                 )
 
-                mock_ensure.assert_called_once_with("bioaf-pipelines", gcp_sa_email="")
+                mock_ensure.assert_called_once_with(
+                    "bioaf-pipelines", gcp_sa_email="", on=ANY
+                )  # owner-approved change (review round 2): the launch's handle is passed on
 
     @pytest.mark.asyncio
     async def test_submit_job_skips_ensure_when_namespace_ready(self, adapter):
@@ -92,4 +94,6 @@ class TestNamespaceEnsured:
                     }
                 )
 
-                mock_ensure.assert_called_once_with("custom-ns", gcp_sa_email="")
+                mock_ensure.assert_called_once_with(
+                    "custom-ns", gcp_sa_email="", on=ANY
+                )  # owner-approved change (review round 2): the launch's handle is passed on
