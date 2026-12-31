@@ -56,6 +56,7 @@ from app.platform.node_capacity import (
 from app.platform.work_dir_layout import work_dir_key
 from app.adapters.compute.cluster_autoscaler import build_cluster_autoscaler_manifests
 from app.adapters.compute.retained_logs import RetainedLogLimits, RetainedLogSource, read_retained
+from app.adapters.credentials.blocking import SingleFlightBlocking
 from app.adapters.kubernetes.cluster_location import (
     DISCOVERY_TIMEOUT_SECONDS,
     LOCATION_KEY,
@@ -189,6 +190,7 @@ def _configured_value(value: object) -> str:
 # Retained reads outstanding at once, abandoned ones included (a worker keeps its slot until it settles).
 RETAINED_READ_WORKERS = 4
 _RETAINED_READS = threading.BoundedSemaphore(RETAINED_READ_WORKERS)
+_RETAINED_READERS = SingleFlightBlocking("retained-log-read")
 
 LOG_COLLECTOR_ROLLOUT_SECONDS = 120.0
 LOG_COLLECTOR_POLL_SECONDS = 2.0
@@ -3029,14 +3031,13 @@ class KubernetesComputeProvider(ComputeProvider):
             finally:
                 _RETAINED_READS.release()
 
-        task = asyncio.ensure_future(asyncio.to_thread(read))
         remaining = max(0.0, CLOUD_LOGGING_DEADLINE_SECONDS - (time.monotonic() - started))
-        done, _ = await asyncio.wait({task}, timeout=remaining)
-        if not done:
-            task.add_done_callback(lambda t: t.cancelled() or t.exception())
+        try:
+            # Owned work under a key of its own: distinct authorized reads are never coalesced.
+            return await _RETAINED_READERS.run(object(), read, timeout=remaining)
+        except TimeoutError:
             logger.warning("Retained workload log for job %s did not answer in time; not used", job_id)
             return None
-        return task.result()
 
     def _retained_log_source(self) -> RetainedLogSource | None:
         """This installation's retained-log source, bound once from the resolved cluster backend.

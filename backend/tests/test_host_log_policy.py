@@ -16,10 +16,21 @@ import pytest
 import yaml
 
 REPO = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(REPO / "installer"))
-sys.path.insert(0, str(REPO / "tests" / "integration" / "host_logging"))
-import corpus  # noqa: E402
-import host_log_policy as policy  # noqa: E402
+
+
+def _load(name: str, path: Path):
+    """The host-side modules are scripts outside the backend package: loaded by path, not installed."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+policy = _load("host_log_policy", REPO / "installer" / "host_log_policy.py")
+corpus = _load("corpus", REPO / "tests" / "integration" / "host_logging" / "corpus.py")
 
 INSTALLATION = "aws-123456789012-us-west-1"
 

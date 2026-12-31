@@ -377,6 +377,11 @@
    "evidence": [],
    "route": "none"
   },
+  "test_aws_log_permissions.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
   "test_aws_quota_reader.py": {
    "category": "real_commit",
    "evidence": [
@@ -849,6 +854,14 @@
    "category": "no_database",
    "evidence": [],
    "route": "none"
+  },
+  "test_cluster_components.py": {
+   "category": "single_connection",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session"
+   ],
+   "route": "rollback_candidate"
   },
   "test_cluster_config_api.py": {
    "category": "real_commit",
@@ -1515,6 +1528,11 @@
    "evidence": [],
    "route": "none"
   },
+  "test_direct_sink_delivery.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
   "test_disposable_pg.py": {
    "category": "no_database",
    "evidence": [],
@@ -1590,6 +1608,11 @@
    "route": "none"
   },
   "test_eks_node_group_root_volume.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
+  "test_eks_retained_logs.py": {
    "category": "no_database",
    "evidence": [],
    "route": "none"
@@ -2459,6 +2482,11 @@
     "ddl"
    ],
    "route": "dedicated_schema"
+  },
+  "test_host_log_policy.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
   },
   "test_host_maintenance_api.py": {
    "category": "real_commit",
@@ -3578,10 +3606,24 @@
    "evidence": [],
    "route": "none"
   },
+  "test_log_sink_contract.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
   "test_log_sink_shutdown.py": {
    "category": "no_database",
    "evidence": [],
    "route": "none"
+  },
+  "test_log_sink_startup.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session",
+    "uses db_engine directly"
+   ],
+   "route": "committed_reset_candidate"
   },
   "test_logging_routing.py": {
    "category": "no_database",
@@ -7540,6 +7582,16 @@
    "route": "dedicated_schema"
   },
   "test_workflow_linters.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
+  "test_workload_log_collector.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
+  "test_workload_log_collector_terraform.py": {
    "category": "no_database",
    "evidence": [],
    "route": "none"

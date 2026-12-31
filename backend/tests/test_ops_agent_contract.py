@@ -24,8 +24,20 @@ import yaml
 from app.logging_config import JsonFormatter
 
 REPO = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(REPO / "installer"))
-import host_log_policy as policy  # noqa: E402
+
+
+def _load(name: str, path: Path):
+    """The host log policy is a host-side script outside the backend package: loaded by path."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+policy = _load("host_log_policy", REPO / "installer" / "host_log_policy.py")
 
 CONFIG = REPO / "docker" / "ops-agent-config.yaml"
 

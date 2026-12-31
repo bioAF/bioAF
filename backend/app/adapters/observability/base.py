@@ -9,12 +9,13 @@ typed ``LogSinkUnavailable`` (category and exception class only).
 
 from __future__ import annotations
 
-import asyncio
 import logging
+import threading
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping
 from typing import Any, ClassVar
 
+from app.adapters.credentials.blocking import SingleFlightBlocking
 from app.adapters.models import LogSinkFailure, LogSinkUnavailable
 
 # Budget for building a handler, credential acquisition included. A build still running at the deadline keeps
@@ -28,27 +29,43 @@ def configured(value: Any) -> str:
     return "" if text == "null" else text
 
 
-def _close_late(task: asyncio.Future[Any]) -> None:
-    if task.cancelled() or task.exception() is not None:
-        return
-    handler = task.result()
-    try:
-        handler.close()
-    except Exception:
-        pass
+_builds = SingleFlightBlocking("log-sink-build")
+
+
+class _Late:
+    """A build's result, closed when it arrives after its caller stopped waiting."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.abandoned = False
+
+    def keep(self, handler: logging.Handler) -> logging.Handler:
+        with self.lock:
+            abandoned = self.abandoned
+        if abandoned:
+            try:
+                handler.close()
+            except Exception:
+                pass
+        return handler
+
+    def abandon(self) -> None:
+        with self.lock:
+            self.abandoned = True
 
 
 async def build_bounded(build: Callable[[], logging.Handler]) -> logging.Handler:
-    """Run a blocking ``build`` off the event loop within ``BUILD_SECONDS``.
+    """Run a blocking ``build`` off the event loop within ``BUILD_SECONDS``, as owned work.
 
-    On timeout raises ``LogSinkUnavailable(TIMEOUT)``; a handler the abandoned build returns later is closed.
+    On timeout raises ``LogSinkUnavailable(TIMEOUT)``; a handler the abandoned build returns later is closed. The
+    work keeps running (a thread cannot be cancelled) under the task owner, which shutdown waits for.
     """
-    task = asyncio.ensure_future(asyncio.to_thread(build))
-    done, _ = await asyncio.wait({task}, timeout=BUILD_SECONDS)
-    if not done:
-        task.add_done_callback(_close_late)
-        raise LogSinkUnavailable(LogSinkFailure.TIMEOUT)
-    return task.result()
+    late = _Late()
+    try:
+        return await _builds.run(object(), lambda: late.keep(build()), timeout=BUILD_SECONDS)
+    except TimeoutError:
+        late.abandon()
+        raise LogSinkUnavailable(LogSinkFailure.TIMEOUT) from None
 
 
 class LogSinkProvider(ABC):
