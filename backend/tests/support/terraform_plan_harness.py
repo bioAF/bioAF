@@ -517,6 +517,12 @@ def _write(out_dir, name, state_name, settings, plan, version, roundtrip=False) 
         "roundtrip": roundtrip,
         "settings": settings,
         "changes": managed_changes(plan),
+        # Names the module derives that other boundaries must derive the same way (plan step 12's log group).
+        "named_outputs": {
+            key: value.get("value")
+            for key, value in (plan.get("planned_values", {}).get("outputs") or {}).items()
+            if key in ("workload_log_group_name",)
+        },
     }
     path = out_dir / f"{name}.json"
     path.write_text(json.dumps(fixture, indent=1, sort_keys=True) + "\n")

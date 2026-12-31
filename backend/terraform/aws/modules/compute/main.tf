@@ -767,6 +767,51 @@ resource "aws_iam_role_policy_attachment" "cluster_autoscaler" {
   policy_arn = "${local.installer_policy}bioaf-role-cluster-autoscaler"
 }
 
+# The EKS workload log collector (plan step 12): AWS for Fluent Bit on the pipeline-head nodes, installed app-side
+# like the autoscaler. Its own IRSA role, for its own service account in its own namespace (never the runner's),
+# holds only the installer-owned bioaf-role-workload-log-collector policy: new streams and events in this
+# installation's workload group, which the installer creates and retains (named by the same rule as
+# installer/aws_iam.sh aws_iam_log_group and app.platform.aws_installation.log_group_name).
+locals {
+  workload_log_group               = "/bioaf/${local.installation_id}/workload"
+  workload_log_collector_namespace = "bioaf-logging"
+  workload_log_collector_account   = "bioaf-log-collector"
+}
+
+data "aws_iam_policy_document" "workload_log_collector_trust" {
+  statement {
+    actions = ["sts:AssumeRoleWithWebIdentity"]
+    effect  = "Allow"
+    principals {
+      type        = "Federated"
+      identifiers = [local.oidc_provider_arn]
+    }
+    condition {
+      test     = "StringEquals"
+      variable = "${local.oidc_host}:sub"
+      values   = ["system:serviceaccount:${local.workload_log_collector_namespace}:${local.workload_log_collector_account}"]
+    }
+    condition {
+      test     = "StringEquals"
+      variable = "${local.oidc_host}:aud"
+      values   = ["sts.amazonaws.com"]
+    }
+  }
+}
+
+resource "aws_iam_role" "workload_log_collector" {
+  path                 = lookup(var.role_paths, "${local.cluster_name}-workload-log-collector", var.new_role_path)
+  name                 = "${local.cluster_name}-workload-log-collector"
+  permissions_boundary = local.role_boundary
+  assume_role_policy   = data.aws_iam_policy_document.workload_log_collector_trust.json
+  tags                 = merge(local.tags, { "bioaf:cluster" = local.cluster_name })
+}
+
+resource "aws_iam_role_policy_attachment" "workload_log_collector" {
+  role       = aws_iam_role.workload_log_collector.name
+  policy_arn = "${local.installer_policy}bioaf-role-workload-log-collector"
+}
+
 # Discovery + scale-from-zero tags on each scalable node group's ASG. EKS does
 # NOT propagate managed-node-group tags down to the ASG, so we tag the ASG
 # directly. The CA discovers ASGs by the enabled/<cluster> tags; the

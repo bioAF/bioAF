@@ -45,8 +45,17 @@ def _changes(name: str) -> dict[str, dict]:
     return {change["address"]: change for change in _fixture(name)["changes"]}
 
 
+# Plan step 12: this release adds the workload log collector's identity to every installation; an existing one's
+# upgrade creates exactly these two resources (tests/test_workload_log_collector_terraform.py checks them).
+COLLECTOR_IDENTITY = ("aws_iam_role.workload_log_collector", "aws_iam_role_policy_attachment.workload_log_collector")
+
+
 def _changed(name: str) -> dict[str, dict]:
-    return {address: c for address, c in _changes(name).items() if c["actions"] != ["no-op"]}
+    changed = {address: c for address, c in _changes(name).items() if c["actions"] != ["no-op"]}
+    for address in COLLECTOR_IDENTITY:
+        if address in changed:
+            assert changed.pop(address)["actions"] == ["create"], f"{name}: {address}"
+    return changed
 
 
 # Each autoscaled group's disk tag, which the Cluster Autoscaler needs to scale that group up from zero.

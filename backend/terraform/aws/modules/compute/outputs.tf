@@ -116,3 +116,13 @@ output "control_plane_log_group_name" {
   value       = aws_cloudwatch_log_group.control_plane.name
   description = "CloudWatch log group receiving the EKS control-plane logs."
 }
+
+output "workload_log_collector_role_arn" {
+  description = "IRSA role of the EKS workload log collector (its own service account in bioaf-logging)"
+  value       = aws_iam_role.workload_log_collector.arn
+}
+
+output "workload_log_group_name" {
+  description = "This installation's CloudWatch Logs workload group (installer-created; the collector writes it)"
+  value       = local.workload_log_group
+}

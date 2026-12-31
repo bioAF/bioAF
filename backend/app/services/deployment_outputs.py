@@ -84,13 +84,15 @@ COMPUTE_AWS_OUTPUTS: OutputMap = {
     "work_node_instance_profile": "aws_work_node_instance_profile",
     # Plan 03B private backend sync: empty until the application network is recorded and peered.
     "backend_sync_security_group_id": "aws_backend_sync_security_group_id",
+    # Plan step 12: the EKS workload log collector's IRSA role (its own service account).
+    "workload_log_collector_role_arn": "workload_log_collector_role_arn",
 }
 
 # Outputs a module is reconciled only with: this release's module always gives each one a value, so an update
 # that leaves one missing, blank or unrecorded is not finished. Every other output keeps its own blank rule (an
 # older stack without one of these is brought up to date by the update that records it).
 RECONCILED_OUTPUTS: dict[tuple[str, str], tuple[str, ...]] = {
-    ("compute", "aws"): ("work_node_subnets",),
+    ("compute", "aws"): ("work_node_subnets", "workload_log_collector_role_arn"),
 }
 
 

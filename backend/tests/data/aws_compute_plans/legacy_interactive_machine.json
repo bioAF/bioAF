@@ -1142,6 +1142,46 @@
   },
   {
    "actions": [
+    "create"
+   ],
+   "address": "aws_iam_role.workload_log_collector",
+   "after": {
+    "assume_role_policy": "{\"Statement\":[{\"Action\":\"sts:AssumeRoleWithWebIdentity\",\"Condition\":{\"StringEquals\":{\"oidc.eks.us-east-1.amazonaws.com/id/HARNESS:aud\":\"sts.amazonaws.com\",\"oidc.eks.us-east-1.amazonaws.com/id/HARNESS:sub\":\"system:serviceaccount:bioaf-logging:bioaf-log-collector\"}},\"Effect\":\"Allow\",\"Principal\":{\"Federated\":\"arn:aws:iam::123456789012:harness/aws_iam_openid_connect_provider-oidc-arn\"}}],\"Version\":\"2012-10-17\"}",
+    "description": null,
+    "force_detach_policies": false,
+    "max_session_duration": 3600,
+    "name": "bioaf-acme-c0ffee-workload-log-collector",
+    "path": "/bioaf/",
+    "permissions_boundary": "arn:aws:iam::123456789012:policy/bioaf-app-created-role-boundary",
+    "tags": {
+     "bioaf:cluster": "bioaf-acme-c0ffee",
+     "managed_by": "bioaf",
+     "org": "acme"
+    },
+    "tags_all": {
+     "bioaf:cluster": "bioaf-acme-c0ffee",
+     "bioaf:installation": "123456789012-us-east-1",
+     "managed_by": "bioaf",
+     "org": "acme"
+    }
+   },
+   "after_unknown": {
+    "arn": true,
+    "create_date": true,
+    "id": true,
+    "inline_policy": true,
+    "managed_policy_arns": true,
+    "name_prefix": true,
+    "tags": {},
+    "tags_all": {},
+    "unique_id": true
+   },
+   "before": null,
+   "replace_paths": [],
+   "type": "aws_iam_role"
+  },
+  {
+   "actions": [
     "no-op"
    ],
    "address": "aws_iam_role_policy_attachment.cluster",
@@ -1230,6 +1270,22 @@
   },
   {
    "actions": [
+    "create"
+   ],
+   "address": "aws_iam_role_policy_attachment.workload_log_collector",
+   "after": {
+    "policy_arn": "arn:aws:iam::123456789012:policy/bioaf-role-workload-log-collector",
+    "role": "bioaf-acme-c0ffee-workload-log-collector"
+   },
+   "after_unknown": {
+    "id": true
+   },
+   "before": null,
+   "replace_paths": [],
+   "type": "aws_iam_role_policy_attachment"
+  },
+  {
+   "actions": [
     "no-op"
    ],
    "address": "aws_internet_gateway.this",
@@ -1295,7 +1351,10 @@
  ],
  "existing_state": "legacy",
  "legacy_ref": "951415e6",
- "module_digest": "4c85825a4a0b9c4e78aa69a2ff54f2b1e59b41beb1b848ce35716641260588ea",
+ "module_digest": "420afc19b775f7b176162e26c250ae1e0a136c449663f5c71b2dd4d2c9751f3d",
+ "named_outputs": {
+  "workload_log_group_name": "/bioaf/123456789012-us-east-1/workload"
+ },
  "provider_selections": {
   "registry.terraform.io/hashicorp/aws": "5.100.0",
   "registry.terraform.io/hashicorp/tls": "4.4.2"
