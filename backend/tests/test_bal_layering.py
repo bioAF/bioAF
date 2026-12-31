@@ -1053,6 +1053,8 @@ _LOGGING_DECISION_FUNCTIONS: dict[str, tuple[str, ...]] = {
         "_k8s_get_job_logs",
         "_cloud_logging",
         "_read_cloud_logging",
+        "_bind_retained",
+        "_read_bound",
         "_retained_log_source",
         "reconcile_cluster_components",
         "_ensure_autoscaler_if_aws",
@@ -1113,3 +1115,20 @@ def test_no_shared_logging_owner_names_a_provider():
             if lines := _provider_names_in(textwrap.dedent(segment)):
                 found[f"{rel}:{name}"] = lines
     assert not found, f"a shared logging owner names a provider (move the mechanics behind the BAL): {found}"
+
+
+def test_a_retained_read_binds_its_source_configuration_and_scope_in_one_place():
+    """Review round 2, finding 2: only ``_bind_retained`` reads the installation's configuration or selects the
+    source; acquisition and the worker use the binding, and the sources take their destination from the scope."""
+    root = __import__("pathlib").Path(__file__).resolve().parents[1]
+    adapter = (root / "app/adapters/compute/kubernetes.py").read_text()
+    readers = _function_sources(adapter, ("_cloud_logging", "_read_bound", "_bind_retained"))
+    for name in ("_cloud_logging", "_read_bound"):
+        assert "_cluster_config" not in readers[name], name
+        assert "_retained_log_source" not in readers[name], name
+        assert "scope(" not in readers[name], name
+    assert "_cluster_config" in readers["_bind_retained"] and "scope(" in readers["_bind_retained"]
+    for rel in ("app/adapters/compute/retained_logs_eks.py", "app/adapters/compute/retained_logs_gke.py"):
+        entries = _function_sources((root / rel).read_text(), ("entries",))["entries"]
+        assert "scope.destination" in entries, rel
+        assert "log_group_name" not in entries and "gcp_project_id" not in entries, rel

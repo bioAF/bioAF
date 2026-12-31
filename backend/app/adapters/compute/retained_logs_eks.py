@@ -49,7 +49,8 @@ class EksRetainedLogs(RetainedLogSource):
         installation = installation_id(account or None, region or None)
         if not launch.job_uid or not launch.consistent or not cluster or not installation:
             return None
-        if not log_group_name(account, region, "workload"):
+        group = log_group_name(account, region, "workload")
+        if not group:
             return None
         return RetainedLogScope(
             cluster,
@@ -62,6 +63,7 @@ class EksRetainedLogs(RetainedLogSource):
             run_id=launch.run_id,
             launch_id=launch.launch_id,
             pod_uid=launch.pod_uid,
+            destination=group,
         )
 
     async def prepare(self, config: Mapping[str, Any]) -> Any:
@@ -85,12 +87,15 @@ class EksRetainedLogs(RetainedLogSource):
     ) -> Iterator[RetainedEntry | _PageEnd]:
         from botocore import exceptions as boto
 
-        from app.platform.aws_installation import log_group_name
-
         provider, credentials = context
-        assert scope.job_uid, "scope() never builds an EKS scope without a recorded Job UID"
-        group = log_group_name(_configured(config.get("aws_account_id")), scope.location, "workload")
-        client = provider.client("logs", scope.location, session=credentials.session)
+        assert scope.job_uid and scope.destination, "scope() never builds an EKS scope without a Job UID or group"
+        group = scope.destination  # bound with the scope, before credentials (review round 2, finding 2)
+        try:
+            # A client that cannot be built (no region, a broken configuration) is unavailable here, so the run page
+            # falls through to the saved copy (review round 2, finding 4). Cancellation is not an Exception.
+            client = provider.client("logs", scope.location, session=credentials.session)
+        except Exception as exc:
+            raise RetainedLogUnavailable(RetainedLogFailure.UNAVAILABLE, type(exc).__name__) from None
         prefix = f"{scope.cluster}.{scope.namespace}.{scope.job_name}-"
         request = {
             "logGroupName": group,

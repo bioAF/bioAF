@@ -15,6 +15,7 @@ import logging
 import os
 import shlex
 import threading
+from types import MappingProxyType
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -56,7 +57,13 @@ from app.platform.node_capacity import (
 from app.platform.work_dir_layout import work_dir_key
 from app.adapters.compute.cluster_autoscaler import build_cluster_autoscaler_manifests
 from app.adapters.compute.managed_objects import ManagedObjectConflict, ManagedObjectOwnership
-from app.adapters.compute.retained_logs import RecordedLaunch, RetainedLogLimits, RetainedLogSource, read_retained
+from app.adapters.compute.retained_logs import (
+    RecordedLaunch,
+    RetainedBinding,
+    RetainedLogLimits,
+    RetainedLogSource,
+    read_retained,
+)
 from app.adapters.credentials.blocking import SingleFlightBlocking
 from app.adapters.kubernetes.cluster_location import (
     DISCOVERY_TIMEOUT_SECONDS,
@@ -3115,17 +3122,17 @@ class KubernetesComputeProvider(ComputeProvider):
         from app.adapters.compute.retained_logs import RetainedLogUnavailable
 
         job_id = launch.job_name
-        source = self._retained_log_source()
-        if source is None:
+        # Review round 2, finding 2: the source, configuration and scope are bound once, before credentials, and
+        # carried unchanged to every page. A launch with no eligible scope acquires nothing.
+        binding = self._bind_retained(launch)
+        if binding is None:
             return None
         if not _RETAINED_READS.acquire(blocking=False):
             logger.warning("Retained workload log for job %s not read (outcome=busy)", job_id)
             return None
         deadline = time.monotonic() + CLOUD_LOGGING_DEADLINE_SECONDS
         try:
-            context = await asyncio.wait_for(
-                source.prepare(dict(self._cluster_config or {})), CLOUD_LOGGING_DEADLINE_SECONDS
-            )
+            context = await asyncio.wait_for(binding.source.prepare(binding.config), CLOUD_LOGGING_DEADLINE_SECONDS)
         except (asyncio.TimeoutError, RetainedLogUnavailable) as exc:
             _RETAINED_READS.release()
             category = getattr(getattr(exc, "category", None), "value", "timeout")
@@ -3138,15 +3145,7 @@ class KubernetesComputeProvider(ComputeProvider):
 
         def read() -> str | None:
             try:
-                return self._read_cloud_logging(
-                    job_id,
-                    launch.namespace,
-                    launch.job_uid,
-                    context=context,
-                    launch=launch,
-                    deadline=deadline,
-                    stop=stop,
-                )
+                return self._read_bound(binding, context=context, deadline=deadline, stop=stop)
             finally:
                 _RETAINED_READS.release()
 
@@ -3174,34 +3173,34 @@ class KubernetesComputeProvider(ComputeProvider):
             self._retained_source = _retained_log_source_for(backend)
         return self._retained_source
 
-    def _read_cloud_logging(
-        self,
-        job_id: str,
-        namespace: str = "bioaf-pipelines",
-        job_uid: str | None = None,
-        *,
-        context=None,
-        launch: RecordedLaunch | None = None,
-        deadline: float | None = None,
-        stop: threading.Event | None = None,
-    ) -> str | None:
-        """Read the head container's retained log from the cluster's log service (blocking, run off the loop).
-
-        The source is the resolved cluster backend's; the shared ``read_retained`` owns the deadline, limits,
-        ordering and completeness. The query names the container, namespace and the Job's own pod label exactly,
-        is bounded in time, entries and bytes, and returns entries oldest first. A result over a bound or after
-        a failure is incomplete and is not returned. Returns None if unavailable or empty.
+    def _bind_retained(self, launch: RecordedLaunch) -> RetainedBinding | None:
+        """The one binding of a retained read: this installation's source, an immutable copy of the configuration
+        and the scope it gives the recorded launch (its destination included). None when no source or scope applies.
         """
         source = self._retained_log_source()
         if source is None:
             return None
-        cfg = self._cluster_config or {}
+        config = MappingProxyType(dict(self._cluster_config or {}))
         since = datetime.now(timezone.utc) - timedelta(days=CLOUD_LOGGING_LOOKBACK_DAYS)
-        launch = launch or RecordedLaunch(job_name=job_id, namespace=namespace, job_uid=job_uid)
+        scope = source.scope(config, launch, since)
+        if scope is None:
+            return None
+        return RetainedBinding(source, config, scope)
+
+    def _read_bound(
+        self,
+        binding: RetainedBinding,
+        *,
+        context=None,
+        deadline: float | None = None,
+        stop: threading.Event | None = None,
+    ) -> str | None:
+        """Read one bound retained log (blocking, run off the loop). The shared ``read_retained`` owns the deadline,
+        limits, ordering, attribution and completeness; a result over a bound or after a failure is not returned."""
         read = read_retained(
-            source,
-            cfg,
-            source.scope(cfg, launch, since),
+            binding.source,
+            binding.config,
+            binding.scope,
             RetainedLogLimits(CLOUD_LOGGING_DEADLINE_SECONDS, CLOUD_LOGGING_MAX_ENTRIES, CLOUD_LOGGING_MAX_BYTES),
             page_size=CLOUD_LOGGING_PAGE_SIZE,
             context=context,
@@ -3209,8 +3208,15 @@ class KubernetesComputeProvider(ComputeProvider):
             stop=stop,
         )
         if read.text is None and read.outcome not in ("empty", "unconfigured"):
-            logger.warning("Retained workload log for job %s not used (outcome=%s)", job_id, read.outcome)
+            logger.warning(
+                "Retained workload log for job %s not used (outcome=%s)", binding.scope.job_name, read.outcome
+            )
         return read.text
+
+    def _read_cloud_logging(self, job_id: str, namespace: str = "bioaf-pipelines", job_uid: str | None = None):
+        """Bind and read a retained log without acquired credentials (a source whose ``prepare`` acquires nothing)."""
+        binding = self._bind_retained(RecordedLaunch(job_name=job_id, namespace=namespace, job_uid=job_uid))
+        return self._read_bound(binding) if binding is not None else None
 
     async def _k8s_get_job_progress(
         self, job_id: str, *, expected: ObjectIdentity | None = None, launch_id: str | None = None

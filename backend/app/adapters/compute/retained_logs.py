@@ -76,6 +76,8 @@ class RetainedLogScope:
     run_id: int | None = None
     launch_id: str | None = None
     pod_uid: str | None = None
+    # Where every page is requested (the CloudWatch log group, the Cloud Logging project), decided with the scope.
+    destination: str = ""
 
 
 # Evidence an entry may carry, and the scope field it must equal when the scope records one.
@@ -146,6 +148,17 @@ class RetainedLogSource(ABC):
 
 
 @dataclass(frozen=True)
+class RetainedBinding:
+    """One retained read's binding, made once before credentials are acquired (review round 2, finding 2): the
+    source, an immutable copy of the configuration it was given and the scope (with its destination) it derived.
+    Acquisition and every page use exactly these; nothing re-reads the installation's configuration mid-read."""
+
+    source: RetainedLogSource
+    config: Mapping[str, Any]
+    scope: RetainedLogScope
+
+
+@dataclass(frozen=True)
 class RetainedRead:
     """The outcome of a read: the whole text, or why there is none (``text`` None)."""
 
@@ -164,8 +177,13 @@ def _proves(entry: RetainedEntry, scope: RetainedLogScope, required: frozenset[s
         if expected is not None and value != expected:
             return False
     pod, uid = entry.evidence.get("pod"), entry.evidence.get("pod_uid")
-    if isinstance(pod, str) and isinstance(uid, str) and pods.setdefault(pod, uid) != uid:
-        return False  # one pod, one UID: a replayed or forged stream
+    if isinstance(pod, str):
+        # One head pod per read, as the live head decision (``_select_head_pod``): a second pod of the same Job is
+        # ambiguous, never joined to the first (review round 2, finding 4). One pod, one UID: else replayed.
+        if pods and pod not in pods:
+            return False
+        if pods.setdefault(pod, uid or "") != (uid or ""):
+            return False
     return True
 
 

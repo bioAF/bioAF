@@ -40,7 +40,8 @@ class GkeRetainedLogs(RetainedLogSource):
     def scope(self, config: Mapping[str, Any], launch: RecordedLaunch, since: datetime) -> RetainedLogScope | None:
         # A Job label alone does not tell same-named Jobs in two clusters of one project apart: the query names
         # this installation's cluster and location, and is skipped when the project, cluster or location is unknown.
-        if not _configured(config.get("gcp_project_id")):
+        project = _configured(config.get("gcp_project_id"))
+        if not project:
             return None
         cluster = _configured(config.get("gke_cluster_name"))
         location = _configured(config.get("gke_cluster_location"))
@@ -56,6 +57,7 @@ class GkeRetainedLogs(RetainedLogSource):
             run_id=launch.run_id,
             launch_id=launch.launch_id,
             pod_uid=launch.pod_uid,
+            destination=project,
         )
 
     @staticmethod
@@ -86,7 +88,7 @@ class GkeRetainedLogs(RetainedLogSource):
 
         from app.adapters.compute import kubernetes
 
-        project = _configured(config.get("gcp_project_id"))
+        project = scope.destination  # bound with the scope, before credentials (review round 2, finding 2)
         try:
             # The configured identity only: a failed load is unavailable, never retried with default credentials.
             credentials = kubernetes._load_gcp_credentials(dict(config))

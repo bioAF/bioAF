@@ -2427,6 +2427,11 @@
    "evidence": [],
    "route": "none"
   },
+  "test_gke_retained_logs_sdk.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
   "test_gke_tag_invariant.py": {
    "category": "no_database",
    "evidence": [],
@@ -5632,6 +5637,11 @@
    "route": "committed_reset_candidate"
   },
   "test_retained_pipeline_diagnostics.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
+  "test_retained_read_binding.py": {
    "category": "no_database",
    "evidence": [],
    "route": "none"
