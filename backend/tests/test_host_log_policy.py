@@ -182,3 +182,26 @@ def test_both_docker_buffers_fit_the_host_budget_together():
     per_container = policy.RING_BUFFER_BYTES + policy.FLUENTD_BUFFER_EVENTS * policy.DOCKER_LINE_BYTES
     assert len(policy.SERVICES) * per_container <= policy.HOST_LOG_MEMORY_BUDGET
     assert policy.FLUENTD_BUFFER_EVENTS < 1_048_576
+
+
+# Review round 3, finding 6 (the reviewer's probe): the running-container check reuses the admission decision.
+@pytest.mark.parametrize("cloud", ["ec2", "gce"])
+@pytest.mark.parametrize(
+    "service,one_off", [("backend", "False"), ("backend", "True"), ("other", "False"), (None, None)]
+)
+def test_driver_verification_agrees_with_admission(cloud, service, one_off):
+    installation = "aws-123456789012-us-west-1" if cloud == "ec2" else "gcp-fixture"
+    labels = {policy.LABEL_INSTALLATION: installation, policy.LABEL_PROJECT: policy.PROJECT}
+    if service:
+        labels.update({policy.LABEL_SERVICE: service, policy.LABEL_ONEOFF: one_off})
+    driver = policy.DRIVERS[cloud]
+    inspected = [
+        {
+            "Id": "abc",
+            "Name": "/backend",
+            "Config": {"Labels": labels},
+            "HostConfig": {"LogConfig": {"Type": driver, "Config": policy.log_options(driver)}},
+        }
+    ]
+    problems = policy.check_containers(cloud, installation, ["abc"], json.dumps(inspected))
+    assert (not problems) == policy.admit(labels, installation)

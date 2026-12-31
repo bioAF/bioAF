@@ -114,6 +114,13 @@ managed_files_reconcile() {
     MF_OUTCOME=""
     ( umask 077; mkdir -p "$detail_dir" )
     log="$detail_dir/${ids[0]//\//-}.log"
+    local marker="${dests[0]}.bioaf-activating"
+    # A pass that ended between recording the set and deciding its outcome (killed while replacing files or while
+    # activating) left the record. The original set is put back first, whole, from that pass's backups (review round
+    # 3, finding 5), so no mix of new and previous files is ever activated; then this pass reconciles as usual.
+    if ${MF_PRIV:-} test -e "$marker"; then
+        _mf_undo_unfinished || { MF_OUTCOME=rollback_failed; return 1; }
+    fi
     for ((i = 0; i < n; i++)); do
         rendered[i]=$(mktemp) || { MF_OUTCOME=install_failed; echo "Could not render ${templates[i]}, so nothing was changed."; return 1; }
         if ! managed_file_render "${ids[i]}" "${templates[i]}" > "${rendered[i]}"; then
@@ -125,20 +132,8 @@ managed_files_reconcile() {
         states[i]=$(_mf_state "${dests[i]}" "${rendered[i]}" "${legacies[i]}")
         [ "${states[i]}" = current ] || all_current=false
     done
-    local marker="${dests[0]}.bioaf-activating"
     if [ "$all_current" = true ]; then
-        rm -f "${rendered[@]}"
-        if [ ! -e "$marker" ]; then MF_OUTCOME=unchanged; return 0; fi
-        # A pass that installed these files ended before its activation was verified (review round 2, finding 5):
-        # the running service may still be the previous one. Resume with the states that pass recorded.
-        echo "A previous update of ${dests[0]} did not finish activating; activating it now."
-        mapfile -t states < <(${MF_PRIV:-} cat "$marker")
-        [ "${#states[@]}" -eq "$n" ] || { MF_OUTCOME=install_failed; echo "The record of the unfinished update is unreadable."; return 1; }
-        for ((i = 0; i < n; i++)); do
-            if [ "${states[i]}" = known ]; then any_previous=true; changed_known=true; fi
-        done
-        _mf_activate_set
-        return
+        MF_OUTCOME=unchanged; rm -f "${rendered[@]}"; return 0
     fi
     for ((i = 0; i < n; i++)); do
         if [ "${states[i]}" = operator ]; then
@@ -222,6 +217,34 @@ managed_files_reconcile() {
         installed=$((i + 1))
     done
     _mf_activate_set
+}
+
+# _mf_undo_unfinished: put back the whole original set an unfinished pass recorded (uses the caller's arrays): a
+# file that was known gets its backup, one that was absent is removed, one that was current is left. Then the record
+# is cleared. Fails, changing nothing further, when the record or a needed backup is missing.
+_mf_undo_unfinished() {
+    local -a recorded=()
+    local i
+    mapfile -t recorded < <(${MF_PRIV:-} cat "$marker")
+    if [ "${#recorded[@]}" -ne "$n" ]; then
+        echo "An unfinished update of ${dests[0]} left a record that does not match this file set; nothing was changed."
+        return 1
+    fi
+    for ((i = 0; i < n; i++)); do
+        if [ "${recorded[i]}" = known ] && ! ${MF_PRIV:-} test -e "${dests[i]}.bioaf-previous"; then
+            echo "An unfinished update of ${dests[0]} cannot be undone: the copy of ${dests[i]} it kept is missing."
+            return 1
+        fi
+    done
+    echo "A previous update of ${dests[0]} did not finish; restoring the files it replaced before continuing."
+    for ((i = 0; i < n; i++)); do
+        case "${recorded[i]}" in
+            known) ${MF_PRIV:-} cp -p "${dests[i]}.bioaf-previous" "${dests[i]}" || return 1 ;;
+            absent) ${MF_PRIV:-} rm -f "${dests[i]}" || return 1 ;;
+        esac
+        ${MF_PRIV:-} rm -f "${dests[i]}.bioaf-staged" 2>/dev/null || true
+    done
+    ${MF_PRIV:-} rm -f "$marker"
 }
 
 # _mf_activate_set: activate and verify the installed set of the running reconcile; on failure restore the previous

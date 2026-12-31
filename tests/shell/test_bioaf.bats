@@ -3301,7 +3301,8 @@ for row in sys.argv[2:]:
         key, _, value = change.partition("=")
         if value: options[key] = value
         else: options.pop(key, None)
-    labels = {"com.docker.compose.project": project}
+    # Compose's own labels too (review round 3, finding 6: the check reuses the collectors' admission decision).
+    labels = {"com.docker.compose.project": project, policy.LABEL_SERVICE: name.split("-")[1], policy.LABEL_ONEOFF: "False"}
     if installation != "-": labels[policy.LABEL_INSTALLATION] = installation
     out.append({"Id": cid + "0" * 52, "Name": "/" + name,
                 "HostConfig": {"LogConfig": {"Type": driver, "Config": options}}, "Config": {"Labels": labels}})

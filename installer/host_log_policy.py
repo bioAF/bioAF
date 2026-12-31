@@ -798,8 +798,8 @@ def render() -> dict[str, str]:
 
 def check_containers(host: str, installation: str, ids: list[str], inspected: str) -> list[str]:
     """What is wrong with the running containers ``ids`` (``docker inspect`` JSON for them): each one missing from
-    the inspection, and each one whose logging driver, options, installation label or Compose project differ from
-    this policy's. Empty when every one is as the host collector requires."""
+    the inspection, each one whose logging driver or options differ from this policy's, and each one ``admit`` would
+    not admit. Empty when every one is as the host collector requires."""
     try:
         objects = json.loads(inspected)
     except ValueError:
@@ -817,11 +817,12 @@ def check_containers(host: str, installation: str, ids: list[str], inspected: st
         log = (obj.get("HostConfig") or {}).get("LogConfig") or {}
         config = log.get("Config") or {}
         labels = (obj.get("Config") or {}).get("Labels") or {}
+        # The collectors' own admission decision (review round 3, finding 6): a container they would not admit (no
+        # service label, another service, a one-off, another installation or project) is not delivering.
         if (
             log.get("Type") != driver
             or any(config.get(key) != value for key, value in options.items())
-            or labels.get(LABEL_INSTALLATION) != installation
-            or labels.get(LABEL_PROJECT) != PROJECT
+            or not admit({str(k): str(v) for k, v in labels.items()}, installation)
         ):
             problems.append(name)
     problems += [f"{i} (not inspected)" for i in ids if i not in seen]

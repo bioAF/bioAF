@@ -346,7 +346,8 @@ run_set() {
     : > "$T/calls"
     run_set 0 0 0
     [ "$status" -eq 0 ] && [[ "$output" == *"outcome=migrated"* ]] || { echo "$output"; cat "$T/calls"; false; }
-    [ "$(cat "$T/calls")" = "$(printf 'activate conf: 3\nverify')" ]
+    # Review round 3: the unfinished pass is undone first, then the set is validated, installed and activated again.
+    [ "$(cat "$T/calls")" = "$(printf 'validate 3\nactivate conf: 3\nverify')" ]
     : > "$T/calls"
     run_set 0 0
     [[ "$output" == *"outcome=unchanged"* ]] && [ ! -s "$T/calls" ]
@@ -361,7 +362,7 @@ run_set() {
     run_set 0 "1 0" 0 0
     [ "$status" -ne 0 ] && [[ "$output" == *"outcome=activation_failed"* ]] || { echo "$output"; cat "$T/calls"; false; }
     [ "$(tail -1 "$T/etc/c.conf")" = "conf: 2" ]
-    [ "$(cat "$T/calls")" = "$(printf 'activate conf: 3\nverify\nactivate conf: 2\nverify')" ]
+    [ "$(cat "$T/calls")" = "$(printf 'validate 3\nactivate conf: 3\nverify\nactivate conf: 2\nverify')" ]
 }
 
 @test "an interrupted migration from an unsafe predecessor never leaves the predecessor running" {
@@ -442,4 +443,35 @@ run_set() {
     [ "$output" = custom ]
     run bash -c "source '$HELPER'; _mf_state '$DEST' /dev/null ''"
     [ "$output" = known ]
+}
+
+# Review round 3, finding 5 (the reviewer's probe): a pass killed between two file replacements must never lead to
+# a mix of new and previous files being activated; the next pass's rollback restores the whole previous set.
+@test "a pass killed between file replacements is undone whole before the next pass" {
+    run bash -c '
+        cd "$1" || exit 9
+        source "$2" || exit 1
+        for f in conf policy unit; do
+            echo "previous-$f" > "$f-old"; echo "desired-$f" > "$f-new"
+            managed_file_render "$f/v1" "$f-old" > "$f" || exit 2
+        done
+        validate() { return 0; }
+        activate() { tail -1 conf >> activations; }
+        verify() { tail -1 conf | grep -q previous; }
+        reconcile() {
+            MF_PRIV="" managed_files_reconcile "$PWD/detail" validate activate verify \
+                -- conf/v2 conf-new conf "" -- policy/v2 policy-new policy "" -- unit/v2 unit-new unit ""
+        }
+        ( mv() { [ "$2" = "policy.bioaf-staged" ] && exit 92; command mv "$@"; }; reconcile )
+        [ "$?" -eq 92 ] || exit 3
+        reconcile && exit 4
+        echo "outcome=$MF_OUTCOME"
+        for f in conf policy unit; do echo "$f=$(tail -1 "$f")"; done
+        echo "activations: $(tr "\n" " " < activations)"
+    ' _ "$T" "$HELPER"
+    [ "$status" -eq 0 ] || { echo "$output"; false; }
+    [[ "$output" == *"outcome=activation_failed"* ]]
+    [[ "$output" == *"conf=previous-conf"* && "$output" == *"policy=previous-policy"* && "$output" == *"unit=previous-unit"* ]]
+    # The only activations: the new set once, then the whole previous set; never conf without its filter and unit.
+    [[ "$output" == *"activations: desired-conf previous-conf "* ]]
 }
