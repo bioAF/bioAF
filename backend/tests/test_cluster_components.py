@@ -80,9 +80,40 @@ def test_a_collector_with_no_eligible_node_is_complete_with_delivery_unobserved(
     assert decision.messages == ["Workload log collector configured; it starts on the first eligible node."]
 
 
-@pytest.mark.parametrize("state", [ClusterComponentState.NATIVE, ClusterComponentState.NOT_CONFIGURED])
-def test_native_and_unconfigured_components_say_nothing(state):
-    assert cluster_components.decide([_result(state=state)]) == cluster_components.ComponentDecision(True, [], [])
+# Owner-approved change (review round 1, finding 9): a required collector that is not configured is not complete.
+@pytest.mark.parametrize(
+    "component,state",
+    [
+        ("cluster_autoscaler", ClusterComponentState.NATIVE),
+        ("cluster_autoscaler", ClusterComponentState.NOT_CONFIGURED),
+        ("workload_log_collector", ClusterComponentState.NATIVE),
+    ],
+)
+def test_native_components_and_an_unconfigured_autoscaler_say_nothing(component, state):
+    decision = cluster_components.decide([_result(component, state)])
+    assert decision.complete and decision.notes == [] and decision.incomplete == []
+
+
+def test_a_required_collector_that_is_not_configured_leaves_the_operation_incomplete():
+    """Review round 1, finding 9: NOT_CONFIGURED (prerequisite outputs missing) counted as complete."""
+    decision = cluster_components.decide([_result("workload_log_collector", ClusterComponentState.NOT_CONFIGURED)])
+    assert not decision.complete
+    assert decision.incomplete == ["workload_log_collector"]
+    [note] = decision.notes
+    assert note.severity is cluster_components.Severity.WARNING and "not configured" in note.text
+
+
+def test_the_decision_types_its_warnings_and_its_summary():
+    decision = cluster_components.decide(
+        [
+            _result(state=ClusterComponentState.FAILED, failure=ClusterComponentFailure.VERSION),
+            _result("workload_log_collector", ClusterComponentState.AWAITING_NODES, eligible_nodes=0),
+        ]
+    )
+    assert [n.severity for n in decision.notes] == [cluster_components.Severity.WARNING, cluster_components.Severity.INFO]
+    assert decision.warnings == [decision.notes[0].text]
+    assert decision.messages == [n.text for n in decision.notes]
+    assert decision.summary == decision.notes[0].text
 
 
 def test_failure_text_never_carries_provider_detail():
@@ -171,7 +202,15 @@ async def test_an_autoscaler_failure_is_a_typed_fact(adapter, error, failure):
 
 
 @pytest.mark.asyncio
-async def test_deploy_reconciles_once_and_an_incomplete_component_leaves_the_compute_baseline_pending(session):
+@pytest.mark.parametrize(
+    "collector",
+    [
+        [_result("workload_log_collector", ClusterComponentState.FAILED, failure=ClusterComponentFailure.NOT_READY)],
+        [_result("workload_log_collector", ClusterComponentState.NOT_CONFIGURED)],
+    ],
+    ids=["failed", "not_configured"],
+)
+async def test_deploy_reconciles_once_and_an_incomplete_component_leaves_the_compute_baseline_pending(session, collector):
     from tests.test_stack_deployment import _make_progress_event, _seed_org_and_user, _set_config
 
     from app.models.infrastructure_definition import InfrastructureDefinitionBaseline
@@ -197,11 +236,7 @@ async def test_deploy_reconciles_once_and_an_incomplete_component_leaves_the_com
         )
 
     adapter = MagicMock()
-    adapter.reconcile_cluster_components = AsyncMock(
-        return_value=[
-            _result("workload_log_collector", ClusterComponentState.FAILED, failure=ClusterComponentFailure.NOT_READY)
-        ]
-    )
+    adapter.reconcile_cluster_components = AsyncMock(return_value=collector)
     with (
         patch("app.services.stack_deployment._run_module", side_effect=run_module),
         patch("app.adapters.registry.get_compute_adapter", return_value=adapter),
@@ -209,8 +244,14 @@ async def test_deploy_reconciles_once_and_an_incomplete_component_leaves_the_com
         events = [e async for e in deploy_stack(session, "kubernetes", user_id=user_id)]
 
     adapter.reconcile_cluster_components.assert_awaited_once()
-    assert events[-1].event_type == "stack_complete"
-    assert any("Check for Infrastructure Updates" in (e.message or "") for e in events)
+    # Owner-approved change (review round 1, finding 9): this test asserted stack_complete, which the operation
+    # records as success. A required component that is not ready ends the deploy as the update check does:
+    # failed, components_incomplete, the decision's own summary, the cluster kept and the baseline pending.
+    last = events[-1]
+    assert last.event_type == "stack_error"
+    assert last.extra["category"] == "components_incomplete"
+    assert last.message == cluster_components.decide(collector).summary
+    assert "Check for Infrastructure Updates" in last.message
     from sqlalchemy import select
 
     baselines = (await session.execute(select(InfrastructureDefinitionBaseline.module))).scalars().all()
@@ -218,7 +259,7 @@ async def test_deploy_reconciles_once_and_an_incomplete_component_leaves_the_com
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("outcome", ["current", "collector_failed", "autoscaler_failed"])
+@pytest.mark.parametrize("outcome", ["current", "collector_failed", "collector_not_configured", "autoscaler_failed"])
 async def test_a_confirmed_update_reconciles_after_the_outputs_are_recorded(session, admin_user, monkeypatch, outcome):
     """Also with no Terraform change: the check converges the components once, after the outputs are recorded.
     A required component that is not ready fails the check and leaves the compute baseline pending."""
@@ -243,6 +284,7 @@ async def test_a_confirmed_update_reconciles_after_the_outputs_are_recorded(sess
                 "workload_log_collector", ClusterComponentState.FAILED, failure=ClusterComponentFailure.UNAVAILABLE
             ),
         ],
+        "collector_not_configured": [_result(), _result("workload_log_collector", ClusterComponentState.NOT_CONFIGURED)],
         "autoscaler_failed": [_result(state=ClusterComponentState.FAILED, failure=ClusterComponentFailure.VERSION)],
     }[outcome]
     adapter = MagicMock()
@@ -261,8 +303,10 @@ async def test_a_confirmed_update_reconciles_after_the_outputs_are_recorded(sess
     session.expire_all()
     await session.refresh(op)
     baselines = (await session.execute(select(InfrastructureDefinitionBaseline.module))).scalars().all()
-    if outcome == "collector_failed":
+    if outcome in ("collector_failed", "collector_not_configured"):
         assert op.status == "failed" and op.error_category == "components_incomplete"
+        # The same decision text the deploy shows (review round 1, finding 9): no prefix parsing.
+        assert op.message == cluster_components.decide(results).summary
         assert "Check for Infrastructure Updates" in op.message
         assert "compute" not in baselines
     else:

@@ -726,12 +726,12 @@ async def run_update_check(handle, user_id: int):
 
         await handle.step("components", "Reconciling cluster components", "running")
         components = await cluster_components.reconcile()
-        component_notes = [m for m in components.messages if m.startswith("Warning:")]
+        component_notes = components.warnings
         if not components.complete:
             await handle.step("components", state="failed")
             return failed(
-                " ".join(component_notes) or "Cluster components are not ready. Check for updates again.",
-                "components_incomplete",
+                components.summary,
+                cluster_components.INCOMPLETE_CATEGORY,
                 applied=applied_count,
                 destructive=destructive,
             )

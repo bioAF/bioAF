@@ -78,7 +78,10 @@ cannot set boundaries, and the new policy cannot tag resources it does not own y
    the update to continue." on a host whose logs bioAF collects (that release's updater cannot install the new
    collector); retry it.
 3. In bioAF, open **Infrastructure > Components** and run **Check for Infrastructure Updates**. It creates the
-   collector's role, records its output and installs the collector in the cluster.
+   collector's role, records its output and installs the collector in the cluster. Until the collector is
+   installed and ready (or configured with no pipeline-head node yet), a deploy or check ends as failed with
+   "workload log collector is not ready" or "is not configured"; the cluster stays deployed and compute stays
+   pending, so run the check again once the cause is fixed.
 
 Earlier versions of this guide put the application update first; with this release the log groups and grants
 must exist before the services start. If you updated first, the services run and log locally; the backend's

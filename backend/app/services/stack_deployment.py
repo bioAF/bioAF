@@ -844,9 +844,18 @@ async def deploy_stack(
 
     if components.complete:
         await definitions.record_reconciled(session, captured, "compute", operation_id=current_operation_id())
-    # An incomplete required component leaves the compute baseline pending: Check for Infrastructure Updates
-    # retries it on the deployed cluster (never a teardown or redeploy).
+    # An incomplete required component leaves the compute baseline pending and the operation failed, as the update
+    # check does: Check for Infrastructure Updates retries it on the deployed cluster (never a teardown or redeploy).
     await definitions.refresh_notice(session)
+    if not components.complete:
+        yield TerraformProgressEvent(
+            event_type="stack_error",
+            message=components.summary,
+            resources_completed=progress.completed,
+            resources_total=progress.planned,
+            extra={"category": cluster_components.INCOMPLETE_CATEGORY},
+        )
+        return
     yield TerraformProgressEvent(
         event_type="stack_complete",
         message="Stack deployment complete",
