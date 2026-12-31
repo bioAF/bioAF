@@ -66,6 +66,7 @@ APPLICATION_JOBS = (
     "r-sdk",
     "shell-tests",
     "update-agent-systemd",
+    "logging-integration",
 )
 SKIPS = {
     "full": (),

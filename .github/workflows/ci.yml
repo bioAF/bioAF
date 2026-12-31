@@ -790,6 +790,66 @@ jobs:
           path: systemd-evidence/
           if-no-files-found: warn
 
+  # Plan step 12: both managed host collectors and the EKS workload collector against real binaries, with local
+  # capture and no cloud credentials. host: the pinned Ops Agent package's engine and collector, and the pinned
+  # AWS for Fluent Bit image behind Docker's fluentd driver (Docker-in-Docker). kind: a disposable Kubernetes
+  # v1.36 cluster for the collector reconciliation, its admission policy and the retained read. Each entry has its
+  # own runner and fails on missing tools, failed preparation, a check that did not run, or failed cleanup.
+  logging-integration:
+    name: Logging Integration (${{ matrix.fixture }})
+    needs: changes
+    if: needs.changes.outputs.mode == 'full'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        fixture: [host, kind]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        if: matrix.fixture == 'kind'
+        with:
+          version: "0.13.5"
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
+
+      - name: Install the backend environment
+        if: matrix.fixture == 'kind'
+        working-directory: backend
+        run: uv sync --locked --python 3.12 --no-python-downloads
+
+      - name: Run the ${{ matrix.fixture }} fixture
+        env:
+          FIXTURE: ${{ matrix.fixture }}
+        run: |
+          mkdir -p logging-evidence
+          docker version --format 'docker {{.Server.Version}}' | tee logging-evidence/environment.txt
+          case "$FIXTURE" in
+            host)
+              tests/integration/host_logging/ops_agent_fixture.sh logging-evidence
+              tests/integration/host_logging/fluent_bit_fixture.sh logging-evidence ;;
+            kind)
+              BIOAF_FIXTURE_PYTHON="$PWD/backend/.venv/bin/python" tests/integration/kubernetes/kind_fixture.sh logging-evidence ;;
+          esac
+
+      - name: Upload logging evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: logging-integration-${{ matrix.fixture }}-evidence
+          path: logging-evidence/
+          if-no-files-found: warn
+
   coverage-comment:
     name: Coverage Report
     runs-on: ubuntu-latest
@@ -806,6 +866,7 @@ jobs:
       - shell-tests
       - crypto-fixtures
       - update-agent-systemd
+      - logging-integration
       - security-scan
       - dependency-review
       - docs-lint

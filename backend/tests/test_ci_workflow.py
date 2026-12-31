@@ -798,8 +798,9 @@ def test_every_checkout_drops_its_credential():
     # No job pushes with, or later fetches through, the checkout's token; the release push authenticates on its own.
     checkouts = _checkouts()
     # 20 before selective CI, plus the classifier's and the workflow-lint job's, plus the base image copy's two,
-    # plus the transport fixture shards', the published-image verification's and the status recorder's (dec-sec 05).
-    assert len(checkouts) == 27
+    # plus the transport fixture shards', the published-image verification's and the status recorder's (dec-sec 05),
+    # plus the logging integration fixtures' (plan step 12).
+    assert len(checkouts) == 28
     kept = [(f, j) for f, j, s in checkouts if (s.get("with") or {}).get("persist-credentials") is not False]
     assert kept == []
     tokens = [(f, j) for f, j, s in checkouts if "token" in (s.get("with") or {})]
@@ -1043,6 +1044,7 @@ APPLICATION_JOBS = {
     "r-sdk",
     "shell-tests",
     "update-agent-systemd",
+    "logging-integration",
 }
 EVERY_PR_JOBS = {"security-scan", "dependency-review", "docs-lint"}
 FOCUSED_TESTS = [
@@ -1424,3 +1426,20 @@ def test_every_suite_listing_is_preceded_by_a_manifest_check(path, job):
     [step] = [s for s in spec["steps"] if "shell_suites.py list" in s.get("run", "")]
     run = step["run"]
     assert run.index("shell_suites.py check") < run.index("shell_suites.py list")
+
+
+# ── Plan step 12: the logging integration fixtures ──
+
+
+def test_the_logging_fixtures_run_on_their_own_runners_without_credentials(workflow):
+    job = workflow["jobs"]["logging-integration"]
+    assert job["needs"] == "changes" and job["if"] == "needs.changes.outputs.mode == 'full'"
+    assert job["strategy"]["matrix"]["fixture"] == ["host", "kind"]
+    assert job["strategy"]["fail-fast"] is False
+    assert job["permissions"] == {"contents": "read"}
+    assert "secrets" not in json.dumps(job) and "id-token" not in json.dumps(job)
+    [run] = [s for s in job["steps"] if "fixture.sh" in s.get("run", "")]
+    for script in ("ops_agent_fixture.sh", "fluent_bit_fixture.sh", "kind_fixture.sh"):
+        assert f"tests/integration/" in run["run"] and script in run["run"]
+    assert any(s.get("uses", "").startswith("actions/upload-artifact@") and s.get("if") == "always()" for s in job["steps"])
+    assert "logging-integration" in workflow["jobs"]["coverage-comment"]["needs"]

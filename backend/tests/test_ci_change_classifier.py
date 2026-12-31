@@ -30,6 +30,7 @@ APPLICATION_JOBS = {
     "r-sdk",
     "shell-tests",
     "update-agent-systemd",
+    "logging-integration",
 }
 ALWAYS_REQUIRED = {"changes", "security-scan", "dependency-review", "docs-lint"}
 
