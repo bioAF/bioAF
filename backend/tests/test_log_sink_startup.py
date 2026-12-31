@@ -91,7 +91,6 @@ async def _store(session, **values):
     await session.commit()
 
 
-@pytest.mark.xfail(strict=True, reason="stage 3: the AWS direct sink does not exist yet (factory accepts only GCP)")
 @pytest.mark.parametrize("stale_project", [False, True])
 async def test_stored_aws_attaches_the_aws_sink_without_google_settings_or_calls(
     session, db_engine, monkeypatch, metadata_unavailable, google_forbidden, stale_project
@@ -122,6 +121,7 @@ async def test_legacy_gcp_direct_attaches_the_google_sink(session, db_engine, mo
         async with _lifespan(db_engine) as ctx:
             await startup.run_steps(_steps_through("cloud_logging"), ctx)
             get_app_logger("app.services.example").warning("%s", MARKER)
+            log_sinks.drain()
             assert client_cls.call_args.kwargs.get("project") == "legacy-project"
     assert [entry for entry in log_sinks.RecordingTransport.sent if MARKER in str(entry["message"])]
 

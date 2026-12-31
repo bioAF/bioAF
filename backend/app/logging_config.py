@@ -16,9 +16,14 @@ import os
 import functools
 import json
 import logging
+import logging.handlers
 import math
+import queue
 import sys
+import threading
+import time
 import urllib.request
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from collections.abc import Callable
 from typing import Any
@@ -371,25 +376,240 @@ def configure_logging(*, debug: bool) -> None:
     _route_sdk_loggers()
 
 
+@dataclass(frozen=True)
+class DirectSinkLimits:
+    """The direct sink's fixed bounds (plan step 12). Records past a bound are dropped whole and counted.
+
+    Sized for the backend's 1.5 GiB memory limit: at most ``max_queued_bytes`` of serialized records wait for the
+    one sending thread, however long the sink stalls. A record larger than ``max_record_bytes`` (serialized) is
+    never queued; stdout keeps it.
+    """
+
+    max_record_bytes: int = 256 * 1024
+    max_queued_bytes: int = 8 * 1024 * 1024
+    max_queued_records: int = 10_000
+    # At most one loss or failure diagnostic per interval on stderr; a recovery is reported once.
+    report_interval_seconds: float = 60.0
+
+
+DIRECT_SINK_LIMITS = DirectSinkLimits()
+_QUEUED_ATTRIBUTES = ("json_fields", "labels", "http_request")
+
+
+class _SinkHealth:
+    """Counts what the direct sink lost and reports it on stderr, rate-limited, never through ``bioaf``."""
+
+    def __init__(self, limits: DirectSinkLimits) -> None:
+        self.limits = limits
+        self.lock = threading.Lock()
+        self.dropped = {"oversize": 0, "queue_full": 0, "send_failed": 0, "rejected": 0}
+        self.last_failure: str | None = None
+        self.failing = False
+        self.reported_at = 0.0
+        self.pending = False
+        self.send_failed = False  # set by the provider handler's handleError during the current send
+
+    def drop(self, reason: str, count: int = 1, failure: str | None = None) -> None:
+        with self.lock:
+            self.dropped[reason] += count
+            if failure:
+                self.last_failure = failure
+                self.failing = True
+            self.pending = True
+
+    def sent(self) -> None:
+        recovered = False
+        with self.lock:
+            if self.failing:
+                self.failing = False
+                recovered = True
+        if recovered:
+            _sink_diagnostic("INFO", "direct log sink recovered")
+
+    def report(self, force: bool = False) -> None:
+        now = time.monotonic()
+        with self.lock:
+            if not self.pending or (not force and now - self.reported_at < self.limits.report_interval_seconds):
+                return
+            counts = " ".join(f"{k}={v}" for k, v in self.dropped.items() if v)
+            failure = self.last_failure or "none"
+            self.pending = False
+            self.reported_at = now
+        _sink_diagnostic(
+            "ERROR", f"direct log sink dropped records ({counts}; last_failure={failure}); stdout has them"
+        )
+
+
+def _sink_diagnostic(severity: str, message: str) -> None:
+    """One fixed JSON line on stderr: counts and categories only, never a record or provider text."""
+    try:
+        sys.stderr.write(
+            _dumps(
+                {"time": _timestamp(None), "severity": severity, "logger": f"{APP_LOGGER}.logging", "message": message}
+            )
+            + "\n"
+        )
+    except Exception:
+        pass
+
+
+class _DirectSinkQueue(logging.handlers.QueueHandler):
+    """Admission into the direct sink's bounded buffer: never waits, never raises into the logging caller.
+
+    Runs after the sanitizer (its first filter). Each admitted record is a sanitized snapshot: the rendered
+    message (or mapping), exception text, stack text and the supported structured attributes, with no argument
+    objects, traceback frames or request objects. Records the sending thread itself logs (an SDK warning about a
+    send) are not admitted again; they stay on stdout.
+    """
+
+    def __init__(self, inner: logging.Handler, limits: DirectSinkLimits, health: _SinkHealth) -> None:
+        super().__init__(queue.Queue(maxsize=limits.max_queued_records))
+        self.inner = inner
+        self.limits = limits
+        self.health = health
+        self.closed = False
+        self.queued_bytes = 0
+        self.bytes_lock = threading.Lock()
+        self.listener_thread: threading.Thread | None = None
+        self.size_formatter = JsonFormatter()
+
+    def prepare(self, record: logging.LogRecord) -> logging.LogRecord:
+        snapshot = logging.makeLogRecord(
+            {
+                key: record.__dict__[key]
+                for key in (
+                    "name",
+                    "levelno",
+                    "levelname",
+                    "pathname",
+                    "filename",
+                    "module",
+                    "lineno",
+                    "funcName",
+                    "created",
+                    "msecs",
+                    "relativeCreated",
+                    "thread",
+                    "threadName",
+                    "process",
+                    "processName",
+                    _SANITIZED,
+                    *_QUEUED_ATTRIBUTES,
+                )
+                if key in record.__dict__
+            }
+        )
+        snapshot.msg = record.msg if isinstance(record.msg, dict) else record.getMessage()
+        snapshot.args = None
+        if record.exc_info and not record.exc_text:
+            record.exc_text = logging.Formatter().formatException(record.exc_info)
+        snapshot.exc_text = record.exc_text if isinstance(record.exc_text, str) else None
+        snapshot.exc_info = None
+        snapshot.stack_info = record.stack_info if isinstance(record.stack_info, str) else None
+        return snapshot
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if self.closed or threading.current_thread() is self.listener_thread:
+            return
+        try:
+            snapshot = self.prepare(record)
+            size = len(self.size_formatter.format(snapshot).encode("utf-8"))
+        except Exception:
+            self.health.drop("oversize")
+            return
+        if size > self.limits.max_record_bytes:
+            self.health.drop("oversize")
+            return
+        with self.bytes_lock:
+            if self.queued_bytes + size > self.limits.max_queued_bytes:
+                self.health.drop("queue_full")
+                return
+            self.queued_bytes += size
+        snapshot.__dict__["_bioaf_queued_bytes"] = size
+        try:
+            self.queue.put_nowait(snapshot)
+        except queue.Full:
+            with self.bytes_lock:
+                self.queued_bytes -= size
+            self.health.drop("queue_full")
+
+
+class _DirectSinkListener(logging.handlers.QueueListener):
+    """The one sending thread: hands each snapshot to the provider's synchronous handler and accounts for it."""
+
+    def __init__(self, admission: _DirectSinkQueue) -> None:
+        super().__init__(admission.queue, admission.inner, respect_handler_level=True)
+        self.admission = admission
+
+    def start(self) -> None:
+        super().start()
+        self.admission.listener_thread = self._thread
+
+    def handle(self, record: logging.LogRecord) -> None:
+        admission = self.admission
+        size = record.__dict__.pop("_bioaf_queued_bytes", 0)
+        try:
+            inner = admission.inner
+            if record.levelno >= inner.level:
+                admission.health.send_failed = False
+                inner.rejected_last = 0  # type: ignore[attr-defined]
+                inner.handle(record)
+                rejected = getattr(inner, "rejected_last", 0)
+                if rejected:
+                    admission.health.drop("rejected", rejected)
+                elif not admission.health.send_failed:
+                    admission.health.sent()
+        except Exception as exc:
+            admission.health.drop("send_failed", failure=_failure_category(exc))
+        finally:
+            with admission.bytes_lock:
+                admission.queued_bytes -= size
+            admission.health.report()
+
+    def enqueue_sentinel(self) -> None:
+        # Bounded: a full queue waits at most a moment for the sending thread (the caller's budget bounds the rest).
+        try:
+            self.queue.put(self._sentinel, timeout=1.0)
+        except queue.Full:
+            pass
+
+
+def _failure_category(exc: BaseException) -> str:
+    category = getattr(exc, "category", None)
+    value = getattr(category, "value", category)
+    return value if isinstance(value, str) and value.isidentifier() else type(exc).__name__
+
+
+def _silence(handler: logging.Handler) -> None:
+    """After cleanup, logging.shutdown's flush and close of this handler (and its lock) are no-ops."""
+    handler.acquire = _noop_cleanup  # type: ignore[method-assign]
+    handler.release = _noop_cleanup  # type: ignore[method-assign]
+    handler.flush = _noop_cleanup  # type: ignore[method-assign]
+    handler.close = _noop_cleanup  # type: ignore[method-assign]
+
+
 def direct_sink_attached() -> bool:
     """True while an application-owned direct handler is attached (a second attach would be a no-op)."""
     current = _owned.get("direct")
     return current is not None and current in logging.getLogger(APP_LOGGER).handlers
 
 
-def attach_cloud_logging(handler: logging.Handler, *, backend: str) -> Callable[[], None] | None:
+def attach_cloud_logging(
+    handler: logging.Handler, *, backend: str, limits: DirectSinkLimits | None = None
+) -> Callable[[], None] | None:
     """Admit a direct log handler built by the installation's LogSinkProvider; return its cleanup.
 
-    Used only when ``BIOAF_LOG_DELIVERY=direct``. ``startup.cloud_logging`` builds the handler through the BAL
-    (``app.adapters.observability``), so this module holds no cloud SDK and names no project or account. At most
-    one direct handler is application-owned: while one is attached, a second handler is closed unattached and a
-    cleanup that does nothing is returned. The returned cleanup removes and closes only the handler this call
-    installed, once, and never raises.
+    Used only when ``BIOAF_LOG_DELIVERY=direct``. ``startup.cloud_logging`` builds ``handler`` (the provider's
+    synchronous SDK handler) through the BAL, so this module holds no cloud SDK and names no project or account.
+    The handler is never called on a logging caller's thread: records pass the sanitizer, then a bounded buffer
+    (``DirectSinkLimits``), and one sending thread hands them to it. Stdout keeps every record. At most one direct
+    sink is application-owned: while one is attached, a second handler is closed unattached and a cleanup that
+    does nothing is returned. The returned cleanup stops admission, lets the sending thread drain within the
+    caller's budget, closes the handler, removes only what this call installed, once, and never raises.
 
-    The sanitizer runs first among the handler's filters, ahead of any provider filter that derives fields
-    (labels, HTTP request) from the record. A synchronous emit failure is reported as one fixed line on stderr
-    and never reaches the logging caller. Delivery stays best effort: records that are not shipped are lost, not
-    replayed.
+    The sanitizer runs before the buffer, ahead of every provider filter that derives fields (labels, HTTP request)
+    from the record. Delivery stays best effort: records that are not shipped are counted and reported on stderr
+    (rate-limited, counts and categories only), not replayed.
     """
     bioaf_logger = logging.getLogger(APP_LOGGER)
     if direct_sink_attached():
@@ -399,36 +619,44 @@ def attach_cloud_logging(handler: logging.Handler, *, backend: str) -> Callable[
             pass
         return _noop_cleanup
 
-    sanitizer = RedactSecretsFilter()
-    filters = getattr(handler, "filters", None)
-    if isinstance(filters, list):
-        filters.insert(0, sanitizer)
-    else:
-        handler.addFilter(sanitizer)
-    _guard_emit(handler)
-    _owned["direct"] = handler
-    bioaf_logger.addHandler(handler)
+    limits = limits or DIRECT_SINK_LIMITS
+    health = _SinkHealth(limits)
+
+    # The provider's own errors (handleError) are counted, never printed with a traceback.
+    def counted(record: logging.LogRecord) -> None:
+        health.send_failed = True
+        health.drop("send_failed", failure=getattr(handler, "last_failure", None) or "handler_error")
+
+    handler.handleError = counted  # type: ignore[method-assign]
+    admission = _DirectSinkQueue(handler, limits, health)
+    admission.setLevel(handler.level)
+    admission.addFilter(RedactSecretsFilter())
+    _guard_emit(admission)
+    listener = _DirectSinkListener(admission)
+    listener.start()
+    _owned["direct"] = admission
+    bioaf_logger.addHandler(admission)
     bioaf_logger.info("Direct log delivery enabled (backend=%s)", backend)
 
     def cleanup() -> None:
-        if _owned.get("direct") is handler:
+        if _owned.get("direct") is admission:
             del _owned["direct"]
-        if handler not in bioaf_logger.handlers:
+        if admission not in bioaf_logger.handlers:
             return
-        bioaf_logger.removeHandler(handler)
-        flush, close = handler.flush, handler.close
-        # Logging's own exit hook (logging.shutdown) takes every live handler's lock, then flushes and
-        # closes it again. If this flush is abandoned at the shutdown deadline it may still hold that
-        # lock (StreamHandler.flush does) or block again, holding up process exit. The handler is off
-        # the logger, so this cleanup is its only flush/close: later callers get no-ops, lock included.
-        handler.acquire = _noop_cleanup  # type: ignore[method-assign]
-        handler.release = _noop_cleanup  # type: ignore[method-assign]
-        handler.flush = _noop_cleanup  # type: ignore[method-assign]
-        handler.close = _noop_cleanup  # type: ignore[method-assign]
+        bioaf_logger.removeHandler(admission)
+        admission.closed = True
+        close = handler.close
+        # Logging's own exit hook (logging.shutdown) takes every live handler's lock, then flushes and closes it
+        # again. If this drain is abandoned at the shutdown deadline it may still hold the provider handler's lock
+        # or block again, holding up process exit. Both handlers are off the logger, so this cleanup is their only
+        # flush/close: later callers get no-ops, lock included.
+        _silence(admission)
+        _silence(handler)
         try:
-            flush()
+            listener.stop()
         except Exception:
             pass
+        health.report(force=True)
         try:
             close()
         except Exception:

@@ -47,3 +47,30 @@ def reset() -> None:
 def real_handler() -> CloudLoggingHandler:
     client = Client(project="offline-project", credentials=AnonymousCredentials(), _use_grpc=False)
     return CloudLoggingHandler(client, resource=Resource(type="global", labels={}), transport=RecordingTransport)
+
+
+def drain(timeout: float = 5.0) -> None:
+    """Wait until the direct sink's sending thread has handled every admitted record (tests only)."""
+    import threading
+
+    from app import logging_config
+
+    admission = logging_config._owned.get("direct")
+    if admission is None:
+        return
+    done = threading.Event()
+
+    def wait() -> None:
+        admission.queue.join()
+        done.set()
+
+    threading.Thread(target=wait, daemon=True).start()
+    if not done.wait(timeout):
+        raise AssertionError("the direct sink did not drain")
+
+
+def direct_handlers() -> list:
+    """The provider handlers behind the application's attached direct sink."""
+    import logging
+
+    return [getattr(h, "inner", h) for h in logging.getLogger("bioaf").handlers if hasattr(h, "inner")]

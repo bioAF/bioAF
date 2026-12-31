@@ -14,6 +14,8 @@ what the component toggle returns. Transaction ownership at these boundaries:
 from unittest.mock import AsyncMock, patch
 
 import pytest
+
+from app.services.cluster_components import ComponentDecision
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -244,7 +246,7 @@ async def test_aws_image_build_writes_null_for_blank_project(session, db_engine)
         storage_deployed="true",
     )
 
-    with patch("app.services.stack_deployment._ensure_aws_cluster_autoscaler", AsyncMock(return_value="installed")):
+    with patch("app.services.cluster_components.reconcile", AsyncMock(return_value=ComponentDecision(True))):
         await _deploy(session, user_id, {"image_build": [_event("apply_complete")]})
     await session.commit()
 
@@ -567,7 +569,7 @@ async def test_aws_image_build_counts_in_the_stack_totals(session):
         storage_deployed="true",
     )
 
-    with patch("app.services.stack_deployment._ensure_aws_cluster_autoscaler", AsyncMock(return_value="installed")):
+    with patch("app.services.cluster_components.reconcile", AsyncMock(return_value=ComponentDecision(True))):
         events = await _deploy(
             session,
             user_id,

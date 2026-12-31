@@ -7,6 +7,8 @@ pinned on its own.
 from unittest.mock import AsyncMock, patch
 
 import pytest
+
+from app.services.cluster_components import ComponentDecision
 from sqlalchemy import text
 
 from app.services.deployment_outputs import (
@@ -160,7 +162,7 @@ async def test_aws_compute_deploy_persists_provider_outputs(session, db_engine):
         aws_codebuild_project="bioaf-build",
     )
 
-    with patch("app.services.stack_deployment._ensure_aws_cluster_autoscaler", AsyncMock(return_value="installed")):
+    with patch("app.services.cluster_components.reconcile", AsyncMock(return_value=ComponentDecision(True))):
         await _deploy(
             session,
             user_id,
@@ -284,7 +286,7 @@ async def test_aws_compute_deploy_writes_no_gke_location(session, db_engine):
         aws_codebuild_project="bioaf-build",
     )
 
-    with patch("app.services.stack_deployment._ensure_aws_cluster_autoscaler", AsyncMock(return_value="installed")):
+    with patch("app.services.cluster_components.reconcile", AsyncMock(return_value=ComponentDecision(True))):
         await _deploy(
             session, user_id, {"compute": [_event("apply_complete", extra={"outputs": _outputs(cluster_name="eks")})]}
         )
@@ -318,7 +320,7 @@ async def test_aws_deploy_records_the_candidates_and_blanks_them_when_the_stack_
         aws_work_node_subnets="stale",
     )
     for doc, expected in ((SUBNETS_DOC, SUBNETS_DOC), ("", "null")):
-        with patch("app.services.stack_deployment._ensure_aws_cluster_autoscaler", AsyncMock(return_value="installed")):
+        with patch("app.services.cluster_components.reconcile", AsyncMock(return_value=ComponentDecision(True))):
             await _deploy(
                 session,
                 user_id,

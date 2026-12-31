@@ -11,8 +11,10 @@ from app.adapters.observability.base import LogSinkProvider, build_bounded, conf
 
 try:
     import google.cloud.logging as cloud_logging
+    from google.cloud.logging_v2.handlers.transports import SyncTransport
 except ImportError:  # pragma: no cover
     cloud_logging = None  # type: ignore[assignment]
+    SyncTransport = None  # type: ignore[assignment,misc]
 
 
 class GcpLogSinkProvider(LogSinkProvider):
@@ -46,7 +48,9 @@ class GcpLogSinkProvider(LogSinkProvider):
                 raise LogSinkUnavailable(LogSinkFailure.CREDENTIALS, type(exc).__name__) from None
             try:
                 client = cloud_logging.Client(project=project, credentials=credentials)
-                handler = client.get_default_handler()
+                # Synchronous: the direct sink's one sending thread calls it (logging_config bounds the buffer),
+                # so no background transport keeps its own unbounded queue.
+                handler = client.get_default_handler(transport=SyncTransport)
             except Exception as exc:
                 raise LogSinkUnavailable(LogSinkFailure.CLIENT, type(exc).__name__) from None
             handler.setLevel(logging.DEBUG if debug else logging.INFO)

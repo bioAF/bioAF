@@ -129,9 +129,12 @@ class TestAttachCloudLogging:
             attach_cloud_logging(self._build(mock_creds), backend="gcp")
             mock_module.Client.assert_called_once_with(project="test-project", credentials=mock_creds)
 
+        from tests.support import log_sinks
+
         bioaf_logger = logging.getLogger("bioaf")
-        assert mock_handler in bioaf_logger.handlers
-        bioaf_logger.removeHandler(mock_handler)
+        assert mock_handler in log_sinks.direct_handlers()
+        for registered in [h for h in bioaf_logger.handlers if getattr(h, "inner", None) is mock_handler]:
+            bioaf_logger.removeHandler(registered)
 
     def test_attaches_handler_with_application_default_credentials(self):
         from app.logging_config import attach_cloud_logging, configure_logging
@@ -148,9 +151,12 @@ class TestAttachCloudLogging:
             attach_cloud_logging(self._build(None), backend="gcp")
             mock_module.Client.assert_called_once_with(project="test-project", credentials=None)
 
+        from tests.support import log_sinks
+
         bioaf_logger = logging.getLogger("bioaf")
-        assert mock_handler in bioaf_logger.handlers
-        bioaf_logger.removeHandler(mock_handler)
+        assert mock_handler in log_sinks.direct_handlers()
+        for registered in [h for h in bioaf_logger.handlers if getattr(h, "inner", None) is mock_handler]:
+            bioaf_logger.removeHandler(registered)
 
     def test_a_client_error_leaves_stdout_only(self):
         from app.adapters.models import LogSinkUnavailable

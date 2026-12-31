@@ -62,7 +62,14 @@ def _attach(handler=None):
 
 
 def _direct_handlers() -> list[logging.Handler]:
-    return [h for h in logging.getLogger("bioaf").handlers if isinstance(h, CloudLoggingHandler)]
+    # The provider handlers behind the attached direct sink (its bounded buffer is the registered handler).
+    return [h for h in log_sinks.direct_handlers() if isinstance(h, CloudLoggingHandler)]
+
+
+def _sent() -> list:
+    """What the recording transport received, once the direct sink's sending thread has drained."""
+    log_sinks.drain()
+    return RecordingTransport.sent
 
 
 # --- serialization --------------------------------------------------------------------------
@@ -75,7 +82,7 @@ def test_a_fresh_traceback_is_clean_in_the_serialized_direct_entry():
         raise RuntimeError(f"connect failed for {SMTP}")
     except RuntimeError:
         get_app_logger("app.x").exception("direct failure")
-    entry = RecordingTransport.sent[-1]
+    entry = _sent()[-1]
     assert isinstance(entry["message"], str)
     assert SMTP not in entry["message"]
     assert "direct failure" in entry["message"] and "RuntimeError: connect failed for ***" in entry["message"]
@@ -93,14 +100,14 @@ def test_structured_payloads_stay_structured_and_sanitized_in_the_direct_entry()
             "http_request": {"requestUrl": f"/cb?code={SMTP}", "status": 500},
         },
     )
-    mapping, fielded = RecordingTransport.sent[-2:]
+    mapping, fielded = _sent()[-2:]
     assert mapping["message"] == {"event": "probe", "detail": "t ***", "n": 2}
     assert fielded["message"] == {"op": "sync", "inner": ["***"], "message": "with fields"}
     assert fielded["labels"]["tenant"] == "x***"
     assert fielded["labels"]["python_logger"] == "bioaf.x"
     assert fielded["http_request"] == {"requestUrl": "/cb?code=***", "status": 500}
-    assert SMTP not in json.dumps(RecordingTransport.sent, default=str)
-    assert JWT not in json.dumps(RecordingTransport.sent, default=str)
+    assert SMTP not in json.dumps(_sent(), default=str)
+    assert JWT not in json.dumps(_sent(), default=str)
 
 
 def test_the_direct_sink_and_stdout_agree_and_stdout_is_kept(capsys):
@@ -109,7 +116,7 @@ def test_the_direct_sink_and_stdout_agree_and_stdout_is_kept(capsys):
     get_app_logger("app.x").warning("both %s", SMTP)
     out = capsys.readouterr().out
     assert SMTP not in out and "both ***" in out
-    assert RecordingTransport.sent[-1]["message"] == "both ***"
+    assert _sent()[-1]["message"] == "both ***"
 
 
 def test_an_adopted_module_reaches_the_direct_sink_at_production_levels():
@@ -118,7 +125,7 @@ def test_an_adopted_module_reaches_the_direct_sink_at_production_levels():
     log = get_app_logger("app.services.work_dir_reaper")
     log.debug("hidden")
     log.info("shown")
-    adopted = [e for e in RecordingTransport.sent if e["labels"]["python_logger"] == "bioaf.services.work_dir_reaper"]
+    adopted = [e for e in _sent() if e["labels"]["python_logger"] == "bioaf.services.work_dir_reaper"]
     assert [e["message"] for e in adopted] == ["shown"]
 
 
@@ -130,7 +137,7 @@ def test_attaching_twice_keeps_one_direct_handler():
     second, detach_second = _attach()
     assert _direct_handlers() == [first]
     get_app_logger("app.x").info("once")
-    assert [e["message"] for e in RecordingTransport.sent if e["message"] == "once"] == ["once"]
+    assert [e["message"] for e in _sent() if e["message"] == "once"] == ["once"]
     detach_second()
     assert _direct_handlers() == [first], "a no-op attach's cleanup must not detach the owner"
     detach_first()
@@ -143,9 +150,9 @@ def test_cleanup_removes_and_closes_its_handler_once():
     detach()
     assert _direct_handlers() == []
     assert RecordingTransport.closed == 1
-    sent_before = len(RecordingTransport.sent)
+    sent_before = len(_sent())
     get_app_logger("app.x").info("after cleanup")
-    assert len(RecordingTransport.sent) == sent_before
+    assert len(_sent()) == sent_before
 
 
 def test_an_older_cleanup_cannot_detach_a_later_owner():
@@ -164,7 +171,7 @@ def test_reconfiguring_stdout_keeps_the_direct_sink_and_caller_handlers(capsys):
     handler, detach = _attach()
     configure_logging(debug=True)
     configure_logging(debug=False)
-    assert handler in bioaf.handlers and external in bioaf.handlers
+    assert handler in _direct_handlers() and external in bioaf.handlers
     stdout_handlers = [h for h in bioaf.handlers if isinstance(h.formatter, logging_config.JsonFormatter)]
     assert len(stdout_handlers) == 1
     detach()
@@ -193,10 +200,15 @@ def test_a_failing_transport_does_not_break_the_caller_or_stdout(capsys):
     _attach()
     RecordingTransport.fail_send = True
     get_app_logger("app.x").error("still logged %s", SMTP)
+    log_sinks.drain()
     captured = capsys.readouterr()
     assert "still logged ***" in captured.out
+    # Owner-approved change (plan step 12): the failure is reported by the sending thread as a rate-limited
+    # count with its category, outside the logging caller.
     [diagnostic] = [json.loads(line) for line in captured.err.splitlines() if "direct log sink" in line]
-    assert diagnostic["message"] == "direct log sink emit failed (error_type=ConnectionError)"
+    assert diagnostic["message"] == (
+        "direct log sink dropped records (send_failed=1; last_failure=ConnectionError); stdout has them"
+    )
     assert SMTP not in captured.err and "still logged" not in captured.err
 
 

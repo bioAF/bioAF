@@ -30,7 +30,14 @@ from tests.support.log_sinks import RecordingTransport
 
 
 def _direct_handlers() -> list[logging.Handler]:
-    return [h for h in logging.getLogger("bioaf").handlers if isinstance(h, CloudLoggingHandler)]
+    # The provider handlers behind the attached direct sink (its bounded buffer is the registered handler).
+    return [h for h in log_sinks.direct_handlers() if isinstance(h, CloudLoggingHandler)]
+
+
+def _sent() -> list:
+    """What the recording transport received, once the direct sink's sending thread has drained."""
+    log_sinks.drain()
+    return RecordingTransport.sent
 
 
 # --- the setting ----------------------------------------------------------------------------
@@ -209,7 +216,7 @@ async def test_the_lifespan_closes_the_direct_sink_after_owned_work_settles(
 
     monkeypatch.setattr(settings, "log_delivery", "direct")
     with patch("app.adapters.observability.gcp.cloud_logging.Client") as client_cls:
-        client_cls.return_value.get_default_handler.side_effect = lambda: log_sinks.real_handler()
+        client_cls.return_value.get_default_handler.side_effect = lambda **_kw: log_sinks.real_handler()
         for _ in range(2):
             async with main_module.lifespan(FastAPI()):
                 assert len(_direct_handlers()) == 1
@@ -224,7 +231,7 @@ async def test_a_cancelled_lifespan_still_closes_the_direct_sink(monkeypatch, of
 
     monkeypatch.setattr(settings, "log_delivery", "direct")
     with patch("app.adapters.observability.gcp.cloud_logging.Client") as client_cls:
-        client_cls.return_value.get_default_handler.side_effect = lambda: log_sinks.real_handler()
+        client_cls.return_value.get_default_handler.side_effect = lambda **_kw: log_sinks.real_handler()
 
         async def run():
             async with main_module.lifespan(FastAPI()):
@@ -257,7 +264,7 @@ async def test_a_hanging_close_is_abandoned_within_its_budget(monkeypatch, offli
     monkeypatch.setattr(RecordingTransport, "close", hang)
     loop = asyncio.get_running_loop()
     with patch("app.adapters.observability.gcp.cloud_logging.Client") as client_cls:
-        client_cls.return_value.get_default_handler.side_effect = lambda: log_sinks.real_handler()
+        client_cls.return_value.get_default_handler.side_effect = lambda **_kw: log_sinks.real_handler()
         started = loop.time()
         async with main_module.lifespan(FastAPI()):
             pass
@@ -333,7 +340,7 @@ async def test_every_direct_startup_failure_is_reported_by_operation_and_class_o
 
     ctx = _ctx()
     with patch("app.adapters.observability.gcp.cloud_logging.Client") as client_cls:
-        client_cls.return_value.get_default_handler.side_effect = lambda: log_sinks.real_handler()
+        client_cls.return_value.get_default_handler.side_effect = lambda **_kw: log_sinks.real_handler()
         async with ctx.stack, ctx.subscriptions:
             await startup.run_steps([s for s in startup.NORMAL_STEPS if s.name == "cloud_logging"], ctx)
         await ctx.after_work.aclose()

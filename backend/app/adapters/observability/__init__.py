@@ -10,7 +10,7 @@ from __future__ import annotations
 from app.adapters.observability.base import LogSinkProvider
 from app.exceptions import ValidationError
 
-VALID_LOG_SINK_BACKENDS = ("gcp",)
+VALID_LOG_SINK_BACKENDS = ("gcp", "aws")
 
 
 def create_log_sink_provider(backend: str | None = None) -> LogSinkProvider:
@@ -21,6 +21,10 @@ def create_log_sink_provider(backend: str | None = None) -> LogSinkProvider:
         backend = backend_for("log_sink")
     if backend not in VALID_LOG_SINK_BACKENDS:
         raise ValidationError(f"Unknown log sink backend '{backend}'. Valid options: {VALID_LOG_SINK_BACKENDS}")
+    if backend == "aws":
+        from app.adapters.observability.aws import AwsLogSinkProvider
+
+        return AwsLogSinkProvider()
     from app.adapters.observability.gcp import GcpLogSinkProvider
 
     return GcpLogSinkProvider()
