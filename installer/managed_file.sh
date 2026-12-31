@@ -225,7 +225,8 @@ managed_files_reconcile() {
 _mf_undo_unfinished() {
     local -a recorded=()
     local i
-    mapfile -t recorded < <(${MF_PRIV:-} cat "$marker")
+    local line
+    while IFS= read -r line; do recorded+=("$line"); done < <(${MF_PRIV:-} cat "$marker")  # no mapfile: Bash 3 too
     if [ "${#recorded[@]}" -ne "$n" ]; then
         echo "An unfinished update of ${dests[0]} left a record that does not match this file set; nothing was changed."
         return 1

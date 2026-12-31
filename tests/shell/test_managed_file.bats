@@ -475,3 +475,7 @@ run_set() {
     # The only activations: the new set once, then the whole previous set; never conf without its filter and unit.
     [[ "$output" == *"activations: desired-conf previous-conf "* ]]
 }
+
+@test "the unfinished-update record is read without Bash 4 features (the reviewer's probe ran /bin/bash 3.2)" {
+    ! grep -nE '\bmapfile\b|\breadarray\b' "$HELPER"
+}
