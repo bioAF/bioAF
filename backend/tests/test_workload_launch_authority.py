@@ -129,7 +129,8 @@ def _binding(uid, labels):
     from kubernetes import client
 
     return client.V1ValidatingAdmissionPolicyBinding(
-        metadata=client.V1ObjectMeta(name=lc.POLICY_NAME, uid=uid, labels=labels)
+        metadata=client.V1ObjectMeta(name=lc.POLICY_NAME, uid=uid, labels=labels),
+        spec=client.V1ValidatingAdmissionPolicyBindingSpec(policy_name=lc.POLICY_NAME, validation_actions=["Deny"]),
     )
 
 
