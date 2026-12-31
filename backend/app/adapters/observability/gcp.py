@@ -7,7 +7,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from app.adapters.models import DeliveryResult, LogSinkFailure, LogSinkUnavailable
-from app.adapters.observability.base import DirectLogHandler, LogSinkProvider, build_bounded, configured
+from app.adapters.observability.base import DirectLogHandler, LogSinkProvider, build_bounded, configured, silence
 
 try:
     import google.cloud.logging as cloud_logging
@@ -44,9 +44,16 @@ class CloudLoggingDelivery(DirectLogHandler):
     def __init__(self, sdk: logging.Handler) -> None:
         super().__init__(level=sdk.level)
         self.sdk = sdk
+        self._sdk_close = sdk.close  # the SDK handler's own close, kept for this adapter's one close
         self._reported: BaseException | None = None
         self._closed = False
         sdk.handleError = self._handle_error  # type: ignore[method-assign]
+
+    def release_from_shutdown(self) -> None:
+        # The SDK handler is registered with logging on its own: its lock may be held by a send still blocked in
+        # its transport, so logging.shutdown must not reach it either (review round 2, open item for finding 9).
+        silence(self.sdk)
+        silence(self)
 
     def _handle_error(self, record: logging.LogRecord) -> None:
         import sys
@@ -72,9 +79,9 @@ class CloudLoggingDelivery(DirectLogHandler):
             return
         self._closed = True
         try:
-            self.sdk.close()
+            self._sdk_close()
         finally:
-            super().close()
+            logging.Handler.close(self)
 
 
 class GcpLogSinkProvider(LogSinkProvider):

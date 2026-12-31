@@ -19,16 +19,23 @@ class RecordingTransport(Transport):
     fail_send = False
     fail_close = False
     closed = 0
+    # A threading.Event a send (or flush) waits on: a transport that is not answering until it is set.
+    block_send = None
+    block_flush = None
 
     def __init__(self, client, name, resource=None, **kwargs):
         self.client, self.name, self.resource = client, name, resource
 
     def send(self, record, message, **kwargs):
+        if RecordingTransport.block_send is not None:
+            RecordingTransport.block_send.wait()
         if RecordingTransport.fail_send:
             raise ConnectionError("transport down")
         RecordingTransport.sent.append({"message": message, **kwargs})
 
     def flush(self):
+        if RecordingTransport.block_flush is not None:
+            RecordingTransport.block_flush.wait()
         if RecordingTransport.fail_close:
             raise ConnectionError("flush failed")
 

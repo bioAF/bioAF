@@ -739,7 +739,7 @@ def attach_cloud_logging(
         # or block again, holding up process exit. Both handlers are off the logger, so this cleanup is their only
         # flush/close: later callers get no-ops, lock included.
         _silence(admission)
-        _silence(handler)
+        handler.release_from_shutdown()  # the provider's handler and any SDK handler it owns
         try:
             listener.stop()
         except Exception:

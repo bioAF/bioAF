@@ -24,14 +24,19 @@ PROBE = textwrap.dedent(
     from unittest.mock import patch
 
     from app import logging_config, startup
+    from app.adapters.models import DeliveryResult
+    from app.adapters.observability.base import DirectLogHandler
+    from app.adapters.observability.gcp import CloudLoggingDelivery
 
     release = threading.Event()
 
-    class Blocking(logging.Handler):
+    # Owner-approved change (review round 2, finding 9): every provider handler is a DirectLogHandler, so the probes
+    # use that contract (the real Google handler under the GCP adapter); what each blocks on is unchanged.
+    class Blocking(DirectLogHandler):
         # Blocks in flush and close without taking its lock.
 
-        def emit(self, record):
-            pass
+        def deliver(self, record):
+            return DeliveryResult(True)
 
         def flush(self):
             release.wait()
@@ -40,11 +45,11 @@ PROBE = textwrap.dedent(
             release.wait()
             super().close()
 
-    class LockHolding(logging.Handler):
+    class LockHolding(DirectLogHandler):
         # Blocks in flush while holding its handler lock, as StreamHandler.flush does.
 
-        def emit(self, record):
-            pass
+        def deliver(self, record):
+            return DeliveryResult(True)
 
         def flush(self):
             with self.lock:
@@ -65,8 +70,10 @@ PROBE = textwrap.dedent(
         from tests.support.log_sinks import RecordingTransport
 
         client = Client(project="probe-project", credentials=AnonymousCredentials(), _use_grpc=False)
-        return CloudLoggingHandler(
-            client, resource=Resource(type="global", labels={}), transport=RecordingTransport, stream=BlockingStream()
+        return CloudLoggingDelivery(
+            CloudLoggingHandler(
+                client, resource=Resource(type="global", labels={}), transport=RecordingTransport, stream=BlockingStream()
+            )
         )
 
     kind = sys.argv[2]

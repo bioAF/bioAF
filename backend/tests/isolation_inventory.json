@@ -1549,6 +1549,11 @@
    "evidence": [],
    "route": "none"
   },
+  "test_direct_sink_process_exit.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
   "test_disposable_pg.py": {
    "category": "no_database",
    "evidence": [],
@@ -3284,6 +3289,11 @@
    "route": "rollback_candidate"
   },
   "test_launch.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
+  "test_launch_binding.py": {
    "category": "no_database",
    "evidence": [],
    "route": "none"

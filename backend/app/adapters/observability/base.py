@@ -33,6 +33,25 @@ class DirectLogHandler(logging.Handler):
     def emit(self, record: logging.LogRecord) -> None:
         self.deliver(record)
 
+    def release_from_shutdown(self) -> None:
+        """After the direct sink's cleanup took this handler off the logger: make logging's own exit hook
+        (``logging.shutdown``: each live handler's lock, flush and close) a no-op for it and for any handler it owns,
+        so a send still blocked in it cannot hold up process exit. Its ``close``, taken before this, still closes it.
+        A provider that wraps an SDK handler overrides this to release that one too."""
+        silence(self)
+
+
+def silence(handler: logging.Handler) -> None:
+    """Make ``handler``'s lock, flush and close no-ops (logging.shutdown reaches every handler ever created)."""
+    handler.acquire = _noop  # type: ignore[method-assign]
+    handler.release = _noop  # type: ignore[method-assign]
+    handler.flush = _noop  # type: ignore[method-assign]
+    handler.close = _noop  # type: ignore[method-assign]
+
+
+def _noop() -> None:
+    return None
+
 
 # Budget for building a handler, credential acquisition included (one deadline for both). A build still running at
 # the deadline, or when its caller is cancelled, keeps running in its thread (a thread cannot be cancelled); whatever
