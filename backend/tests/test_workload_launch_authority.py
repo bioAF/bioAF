@@ -208,3 +208,26 @@ async def test_a_fresh_install_writes_the_admission_objects_once(cluster):
         ("create", "ValidatingAdmissionPolicy", lc.POLICY_NAME),
         ("create", "ValidatingAdmissionPolicyBinding", lc.POLICY_NAME),
     ]
+
+
+# --- Review round 2, open item for findings 7 and 8: the policy is enforced before its UID is trusted ------------
+
+
+@pytest.mark.asyncio
+async def test_the_collector_is_configured_only_once_the_policy_is_enforced(cluster, monkeypatch):
+    monkeypatch.setattr(k8s_module, "LOG_COLLECTOR_ENFORCEMENT_SECONDS", 0.05)
+    monkeypatch.setattr(k8s_module, "LOG_COLLECTOR_POLL_SECONDS", 0.01)
+    cluster.policy_enforced = False
+    result = await _reconcile(cluster)
+    assert (result.state, result.failure) == (ClusterComponentState.FAILED, ClusterComponentFailure.LAUNCH_AUTHORITY)
+    assert {kind for _, kind, _ in cluster.writes()} <= {
+        "ValidatingAdmissionPolicy",
+        "ValidatingAdmissionPolicyBinding",
+    }
+    probes = [c for c in cluster.calls if c[0] == "dry-run"]
+    assert probes and {kind for _, kind, _ in probes} == {"Pod"}
+    # Enforced on a later pass: the collector is configured from the binding's UID then.
+    cluster.policy_enforced = True
+    result = await _reconcile(cluster)
+    assert result.state is not ClusterComponentState.FAILED
+    assert ("create", "DaemonSet", lc.NAME) in cluster.writes()

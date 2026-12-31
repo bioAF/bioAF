@@ -10,7 +10,10 @@ writes nothing.
 
 from __future__ import annotations
 
+import copy
+
 import pytest
+from kubernetes.client.rest import ApiException
 
 from app.adapters.compute import log_collector as lc
 from app.adapters.compute import managed_objects
@@ -166,3 +169,126 @@ async def test_a_status_write_between_reading_and_patching_is_not_a_conflict(clu
     _, collector = await _pass(cluster)
     assert collector.state is ClusterComponentState.CURRENT
     assert _pod_spec(cluster)["nodeSelector"] == {"bioaf.io/pool": "pipeline-head"}
+
+
+# --- Review round 2, open items for finding 7: effective scope and restart ownership --------------------------------
+
+
+@pytest.mark.parametrize(
+    "kind,name,path,value",
+    [
+        (
+            "ValidatingAdmissionPolicyBinding",
+            lc.POLICY_NAME,
+            ("spec", "matchResources"),
+            {"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "elsewhere"}}},
+        ),
+        (
+            "ValidatingAdmissionPolicy",
+            lc.POLICY_NAME,
+            ("spec", "matchConstraints", "objectSelector"),
+            {"matchLabels": {"only": "these"}},
+        ),
+    ],
+)
+async def test_a_narrowed_admission_scope_is_drift_and_is_removed(cluster, kind, name, path, value):
+    await _healthy(cluster)
+    stored = cluster.get(kind, None, name)
+    target = stored
+    for step in path[:-1]:
+        target = target.setdefault(step, {})
+    target[path[-1]] = value
+    await _pass(cluster)
+    assert ("patch", kind, name) in cluster.writes()
+    after = cluster.get(kind, None, name)
+    for step in path:
+        after = (after or {}).get(step) if isinstance(after, dict) else None
+    assert not after
+
+
+async def test_a_policy_namespace_selector_naming_another_namespace_is_drift(cluster):
+    await _healthy(cluster)
+    policy = cluster.get("ValidatingAdmissionPolicy", None, lc.POLICY_NAME)
+    policy["spec"]["matchConstraints"]["namespaceSelector"]["matchLabels"]["extra"] = "unmatched"
+    await _pass(cluster)
+    assert (
+        "extra"
+        not in cluster.get("ValidatingAdmissionPolicy", None, lc.POLICY_NAME)["spec"]["matchConstraints"][
+            "namespaceSelector"
+        ]["matchLabels"]
+    )
+
+
+async def test_an_added_node_selector_with_an_empty_value_is_drift(cluster):
+    await _healthy(cluster)
+    _pod_spec(cluster)["nodeSelector"] = {"bioaf.io/pool": "pipeline-head", "kubernetes.io/hostname": ""}
+    await _pass(cluster)
+    assert _pod_spec(cluster)["nodeSelector"] == {"bioaf.io/pool": "pipeline-head"}
+
+
+async def test_a_repair_whose_reply_was_lost_still_restarts_the_collector_on_the_next_pass(cluster):
+    await _healthy(cluster)
+    stored = cluster.get("ConfigMap", lc.NAMESPACE, lc.NAME)
+    stored["data"]["fluent-bit.conf"] = "edited in place"
+
+    def lost(verb, kind, name, body):
+        if kind == "ConfigMap" and cluster.on_write is lost:
+            cluster.on_write = None
+            raise ApiException(status=500, reason="reply lost")
+
+    cluster.on_write = lost
+    await _pass(cluster)  # the ConfigMap was repaired, but the pass never saw its reply
+    before = _restart(cluster)
+    _, collector = await _pass(cluster)
+    assert ("patch", "DaemonSet", lc.NAME) in cluster.writes()
+    assert _restart(cluster) != before
+    assert collector.state is ClusterComponentState.CURRENT
+    cluster.calls.clear()
+    await _pass(cluster)
+    assert cluster.writes() == []
+
+
+async def test_a_dropped_restart_annotation_is_restored(cluster):
+    await _healthy(cluster)
+    stored = cluster.get("ConfigMap", lc.NAMESPACE, lc.NAME)
+    stored["data"]["fluent-bit.conf"] = "edited"
+    await _pass(cluster)
+    wanted = _restart(cluster)
+    del cluster.get(*DS)["spec"]["template"]["metadata"]["annotations"][managed_objects.RESTART_ANNOTATION]
+    await _pass(cluster)
+    assert _restart(cluster) == wanted
+
+
+async def test_a_workload_replaced_by_another_owner_during_the_pass_is_never_patched(cluster):
+    await _healthy(cluster)
+    cluster.get("ConfigMap", lc.NAMESPACE, lc.NAME)["data"]["fluent-bit.conf"] = "edited"
+
+    def replace(verb, kind, name, body):
+        if kind == "ConfigMap" and cluster.on_write is replace:
+            cluster.on_write = None
+            theirs = copy.deepcopy(cluster.get(*DS))
+            theirs["metadata"]["labels"] = {"team": "ops"}
+            cluster.put("DaemonSet", lc.NAMESPACE, theirs)
+
+    cluster.on_write = replace
+    _, collector = await _pass(cluster)
+    assert collector.state is ClusterComponentState.FAILED
+    assert cluster.get(*DS)["metadata"]["labels"] == {"team": "ops"}
+    assert ("patch", "DaemonSet", lc.NAME) not in cluster.writes()
+
+
+async def test_the_autoscaler_takes_its_input_revision_on_every_pass(cluster):
+    await _healthy(cluster)
+    sa = cluster.get("ServiceAccount", "kube-system", "cluster-autoscaler")
+    sa["metadata"]["annotations"]["eks.amazonaws.com/role-arn"] = "arn:aws:iam::1:role/other"
+
+    def lost(verb, kind, name, body):
+        if kind == "ServiceAccount" and name == "cluster-autoscaler" and cluster.on_write is lost:
+            cluster.on_write = None
+            raise ApiException(status=500, reason="reply lost")
+
+    cluster.on_write = lost
+    await _pass(cluster)
+    before = _restart(cluster, AUTOSCALER)
+    await _pass(cluster)
+    assert _restart(cluster, AUTOSCALER) != before

@@ -363,27 +363,23 @@ async def main() -> None:
         fail("a reconcile without launch authority wrote objects")
     bind(BACKEND_USER)
 
-    # 2. Zero eligible nodes: configured, delivery unobserved.
+    # 2. The production transition (review round 2): the eligible node is already there when the collector is first
+    # installed, so the reconcile must have verified the policy enforced before the collector runs with its UID.
+    kubectl("label", "node", WORKER, "bioaf.io/pool=pipeline-head", "--overwrite")
+    kubectl("taint", "node", WORKER, "bioaf.io/pool=pipeline-head:NoSchedule", "--overwrite")
     first = await reconcile(p)
     summary["first_pass"] = first.state.value
-    if first.state is not ClusterComponentState.AWAITING_NODES or not first.changed:
-        fail("a cluster without eligible nodes did not report configured and awaiting nodes", result=first.model_dump())
+    if first.state is not ClusterComponentState.CURRENT or not first.changed:
+        fail("the first install on a cluster with an eligible node did not become current", result=first.model_dump())
     AUTHORITY["uid"] = kubectl("get", "validatingadmissionpolicybinding", lc.POLICY_NAME, "-o", "jsonpath={.metadata.uid}").stdout.strip()
     if not AUTHORITY["uid"] or await p._launch_authority() != AUTHORITY["uid"]:
         fail("the launch authority is not the binding's UID", authority=AUTHORITY["uid"])
 
-    # The API server enforces a new policy once its admission informer has it (seconds): probe until it does.
+    # The reconcile verified enforcement before configuring the collector: the very first attempt is refused.
     wanted = {"owner": "refused", "labels": "refused", "container": "refused", "task": "accepted"}
-    deadline = time.monotonic() + 60
-    while True:
-        summary["after_policy"] = forge("after")
-        if summary["after_policy"] == wanted or time.monotonic() >= deadline:
-            break
-        after = ("forge-owner-after", "forge-labels-after", "forge-container-after", "task-after")
-        kubectl("delete", "pod", "-n", NS, *after, "--ignore-not-found", "--wait=true")
-        time.sleep(2)
+    summary["after_policy"] = forge("after")
     if summary["after_policy"] != wanted:
-        fail("the admission policy did not refuse every head identity claim", outcome=summary["after_policy"])
+        fail("the admission policy was not enforced when the collector was configured", outcome=summary["after_policy"])
     summary["after_policy_launch"] = launch("after")
     if summary["after_policy_launch"] != {"Job": "refused", "CronJob": "refused"}:
         fail("the admission policy did not refuse the runner's own launches", outcome=summary["after_policy_launch"])
@@ -398,8 +394,6 @@ async def main() -> None:
     if others != {"plain": "refused", "copied": "refused"}:
         fail("a Job writer outside the launcher group was admitted", outcome=others)
 
-    kubectl("label", "node", WORKER, "bioaf.io/pool=pipeline-head", "--overwrite")
-    kubectl("taint", "node", WORKER, "bioaf.io/pool=pipeline-head:NoSchedule", "--overwrite")
     second = await reconcile(p)
     third = await reconcile(p)
     summary["pre_policy_head_running_at_rollout"] = kubectl(
@@ -540,6 +534,26 @@ async def main() -> None:
             fail(f"the collector's pods were not replaced after the {label} repair")
         if healthy.state is not ClusterComponentState.CURRENT or healthy.changed:
             fail(f"a healthy pass after the {label} repair wrote", result=healthy.model_dump())
+    # A narrowed policy scope (its namespace selector no longer matching the pipeline namespace) is repaired, and the
+    # repair is enforced before the reconcile reports current: the next forged claim is refused at once.
+    kubectl("patch", "validatingadmissionpolicy", lc.POLICY_NAME, "--type=merge", "-p", json.dumps(
+        {"spec": {"matchConstraints": {"namespaceSelector": {"matchLabels": {"bioaf.io/never": "true"}}}}}
+    ))
+    narrowed = "accepted"
+    for _ in range(30):  # the narrowed policy takes effect within seconds: a forged claim is then admitted
+        if forge("narrowed")["owner"] == "accepted":
+            break
+        time.sleep(2)
+    else:
+        narrowed = "refused"
+    repaired = await reconcile(p)
+    summary["policy_repair"] = [narrowed, repaired.state.value, repaired.changed, forge("repaired")]
+    if narrowed != "accepted":
+        fail("the narrowed policy never admitted a forged claim, so the repair was not exercised")
+    if repaired.state is not ClusterComponentState.CURRENT or not repaired.changed:
+        fail("the narrowed policy was not repaired", result=repaired.model_dump())
+    if summary["policy_repair"][3] != wanted:
+        fail("the repaired policy was not enforced when the reconcile reported current", outcome=summary["policy_repair"][3])
     run_job("head-after-drift", "echo after-drift")
     settle(lambda: lines_of(captured(), "head-after-drift") == ["after-drift"])
     if lines_of(captured(), "head-after-drift") != ["after-drift"]:

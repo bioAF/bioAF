@@ -31,6 +31,7 @@ _SNAKE_TO_KIND = {
     "daemon_set": "DaemonSet",
     "deployment": "Deployment",
     "job": "Job",
+    "pod": "Pod",
     "validating_admission_policy": "ValidatingAdmissionPolicy",
     "validating_admission_policy_binding": "ValidatingAdmissionPolicyBinding",
 }
@@ -95,6 +96,8 @@ class KubeObjects:
         # Who the bound handle authenticates as (SelfSubjectReview): bioAF's backend, in the launcher group.
         self.identity_groups = ["bioaf:launchers", "system:authenticated"]
         self.identity_error: Exception | None = None
+        # A server-side dry run of a pod the admission policy forbids: refused once the policy is enforced.
+        self.policy_enforced = True
 
     # --- what a test reads and changes ---------------------------------------------------------------------
 
@@ -108,7 +111,7 @@ class KubeObjects:
         self.objects[(kind, namespace, body["metadata"]["name"])] = body
 
     def writes(self) -> list[tuple[str, str, str]]:
-        return [c for c in self.calls if c[0] not in ("read", "review")]
+        return [c for c in self.calls if c[0] not in ("read", "review", "dry-run")]
 
     def client(self) -> SimpleNamespace:
         return SimpleNamespace(api=self)
@@ -139,6 +142,19 @@ class KubeObjects:
                     status.observed_generation = int(found["metadata"].get("generation") or 0)
                 found.status = status
             return found
+        if verb == "create" and values.get("dry_run") is None and kwargs.get("dry_run"):
+            values["dry_run"] = kwargs["dry_run"]
+        if verb == "create" and values.get("dry_run"):
+            self.calls.append(("dry-run", kind, name or ""))
+            if kind == "Pod" and self.policy_enforced:
+                exc = ApiException(status=422, reason="Invalid")
+                exc.body = (
+                    '{"message": "ValidatingAdmissionPolicy \'bioaf-pipeline-head-identity\' with binding '
+                    "'bioaf-pipeline-head-identity' denied request: Only the Job controller may create or change a "
+                    'pod owned by a Job."}'
+                )
+                raise exc
+            return KubeObject(copy.deepcopy(body))
         self.calls.append((verb, kind, name))
         if verb == "create":
             if key in self.objects:

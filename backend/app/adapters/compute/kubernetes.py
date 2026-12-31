@@ -202,6 +202,9 @@ _RETAINED_READERS = SingleFlightBlocking("retained-log-read")
 
 LOG_COLLECTOR_ROLLOUT_SECONDS = 120.0
 LOG_COLLECTOR_POLL_SECONDS = 2.0
+# How long a new or repaired admission policy may take to be enforced (the API server's admission informer picks it
+# up within seconds) before the collector is configured from its binding's UID.
+LOG_COLLECTOR_ENFORCEMENT_SECONDS = 60.0
 
 
 class ClusterComponentOwnership(Exception):
@@ -264,6 +267,42 @@ def _verified_binding(admission) -> str:
     return uid if isinstance(uid, str) else ""
 
 
+def _policy_enforced(handle, namespace: str) -> bool:
+    """Whether the API server enforces bioAF's admission policy in ``namespace`` now: a server-side dry run of a pod
+    that claims a Job's ownership and runs the head container (persisting nothing) must be refused by that policy.
+    Polled until ``LOG_COLLECTOR_ENFORCEMENT_SECONDS``. Blocking."""
+    from app.adapters.compute import log_collector as lc
+
+    probe = {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {
+            "generateName": "bioaf-enforcement-probe-",
+            "namespace": namespace,
+            "ownerReferences": [
+                {
+                    "apiVersion": "batch/v1",
+                    "kind": "Job",
+                    "name": "bioaf-enforcement-probe",
+                    "uid": "00000000-0000-0000-0000-000000000000",
+                    "controller": True,
+                }
+            ],
+        },
+        "spec": {"restartPolicy": "Never", "containers": [{"name": lc.HEAD_CONTAINER, "image": lc.IMAGE}]},
+    }
+    deadline = time.monotonic() + LOG_COLLECTOR_ENFORCEMENT_SECONDS
+    while True:
+        try:
+            handle.core.create_namespaced_pod(namespace, probe, dry_run="All", _request_timeout=(10, 30))
+        except ApiException as exc:
+            if exc.status in (400, 403, 422) and lc.POLICY_NAME in str(exc.body or exc.reason or ""):
+                return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(LOG_COLLECTOR_POLL_SECONDS)
+
+
 class _NoLaunchAuthority(Exception):
     """The bound handle is not bioAF's launcher identity (its access entry lacks the launcher group)."""
 
@@ -305,6 +344,10 @@ def _apply_log_collector(handle, admission, build: Callable[[str], dict]) -> tup
     bound = authority()
     if not bound:
         raise ManagedObjectConflict("ValidatingAdmissionPolicyBinding")
+    # Effective scope before trust (review round 2): the API server must be enforcing the policy before its
+    # binding's UID becomes the collector's launch authority, on the first rollout and after every repair.
+    if not _policy_enforced(handle, build(bound)["role"]["metadata"]["namespace"]):
+        raise _NoLaunchAuthority()
     manifests = build(bound)
     writes += managed_objects.reconcile_managed(_collector_objects(handle, admission, manifests), owned=owned)
     return writes > 0, manifests
