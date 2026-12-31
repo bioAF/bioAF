@@ -444,12 +444,15 @@ Delivery is best effort and never blocks a request.
   memory, 256 MiB on disk, three retries) and are shipped when the destination recovers, subject to those
   bounds and the destination's retention.
 - Direct sink: each sanitized record waits in one in-memory buffer (at most 10,000 records and 8 MiB) for a single
-  sending thread; a record over 256 KiB, or one that does not fit, is dropped whole (stdout keeps it). Losses
-  and failures are reported on the backend's stderr at most once a minute as `direct log sink dropped records
-  (oversize=N queue_full=N send_failed=N rejected=N; last_failure=<category>)`, and a recovery once as
-  `direct log sink recovered`. Records the cloud rejects (CloudWatch's too-old or too-new events) count as
-  `rejected`. On shutdown the sink gets 2 seconds to drain after owned work has stopped; whatever is still
-  queued then is lost.
+  sending thread. The size counted is everything the buffer keeps for the record (message, exception and stack
+  text, labels, HTTP request details and structured fields), not only its stdout line; a record over 256 KiB, or
+  one that does not fit, is dropped whole (stdout keeps it). Losses and failures are reported on the backend's
+  stderr at most once a minute as `direct log sink dropped records (oversize=N queue_full=N send_failed=N
+  rejected=N unsent_at_stop=N; last_failure=<category>)`, and a recovery once as `direct log sink recovered`.
+  Records the cloud rejects (CloudWatch's too-old or too-new events) count as `rejected`. On shutdown the sink
+  gets 2 seconds to drain after owned work has stopped; the sending thread keeps sending for at most 1.5 seconds
+  after the stop, then drops what is still queued (`unsent_at_stop`), and ends as soon as a send in progress
+  returns, even when the buffer was full.
 
 ### Rollback
 

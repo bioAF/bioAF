@@ -1529,6 +1529,11 @@
    "evidence": [],
    "route": "none"
   },
+  "test_direct_sink_accounting.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
   "test_direct_sink_delivery.py": {
    "category": "no_database",
    "evidence": [],

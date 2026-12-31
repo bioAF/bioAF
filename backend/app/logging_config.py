@@ -394,6 +394,11 @@ class DirectSinkLimits:
 
 DIRECT_SINK_LIMITS = DirectSinkLimits()
 _QUEUED_ATTRIBUTES = ("json_fields", "labels", "http_request")
+# The record fields a snapshot keeps besides its message, exception and stack text (all charged to the buffer).
+_SNAPSHOT_TEXT = ("name", "levelname", "pathname", "filename", "module", "funcName", "threadName", "processName")
+# The sending thread's name, and how long a stop lets it keep sending before what is left is dropped and counted.
+DIRECT_SINK_THREAD = "bioaf-direct-log-sink"
+DIRECT_SINK_DRAIN_SECONDS = 1.5
 
 
 class _SinkHealth:
@@ -402,12 +407,11 @@ class _SinkHealth:
     def __init__(self, limits: DirectSinkLimits) -> None:
         self.limits = limits
         self.lock = threading.Lock()
-        self.dropped = {"oversize": 0, "queue_full": 0, "send_failed": 0, "rejected": 0}
+        self.dropped = {"oversize": 0, "queue_full": 0, "send_failed": 0, "rejected": 0, "unsent_at_stop": 0}
         self.last_failure: str | None = None
         self.failing = False
         self.reported_at = 0.0
         self.pending = False
-        self.send_failed = False  # set by the provider handler's handleError during the current send
 
     def drop(self, reason: str, count: int = 1, failure: str | None = None) -> None:
         with self.lock:
@@ -463,7 +467,8 @@ class _DirectSinkQueue(logging.handlers.QueueHandler):
     """
 
     def __init__(self, inner: logging.Handler, limits: DirectSinkLimits, health: _SinkHealth) -> None:
-        super().__init__(queue.Queue(maxsize=limits.max_queued_records))
+        self.bounded: queue.Queue = queue.Queue(maxsize=limits.max_queued_records)
+        super().__init__(self.bounded)
         self.inner = inner
         self.limits = limits
         self.health = health
@@ -471,7 +476,6 @@ class _DirectSinkQueue(logging.handlers.QueueHandler):
         self.queued_bytes = 0
         self.bytes_lock = threading.Lock()
         self.listener_thread: threading.Thread | None = None
-        self.size_formatter = JsonFormatter()
 
     def prepare(self, record: logging.LogRecord) -> logging.LogRecord:
         snapshot = logging.makeLogRecord(
@@ -499,8 +503,13 @@ class _DirectSinkQueue(logging.handlers.QueueHandler):
                 if key in record.__dict__
             }
         )
-        snapshot.msg = record.msg if isinstance(record.msg, dict) else record.getMessage()
+        snapshot.msg = _json_copy(record.msg) if isinstance(record.msg, dict) else record.getMessage()
         snapshot.args = None
+        # The retained metadata is the snapshot's own JSON-safe copy: nothing the caller changes later, and nothing
+        # the buffer holds that its byte count does not include.
+        for key in _QUEUED_ATTRIBUTES:
+            if key in snapshot.__dict__:
+                snapshot.__dict__[key] = _json_copy(snapshot.__dict__[key])
         if record.exc_info and not record.exc_text:
             record.exc_text = logging.Formatter().formatException(record.exc_info)
         snapshot.exc_text = record.exc_text if isinstance(record.exc_text, str) else None
@@ -513,7 +522,7 @@ class _DirectSinkQueue(logging.handlers.QueueHandler):
             return
         try:
             snapshot = self.prepare(record)
-            size = len(self.size_formatter.format(snapshot).encode("utf-8"))
+            size = _retained_size(snapshot)
         except Exception:
             self.health.drop("oversize")
             return
@@ -534,16 +543,65 @@ class _DirectSinkQueue(logging.handlers.QueueHandler):
             self.health.drop("queue_full")
 
 
+def _json_copy(value: Any) -> Any:
+    """A JSON-safe deep copy (what is unsupported becomes its fixed placeholder, as in the formatter)."""
+    return json.loads(_dumps({"v": value}))["v"]
+
+
+def _retained_size(snapshot: logging.LogRecord) -> int:
+    """Bytes of everything the snapshot retains: message, exception and stack text, the kept record fields and the
+    retained metadata (labels, HTTP request, structured fields), as JSON. The provider's own serialization may
+    include less; the buffer is charged for all of it."""
+    retained: dict[str, Any] = {key: snapshot.__dict__.get(key) for key in _SNAPSHOT_TEXT}
+    retained.update(msg=snapshot.msg, exc_text=snapshot.exc_text, stack_info=snapshot.stack_info)
+    retained.update({key: snapshot.__dict__[key] for key in _QUEUED_ATTRIBUTES if key in snapshot.__dict__})
+    return len(_dumps(retained).encode("utf-8"))
+
+
 class _DirectSinkListener(logging.handlers.QueueListener):
-    """The one sending thread: hands each snapshot to the provider's synchronous handler and accounts for it."""
+    """The one sending thread: delivers each snapshot through the provider's handler and accounts for it.
+
+    It never waits on the queue without a timeout, so a stop is seen even when the queue was full and the stop
+    marker could not be queued: once the sender is free and the queue is empty (or ``DIRECT_SINK_DRAIN_SECONDS``
+    after the stop, dropping and counting what is left), the thread ends and the stop returns.
+    """
 
     def __init__(self, admission: _DirectSinkQueue) -> None:
         super().__init__(admission.queue, admission.inner, respect_handler_level=True)
         self.admission = admission
+        self.stopping = threading.Event()
+        self.drain_until = 0.0
+        self.failed = threading.local()  # a plain handler's handleError during the current delivery
 
     def start(self) -> None:
-        super().start()
+        self._thread = threading.Thread(target=self._monitor, name=DIRECT_SINK_THREAD, daemon=True)
+        self._thread.start()
         self.admission.listener_thread = self._thread
+
+    def _monitor(self) -> None:
+        q = self.admission.bounded  # the bounded queue.Queue this listener was built over (timed waits)
+        while True:
+            try:
+                record = q.get(timeout=0.05)
+            except queue.Empty:
+                if self.stopping.is_set():
+                    return
+                continue
+            try:
+                if record is self._sentinel:
+                    return
+                if self.stopping.is_set() and time.monotonic() >= self.drain_until:
+                    self._discard(record)
+                else:
+                    self.handle(record)
+            finally:
+                q.task_done()
+
+    def _discard(self, record: logging.LogRecord) -> None:
+        admission = self.admission
+        with admission.bytes_lock:
+            admission.queued_bytes -= record.__dict__.pop("_bioaf_queued_bytes", 0)
+        admission.health.drop("unsent_at_stop")
 
     def handle(self, record: logging.LogRecord) -> None:
         admission = self.admission
@@ -551,14 +609,13 @@ class _DirectSinkListener(logging.handlers.QueueListener):
         try:
             inner = admission.inner
             if record.levelno >= inner.level:
-                admission.health.send_failed = False
-                inner.rejected_last = 0  # type: ignore[attr-defined]
-                inner.handle(record)
-                rejected = getattr(inner, "rejected_last", 0)
-                if rejected:
-                    admission.health.drop("rejected", rejected)
-                elif not admission.health.send_failed:
+                result = self._deliver(inner, record)
+                if result.accepted:
                     admission.health.sent()
+                elif result.failure == "rejected":
+                    admission.health.drop("rejected", failure="rejected")
+                else:
+                    admission.health.drop("send_failed", failure=result.failure or "handler_error")
         except Exception as exc:
             admission.health.drop("send_failed", failure=_failure_category(exc))
         finally:
@@ -566,12 +623,27 @@ class _DirectSinkListener(logging.handlers.QueueListener):
                 admission.queued_bytes -= size
             admission.health.report()
 
-    def enqueue_sentinel(self) -> None:
-        # Bounded: a full queue waits at most a moment for the sending thread (the caller's budget bounds the rest).
+    def _deliver(self, inner: logging.Handler, record: logging.LogRecord):
+        from app.adapters.observability.base import DeliveryResult, DirectLogHandler
+
+        if isinstance(inner, DirectLogHandler):
+            return inner.deliver(record)
+        # A plain handler (the Google SDK's) reports a failure only through handleError.
+        self.failed.value = False
+        inner.handle(record)
+        return DeliveryResult(accepted=False, failure="handler_error") if self.failed.value else DeliveryResult(True)
+
+    def stop(self) -> None:
+        self.drain_until = time.monotonic() + DIRECT_SINK_DRAIN_SECONDS
+        self.stopping.set()
         try:
-            self.queue.put(self._sentinel, timeout=1.0)
+            self.admission.bounded.put_nowait(self._sentinel)
         except queue.Full:
-            pass
+            pass  # seen by the timed wait instead
+        thread = self._thread
+        if thread is not None:
+            thread.join()
+        self._thread = None
 
 
 def _failure_category(exc: BaseException) -> str:
@@ -622,17 +694,17 @@ def attach_cloud_logging(
     limits = limits or DIRECT_SINK_LIMITS
     health = _SinkHealth(limits)
 
-    # The provider's own errors (handleError) are counted, never printed with a traceback.
-    def counted(record: logging.LogRecord) -> None:
-        health.send_failed = True
-        health.drop("send_failed", failure=getattr(handler, "last_failure", None) or "handler_error")
-
-    handler.handleError = counted  # type: ignore[method-assign]
     admission = _DirectSinkQueue(handler, limits, health)
     admission.setLevel(handler.level)
     admission.addFilter(RedactSecretsFilter())
     _guard_emit(admission)
     listener = _DirectSinkListener(admission)
+
+    # A plain provider handler's own errors (handleError) fail that delivery; never printed with a traceback.
+    def counted(record: logging.LogRecord) -> None:
+        listener.failed.value = True
+
+    handler.handleError = counted  # type: ignore[method-assign]
     listener.start()
     _owned["direct"] = admission
     bioaf_logger.addHandler(admission)

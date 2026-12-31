@@ -5,8 +5,9 @@ The backend's direct records go to this installation's application log group, ``
 identity (the credential BAL's refreshable session). The installer creates and owns the group; the app may only
 create streams in it and put events. The handler is synchronous and is only ever called by the direct sink's one
 sending thread (``logging_config``): it serializes each sanitized record with the same ``JsonFormatter`` stdout
-uses, sends one ``PutLogEvents`` request with the SDK's bounded timeouts and retries, and counts events CloudWatch
-accepted with HTTP success but rejected (``rejectedLogEventsInfo``). No batching, spool or replay.
+uses, sends one ``PutLogEvents`` request with the SDK's bounded timeouts and retries, and returns a
+``DeliveryResult``: kept, rejected (HTTP success with ``rejectedLogEventsInfo``) or the send failure's category. No
+batching, spool or replay.
 """
 
 from __future__ import annotations
@@ -17,12 +18,18 @@ from collections.abc import Mapping
 from typing import Any
 
 from app.adapters.models import LogSinkFailure, LogSinkUnavailable
-from app.adapters.observability.base import LogSinkProvider, build_bounded, configured
+from app.adapters.observability.base import (
+    DeliveryResult,
+    DirectLogHandler,
+    LogSinkProvider,
+    build_bounded,
+    configured,
+)
 
 DIRECT_STREAM = "direct.backend"
 
 
-class CloudWatchLogsHandler(logging.Handler):
+class CloudWatchLogsHandler(DirectLogHandler):
     """One sanitized record per PutLogEvents request, into a stream created idempotently on first use."""
 
     def __init__(self, client: Any, group: str, stream: str = DIRECT_STREAM) -> None:
@@ -34,8 +41,6 @@ class CloudWatchLogsHandler(logging.Handler):
         self.stream = stream
         self.setFormatter(JsonFormatter())
         self.stream_ready = False
-        self.rejected_last = 0
-        self.last_failure: str | None = None
 
     def _ensure_stream(self) -> None:
         if self.stream_ready:
@@ -56,20 +61,16 @@ class CloudWatchLogsHandler(logging.Handler):
             self._ensure_stream()
             return self.client.put_log_events(logGroupName=self.group, logStreamName=self.stream, logEvents=[event])
 
-    def emit(self, record: logging.LogRecord) -> None:
-        self.rejected_last = 0
+    def deliver(self, record: logging.LogRecord) -> DeliveryResult:
         try:
             event = {"timestamp": int(getattr(record, "created", time.time()) * 1000), "message": self.format(record)}
             reply = self._put(event)
         except Exception as exc:
-            self.last_failure = _category(exc)
-            self.handleError(record)
-            return
-        rejected = reply.get("rejectedLogEventsInfo") or {}
-        if rejected:
+            return DeliveryResult(accepted=False, failure=_category(exc))
+        if reply.get("rejectedLogEventsInfo"):
             # Too old, too new or expired: CloudWatch kept nothing of this one-event request.
-            self.rejected_last = 1
-            self.last_failure = "rejected"
+            return DeliveryResult(accepted=False, failure="rejected")
+        return DeliveryResult(accepted=True)
 
 
 def _category(exc: BaseException) -> str:

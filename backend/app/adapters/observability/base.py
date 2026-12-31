@@ -13,10 +13,33 @@ import logging
 import threading
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from typing import Any, ClassVar
 
 from app.adapters.credentials.blocking import SingleFlightBlocking
 from app.adapters.models import LogSinkFailure, LogSinkUnavailable
+
+
+@dataclass(frozen=True)
+class DeliveryResult:
+    """What one delivery of one record achieved: the sink kept it, or why not (a category, never provider text)."""
+
+    accepted: bool
+    failure: str | None = None  # "rejected" (the sink answered but kept nothing), or a send failure category
+
+
+class DirectLogHandler(logging.Handler):
+    """A provider's direct handler. The direct sink's one sending thread calls ``deliver`` and reads its result;
+    a handler never reports through attributes it sets on itself. ``emit`` delivers and discards the result, for
+    any caller that uses the handler as a plain ``logging.Handler``."""
+
+    @abstractmethod
+    def deliver(self, record: logging.LogRecord) -> DeliveryResult:
+        """Send one sanitized record synchronously. Never raises for a send failure: returns it."""
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.deliver(record)
+
 
 # Budget for building a handler, credential acquisition included. A build still running at the deadline keeps
 # running in its thread (a thread cannot be cancelled); whatever it returns afterwards is closed, never attached.

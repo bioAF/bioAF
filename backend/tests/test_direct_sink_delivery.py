@@ -255,13 +255,16 @@ def test_a_failing_sink_is_reported_with_its_category_then_its_recovery_once(sin
 def test_an_sdk_warning_from_the_sending_thread_is_not_sent_again(sink, capsys):
     configure_logging(debug=False)  # stdout to capsys's stream
     handler = sink.handler()
-    original = handler.emit
+    # Owner-approved change (review round 1, finding 11): the sending thread calls a provider handler's declared
+    # deliver() (AWS); a plain SDK handler (GCP) still goes through emit().
+    entry = "deliver" if hasattr(handler, "deliver") else "emit"
+    original = getattr(handler, entry)
 
     def emit_with_warning(record):
         logging.getLogger("botocore.retryhandler").warning("retry needed for %s", "the send")
         return original(record)
 
-    handler.emit = emit_with_warning
+    setattr(handler, entry, emit_with_warning)
     cleanup = _attach_sink(handler, backend=sink.name)
     _log("reentry-marker")
     log_sinks.drain()
