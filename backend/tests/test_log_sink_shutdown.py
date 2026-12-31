@@ -72,13 +72,8 @@ PROBE = textwrap.dedent(
     kind = sys.argv[2]
     build = {"unlocked": Blocking, "locked": LockHolding, "google": real_google_handler}[kind]
 
-    class Provider:
-        def build_handler(self, debug=False):
-            return build()
-
     logging.getLogger("bioaf").setLevel(logging.INFO)
-    with patch("app.adapters.observability.create_log_sink_provider", lambda *a, **k: Provider()):
-        cleanup = logging_config.attach_cloud_logging("probe-project", None)
+    cleanup = logging_config.attach_cloud_logging(build(), backend="gcp")
     startup.LOG_SINK_SECONDS = 0.05
     asyncio.run(startup._close_log_sink(cleanup))
     print("budget returned", flush=True)

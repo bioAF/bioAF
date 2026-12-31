@@ -6,6 +6,8 @@ failures fall back gracefully.
 """
 
 import logging
+
+import pytest
 from unittest.mock import MagicMock, patch
 
 
@@ -98,10 +100,18 @@ class TestConfigureLogging:
 
 
 class TestAttachCloudLogging:
-    """Test attach_cloud_logging with explicit credentials."""
+    """attach_cloud_logging admits the handler the provider built with the configured credentials."""
 
     def setup_method(self):
         logging.getLogger("bioaf").handlers.clear()
+
+    def _build(self, credentials):
+        import asyncio
+
+        from app.adapters.observability.gcp import GcpLogSinkProvider
+
+        with patch("app.adapters.credentials.credential_injector.load_gcp_credentials", return_value=credentials):
+            return asyncio.run(GcpLogSinkProvider().build_handler({"gcp_project_id": "test-project"}))
 
     def test_attaches_handler_with_credentials(self):
         from app.logging_config import attach_cloud_logging, configure_logging
@@ -116,14 +126,14 @@ class TestAttachCloudLogging:
 
         with patch("app.adapters.observability.gcp.cloud_logging") as mock_module:
             mock_module.Client.return_value = mock_client
-            attach_cloud_logging("test-project", mock_creds, debug=False)
+            attach_cloud_logging(self._build(mock_creds), backend="gcp")
             mock_module.Client.assert_called_once_with(project="test-project", credentials=mock_creds)
 
         bioaf_logger = logging.getLogger("bioaf")
         assert mock_handler in bioaf_logger.handlers
         bioaf_logger.removeHandler(mock_handler)
 
-    def test_attaches_handler_with_none_credentials(self):
+    def test_attaches_handler_with_application_default_credentials(self):
         from app.logging_config import attach_cloud_logging, configure_logging
 
         configure_logging(debug=False)
@@ -135,33 +145,37 @@ class TestAttachCloudLogging:
 
         with patch("app.adapters.observability.gcp.cloud_logging") as mock_module:
             mock_module.Client.return_value = mock_client
-            attach_cloud_logging("test-project", None, debug=False)
+            attach_cloud_logging(self._build(None), backend="gcp")
             mock_module.Client.assert_called_once_with(project="test-project", credentials=None)
 
         bioaf_logger = logging.getLogger("bioaf")
         assert mock_handler in bioaf_logger.handlers
         bioaf_logger.removeHandler(mock_handler)
 
-    def test_graceful_fallback_on_credential_error(self):
-        from app.logging_config import attach_cloud_logging, configure_logging
+    def test_a_client_error_leaves_stdout_only(self):
+        from app.adapters.models import LogSinkUnavailable
+        from app.logging_config import configure_logging
 
         configure_logging(debug=False)
 
         with patch("app.adapters.observability.gcp.cloud_logging") as mock_module:
             mock_module.Client.side_effect = Exception("Bad credentials")
-            attach_cloud_logging("test-project", MagicMock(), debug=False)
+            with pytest.raises(LogSinkUnavailable):
+                self._build(MagicMock())
 
         bioaf_logger = logging.getLogger("bioaf")
         stream_handlers = [h for h in bioaf_logger.handlers if isinstance(h, logging.StreamHandler)]
         assert len(stream_handlers) >= 1
 
     def test_skipped_when_library_missing(self):
-        from app.logging_config import attach_cloud_logging, configure_logging
+        from app.adapters.models import LogSinkUnavailable
+        from app.logging_config import configure_logging
 
         configure_logging(debug=False)
 
         with patch("app.adapters.observability.gcp.cloud_logging", None):
-            attach_cloud_logging("test-project", MagicMock(), debug=False)
+            with pytest.raises(LogSinkUnavailable):
+                self._build(MagicMock())
 
         bioaf_logger = logging.getLogger("bioaf")
         handler_types = [type(h).__name__ for h in bioaf_logger.handlers]

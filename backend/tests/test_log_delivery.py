@@ -94,13 +94,13 @@ def platform_config(monkeypatch):
         return "offline-project" if key == "gcp_project_id" else None
 
     async def get_many(session, keys):
-        reads.append("credentials")
-        return {}
+        reads.append("config")
+        return {key: ("offline-project" if key == "gcp_project_id" else None) for key in keys}
 
     monkeypatch.setattr("app.database.async_session_factory", session_factory)
     monkeypatch.setattr(PlatformConfigService, "get", staticmethod(get))
     monkeypatch.setattr(PlatformConfigService, "get_many", staticmethod(get_many))
-    monkeypatch.setattr(credential_injector, "load_gcp_credentials", lambda cfg: None)
+    monkeypatch.setattr(credential_injector, "load_gcp_credentials", lambda cfg, **kwargs: None)
     return reads
 
 
@@ -302,7 +302,7 @@ class _RawCapture(logging.Handler):
         self.lines.append(logging.Formatter("%(levelname)s %(message)s %(exc_text)s").format(record))
 
 
-@pytest.mark.parametrize("failing", ["session", "project", "credentials_config", "credentials", "attach"])
+@pytest.mark.parametrize("failing", ["session", "config", "credentials", "provider"])
 @pytest.mark.asyncio
 async def test_every_direct_startup_failure_is_reported_by_operation_and_class_only(
     monkeypatch, offline, platform_config, failing
@@ -322,9 +322,7 @@ async def test_every_direct_startup_failure_is_reported_by_operation_and_class_o
 
     if failing == "session":
         monkeypatch.setattr("app.database.async_session_factory", boom)
-    elif failing == "project":
-        monkeypatch.setattr(PlatformConfigService, "get", staticmethod(aboom))
-    elif failing == "credentials_config":
+    elif failing == "config":
         monkeypatch.setattr(PlatformConfigService, "get_many", staticmethod(aboom))
     elif failing == "credentials":
         monkeypatch.setattr(credential_injector, "load_gcp_credentials", boom)
@@ -342,9 +340,7 @@ async def test_every_direct_startup_failure_is_reported_by_operation_and_class_o
 
     text = "\n".join(capture.lines)
     assert marker not in text
-    if failing == "credentials":
-        # Credentials are optional (the provider falls back to its defaults); the sink still attaches.
-        assert "Cloud Logging enabled" in text
-    else:
-        assert _direct_handlers() == []
-        assert "LookupError" in text and "stdout only" in text
+    # Owner-approved change (plan step 12): a failed credential load no longer retries with default credentials;
+    # like every other failure it leaves stdout only.
+    assert _direct_handlers() == []
+    assert "LookupError" in text and "stdout only" in text

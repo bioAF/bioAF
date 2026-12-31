@@ -216,10 +216,11 @@ async def cloud_identity(ctx: StartupContext) -> None:
 async def cloud_logging(ctx: StartupContext) -> None:
     """Attach the direct log sink when ``BIOAF_LOG_DELIVERY=direct``; otherwise do nothing.
 
-    In ``stdout`` delivery (the default) nothing is built and no database or credential read happens:
-    the host collector ships the sanitized stdout. In ``direct`` delivery the handler is attached
-    once, with the app's configured GCP credentials, and closed after owned work has settled. A
-    failure leaves stdout as the only sink and is reported by class, never by its text.
+    In ``stdout`` delivery (the default) nothing is built and no database or credential read happens: the host
+    collector ships the sanitized stdout. In ``direct`` delivery the installation's LogSinkProvider (its cloud,
+    resolved by ``cloud_identity``) names the settings it needs; they are read once, the provider builds the
+    handler with its own credentials, and it is attached once and closed after owned work has settled. A failure
+    leaves stdout as the only sink and is reported by operation and category or class, never by its text.
     """
     from app.config import settings
 
@@ -227,36 +228,35 @@ async def cloud_logging(ctx: StartupContext) -> None:
         logger.info("Log delivery: stdout (a host collector ships container output)")
         return
 
-    operation = "read_platform_config"
+    from app.adapters.models import LogSinkUnavailable
+
+    operation = "resolve"
     try:
-        from app.adapters.credentials import credential_injector
+        from app.adapters.observability import create_log_sink_provider
         from app.database import async_session_factory
-        from app.logging_config import attach_cloud_logging
+        from app.logging_config import attach_cloud_logging, direct_sink_attached
         from app.platform.platform_config_service import PlatformConfigService
 
+        if direct_sink_attached():
+            return
+        provider = create_log_sink_provider()
+        operation = "read_platform_config"
         async with async_session_factory() as session:
-            project_value = await PlatformConfigService.get(session, "gcp_project_id")
-            gcp_project_id = project_value if project_value and project_value != "null" else ""
-            if not gcp_project_id:
-                logger.warning("Log delivery: direct, but no GCP project is configured; stdout only")
-                return
-            cred_config = await PlatformConfigService.get_many(
-                session,
-                [
-                    "gcp_credential_source",
-                    "gcp_service_account_key",
-                    "gcp_service_account_email",
-                    "gcp_bootstrap_sa_email",
-                ],
-            )
-        try:
-            credentials = credential_injector.load_gcp_credentials(cred_config)
-        except Exception:
-            credentials = None  # the provider falls back to its default credentials
+            config = await PlatformConfigService.get_many(session, list(provider.config_keys))
+        operation = "build"
+        handler = await provider.build_handler(config, debug=settings.debug)
         operation = "attach"
-        cleanup = attach_cloud_logging(gcp_project_id, credentials, debug=settings.debug)
+        cleanup = attach_cloud_logging(handler, backend=provider.backend)
+    except LogSinkUnavailable as exc:
+        logger.warning(
+            "Log delivery: direct sink unavailable, stdout only (operation=%s category=%s error_type=%s)",
+            operation,
+            exc.category.value,
+            exc.exception_type or "none",
+        )
+        return
     except Exception as exc:
-        # Configuration and credential errors can carry provider detail: the class only, never the text.
+        # Configuration and provider errors can carry provider detail: the class only, never the text.
         logger.warning(
             "Log delivery: direct sink unavailable, stdout only (operation=%s error_type=%s)",
             operation,

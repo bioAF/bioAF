@@ -57,9 +57,7 @@ def offline(monkeypatch):
 
 def _attach(handler=None):
     handler = handler or log_sinks.real_handler()
-    with patch("app.adapters.observability.gcp.cloud_logging.Client") as client_cls:
-        client_cls.return_value.get_default_handler.return_value = handler
-        detach = attach_cloud_logging("offline-project", None, debug=False)
+    detach = attach_cloud_logging(handler, backend="gcp")
     return handler, detach
 
 
@@ -174,14 +172,20 @@ def test_reconfiguring_stdout_keeps_the_direct_sink_and_caller_handlers(capsys):
     assert external.stream is not None
 
 
-def test_an_unavailable_sink_leaves_stdout_and_returns_no_cleanup(capsys):
+def test_an_unavailable_sink_attaches_nothing_and_leaves_stdout(capsys):
+    """Reporting the failure ("stdout only") is the startup step's: see test_log_delivery."""
+    import asyncio
+
+    from app.adapters.models import LogSinkUnavailable
+    from app.adapters.observability.gcp import GcpLogSinkProvider
+
     configure_logging(debug=False)
     with patch("app.adapters.observability.gcp.cloud_logging", None):
-        detach = attach_cloud_logging("offline-project", None, debug=False)
-    assert detach is None
+        with pytest.raises(LogSinkUnavailable):
+            asyncio.run(GcpLogSinkProvider().build_handler({"gcp_project_id": "offline-project"}))
     assert _direct_handlers() == []
-    out = capsys.readouterr().out
-    assert "stdout only" in out
+    get_app_logger("app.x").info("still on stdout")
+    assert "still on stdout" in capsys.readouterr().out
 
 
 def test_a_failing_transport_does_not_break_the_caller_or_stdout(capsys):

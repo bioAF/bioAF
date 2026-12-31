@@ -371,40 +371,33 @@ def configure_logging(*, debug: bool) -> None:
     _route_sdk_loggers()
 
 
-def attach_cloud_logging(
-    project_id: str,
-    credentials: Any = None,
-    *,
-    debug: bool = False,
-) -> Callable[[], None] | None:
-    """Attach the opt-in direct centralized-logging handler; return its cleanup, or None.
-
-    Used only when ``BIOAF_LOG_DELIVERY=direct``. The backend-specific handler is built by the BAL
-    LogSinkProvider, so this module holds no cloud SDK; *credentials* ``None`` means the provider's
-    default credentials. At most one direct handler is application-owned: while one is attached,
-    another call attaches nothing and returns a cleanup that does nothing. A different configuration
-    needs that cleanup (or a restart) first. The returned cleanup removes and closes only the handler
-    this call installed, once, and never raises. When the sink is unavailable, stdout stays the only
-    application sink and None is returned.
-
-    The sanitizer runs first among the handler's filters, ahead of any provider filter that derives
-    fields (labels, HTTP request) from the record. A synchronous emit failure is reported as one
-    fixed line on stderr and never reaches the logging caller. Delivery stays best effort: records
-    the provider's background transport fails to ship are lost, not replayed.
-    """
-    from app.adapters.observability import create_log_sink_provider
-    from app.platform.cloud_provider import backend_for
-
-    bioaf_logger = logging.getLogger(APP_LOGGER)
+def direct_sink_attached() -> bool:
+    """True while an application-owned direct handler is attached (a second attach would be a no-op)."""
     current = _owned.get("direct")
-    if current is not None and current in bioaf_logger.handlers:
-        return _noop_cleanup
+    return current is not None and current in logging.getLogger(APP_LOGGER).handlers
 
-    provider = create_log_sink_provider(project_id, credentials, backend=backend_for("log_sink"))
-    handler = provider.build_handler(debug=debug)
-    if handler is None:
-        bioaf_logger.warning("Centralized logging unavailable, stdout only")
-        return None
+
+def attach_cloud_logging(handler: logging.Handler, *, backend: str) -> Callable[[], None] | None:
+    """Admit a direct log handler built by the installation's LogSinkProvider; return its cleanup.
+
+    Used only when ``BIOAF_LOG_DELIVERY=direct``. ``startup.cloud_logging`` builds the handler through the BAL
+    (``app.adapters.observability``), so this module holds no cloud SDK and names no project or account. At most
+    one direct handler is application-owned: while one is attached, a second handler is closed unattached and a
+    cleanup that does nothing is returned. The returned cleanup removes and closes only the handler this call
+    installed, once, and never raises.
+
+    The sanitizer runs first among the handler's filters, ahead of any provider filter that derives fields
+    (labels, HTTP request) from the record. A synchronous emit failure is reported as one fixed line on stderr
+    and never reaches the logging caller. Delivery stays best effort: records that are not shipped are lost, not
+    replayed.
+    """
+    bioaf_logger = logging.getLogger(APP_LOGGER)
+    if direct_sink_attached():
+        try:
+            handler.close()
+        except Exception:
+            pass
+        return _noop_cleanup
 
     sanitizer = RedactSecretsFilter()
     filters = getattr(handler, "filters", None)
@@ -415,7 +408,7 @@ def attach_cloud_logging(
     _guard_emit(handler)
     _owned["direct"] = handler
     bioaf_logger.addHandler(handler)
-    bioaf_logger.info("Cloud Logging enabled (project=%s)", project_id)
+    bioaf_logger.info("Direct log delivery enabled (backend=%s)", backend)
 
     def cleanup() -> None:
         if _owned.get("direct") is handler:

@@ -1136,3 +1136,24 @@ class ConnectionDescription(BaseModel):
     container: str
     context: str
     setup_guide: str
+
+
+# --- direct log delivery (plan step 12) -------------------------------------------------------
+
+
+class LogSinkFailure(str, Enum):
+    """Why a direct log sink could not be built: the same safe category on every backend."""
+
+    CONFIGURATION = "configuration"  # this installation's destination is not recorded
+    CREDENTIALS = "credentials"  # the configured identity could not be loaded or acquired
+    CLIENT = "client"  # the client library is missing or the handler could not be constructed
+    TIMEOUT = "timeout"  # building the handler did not finish within its budget
+
+
+class LogSinkUnavailable(Exception):
+    """A direct log sink is unavailable. Carries a category and an exception class name, never provider text."""
+
+    def __init__(self, category: LogSinkFailure, exception_type: str | None = None) -> None:
+        super().__init__(f"Direct log sink unavailable ({category.value}).")
+        self.category = category
+        self.exception_type = exception_type

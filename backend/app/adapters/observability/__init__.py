@@ -1,29 +1,26 @@
-"""Log-sink provider factory (Phase 9G).
+"""Log-sink provider factory.
 
-Like secrets, this is a bootstrap-time platform provider selected by config
-(default GCP) rather than the DB-backed registry: logging is attached during
-startup, around the time the DB comes up.
+Like secrets, a bootstrap-time platform provider rather than a DB-backed registry entry: the direct sink is
+attached during startup. The backend is this installation's resolved ``log_sink`` seam (``backend_for``), read
+once per factory call.
 """
 
 from __future__ import annotations
-
-from typing import Any
 
 from app.adapters.observability.base import LogSinkProvider
 from app.exceptions import ValidationError
 
 VALID_LOG_SINK_BACKENDS = ("gcp",)
-DEFAULT_LOG_SINK_BACKEND = "gcp"
 
 
-def create_log_sink_provider(
-    project_id: str,
-    credentials: Any = None,
-    backend: str = DEFAULT_LOG_SINK_BACKEND,
-) -> LogSinkProvider:
-    """Instantiate the log-sink provider for ``backend`` (default GCP)."""
+def create_log_sink_provider(backend: str | None = None) -> LogSinkProvider:
+    """The log-sink provider for ``backend``, by default this installation's resolved ``log_sink`` backend."""
+    if backend is None:
+        from app.platform.cloud_provider import backend_for
+
+        backend = backend_for("log_sink")
     if backend not in VALID_LOG_SINK_BACKENDS:
         raise ValidationError(f"Unknown log sink backend '{backend}'. Valid options: {VALID_LOG_SINK_BACKENDS}")
     from app.adapters.observability.gcp import GcpLogSinkProvider
 
-    return GcpLogSinkProvider(project_id, credentials)
+    return GcpLogSinkProvider()

@@ -52,11 +52,12 @@ async def test_stored_aws_selects_aws_before_the_log_sink_with_metadata_unavaila
     monkeypatch.setattr(settings, "log_delivery", "direct")
     seen: list[str] = []
 
-    def fake_attach(project_id, credentials, debug=False):
-        seen.append(cp.backend_for("log_sink"))
-        return lambda: None
+    def fake_factory(backend=None):
+        # The backend the real factory would resolve at this point of startup.
+        seen.append(backend or cp.backend_for("log_sink"))
+        raise LookupError("stop after recording the backend")
 
-    monkeypatch.setattr("app.logging_config.attach_cloud_logging", fake_attach)
+    monkeypatch.setattr("app.adapters.observability.create_log_sink_provider", fake_factory)
     async with _lifespan(db_engine) as ctx:
         await startup.run_steps(_steps_through("cloud_logging"), ctx)
         assert seen == ["aws"]
