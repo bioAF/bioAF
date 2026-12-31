@@ -6,9 +6,14 @@
 # verifies the host (a loopback stand-in for the EC2 instance metadata service), installs the managed collector
 # set (unit, config, filter: validated together with the pinned image's dry run and systemd-analyze, installed,
 # activated once, verified by its socket), and starts the services through compose_up with the rendered Compose
-# override, then checks each running container's driver and labels. The services are stand-ins (busybox) under
-# the real override and the real project name; no AWS credentials exist, so the collector's CloudWatch output fails
-# and its filesystem buffer is where receipt is observed.
+# override, then checks each running container's driver and labels. The services are stand-ins (busybox, pinned by
+# digest) under the real override and the real project name.
+#
+# Isolation (review round 2, finding 11): before ./bioaf installs the unit, a fixture drop-in runs the collector's
+# container with no network at all (the shipped command, plus --network none), so whatever credentials the host
+# has, nothing it collects can reach CloudWatch Logs or any credential source. Receipt is observed at a local
+# receiver: for scenario D the collector runs the installed filter with a fixture configuration whose only output
+# is a capture file. Cleanup removes every resource the fixture created and fails when any remains.
 #
 # Scenarios, each checked, never just printed:
 #   A  a fresh host: the collector set is installed, enabled, active and listening; each file carries its marker
@@ -34,8 +39,17 @@ done
 sudo -n true || { echo "Needs passwordless sudo." >&2; exit 2; }
 docker compose version >/dev/null || { echo "Needs Docker Compose v2." >&2; exit 2; }
 UNIT=/etc/systemd/system/bioaf-log-collector.service
-if [ -e "$UNIT" ] || [ -e /etc/bioaf-log-collector ]; then
+DROPIN_DIR=/etc/systemd/system/bioaf-log-collector.service.d
+FIXTURE_CONF_DIR=/etc/bioaf-log-collector-fixture
+CAPTURE=/var/lib/bioaf-log-collector/capture.jsonl
+PROJECT=docker
+STANDIN="busybox@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028"  # busybox:1.37
+if [ -e "$UNIT" ] || [ -e /etc/bioaf-log-collector ] || [ -e "$DROPIN_DIR" ] || [ -e "$FIXTURE_CONF_DIR" ]; then
     echo "Refusing to run: a bioAF log collector is already installed here." >&2
+    exit 2
+fi
+if [ -n "$(docker ps -aq --filter "label=com.docker.compose.project=$PROJECT")" ]; then
+    echo "Refusing to run: containers of the Compose project '$PROJECT' already exist here." >&2
     exit 2
 fi
 
@@ -56,15 +70,36 @@ check() {  # check <name> <command...>: record a pass or a failure, never stop e
 }
 
 cleanup() {
+    local status=$? left=()
     [ -n "$IMDS_PID" ] && kill "$IMDS_PID" 2>/dev/null
-    (cd "$D/docker" 2>/dev/null && docker compose --env-file .env -f docker-compose.yml -f docker-compose.logging-ec2.yml down -t 1 >/dev/null 2>&1)
+    # The override requires the verified installation, so Compose gets it here too (it refuses to render without it).
+    if [ -f "$D/docker/docker-compose.yml" ]; then
+        if ! (cd "$D/docker" && BIOAF_LOG_INSTALLATION="$INSTALLATION" docker compose --env-file .env \
+            -f docker-compose.yml -f docker-compose.logging-ec2.yml down -t 1 --remove-orphans >"$WORK/down.log" 2>&1); then
+            echo "FAIL the stand-in services could not be removed:"; cat "$WORK/down.log"
+        fi
+    fi
     docker rm -f bioaf-ec2-foreign >/dev/null 2>&1
     sudo systemctl disable --now bioaf-log-collector.service >/dev/null 2>&1
-    sudo rm -f "$UNIT"
+    docker rm -f bioaf-log-collector >/dev/null 2>&1
+    sudo rm -rf "$UNIT" "$DROPIN_DIR" "$FIXTURE_CONF_DIR"
     sudo systemctl daemon-reload
+    sudo systemctl reset-failed bioaf-log-collector.service >/dev/null 2>&1
     sudo rm -rf /etc/bioaf-log-collector /var/lib/bioaf-log-collector /run/bioaf-log-collector
     rm -rf "$WORK"
-    if [ -e "$UNIT" ] || [ -e /etc/bioaf-log-collector ]; then echo "FAIL cleanup left the collector installed"; exit 1; fi
+    # Every resource the fixture created must be gone, on success and on failure alike.
+    for path in "$UNIT" "$DROPIN_DIR" "$FIXTURE_CONF_DIR" /etc/bioaf-log-collector /var/lib/bioaf-log-collector "$WORK"; do
+        [ -e "$path" ] && left+=("$path")
+    done
+    [ -n "$(docker ps -aq --filter "label=com.docker.compose.project=$PROJECT")" ] && left+=("containers of project $PROJECT")
+    [ -n "$(docker ps -aq --filter name='^bioaf-(log-collector|ec2-foreign)$')" ] && left+=("the collector or foreign container")
+    docker network inspect "${PROJECT}_default" >/dev/null 2>&1 && left+=("network ${PROJECT}_default")
+    if [ "$(systemctl show -p LoadState --value bioaf-log-collector.service)" != not-found ]; then left+=("the collector unit"); fi
+    if [ "${#left[@]}" -gt 0 ]; then
+        echo "FAIL cleanup left: ${left[*]}"
+        status=1
+    fi
+    exit "$status"
 }
 trap cleanup EXIT
 
@@ -75,13 +110,13 @@ git -C "$REPO" ls-files -z | tar -C "$REPO" --null -T - -cf - | tar -xf - -C "$D
 cat > "$D/docker/docker-compose.yml" <<'YAML'
 # Stand-ins for bioAF's six services (busybox), so the real logging override applies to every service it names.
 x-standin: &standin
-  image: busybox:1.37
+  image: @STANDIN@
   command: ["sh", "-c", "trap 'exit 0' TERM; while :; do sleep 1; done"]
 services:
   db: *standin
   backend-init: *standin
   backend:
-    image: busybox:1.37
+    image: @STANDIN@
     command: ["sh", "-c", "printf '%s\n' \"$$MARKER_LINE\"; trap 'exit 0' TERM; while :; do sleep 1; done"]
     environment:
       BIOAF_LOG_DELIVERY: ${BIOAF_LOG_DELIVERY:-stdout}
@@ -90,9 +125,26 @@ services:
   frontend: *standin
   nginx: *standin
 YAML
+sed -i "s|@STANDIN@|$STANDIN|" "$D/docker/docker-compose.yml"
 MARKER_LINE="$(python3 -I -c 'import json,sys; print(json.dumps({"time": "2026-12-31T00:00:00.000000Z", "severity": "INFO", "logger": "bioaf", "message": sys.argv[1]}))' "$MARKER")"
 printf 'BIOAF_CLOUD_PROVIDER=aws\nBIOAF_AWS_ACCOUNT_ID=123456789012\nBIOAF_AWS_REGION=us-west-1\nMARKER_LINE=%s\n' "$MARKER_LINE" > "$D/docker/.env"
-docker pull -q busybox:1.37 >/dev/null
+docker pull -q "$STANDIN" >/dev/null
+
+# Isolation before anything is installed: the collector's container runs the shipped command with no network.
+LOG_COLLECTOR_IMAGE="$(cd "$D" && bash -c 'source ./bioaf >/dev/null; echo "$LOG_COLLECTOR_IMAGE"')"
+isolated_start() {  # isolated_start CONFIG: the shipped ExecStart for CONFIG, without any network
+    sed -n '/^ExecStart=/,/fluent-bit -c/p' "$D/docker/bioaf-log-collector.service" \
+        | sed "s|@LOG_COLLECTOR_IMAGE@|$LOG_COLLECTOR_IMAGE|; s|--log-driver local|--log-driver local --network none|; s|-c /etc/bioaf-log-collector/fluent-bit.conf|-c $1|"
+}
+dropin() {  # dropin CONFIG [EXTRA_MOUNT]
+    local start
+    start="$(isolated_start "$1")"
+    [ -n "${2:-}" ] && start="${start/--tmpfs \/tmp/--tmpfs /tmp -v $2:$2:ro}"
+    sudo mkdir -p "$DROPIN_DIR"
+    printf '[Service]\nExecStart=\n%s\n' "$start" | sudo tee "$DROPIN_DIR/fixture.conf" >/dev/null
+    sudo systemctl daemon-reload
+}
+dropin /etc/bioaf-log-collector/fluent-bit.conf
 
 # The EC2 instance metadata service, on loopback: IMDSv2 token, then the identity document.
 PORT="$(python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
@@ -133,6 +185,7 @@ check "A: ensure-cloud-logging installs the collector" bioaf ensure-cloud-loggin
 check "A: the unit is enabled" sudo systemctl is-enabled --quiet bioaf-log-collector.service
 check "A: the unit is active" sudo systemctl is-active --quiet bioaf-log-collector.service
 check "A: the collector listens on its socket" sudo test -S /run/bioaf-log-collector/forward.sock
+check "A: the collector's container has no network" test "$(docker inspect --format '{{.HostConfig.NetworkMode}}' bioaf-log-collector)" = none
 for f in "$UNIT" /etc/bioaf-log-collector/fluent-bit.conf /etc/bioaf-log-collector/fluent-bit-host.lua; do
     check "A: $f carries its marker" sudo grep -q '^# bioaf-managed: log-collector-[a-z]*/v1 sha256=' "$f"
 done
@@ -156,18 +209,33 @@ check "C: six services run" test "$(printf '%s\n' "$running" | grep -c .)" -eq 6
 check "C: each uses the fluentd driver with this installation's label" \
     test -z "$(printf '%s\n' "$running" | awk -v i="$INSTALLATION" '$2 != "fluentd" || $3 != i')"
 
-# D: receipt. With no AWS credentials the CloudWatch output keeps retrying, so the record waits in the collector's
-# filesystem buffer; a container without this installation's label is never admitted by the filter.
+# D: receipt at a local receiver. The collector runs the installed filter under a fixture configuration whose only
+# output is a capture file (the installed configuration with its CloudWatch Logs output replaced), still without a
+# network; the backend restarts so its marker line is written to the restarted collector.
+sudo mkdir -p "$FIXTURE_CONF_DIR"
+sudo sed -n '1,/^\[OUTPUT\]/p' /etc/bioaf-log-collector/fluent-bit.conf | sed '$d' \
+    | sed 's|script .*fluent-bit-host.lua|script /etc/bioaf-log-collector/fluent-bit-host.lua|' \
+    | sudo tee "$FIXTURE_CONF_DIR/fluent-bit.conf" >/dev/null
+printf '[OUTPUT]\n    Name   file\n    Match  *\n    Path   /var/lib/bioaf-log-collector\n    File   capture.jsonl\n    Format plain\n' \
+    | sudo tee -a "$FIXTURE_CONF_DIR/fluent-bit.conf" >/dev/null
+dropin "$FIXTURE_CONF_DIR/fluent-bit.conf" "$FIXTURE_CONF_DIR"
+sudo systemctl restart bioaf-log-collector.service
+for _ in $(seq 60); do sudo test -S /run/bioaf-log-collector/forward.sock && break; sleep 0.5; done
+(cd "$D/docker" && BIOAF_LOG_INSTALLATION="$INSTALLATION" docker compose --env-file .env -f docker-compose.yml \
+    -f docker-compose.logging-ec2.yml restart -t 1 backend >/dev/null)
 docker run -d --name bioaf-ec2-foreign --log-driver fluentd --log-opt fluentd-address=unix:///run/bioaf-log-collector/forward.sock \
-    --log-opt tag=bioaf.host busybox:1.37 sh -c "echo '{\"time\": \"2026-12-31T00:00:00.000000Z\", \"severity\": \"INFO\", \"logger\": \"bioaf\", \"message\": \"$FOREIGN\"}'; sleep 30" >/dev/null
+    --log-opt tag=bioaf.host "$STANDIN" sh -c "echo '{\"time\": \"2026-12-31T00:00:00.000000Z\", \"severity\": \"INFO\", \"logger\": \"bioaf\", \"message\": \"$FOREIGN\"}'; sleep 30" >/dev/null
 received=false
 for _ in $(seq 60); do
-    if sudo grep -rqa "$MARKER" /var/lib/bioaf-log-collector/buffers 2>/dev/null; then received=true; break; fi
+    if sudo grep -qa "$MARKER" "$CAPTURE" 2>/dev/null; then received=true; break; fi
     sleep 0.5
 done
-check "D: the backend's marker reached the collector" test "$received" = true
+check "D: the backend's marker reached the local receiver" test "$received" = true
+check "D: it arrived as the policy's projection of the backend's record" \
+    bash -c "sudo grep -a '$MARKER' '$CAPTURE' | head -1 | python3 -I -c 'import json,sys; r = json.loads(sys.stdin.readline()); assert (r[\"message\"], r[\"service\"], r[\"stream\"], r[\"severity\"]) == (\"$MARKER\", \"backend\", \"stdout\", \"INFO\"), r'"
 sleep 2
-check "D: the unlabeled container's line was never admitted" bash -c "! sudo grep -rqa '$FOREIGN' /var/lib/bioaf-log-collector/buffers"
+check "D: the unlabeled container's line was never admitted" bash -c "! sudo grep -qa '$FOREIGN' '$CAPTURE'"
+check "D: the collector still has no network" test "$(docker inspect --format '{{.HostConfig.NetworkMode}}' bioaf-log-collector)" = none
 
 # E: the metadata service stops answering on a host whose docker/.env names its cloud.
 ids_before="$(docker ps -q --filter label=com.docker.compose.project=docker | sort)"
