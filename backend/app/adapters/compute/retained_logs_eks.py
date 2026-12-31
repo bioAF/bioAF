@@ -21,6 +21,7 @@ from typing import Any
 
 from app.adapters.compute.retained_logs import (
     PAGE_END,
+    ReadBudget,
     RecordedLaunch,
     RetainedEntry,
     RetainedLogFailure,
@@ -83,7 +84,12 @@ class EksRetainedLogs(RetainedLogSource):
         return provider, context
 
     def entries(
-        self, config: Mapping[str, Any], scope: RetainedLogScope, page_size: int, context: Any = None
+        self,
+        config: Mapping[str, Any],
+        scope: RetainedLogScope,
+        page_size: int,
+        context: Any = None,
+        budget: ReadBudget | None = None,
     ) -> Iterator[RetainedEntry | _PageEnd]:
         from botocore import exceptions as boto
 
@@ -108,6 +114,8 @@ class EksRetainedLogs(RetainedLogSource):
         token: str | None = None
         last = -1
         while True:
+            if budget is not None:
+                budget.remaining()  # every continuation within the shared budget (raises RetainedReadEnded)
             try:
                 page = client.filter_log_events(**request, **({"nextToken": token} if token else {}))
             except boto.ClientError as exc:

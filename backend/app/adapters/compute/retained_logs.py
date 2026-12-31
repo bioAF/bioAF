@@ -89,6 +89,7 @@ EVIDENCE = {
     "job": "job_name",
     "job_uid": "job_uid",
     "installation": "installation",
+    "project": "destination",
     "pod": None,
     "pod_uid": "pod_uid",
 }
@@ -101,6 +102,28 @@ class RetainedEntry:
 
     text: str | None
     evidence: Mapping[str, str | None]
+
+
+class RetainedReadEnded(Exception):
+    """Raised by a source's transport when the read's budget is spent or its caller stopped it: no further request."""
+
+
+class ReadBudget:
+    """The shared budget of one read, given to a source so every request it makes (each continuation included) is
+    checked against it: ``remaining()`` is the seconds left, or raises ``RetainedReadEnded`` once the deadline has
+    passed or the read was stopped."""
+
+    def __init__(self, deadline: float, stop: threading.Event | None) -> None:
+        self.deadline = deadline
+        self.stop = stop
+
+    def remaining(self) -> float:
+        if self.stop is not None and self.stop.is_set():
+            raise RetainedReadEnded("stopped")
+        left = self.deadline - time.monotonic()
+        if left <= 0:
+            raise RetainedReadEnded("timeout")
+        return left
 
 
 class _PageEnd:
@@ -139,12 +162,18 @@ class RetainedLogSource(ABC):
 
     @abstractmethod
     def entries(
-        self, config: Mapping[str, Any], scope: RetainedLogScope, page_size: int, context: Any = None
+        self,
+        config: Mapping[str, Any],
+        scope: RetainedLogScope,
+        page_size: int,
+        context: Any = None,
+        budget: ReadBudget | None = None,
     ) -> Iterator[RetainedEntry | _PageEnd]:
         """Each matching entry as the provider returns it, fetching a page only when the previous one has been
         consumed, through the provider SDK's supported interface. ``PAGE_END`` follows each page where that interface
         shows pages (CloudWatch Logs); where it does not (Cloud Logging's ``list_entries`` generator), the SDK follows
-        continuation itself. Raises ``RetainedLogUnavailable`` on any failure."""
+        continuation itself, so the source must check ``budget`` before every request it makes (and bound each by what
+        remains). Raises ``RetainedLogUnavailable`` on any failure and ``RetainedReadEnded`` when the budget ends."""
 
 
 @dataclass(frozen=True)
@@ -215,7 +244,8 @@ def read_retained(
     pods: dict[str, str] = {}
     lines: list[str] = []
     total = count = 0
-    items = source.entries(config, scope, page_size, context)
+    budget = ReadBudget(deadline, stop)
+    items = source.entries(config, scope, page_size, context, budget)
     try:
         for item in items:
             if stop is not None and stop.is_set():
@@ -238,6 +268,8 @@ def read_retained(
             lines.append(item.text)
     except RetainedLogUnavailable as exc:
         return RetainedRead(None, exc.category.value)
+    except RetainedReadEnded as exc:
+        return RetainedRead(None, str(exc) or "timeout")
     finally:
         close = getattr(items, "close", None)
         if close is not None:

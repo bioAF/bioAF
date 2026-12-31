@@ -243,16 +243,15 @@ def test_an_entry_over_the_byte_limit_stops_the_read_on_its_first_page(monkeypat
     assert seen[0].fetched == 1  # the reader closes the SDK's generator: no further page is requested
 
 
-def test_a_read_past_its_deadline_is_not_used_even_when_the_sdk_follows_empty_pages(monkeypatch):
-    """Owner-approved change (review round 2, finding 1): the SDK follows continuation through empty pages inside
-    one step of its generator, so the reader's check lands on the next entry (the async caller still answers at its
-    deadline; ``test_the_deadline_bounds_the_whole_call_including_a_slow_first_page``)."""
+def test_the_deadline_is_checked_before_every_continuation_request(monkeypatch):
+    """Owner-approved change (review round 2): the SDK follows continuation inside its generator, so the source's
+    session checks the read's budget before each request; past the deadline no further page is requested."""
     monkeypatch.setattr(kubernetes, "CLOUD_LOGGING_DEADLINE_SECONDS", 0.05)
     provider = KubernetesComputeProvider()
     provider._cluster_config = dict(CFG)
     with cloud_logging([[] for _ in range(10)] + [[_entry("late")]], delay=0.02) as simulated:
         assert provider._read_cloud_logging(JOB, job_uid=UID) is None
-    assert simulated.fetched == 11
+    assert simulated.fetched < 5
 
 
 @pytest.mark.asyncio

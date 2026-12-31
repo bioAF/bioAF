@@ -1,7 +1,7 @@
 """The installed google-cloud-logging SDK over a simulated HTTP transport (review round 2, finding 1).
 
-Tests drive the adapter's own ``google.cloud.logging.Client(project=..., credentials=...)`` call; the client is the
-real one (REST, anonymous credentials) and only the network is replaced: each ``entries:list`` request is answered
+Tests drive the adapter's own ``google.cloud.logging.Client`` call; the client is the real one (REST, anonymous
+credentials, the adapter's bounded session) and only the network under the authorized session is replaced: each ``entries:list`` request is answered
 with the next simulated page and a continuation token until the pages run out. Nothing here invents an SDK
 interface: what ``list_entries`` returns, how it pages and how it parses entries are the SDK's.
 """
@@ -63,20 +63,27 @@ def log_entry(
 class Transport:
     """A ``requests.Session`` stand-in answering ``entries:list``: page i, then a token for page i + 1."""
 
-    def __init__(self, pages: list[list[dict]], *, fail_at: int | None = None, delay: float = 0.0):
+    def __init__(self, pages: list[list[dict]], *, fail_at: int | None = None, delay: float = 0.0, gate: Any = None):
         self.pages = pages
         self.fail_at = fail_at
         self.delay = delay
+        self.gate = gate  # a threading.Event the first request waits on (a request still in flight)
         self.bodies: list[dict] = []
+        self.timeouts: list[Any] = []
 
     @property
     def fetched(self) -> int:
         return len(self.bodies)
 
-    def request(self, method: str, url: str, data: Any = None, headers: Any = None, **_kw: Any) -> requests.Response:
+    def request(
+        self, method: str, url: str, data: Any = None, headers: Any = None, timeout: Any = None, **_kw: Any
+    ) -> requests.Response:
         body = json.loads(data) if data else {}
         index = len(self.bodies)
         self.bodies.append(body)
+        self.timeouts.append(timeout)
+        if self.gate is not None and index == 0:
+            self.gate.wait(5)
         if self.delay:
             time.sleep(self.delay)
         response = requests.Response()
@@ -107,10 +114,18 @@ def cloud_logging(pages: list[list[dict]], **transport: Any) -> Iterator[Transpo
 
     def client(*, project: str, credentials: Any = None, **kw: Any):
         assert credentials is not None, "the configured identity only, never default credentials"
-        return real(project=project, credentials=AnonymousCredentials(), _use_grpc=False, _http=simulated)
+        # Never a client of its own transport: without the adapter's session it would reach the real network.
+        assert kw.get("_http") is not None and kw.get("_use_grpc") is False, "the adapter's bounded REST session only"
+        return real(project=project, credentials=credentials, **kw)
+
+    def session(credentials: Any):
+        # The authorized session the adapter builds for the configured credentials: here, the simulated network.
+        assert credentials is not None
+        return simulated
 
     with (
         patch("google.cloud.logging.Client", side_effect=client) as ctor,
+        patch("google.auth.transport.requests.AuthorizedSession", side_effect=session),
         patch("app.adapters.compute.kubernetes._load_gcp_credentials", return_value=AnonymousCredentials()),
     ):
         simulated.ctor = ctor  # type: ignore[attr-defined]

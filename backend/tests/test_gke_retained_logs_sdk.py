@@ -122,3 +122,64 @@ async def test_structured_and_blank_entries_keep_their_lines():
 async def test_an_entry_of_another_launch_falls_through_to_the_saved_copy():
     shown, _, _ = await _shown([[_e("mine"), _e("someone else's", uid="another-uid")]], saved=SAVED)
     assert shown == SAVED
+
+
+# --- Review round 2, open items (1, 2 and 4): every continuation is within the shared budget ----------------------
+
+
+@pytest.mark.asyncio
+async def test_a_read_cancelled_during_its_first_request_requests_no_further_page():
+    import asyncio
+    import threading
+
+    gate = threading.Event()
+    provider = _provider()
+    pages = [[]] * 6 + [[_e("late marker")]]
+    with (
+        cloud_logging(pages, gate=gate) as simulated,
+        patch.object(provider, "_head_pod", AsyncMock(return_value=None)),
+        patch.object(provider, "_read_saved_log", AsyncMock(return_value=SAVED)),
+        patch("app.adapters.compute.kubernetes._on_eks", return_value=False),
+        patch("app.platform.cloud_provider.backend_for", return_value="gke"),
+    ):
+        task = asyncio.ensure_future(provider._k8s_get_job_logs(JOB, run_id=9, job_uid=UID))
+        while simulated.fetched == 0:
+            await asyncio.sleep(0.01)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        gate.set()
+        await asyncio.sleep(0.3)
+    assert simulated.fetched == 1
+
+
+@pytest.mark.asyncio
+async def test_a_deadline_that_expires_during_the_first_request_requests_no_further_page(monkeypatch):
+    import asyncio
+    import threading
+
+    from app.adapters.compute import kubernetes
+
+    monkeypatch.setattr(kubernetes, "CLOUD_LOGGING_DEADLINE_SECONDS", 0.1)
+    gate = threading.Event()
+    pages = [[]] * 6 + [[_e("late marker")]]
+    provider = _provider()
+    with (
+        cloud_logging(pages, gate=gate) as simulated,
+        patch.object(provider, "_head_pod", AsyncMock(return_value=None)),
+        patch.object(provider, "_read_saved_log", AsyncMock(return_value=SAVED)),
+        patch("app.adapters.compute.kubernetes._on_eks", return_value=False),
+        patch("app.platform.cloud_provider.backend_for", return_value="gke"),
+    ):
+        shown = await provider._k8s_get_job_logs(JOB, run_id=9, job_uid=UID)
+        gate.set()
+        await asyncio.sleep(0.3)
+    assert shown == SAVED and "late marker" not in shown
+    assert simulated.fetched == 1
+    assert 0 < simulated.timeouts[0] <= 0.1  # the request itself is bounded by what remains of the budget
+
+
+@pytest.mark.asyncio
+async def test_an_entry_recorded_in_another_project_is_not_this_installations():
+    shown, _, _ = await _shown([[_e("mine"), _e("theirs", project_id="another-project")]], saved=SAVED)
+    assert shown == SAVED

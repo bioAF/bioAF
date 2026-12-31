@@ -12,14 +12,44 @@ from datetime import datetime
 from typing import Any
 
 from app.adapters.compute.retained_logs import (
+    ReadBudget,
     RecordedLaunch,
     RetainedEntry,
     RetainedLogFailure,
     RetainedLogScope,
     RetainedLogSource,
     RetainedLogUnavailable,
+    RetainedReadEnded,
     _PageEnd,
 )
+
+
+class _BoundedSession:
+    """The authorized session the SDK client sends through, checked against the read's shared budget before every
+    request (each page continuation included) and bounding each request by what remains of it (review round 2:
+    the SDK follows continuation inside its generator, where the reader cannot check)."""
+
+    def __init__(self, session: Any, budget: ReadBudget | None) -> None:
+        self._session = session
+        self._budget = budget
+
+    def request(self, method: str, url: str, *args: Any, **kwargs: Any) -> Any:
+        if self._budget is not None:
+            remaining = self._budget.remaining()  # raises RetainedReadEnded: no further request
+            kwargs["timeout"] = min(remaining, _as_seconds(kwargs.get("timeout"), remaining))
+        return self._session.request(method, url, *args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._session, name)
+
+
+def _as_seconds(timeout: Any, default: float) -> float:
+    if isinstance(timeout, (int, float)):
+        return float(timeout)
+    if isinstance(timeout, tuple) and timeout and all(isinstance(t, (int, float)) for t in timeout):
+        return float(max(timeout))
+    return default
+
 
 # The Job controller labels its pods with its UID under one of these names (the older one first).
 _UID_LABELS = ("k8s-pod/controller-uid", "k8s-pod/batch_kubernetes_io/controller-uid")
@@ -35,7 +65,7 @@ class GkeRetainedLogs(RetainedLogSource):
 
     # What Cloud Logging records with every k8s_container entry of a Job's pod. The installation and the pod UID
     # are not recorded there; the query's project, cluster and location bind the installation.
-    proves = frozenset({"cluster", "location", "namespace", "container", "job", "job_uid", "pod"})
+    proves = frozenset({"project", "cluster", "location", "namespace", "container", "job", "job_uid", "pod"})
 
     def scope(self, config: Mapping[str, Any], launch: RecordedLaunch, since: datetime) -> RetainedLogScope | None:
         # A Job label alone does not tell same-named Jobs in two clusters of one project apart: the query names
@@ -82,9 +112,15 @@ class GkeRetainedLogs(RetainedLogSource):
         )
 
     def entries(
-        self, config: Mapping[str, Any], scope: RetainedLogScope, page_size: int, context: Any = None
+        self,
+        config: Mapping[str, Any],
+        scope: RetainedLogScope,
+        page_size: int,
+        context: Any = None,
+        budget: ReadBudget | None = None,
     ) -> Iterator[RetainedEntry | _PageEnd]:
         import google.cloud.logging
+        from google.auth.transport.requests import AuthorizedSession
 
         from app.adapters.compute import kubernetes
 
@@ -92,7 +128,12 @@ class GkeRetainedLogs(RetainedLogSource):
         try:
             # The configured identity only: a failed load is unavailable, never retried with default credentials.
             credentials = kubernetes._load_gcp_credentials(dict(config))
-            client = google.cloud.logging.Client(project=project, credentials=credentials)
+            client = google.cloud.logging.Client(
+                project=project,
+                credentials=credentials,
+                _use_grpc=False,
+                _http=_BoundedSession(AuthorizedSession(credentials), budget),
+            )
             listed = client.list_entries(
                 filter_=self.query(scope),
                 order_by="timestamp asc",
@@ -104,7 +145,7 @@ class GkeRetainedLogs(RetainedLogSource):
             # and stop signal at every entry and closes the generator once it has its answer.
             for entry in listed:
                 yield RetainedEntry(self._text(entry.payload), self._evidence(entry))
-        except RetainedLogUnavailable:
+        except (RetainedLogUnavailable, RetainedReadEnded):
             raise
         except Exception as exc:
             raise RetainedLogUnavailable(RetainedLogFailure.UNAVAILABLE, type(exc).__name__) from None
@@ -121,6 +162,7 @@ class GkeRetainedLogs(RetainedLogSource):
 
         uids = {labels[key] for key in _UID_LABELS if isinstance(labels.get(key), str) and labels[key]}
         return {
+            "project": text(resource.get("project_id")),
             "cluster": text(resource.get("cluster_name")),
             "location": text(resource.get("location")),
             "namespace": text(resource.get("namespace_name")),
