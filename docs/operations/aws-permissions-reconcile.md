@@ -41,9 +41,11 @@ permissions.
   only; no quota increase. Until reconciled, the quota check reports `unverified`. See
   [Cluster configuration](cluster-configuration.md#the-quota-check-before-applying).
 - **Centralized logs (this release).** The installer creates two CloudWatch Logs groups for the installation,
-  tagged `bioaf:installation=<account>-<region>`, with a 30-day retention when it creates them (an existing group of
-  this installation keeps the retention you set; a same-named group without this installation's tag is never
-  adopted and stops the installer):
+  tagged `bioaf:installation=<account>-<region>`, with a 30-day retention when it creates them. Until that
+  retention is set and read back, the group also carries `bioaf:retention=pending`, so a rerun after an
+  interrupted or failed install finishes the setup; a retention already set by then (by you, or by another run) is
+  kept, and the tag is removed once the setup is complete. A group without the pending tag keeps the retention you
+  set, and a same-named group without this installation's tag is never adopted and stops the installer:
   - `/bioaf/<account>-<region>/application`: the app VM's host collector and, in direct delivery, the backend.
     `bioaf-app` may create streams in it and put events (`logs:CreateLogStream`, `logs:PutLogEvents`), nothing else.
   - `/bioaf/<account>-<region>/workload`: the EKS head-container collector, which System Logs reads after a

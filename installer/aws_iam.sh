@@ -416,42 +416,71 @@ aws_iam_claim() {
 AWS_IAM_LOG_RETENTION_DAYS=30
 
 # aws_iam_ensure_log_group ACCOUNT REGION KIND
-#     Create this installation's KIND log group (application or workload) tagged with the ownership tag and the
-#     default retention, or verify an existing one is this installation's. A same-named group with another tag (or
-#     none) is never adopted: the call fails and nothing is changed. An existing group's retention is never
-#     shortened or replaced. Verified by reading back the tag (and, for a group created here, its retention).
+#     Create this installation's KIND log group (application or workload), or verify an existing one is this
+#     installation's. A same-named group with another tag (or none) is never adopted: the call fails and nothing is
+#     changed. A group is created with bioaf:retention=pending beside its ownership tag, so setup this installer has
+#     not finished is told apart from a setting someone made: while the tag is there (this pass, a lost create
+#     reply, an interrupted or failed earlier pass) a group with no retention gets the default one and is read back,
+#     a retention already set (an operator, a concurrent pass) is kept, and the tag is then removed and read back.
+#     A group without the tag is never given a retention, and a failed create is never taken for this pass's.
 aws_iam_ensure_log_group() {
-    local a="$1" r="$2" kind="$3" id name arn found created="" tag retention
+    local a="$1" r="$2" kind="$3" id name arn found tags tag state retention
     id="$(aws_iam_installation_id "$a" "$r")"
     name="$(aws_iam_log_group "$a" "$r" "$kind")" || return 1
     arn="arn:aws:logs:${r}:${a}:log-group:${name}"
     found="$(aws logs describe-log-groups --region "$r" --log-group-name-prefix "$name" \
         --query "logGroups[?logGroupName=='${name}'].logGroupName" --output text)" || return 1
     if [ -z "$found" ] || [ "$found" = None ]; then
-        # A create that races another one fails with ResourceAlreadyExists; the tag readback below decides then.
-        aws logs create-log-group --region "$r" --log-group-name "$name" --tags "bioaf:installation=${id}" \
-            || echo "  Could not create the log group ${name}; checking whether it exists." >&2
-        created=yes
+        # A create that races another one fails with ResourceAlreadyExists, and a lost reply may hide a success:
+        # the readback below decides in both cases, by the tags the group actually has.
+        aws logs create-log-group --region "$r" --log-group-name "$name" \
+            --tags "bioaf:installation=${id},bioaf:retention=pending" \
+            || echo "  Could not confirm the log group ${name} was created; checking whether it exists." >&2
     fi
-    tag="$(aws logs list-tags-for-resource --region "$r" --resource-arn "$arn" \
-        --query 'tags."bioaf:installation"' --output text 2>/dev/null)" || tag=""
+    if ! tags="$(aws logs list-tags-for-resource --region "$r" --resource-arn "$arn" \
+        --query '[tags."bioaf:installation", tags."bioaf:retention"]' --output text 2>/dev/null)"; then
+        echo "  The log group ${name} could not be created or read, so nothing else was changed." >&2
+        return 1
+    fi
+    tag="$(printf '%s' "$tags" | cut -f1)"
+    state="$(printf '%s' "$tags" | cut -f2)"
     if [ "$tag" != "$id" ]; then
-        if [ -n "$created" ] && [ -z "$tag" ]; then
-            echo "  The log group ${name} could not be created or read, so nothing else was changed." >&2
-        else
-            echo "  The log group ${name} exists but is not this installation's (bioaf:installation=${tag:-none}), so it was not used and nothing else was changed." >&2
+        echo "  The log group ${name} exists but is not this installation's (bioaf:installation=${tag:-none}), so it was not used and nothing else was changed." >&2
+        return 1
+    fi
+    [ "$state" = pending ] || return 0
+    retention="$(_aws_iam_log_retention "$r" "$name")" || return 1
+    if [ "$retention" = None ]; then
+        aws logs put-retention-policy --region "$r" --log-group-name "$name" \
+            --retention-in-days "$AWS_IAM_LOG_RETENTION_DAYS" \
+            || { echo "  The ${AWS_IAM_LOG_RETENTION_DAYS}-day retention of ${name} could not be set; retry the installer." >&2; return 1; }
+        retention="$(_aws_iam_log_retention "$r" "$name")" || return 1
+        if [ "$retention" != "$AWS_IAM_LOG_RETENTION_DAYS" ]; then
+            echo "  The log group ${name} did not report its ${AWS_IAM_LOG_RETENTION_DAYS}-day retention; retry the installer." >&2
+            return 1
         fi
+    fi
+    aws logs untag-resource --region "$r" --resource-arn "$arn" --tag-keys bioaf:retention \
+        || { echo "  The log group ${name} has its retention, but its setup could not be marked complete; retry the installer." >&2; return 1; }
+    state="$(aws logs list-tags-for-resource --region "$r" --resource-arn "$arn" \
+        --query 'tags."bioaf:retention"' --output text 2>/dev/null)" || state=unread
+    if [ "$state" != None ] && [ -n "$state" ]; then
+        echo "  The log group ${name} still reports its setup unfinished; retry the installer." >&2
         return 1
     fi
-    [ -n "$created" ] || return 0
-    aws logs put-retention-policy --region "$r" --log-group-name "$name" \
-        --retention-in-days "$AWS_IAM_LOG_RETENTION_DAYS" || return 1
-    retention="$(aws logs describe-log-groups --region "$r" --log-group-name-prefix "$name" \
-        --query "logGroups[?logGroupName=='${name}'].retentionInDays" --output text)" || return 1
-    if [ "$retention" != "$AWS_IAM_LOG_RETENTION_DAYS" ]; then
-        echo "  The log group ${name} did not report its ${AWS_IAM_LOG_RETENTION_DAYS}-day retention; retry the installer." >&2
-        return 1
-    fi
+}
+
+# _aws_iam_log_retention REGION NAME: the group's retention in days, or None when it never expires.
+_aws_iam_log_retention() {
+    local days
+    days="$(aws logs describe-log-groups --region "$1" --log-group-name-prefix "$2" \
+        --query "logGroups[?logGroupName=='${2}'].retentionInDays" --output text)" || {
+        echo "  The retention of the log group ${2} could not be read; retry the installer." >&2; return 1; }
+    case "$days" in
+        None | '') echo None ;;
+        *[!0-9]*) echo "  The log group ${2} reported an unreadable retention (${days}); retry the installer." >&2; return 1 ;;
+        *) echo "$days" ;;
+    esac
 }
 
 # aws_iam_ensure_log_groups ACCOUNT REGION: both of this installation's log groups.

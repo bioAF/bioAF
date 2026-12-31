@@ -94,22 +94,69 @@ case "$*" in
     *"describe-instances"*"--instance-ids"*VpcId*) echo vpc-app ;;
     *describe-instances*) if [ "${FAKE_EXISTING:-0}" = 1 ]; then echo i-app; else echo None; fi ;;
     *"run-instances"*) echo i-new ;;
-    # CloudWatch Logs groups. FAKE_LOG_GROUPS: unset (none exist), owned (this installation's, 90-day retention),
-    # foreign (same name, another tag) or unretained (this installation's, never expiring). Created groups are
-    # remembered in $TEST_DIR/groups.
-    *"logs describe-log-groups"*) name=""; prev=""; for arg in "$@"; do [ "$prev" = --log-group-name-prefix ] && name="$arg"; prev="$arg"; done
-        if [ -n "${FAKE_LOG_GROUPS:-}" ] || grep -qxF "$name" "$TEST_DIR/groups" 2>/dev/null; then
-            case "$*" in
-                *retentionInDays*) if grep -qxF "$name" "$TEST_DIR/groups" 2>/dev/null; then cat "$TEST_DIR/retention-$(basename "$name")" 2>/dev/null || echo None
-                    elif [ "${FAKE_LOG_GROUPS:-}" = unretained ]; then echo None; else echo 90; fi ;;
-                *) echo "$name" ;;
+    # CloudWatch Logs groups, stateful per group under $TEST_DIR/lg (<base>.tags: "<installation tag>\t<retention tag>",
+    # <base>.days: the retention or None). Owner-approved change (review round 1, finding 5): the earlier double kept
+    # no tags per group, so a retry after a failed retention write and a concurrent creator could not be modelled.
+    # FAKE_LOG_GROUPS seeds both groups: owned (this installation's, 90 days), foreign (another tag, 90 days),
+    # unretained (this installation's, never expiring), pending (created by an interrupted install, no retention) or
+    # pending-retained (created by an interrupted install, 90 days set since). FAKE_CREATE_GROUP_FAIL=1 denies the
+    # create; FAKE_CREATE_LOST=1 creates the group but loses the reply; FAKE_CREATE_RACE=1 has a concurrent owner
+    # create it first (this installation's tag, no pending tag, 90 days). FAKE_RETENTION_FAIL=1 fails the retention
+    # write; FAKE_UNTAG_FAIL=1 fails the untag.
+    "logs "*|*" logs "*)
+        lg="$TEST_DIR/lg"; mkdir -p "$lg"
+        name=""; days=""; tags=""; prev=""
+        for arg in "$@"; do
+            case "$prev" in
+                --log-group-name|--log-group-name-prefix) name="$arg" ;;
+                --resource-arn) name="${arg#*:log-group:}" ;;
+                --retention-in-days) days="$arg" ;;
+                --tags) tags="$arg" ;;
             esac
-        fi ;;
-    *"logs create-log-group"*) [ "${FAKE_CREATE_GROUP_FAIL:-0}" = 1 ] && { echo "AccessDeniedException" >&2; exit 254; }
-        prev=""; for arg in "$@"; do [ "$prev" = --log-group-name ] && echo "$arg" >> "$TEST_DIR/groups"; prev="$arg"; done ;;
-    *"logs put-retention-policy"*) prev=""; name=""; days=""; for arg in "$@"; do [ "$prev" = --log-group-name ] && name="$arg"; [ "$prev" = --retention-in-days ] && days="$arg"; prev="$arg"; done
-        echo "$days" > "$TEST_DIR/retention-$(basename "$name")" ;;
-    *"logs list-tags-for-resource"*) if [ "${FAKE_LOG_GROUPS:-}" = foreign ]; then echo 999999999999-us-west-1; else echo 123456789012-us-west-1; fi ;;
+            prev="$arg"
+        done
+        base="$lg/$(basename "$name")"
+        if [ -n "${FAKE_LOG_GROUPS:-}" ] && [ ! -e "$lg/.seeded" ]; then
+            for b in application workload; do
+                case "$FAKE_LOG_GROUPS" in
+                    owned) printf '123456789012-us-west-1\tNone\n' > "$lg/$b.tags"; echo 90 > "$lg/$b.days" ;;
+                    foreign) printf '999999999999-us-west-1\tNone\n' > "$lg/$b.tags"; echo 90 > "$lg/$b.days" ;;
+                    unretained) printf '123456789012-us-west-1\tNone\n' > "$lg/$b.tags"; echo None > "$lg/$b.days" ;;
+                    pending) printf '123456789012-us-west-1\tpending\n' > "$lg/$b.tags"; echo None > "$lg/$b.days" ;;
+                    pending-retained) printf '123456789012-us-west-1\tpending\n' > "$lg/$b.tags"; echo 90 > "$lg/$b.days" ;;
+                esac
+            done
+            : > "$lg/.seeded"
+        fi
+        case "$*" in
+            *"logs describe-log-groups"*)
+                [ -e "$base.tags" ] || exit 0
+                case "$*" in *retentionInDays*) cat "$base.days" ;; *) echo "$name" ;; esac ;;
+            *"logs create-log-group"*)
+                [ "${FAKE_CREATE_GROUP_FAIL:-0}" = 1 ] && { echo "AccessDeniedException" >&2; exit 254; }
+                if [ "${FAKE_CREATE_RACE:-0}" = 1 ]; then
+                    printf '123456789012-us-west-1\tNone\n' > "$base.tags"; echo 90 > "$base.days"
+                    echo "ResourceAlreadyExistsException" >&2; exit 254
+                fi
+                [ -e "$base.tags" ] && { echo "ResourceAlreadyExistsException" >&2; exit 254; }
+                installation="$(printf '%s' "$tags" | tr ',' '\n' | sed -n 's/^bioaf:installation=//p')"
+                retention="$(printf '%s' "$tags" | tr ',' '\n' | sed -n 's/^bioaf:retention=//p')"
+                printf '%s\t%s\n' "${installation:-None}" "${retention:-None}" > "$base.tags"; echo None > "$base.days"
+                [ "${FAKE_CREATE_LOST:-0}" = 1 ] && { echo "Read timeout on endpoint URL" >&2; exit 255; }
+                exit 0 ;;
+            *"logs put-retention-policy"*)
+                [ "${FAKE_RETENTION_FAIL:-0}" = 1 ] && { echo "ThrottlingException" >&2; exit 254; }
+                echo "$days" > "$base.days" ;;
+            *"logs list-tags-for-resource"*)
+                [ -e "$base.tags" ] || { echo "ResourceNotFoundException" >&2; exit 254; }
+                case "$*" in
+                    *"--query tags.\"bioaf:retention\""*) cut -f2 "$base.tags" ;;
+                    *) cat "$base.tags" ;;
+                esac ;;
+            *"logs untag-resource"*)
+                [ "${FAKE_UNTAG_FAIL:-0}" = 1 ] && { echo "ThrottlingException" >&2; exit 254; }
+                printf '%s\tNone\n' "$(cut -f1 "$base.tags")" > "$base.tags.new" && mv "$base.tags.new" "$base.tags" ;;
+        esac ;;
 esac
 exit 0
 STUB
@@ -345,6 +392,75 @@ groups_work="/bioaf/123456789012-us-west-1/workload"
     answers n
     FAKE_CREATE_GROUP_FAIL=1 run bash "$REPO/install-aws.sh" </dev/null
     [ "$status" -ne 0 ]
+    [ -z "$(calls 'iam attach-role-policy --role-name bioaf-app')" ]
+}
+
+days_of() { cat "$TEST_DIR/lg/$1.days"; }
+tags_of() { cat "$TEST_DIR/lg/$1.tags"; }
+
+@test "a fresh group is created pending, given its retention, verified, then marked complete" {
+    answers n
+    run bash "$REPO/install-aws.sh" </dev/null
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [ -n "$(calls "logs create-log-group --region us-west-1 --log-group-name $groups_app --tags bioaf:installation=123456789012-us-west-1,bioaf:retention=pending")" ]
+    [ "$(days_of application)" = 30 ] && [ "$(days_of workload)" = 30 ]
+    [ "$(tags_of application)" = "$(printf '123456789012-us-west-1\tNone')" ]
+    [ "$(line_of "put-retention-policy --region us-west-1 --log-group-name $groups_app")" -lt "$(line_of "untag-resource --region us-west-1 --resource-arn arn:aws:logs:us-west-1:123456789012:log-group:$groups_app")" ]
+}
+
+@test "a failed retention write fails the install, and the retry completes it" {
+    # Review round 1, finding 5: the retry checked only the tag and returned success with no retention set.
+    answers n
+    FAKE_RETENTION_FAIL=1 run bash "$REPO/install-aws.sh" </dev/null
+    [ "$status" -ne 0 ]
+    [ "$(days_of application)" = None ]
+    [ -z "$(calls 'iam attach-role-policy --role-name bioaf-app')" ]
+    # The retry: the installer's reconcile pass over the same account (the groups now exist, still pending).
+    answers y
+    FAKE_EXISTING=1 run bash "$REPO/install-aws.sh" --reconcile-permissions </dev/null
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [ "$(days_of application)" = 30 ] && [ "$(days_of workload)" = 30 ]
+    [ "$(tags_of application)" = "$(printf '123456789012-us-west-1\tNone')" ]
+}
+
+@test "a create whose reply was lost is completed by the same pass" {
+    answers n
+    FAKE_CREATE_LOST=1 run bash "$REPO/install-aws.sh" </dev/null
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [ "$(days_of application)" = 30 ]
+    [ "$(tags_of application)" = "$(printf '123456789012-us-west-1\tNone')" ]
+}
+
+@test "a concurrent owner's longer retention is never shortened" {
+    # Review round 1, finding 5: a failed create still counted as this pass's, so its 30 days replaced the owner's 90.
+    answers n
+    FAKE_CREATE_RACE=1 run bash "$REPO/install-aws.sh" </dev/null
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [ "$(days_of application)" = 90 ] && [ "$(days_of workload)" = 90 ]
+    [ -z "$(calls 'logs put-retention-policy')" ]
+}
+
+@test "an interrupted install's pending group is completed, keeping a retention set since" {
+    answers n
+    FAKE_LOG_GROUPS=pending run bash "$REPO/install-aws.sh" </dev/null
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [ "$(days_of application)" = 30 ]
+    [ "$(tags_of workload)" = "$(printf '123456789012-us-west-1\tNone')" ]
+    rm -rf "$TEST_DIR/lg"; : > "$CALL_LOG"
+    answers y
+    FAKE_EXISTING=1 FAKE_LOG_GROUPS=pending-retained run bash "$REPO/install-aws.sh" --reconcile-permissions </dev/null
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [ "$(days_of application)" = 90 ]
+    [ -z "$(calls 'logs put-retention-policy')" ]
+    [ "$(tags_of application)" = "$(printf '123456789012-us-west-1\tNone')" ]
+}
+
+@test "a group whose completion could not be recorded fails the install and stays pending for the retry" {
+    answers n
+    FAKE_UNTAG_FAIL=1 run bash "$REPO/install-aws.sh" </dev/null
+    [ "$status" -ne 0 ]
+    [ "$(days_of application)" = 30 ]
+    [ "$(tags_of application)" = "$(printf '123456789012-us-west-1\tpending')" ]
     [ -z "$(calls 'iam attach-role-policy --role-name bioaf-app')" ]
 }
 
