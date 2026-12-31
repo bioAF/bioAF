@@ -292,105 +292,175 @@ environment or terminal.
 
 ### Choosing the delivery path
 
-`BIOAF_LOG_DELIVERY` selects exactly one centralized path. There is no automatic fallback between
+`BIOAF_LOG_DELIVERY` selects exactly one centralized path for each source. There is no automatic fallback between
 them, including during a collector outage.
 
-| Value | Who ships to Cloud Logging | Use it when |
+| Value | Who ships the backend's records | Other installation output | Use it when |
+| --- | --- | --- | --- |
+| `stdout` (default, both Compose files) | The host's managed collector reads the container output | Same collector, projected (below) | Supported GCE and EC2 installs (`./bioaf setup` installs and configures the collector) |
+| `direct` | The backend itself, to its cloud's sink | Stays local (`./bioaf logs`) | Nothing collects container output. Never together with a collector that does, or every backend record is ingested twice |
+
+| Host | Managed collector (`stdout`) | Direct sink (`direct`) |
 | --- | --- | --- |
-| `stdout` (default, both Compose files) | The Ops Agent on the VM reads Docker's log files | Supported GCE installs (`./bioaf setup` installs and configures the agent) |
-| `direct` | The backend itself, with the GCP project and credentials in platform config | Nothing collects container output (no agent). Never together with the agent, or every backend record is ingested twice |
+| GCE | The Google Cloud Ops Agent reads Docker's json-file logs | Cloud Logging in the project in platform config, as the app's configured Google identity |
+| EC2 | AWS for Fluent Bit (`bioaf-log-collector.service`), fed by Docker's fluentd driver over a Unix socket | CloudWatch Logs `/bioaf/<account>-<region>/application`, stream `direct.backend`, as the instance profile |
+| Anything else | Nothing is collected or changed | As GCE or EC2, by the installation's stored cloud |
 
-`./bioaf setup`, `start` and `update` read the value Compose will give the backend (from
-`docker compose config`, so `docker/.env` and your shell environment both count). In `direct` mode
-they install and reconfigure no agent. They accept direct delivery only when the agent config
-(`/etc/google-cloud-ops-agent/config.yaml`) is absent, contains only comments, or contains the line
-`# bioaf-log-delivery: no-container-logs`, which you add after checking that your config reads no
-container logs. A bioAF-managed or previously shipped config, any other config, and a config that
-cannot be read all stop the command with an error. bioAF does not try to work out what an arbitrary
-agent config collects.
+`./bioaf setup`, `start`, `restart` and `update` read the value Compose will give the backend (from
+`docker compose config`, so `docker/.env` and your shell environment both count) and normalize it with the
+application's own rule (`backend/app/log_delivery_rule.py`): surrounding whitespace and case are ignored, anything
+but `stdout` or `direct` stops the command. They identify the host first: a GCE VM by its metadata project, an EC2
+instance by its IMDSv2 identity document. When `docker/.env` names a cloud, account or region the host contradicts,
+nothing is changed and the command stops.
 
-In `stdout` mode the backend builds no Cloud Logging client and reads no credentials for logging.
-In `direct` mode stdout is still written; a direct sink that cannot be built is reported once by
-error class and the backend keeps running with stdout only.
+In `direct` mode no collector is installed or reconfigured, and the command stops while one already collects
+container output:
 
-Installs from before this change attached the direct handler automatically on GCE while the agent
-also collected stdout, so backend records reached Cloud Logging twice. After updating they arrive
-once, through the agent. A manual install that relied on the automatic direct handler and runs no
-collector must set `BIOAF_LOG_DELIVERY=direct` in `docker/.env`.
+- GCE: the agent config (`/etc/google-cloud-ops-agent/config.yaml`) must be absent, contain only comments, or
+  contain the line `# bioaf-log-delivery: no-container-logs`, which you add after checking that your config reads
+  no container logs. A bioAF-managed or previously shipped config, any other config, and a config that cannot be
+  read all stop the command.
+- EC2: bioAF's collector must not be installed (`/etc/bioaf-log-collector` and its unit absent), and the
+  CloudWatch agent, when present, must not read `/var/lib/docker/containers`.
 
-### The Ops Agent config
+In `stdout` mode the backend builds no log client and reads no credentials for logging. In `direct` mode stdout is
+still written; a direct sink that cannot be built is reported once with its operation and category
+(`configuration`, `credentials`, `client` or `timeout`) and the backend keeps running with stdout only.
 
-`docker/ops-agent-config.yaml` (schema v2) parses the backend's JSON out of Docker's `log` field, so
-`severity`, `logger`, `message` and `fields` become entry fields and the record's own time becomes
-the entry timestamp. Lines that are not JSON (other containers, Uvicorn's own stderr) are kept as
-Docker's envelope.
+### What the host collector exports
 
-`./bioaf setup`, `./bioaf start` and `./bioaf update` (including a retried update) reconcile
-`/etc/google-cloud-ops-agent/config.yaml` before the services start:
+Both managed collectors are rendered from one definition, `installer/host_log_policy.py`. They admit a line only
+from this installation's own services (`db`, `backend-init`, `backend`, `notebook-gateway`, `frontend`, `nginx`),
+decided from the labels Docker records with each line (`io.bioaf.installation`, which `./bioaf` sets to the
+verified host's installation, and Compose's project, service and one-off labels), never from the text. Containers
+of another Compose project, another installation, Compose one-off runs (`./bioaf migrate`, settings checks) and
+anything started outside Compose are not exported. For an admitted line they keep the service, the stream and the
+time, and add:
 
-- The installed file starts with `# bioaf-managed: ops-agent-config/v2 sha256=...`. A current file is
-  left alone (no restart).
-- The config earlier releases installed, or an unedited managed copy of any version, is replaced:
-  the candidate is validated with the agent's own config generator, installed atomically, the agent
-  is restarted, and its log collector must come back. If it does not, the previous file is restored
-  and the agent restarted on it. Collection is never disabled as a fallback.
-- Any other file (your own config, or a managed copy edited after install) is left unchanged and
-  the command fails. The candidate is saved to `host-only/ops-agent-config-v2.candidate` (mode 600;
-  this directory is never mounted into the backend). Merge it, or add the line
-  `# bioaf-managed: operator` to your file to keep managing it yourself (it must then contain the
-  `parse_bioaf_json` and `bioaf_severity` processors).
+| Source | Exported |
+| --- | --- |
+| `backend` stdout | The application record in `JsonFormatter`'s exact shape: `severity`, `logger`, `message`, `exception`, `stack`, `fields`. Its own time is the entry time |
+| `backend` and `notebook-gateway` stderr | `event: startup` or `event: shutdown` for Uvicorn's lifecycle lines |
+| `nginx` and `notebook-gateway` stdout | `event: request` with `method` and `status` of a request line; never the target, query string, client address or user agent |
+| `db` | `event: startup` or `event: shutdown` |
+| `frontend` stdout | `event: startup` |
+| `backend-init` | `event: maintenance_complete` or `maintenance_failed` |
+
+Every other body is withheld: a line that is not one of these keeps only its service, stream and time. In
+particular Uvicorn tracebacks, nginx error lines, SQL errors, unrecognized JSON, a backend-shaped record written to
+any other stream or service, and a backend record that names one of the exported fields or a
+`logging.googleapis.com/...` field at its top level are never exported. The full output stays on the host:
+`./bioaf logs <service>` (Docker keeps it as before; on EC2 through Docker's dual logging).
+
+The Compose logging override is `docker/docker-compose.logging-gce.yml` or `docker/docker-compose.logging-ec2.yml`;
+`./bioaf` adds it to every Compose command only for `stdout` delivery on a verified host. A change of driver or
+labels recreates the containers on the next `start` or `update`. Lines written before the change (by containers
+without the labels) are not exported and are never backfilled.
+
+### The GCE collector: Ops Agent config
+
+`docker/ops-agent-config.yaml` (schema v3) is rendered with the verified installation and reconciled into
+`/etc/google-cloud-ops-agent/config.yaml` before any service is replaced:
+
+- The installed file starts with `# bioaf-managed: ops-agent-config/v3 sha256=...`. A current file is left alone
+  (no restart), but the agent's log collectors must be running; if not, the agent is restarted once.
+- The config earlier releases installed, or an unedited managed copy of any version, is replaced: the candidate is
+  validated with the agent's own config generator for both of its log subagents, installed atomically, the agent is
+  restarted, and its collectors must come back. If they do not, the previous file is restored and the agent
+  restarted on it. Collection is never disabled as a fallback.
+- Any other file (your own config, or a managed copy edited after install) is left unchanged and the command
+  fails. The candidate is saved to `host-only/ops-agent-config-v3.candidate` (mode 600; never mounted into the
+  backend). Merge it, or add the line `# bioaf-managed: operator` to keep managing it yourself.
 - Validation and restart output goes to the terminal when there is one, otherwise to
-  `host-only/ops-agent-config-v2.log`. The update status file and the update agent's log only get a
-  fixed message.
+  `host-only/ops-agent-config-v3.log`.
 
-A failed reconciliation stops `./bioaf update` before the services restart (the status step is
-`cloud_logging`) and stops `./bioaf start` before starting services. Run `./bioaf start` in a
-terminal to see the cause.
+### The EC2 collector: AWS for Fluent Bit
 
-An update started from an older release runs that release's updater, which does not know about
-this config. Every updater since v0.13.1 runs the new release's `install.sh ensure-encryption-key`
-after checking it out and before restarting the services; that step now reconciles the agent config
-too, so the parser is in place before the new backend starts. If it fails, the older updater stops
-with the step `ensure_encryption_key` and the message "encryption key bootstrap failed", leaving the
-old services running. Run `./bioaf start` in a terminal to see the cause.
+`./bioaf` installs `bioaf-log-collector.service`, which runs the pinned AWS for Fluent Bit image (3.6.0, by
+digest) with `docker/fluent-bit-host.conf` and `docker/fluent-bit-host.lua` from `/etc/bioaf-log-collector/`. The
+services' fluentd driver writes to `/run/bioaf-log-collector/forward.sock` (root only, no TCP listener); the
+collector reads no Docker files and has no Docker socket. Records go to `/bioaf/<account>-<region>/application`,
+one stream per service (`host.<service>`), with the instance profile's credentials. Each file is validated with the
+collector's own dry run (the unit with `systemd-analyze verify`), installed through the same managed-file rules as
+on GCE (identities `log-collector-config/v1`, `log-collector-lua/v1`, `log-collector-unit/v1`), and the collector
+must come back with its socket. The installer creates the log group (see the AWS permissions guide); the collector
+never creates groups or changes retention.
+
+The driver is asynchronous and non-blocking: a stopped collector never delays a service's start, stop or a
+request. While the collector is down, lines beyond Docker's per-container buffer (4 MiB) are lost from the
+centralized copy; `./bioaf logs` still has them.
 
 ### Checking the effective path
 
 ```bash
-grep -m1 bioaf-managed /etc/google-cloud-ops-agent/config.yaml   # managed version on this host
-systemctl is-active google-cloud-ops-agent-fluent-bit            # the agent's log collector
 grep BIOAF_LOG_DELIVERY docker/.env                              # unset means stdout
-docker inspect -f '{{.HostConfig.LogConfig.Type}}' $(docker compose -f docker/docker-compose.yml ps -q backend)  # json-file
+docker compose -f docker/docker-compose.yml config --format json | python3 -c 'import json,sys; print(json.load(sys.stdin)["services"]["backend"]["environment"]["BIOAF_LOG_DELIVERY"])'
+# GCE
+grep -m1 bioaf-managed /etc/google-cloud-ops-agent/config.yaml
+systemctl is-active google-cloud-ops-agent-opentelemetry-collector google-cloud-ops-agent-fluent-bit
+# EC2
+systemctl is-active bioaf-log-collector
+sudo test -S /run/bioaf-log-collector/forward.sock && echo socket-present
+docker inspect -f '{{.HostConfig.LogConfig.Type}}' "$(docker compose -f docker/docker-compose.yml ps -q backend)"   # fluentd on EC2 stdout
 ```
 
-The agent writes to the VM's own project; the direct sink writes to the project in platform config.
-They can differ: check the project before switching paths. A query such as
-`jsonPayload.logger=~"^bioaf"` finds backend records sent through the agent.
+Finding records:
+
+- GCE, Logs Explorer: `labels."bioaf/service"="backend" jsonPayload.logger=~"^bioaf"`. Requests:
+  `jsonPayload.event="request"`.
+- AWS, CloudWatch Logs Insights on `/bioaf/<account>-<region>/application`:
+  `fields @timestamp, severity, logger, message | filter service = "backend"` (stdout delivery) or the stream
+  `direct.backend` (direct delivery).
+- A controlled marker proves delivery: `docker compose exec backend python -c 'import logging; logging.getLogger("bioaf.check").warning("delivery-marker-<random>")'`,
+  then search for it. It arrives once.
+
+Switching paths: stop the services (`./bioaf stop`), change `BIOAF_LOG_DELIVERY` in `docker/.env`, then
+`./bioaf start`. From `stdout` to `direct` on GCE, remove container collection from the agent config first (or
+restore `/etc/google-cloud-ops-agent/config.yaml.package-default`); on EC2, `sudo systemctl disable --now
+bioaf-log-collector` and remove `/etc/bioaf-log-collector` and the unit. Old stdout is not shipped again after a
+switch: Docker's existing files belong to containers without the labels, and the next start recreates them.
 
 ### What is redacted, and what is not
 
-- Every backend record (message, traceback, stack, structured fields) has the live values of these
-  settings replaced with `***`: SMTP password, JWT signing key, the Slack client and signing secret
-  slots, each `BIOAF_ENCRYPTION_KEYS` key, and the database URL password (decoded and as written in
-  the URL). Values shorter than four characters and the repository's public placeholders are not
-  matched. Only current values are matched: rotated-out secrets, other encodings, fragments, and
-  organization credentials stored in the database (Slack bot tokens, webhook URLs, per-organization
-  secrets) are protected only by not being logged in the first place.
-- A record that cannot be formatted or sanitized is replaced by `log record withheld: ...` with its
-  severity and logger, never passed through.
+- Every backend record (message, traceback, stack, structured fields) has the live values of these settings
+  replaced with `***`: SMTP password, JWT signing key, the Slack client and signing secret slots, each
+  `BIOAF_ENCRYPTION_KEYS` key, and the database URL password (decoded and as written in the URL). Values shorter
+  than four characters and the repository's public placeholders are not matched. Only current values are matched:
+  rotated-out secrets, other encodings, fragments, and organization credentials stored in the database (Slack bot
+  tokens, webhook URLs, per-organization secrets) are protected only by not being logged in the first place.
+- A record that cannot be formatted or sanitized is replaced by `log record withheld: ...` with its severity and
+  logger, never passed through.
 - Request logs carry method, path, status and duration only: no headers, query string or body.
-- Output the backend does not own is shipped as written: Uvicorn's own stderr (including tracebacks
-  for unhandled requests), other libraries' root-logger output, import-time errors, the database,
-  frontend and nginx containers. nginx's default access log records full request lines, query
-  strings included (for example password-reset `token` and Slack OAuth `code`/`state` parameters).
-  Application redaction does not cover any of these.
+- Output the backend does not own (Uvicorn's own stderr, other libraries' root-logger output, import-time errors,
+  the database, frontend and nginx containers) is not redacted by the application. Since this release the managed
+  collectors export none of its bodies (see the table above); it stays in the local container logs, where nginx's
+  access log still records full request lines with query strings.
 
 ### Delivery limits
 
-Delivery is best effort. With the agent, records wait in Docker's log files and are shipped when the
-agent recovers, subject to Docker's and the agent's own retention. With `direct`, records the
-background transport cannot send are lost; on shutdown the direct sink gets 2 seconds to flush
-after owned work has stopped.
+Delivery is best effort and never blocks a request.
+
+- Managed collector: records wait in Docker's log files (GCE) or the collector's bounded buffer (EC2, 16 MiB in
+  memory, 256 MiB on disk, three retries) and are shipped when the destination recovers, subject to those
+  bounds and the destination's retention.
+- Direct sink: each sanitized record waits in one in-memory buffer (at most 10,000 records and 8 MiB) for a single
+  sending thread; a record over 256 KiB, or one that does not fit, is dropped whole (stdout keeps it). Losses
+  and failures are reported on the backend's stderr at most once a minute as `direct log sink dropped records
+  (oversize=N queue_full=N send_failed=N rejected=N; last_failure=<category>)`, and a recovery once as
+  `direct log sink recovered`. Records the cloud rejects (CloudWatch's too-old or too-new events) count as
+  `rejected`. On shutdown the sink gets 2 seconds to drain after owned work has stopped; whatever is still
+  queued then is lost.
+
+### Rollback
+
+Rolling the application back to an earlier release also runs that release's `./bioaf`, which reinstalls its own,
+broader agent config on GCE (an intact managed file of any version counts as its own). To keep the narrow v3
+collection under an earlier release, add the line `# bioaf-managed: operator` to
+`/etc/google-cloud-ops-agent/config.yaml` before rolling back. On EC2 an earlier release does not know the
+collector: it keeps running and receives nothing once the services are recreated without the fluentd driver;
+remove it with `sudo systemctl disable --now bioaf-log-collector`. Log groups, their history and retention are
+never removed by a rollback. If a rollback's `./bioaf start` stops on the agent config, run it in a terminal to
+see the cause, then merge `host-only/ops-agent-config-v2.candidate` or mark your file as operator-managed.
 
 ## Updating
 

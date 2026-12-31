@@ -44,19 +44,35 @@ The run page asks for the system log and bioAF tries, in order, stopping at the 
 
 1. **The live head pod** (its `pipeline` container), while it exists. An empty log from a running pod
    is shown as empty.
-2. **GKE Cloud Logging**, on GCP installations only, for the last 30 days. The query names this
-   installation's cluster and location, the namespace, the `pipeline` container and the Job's own pod
-   label; it is skipped when the cluster name or location setting is missing. Used only when it
-   returns the complete log within 30 seconds and bioAF's entry and byte limits; otherwise the saved
-   copy answers. Cloud Logging stores one entry per line, blank lines included; bioAF rebuilds the
-   text with every line and its line ending, so it matches the pod's own log and the saved copy
-   (and also has any lines the pod printed after the copy was saved).
+2. **The cluster's retained log service**, for the last 30 days, used only when it returns the complete log
+   within 30 seconds (credential acquisition and every page included) and within bioAF's entry (200,000) and byte
+   (64 MiB) limits; otherwise the saved copy answers, never a partial log. One entry is one line, blank lines
+   included; bioAF rebuilds the text with every line and its line ending, so it matches the pod's own log and the
+   saved copy (and also has any lines the pod printed after the copy was saved). At most four such reads run at
+   once; a read that is still waiting on the provider keeps its place until it settles.
+   - **GKE**: Cloud Logging. The query names this installation's cluster and location, the namespace, the
+     `pipeline` container and the Job's own pod label (and its UID when recorded); it is skipped when the project,
+     cluster name or location setting is missing.
+   - **EKS**: CloudWatch Logs `/bioaf/<account>-<region>/workload`, written by bioAF's workload collector (AWS for
+     Fluent Bit on the pipeline-head nodes, installed by deploy and **Check for Infrastructure Updates**). The
+     query names the recorded Job's streams (`<cluster>.<namespace>.<job>-...`) and its recorded UID. Every event
+     must carry this cluster, the namespace, the `pipeline` container, the Job and its UID, which the collector
+     takes from Kubernetes, never from the log text; one that does not makes the whole read unusable. A run
+     without a recorded Job UID (launched before UIDs were recorded) is not read here. In the pipeline namespace
+     only the Job controller may create a pod that claims a Job's ownership or labels or has a container named
+     `pipeline` (an admission policy bioAF installs with the collector), so a task pod cannot pass for a head.
 3. **The saved copy** in the RAW bucket (above).
 4. **The pod's termination details** (exit code, reason), if the pod still exists.
 
 Otherwise the page says "No logs available for job `<job>` (the pod is gone and no saved log was
-found)", on both clouds. On AWS installations step 2 does not exist yet:
-workload log collection on AWS is not configured (EKS control-plane logging is not a workload log).
+found)", on both clouds. The backend log names why a retained read was not used, by category only
+(`outcome=timeout|entries|bytes|unavailable|denied|incomplete|ambiguous|busy`).
+
+The EKS collector's state is reported by deploy and **Check for Infrastructure Updates**: configured with no
+pipeline-head node yet is complete ("starts on the first eligible node"); not ready on its nodes, another
+collector already reading the cluster's container logs, or a same-named object bioAF does not manage leaves the
+check unfinished with that reason, and the next check retries it. EKS control-plane logging is not a workload log
+and is not read here.
 
 bioAF reads a live pod only when it can prove the pod is this run's: the Job must carry the run's
 `bioaf.io/pipeline-run` label and the pod must be owned by that Job. If two pods claim the Job,

@@ -40,6 +40,21 @@ permissions.
   (`cloudwatch:GetMetricData`, in this region only), so the Configure form can check AWS quota as it does on GCP. Read
   only; no quota increase. Until reconciled, the quota check reports `unverified`. See
   [Cluster configuration](cluster-configuration.md#the-quota-check-before-applying).
+- **Centralized logs (this release).** The installer creates two CloudWatch Logs groups for the installation,
+  tagged `bioaf:installation=<account>-<region>`, with a 30-day retention when it creates them (an existing group of
+  this installation keeps the retention you set; a same-named group without this installation's tag is never
+  adopted and stops the installer):
+  - `/bioaf/<account>-<region>/application`: the app VM's host collector and, in direct delivery, the backend.
+    `bioaf-app` may create streams in it and put events (`logs:CreateLogStream`, `logs:PutLogEvents`), nothing else.
+  - `/bioaf/<account>-<region>/workload`: the EKS head-container collector, which System Logs reads after a
+    pipeline's pod is gone. `bioaf-app` may only query it (`logs:FilterLogEvents`). A new installer-owned policy,
+    `bioaf-role-workload-log-collector`, lets the collector's own IRSA role (`<cluster>-workload-log-collector`,
+    created by the compute module under `/bioaf/` and the boundary) create streams and put events there only; the
+    app may attach it to that role alone, and the boundary allows those two actions on that group alone.
+
+  No app identity can create or delete a log group, change its retention, tags, encryption or subscriptions, or
+  read the application group, the control plane or another installation's groups. People who read the logs need
+  their own `logs:FilterLogEvents`/`logs:StartQuery` grant on these groups; reconciliation grants nobody read access.
 - **Ownership tags.** Existing EC2 resources, the app VM, and the roles and instance profiles bioAF
   created get the `bioaf:installation` tag. Only an operator can add it to IAM resources.
   Packer tags its temporary key pair, builder, and new work-node AMIs and snapshots at creation
@@ -49,13 +64,27 @@ permissions.
 
 ## Order
 
-Run reconciliation **before** the first infrastructure plan on the upgraded release. The upgraded
-compute and image-build modules put the boundary on their roles and tag their resources. The old
-starter policy cannot set boundaries, and the new policy cannot tag resources it does not own yet.
+Run the **target release's** reconciliation **before** updating the application, then the update, then the
+infrastructure check. The upgraded services write to the log groups as soon as they start, and the upgraded
+compute and image-build modules put the boundary on their roles and tag their resources. The old starter policy
+cannot set boundaries, and the new policy cannot tag resources it does not own yet.
 
-1. Upgrade bioAF as usual.
-2. Run reconciliation (below).
-3. In bioAF, open **Infrastructure > Components** and run **Check for Infrastructure Updates**.
+1. On a machine with the operator's credentials, check out the target release and run
+   `./install-aws.sh --reconcile-permissions --region REGION` (below). It creates or verifies the log groups and
+   updates the policies, the collector policy included.
+2. Update bioAF as usual. From v2026.12.36 the first update stops once with "The update helper is ready ... Retry
+   the update to continue." on a host whose logs bioAF collects (that release's updater cannot install the new
+   collector); retry it.
+3. In bioAF, open **Infrastructure > Components** and run **Check for Infrastructure Updates**. It creates the
+   collector's role, records its output and installs the collector in the cluster.
+
+Earlier versions of this guide put the application update first; with this release the log groups and grants
+must exist before the services start. If you updated first, the services run and log locally; the backend's
+direct sink (if you use it) reports `last_failure=denied` and the host collector retries, until you reconcile.
+
+What the groups cost: CloudWatch Logs charges for ingestion and storage in the region (for example in us-east-1,
+USD 0.50 per GB ingested and 0.03 per GB-month stored, at the time of writing) and for queries. Retention bounds
+storage; delete a group only after removing the installation, as an operator (the app cannot).
 
 ## Protect operator roles first
 
