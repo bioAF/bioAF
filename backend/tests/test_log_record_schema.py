@@ -95,3 +95,31 @@ def test_the_host_corpus_replays_the_formatter_records():
 
     names = {case["name"] for case in corpus.cases("aws-123456789012-us-west-1")}
     assert {name for name, _ in _records()} <= names
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"obj": object()},  # not JSON: a type placeholder, never its repr
+        {"ratio": float("nan"), "big": float("inf")},  # not finite: text
+        {"ctl": "line\x00one\x1b[31m two"},  # control characters, escaped
+        {"deep": {"a": {"b": {"c": {"d": {"e": 1}}}}}},  # past the depth limit: text at the limit
+    ],
+    ids=["object", "non-finite", "control", "deep"],
+)
+def test_unsafe_unregistered_values_leave_the_producer_in_the_accepted_shape(fields):
+    """Review round 2, open item for finding 10: values the secret filter does not know are still written in the
+    schema's shape (escaped, typed or as text), so the host never withholds or mangles the record because of them."""
+    line = _formatted("unsafe values", fields=fields)
+    assert "\x00" not in line and "\x1b" not in line and "object at 0x" not in line
+    exported = policy.project("backend", "stdout", line)
+    assert exported.get("message") == "unsafe values"
+    assert exported.get("fields") == json.loads(line)["fields"]
+
+
+def test_a_cycle_in_the_fields_is_cut_and_the_record_still_leaves_whole():
+    cyclic: dict = {"name": "x"}
+    cyclic["self"] = cyclic
+    line = _formatted("cyclic", fields={"c": cyclic})
+    exported = policy.project("backend", "stdout", line)
+    assert exported.get("message") == "cyclic" and "<cycle>" in line
