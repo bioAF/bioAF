@@ -233,7 +233,18 @@ def test_no_pipeline_namespace_identity_may_create_or_change_a_job():
             assert v["expression"].startswith("request.kind.kind != 'Pod' || ")
 
 
-def test_the_collector_image_is_the_host_collectors():
+def test_the_collector_image_and_output_settings_are_the_host_collectors():
+    """Owner-approved change (review round 3, finding 7): both collectors read one definition."""
+    import importlib.util
     from pathlib import Path
 
-    assert lc.IMAGE.split("@")[1] in (Path(__file__).resolve().parents[2] / "bioaf").read_text()
+    spec = importlib.util.spec_from_file_location(
+        "policy", Path(__file__).resolve().parents[2] / "installer/host_log_policy.py"
+    )
+    policy = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(policy)
+    assert lc.IMAGE == policy.COLLECTOR_IMAGE
+    assert (lc.OUTPUT_RETRY_LIMIT, lc.OUTPUT_WORKERS) == (
+        policy.COLLECTOR_OUTPUT["retry_limit"],
+        policy.COLLECTOR_OUTPUT["workers"],
+    )

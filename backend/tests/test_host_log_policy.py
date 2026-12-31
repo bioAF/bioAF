@@ -110,10 +110,15 @@ def _pins(path: Path) -> set[str]:
     return set(re.findall(r"aws-for-fluent-bit@sha256:[0-9a-f]{64}", path.read_text()))
 
 
-def test_one_collector_image_pin_for_the_host_and_its_fixture():
-    host = _pins(REPO / "bioaf")
-    assert len(host) == 1
-    assert _pins(REPO / "tests/integration/host_logging/fluent_bit_fixture.sh") == host
+def test_one_collector_image_pin_for_the_host_its_fixtures_and_eks():
+    """Owner-approved change (review round 3, finding 7): the digest is defined once, in backend/app/log_collector.json;
+    no tracked file states it again (./bioaf, the fixtures and the EKS manifests read that definition)."""
+    digest = json.loads((REPO / "backend/app/log_collector.json").read_text())["image"].split("@")[1]
+    tracked = subprocess.run(
+        ["git", "-C", str(REPO), "grep", "-l", digest], capture_output=True, text=True
+    ).stdout.split()
+    assert tracked == ["backend/app/log_collector.json"], tracked
+    assert policy.COLLECTOR_IMAGE.endswith(digest)
 
 
 # --- review round 1, finding 3: exactly JsonFormatter's schema, stated independently of project() ---------------

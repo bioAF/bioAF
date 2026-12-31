@@ -9,7 +9,8 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$HERE/../../.." && pwd)"
 EVIDENCE="${1:-}"
-FLUENT_BIT_IMAGE="public.ecr.aws/aws-observability/aws-for-fluent-bit@sha256:940db66f2f06d89f11b32e45b1f7a655f0735bcd10a6ef3bdeec9a2bc3a008e7"  # 3.6.0
+# The collector image by digest, from its one definition (backend/app/log_collector.json).
+FLUENT_BIT_IMAGE="$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["image"])' "$REPO/backend/app/log_collector.json")"
 DIND_IMAGE="docker@sha256:2e5afaf0dca61bfd7da2939d4d446772b9fdcd2f9da0d18a4613d4a454dfb30c"  # docker:29-dind
 BUSYBOX_IMAGE="busybox@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028"  # busybox:1.37
 INSTALLATION="aws-123456789012-us-west-1"

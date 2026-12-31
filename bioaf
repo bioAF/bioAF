@@ -203,7 +203,9 @@ OPS_AGENT_DETAIL_DIR=""      # host-only; defaults to $SCRIPT_DIR/host-only (nev
 OPS_AGENT_ACTIVE_WAIT=10     # seconds to wait for the agent's log collector after a restart
 
 # The EC2 collector: AWS for Fluent Bit, pinned by version and digest (the EKS collector uses the same image).
-LOG_COLLECTOR_IMAGE="public.ecr.aws/aws-observability/aws-for-fluent-bit@sha256:940db66f2f06d89f11b32e45b1f7a655f0735bcd10a6ef3bdeec9a2bc3a008e7"  # 3.6.0
+# The collector image by digest, from its one definition (backend/app/log_collector.json; review round 3, finding 7).
+LOG_COLLECTOR_IMAGE="$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["image"])' \
+    "$SCRIPT_DIR/backend/app/log_collector.json" 2>/dev/null || true)"
 LOG_COLLECTOR_DIR="/etc/bioaf-log-collector"
 LOG_COLLECTOR_UNIT="/etc/systemd/system/bioaf-log-collector.service"
 LOG_COLLECTOR_SOCKET="/run/bioaf-log-collector/forward.sock"
@@ -417,12 +419,20 @@ _reconcile_gce_collection() {
     fi
 }
 
+# host_log_region / host_log_group <installation>: the region, and the application log group the EC2 host collector
+# ships to, for a verified installation (aws-<12-digit account>-<region>). The group comes from the installer's one
+# naming rule (installer/aws_iam.sh aws_iam_log_group, checked with the backend's against shared fixtures).
+host_log_region() { local rest="${1#aws-}"; printf '%s' "${rest#*-}"; }
+host_log_group() {
+    local rest="${1#aws-}"
+    bash -c 'source "$1" && aws_iam_log_group "$2" "$3" application' _ \
+        "$SCRIPT_DIR/installer/aws_iam.sh" "${rest%%-*}" "${rest#*-}"
+}
+
 _reconcile_ec2_collection() {
     local installation="$1" detail="$2" region group status=0 conf lua unit
-    # aws-<12-digit account>-<region>
-    region="${installation#aws-}"
-    region="${region#*-}"
-    group="/bioaf/${installation#aws-}/application"
+    region="$(host_log_region "$installation")"
+    group="$(host_log_group "$installation")" || { red "The host collector's log group could not be named."; return 1; }
     conf=$(mktemp); lua=$(mktemp); unit=$(mktemp)
     if ! _render_with "$SCRIPT_DIR/docker/fluent-bit-host.conf" "$conf" "AWS_REGION=$region" "LOG_GROUP=$group" \
         || ! _render_with "$SCRIPT_DIR/docker/fluent-bit-host.lua" "$lua" "BIOAF_LOG_INSTALLATION=$installation" \

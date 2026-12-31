@@ -60,6 +60,10 @@ DRIVERS = {"gce": "json-file", "ec2": "fluentd"}
 # its body is withheld. Rendered as the reference check below, the Ops Agent's regex and the EC2 Lua check.
 _SCHEMA = json.loads((Path(__file__).resolve().parents[1] / "backend" / "app" / "log_record_schema.json").read_text())
 SEVERITIES = tuple(_SCHEMA["severities"])
+# The collector's one definition (review round 3, finding 7), shared with the EKS collector and ./bioaf.
+_COLLECTOR = json.loads((Path(__file__).resolve().parents[1] / "backend" / "app" / "log_collector.json").read_text())
+COLLECTOR_IMAGE = _COLLECTOR["image"]
+COLLECTOR_OUTPUT = _COLLECTOR["output"]
 APP_KEYS = tuple(_SCHEMA["keys"])
 APP_REQUIRED = APP_KEYS[: _SCHEMA["required"]]
 APP_FIELDS = _SCHEMA["fields"]
@@ -714,9 +718,9 @@ def render_fluent_bit_conf() -> str:
     log_stream_template host.$service
     log_stream_name   host.unknown
     auto_create_group false
-    retry_limit       3
-    workers           1
-    storage.total_limit_size 256M
+    retry_limit       {COLLECTOR_OUTPUT["retry_limit"]}
+    workers           {COLLECTOR_OUTPUT["workers"]}
+    storage.total_limit_size {COLLECTOR_OUTPUT["storage_total_limit_size"]}
 """
 
 

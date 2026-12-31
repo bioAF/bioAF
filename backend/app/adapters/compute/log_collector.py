@@ -19,8 +19,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+from pathlib import Path
 
-IMAGE = "public.ecr.aws/aws-observability/aws-for-fluent-bit@sha256:940db66f2f06d89f11b32e45b1f7a655f0735bcd10a6ef3bdeec9a2bc3a008e7"  # 3.6.0
+# The one collector definition (review round 3, finding 7): image by digest and the shared output settings.
+_COLLECTOR = json.loads((Path(__file__).resolve().parents[2] / "log_collector.json").read_text())
+IMAGE = _COLLECTOR["image"]
 NAMESPACE = "bioaf-logging"
 SERVICE_ACCOUNT = "bioaf-log-collector"
 NAME = "bioaf-log-collector"
@@ -30,8 +33,9 @@ POLICY_NAME = "bioaf-pipeline-head-identity"
 REVISION_ANNOTATION = "bioaf.io/revision"
 LABELS = {"app.kubernetes.io/name": NAME, "bioaf.io/managed": "true", "bioaf.io/component": COMPONENT}
 # Shared with the EC2 host collector's CloudWatch output (installer/host_log_policy.py): bounded retries, one worker.
-OUTPUT_RETRY_LIMIT = 3
-OUTPUT_WORKERS = 1
+OUTPUT_RETRY_LIMIT = int(_COLLECTOR["output"]["retry_limit"])
+OUTPUT_WORKERS = int(_COLLECTOR["output"]["workers"])
+OUTPUT_TOTAL_LIMIT = str(_COLLECTOR["output"]["storage_total_limit_size"])
 # The identities allowed to write a pod's Job ownership in the pipeline namespace.
 JOB_WRITERS = (
     "system:serviceaccount:kube-system:job-controller",
@@ -155,7 +159,7 @@ def _conf(region: str, group: str, namespace: str) -> str:
     auto_create_group false
     retry_limit       {OUTPUT_RETRY_LIMIT}
     workers           {OUTPUT_WORKERS}
-    storage.total_limit_size 256M
+    storage.total_limit_size {OUTPUT_TOTAL_LIMIT}
 """
 
 

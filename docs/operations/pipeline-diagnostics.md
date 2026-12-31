@@ -64,11 +64,22 @@ The run page asks for the system log and bioAF tries, in order, stopping at the 
      its pod (matching its stream) and pod UID (one UID per pod, and the head pod's own when it was still seen),
      which the collector takes from Kubernetes, never from the log text; events are shown in the order CloudWatch
      returns them, and one out of time order makes the read unusable rather than reordered. A run
-     without a recorded Job UID (launched before UIDs were recorded) is not read here. In the pipeline namespace
-     only the Job controller may create a pod that claims a Job's ownership or labels or has a container named
-     `pipeline`, and no service account of that namespace (the pipeline runner, and every task pod, which runs as
-     it) may create or change a Job or CronJob (an admission policy bioAF installs with the collector). Every Job
-     there is one bioAF launched, so neither a task pod nor a Job it creates can pass for a head.
+     without a recorded Job UID (launched before UIDs were recorded) is not read here.
+
+     Only bioAF's own launches are collected. The `bioaf-app` EKS access entry gives the backend the
+     `bioaf:launchers` Kubernetes group, and an admission policy bioAF installs with the collector lets only that
+     group create or change a Job or CronJob in the pipeline namespace: no other identity may, cluster
+     administrators and the namespace's own service accounts (the pipeline runner, and every task pod, which runs
+     as it) included. In that namespace only the Job controller may create a pod that claims a Job's ownership or
+     labels, sets the launch-authority label, or has a container named `pipeline`. Each launch labels its head pod
+     with the policy binding's UID, which the API server assigned when bioAF created the binding, and the collector
+     exports only heads with that label: a Job that existed before the policy is never collected. Before configuring
+     the collector, bioAF confirms its own identity carries the launcher group and that the API server is enforcing
+     the policy (dry runs of a forged head pod and of a runner-created Job must both be refused). If either cannot
+     be established, nothing is exported and the check reports **launch authority**; an installation created without
+     `bioaf-app` (the cluster creator granted admin instead) has no such access entry and stays in that state, and an
+     existing cluster gets the group with its next compute update. Launching Jobs in the pipeline namespace by hand,
+     even as a cluster administrator, is refused.
 3. **The saved copy** in the RAW bucket (above).
 4. **The pod's termination details** (exit code, reason), if the pod still exists.
 

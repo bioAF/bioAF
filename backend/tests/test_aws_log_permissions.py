@@ -65,6 +65,19 @@ def test_the_installer_names_the_groups_by_the_shared_rule(case):
         assert out == case[kind]
 
 
+@pytest.mark.parametrize("case", CASES, ids=lambda c: c["region"])
+def test_the_host_collector_names_its_group_by_the_shared_rule(case):
+    """Review round 3, finding 7: ./bioaf's EC2 collector takes its destination from the installer's rule, from the
+    verified host installation (aws-<account>-<region>), never its own string."""
+    script = (
+        f'source "{REPO}/bioaf" >/dev/null; '
+        f'host_log_region "aws-{case["account"]}-{case["region"]}"; echo; '
+        f'host_log_group "aws-{case["account"]}-{case["region"]}"'
+    )
+    out = subprocess.run(["bash", "-c", script], check=True, capture_output=True, text=True, cwd=REPO).stdout
+    assert out.splitlines() == [case["region"], case["application"]]
+
+
 @pytest.mark.parametrize("account, region", [(None, R), (A, None), ("null", R), (A, "")])
 def test_no_group_is_named_before_the_identity_is_known(account, region):
     assert aws_installation.log_group_name(account, region, "workload") is None

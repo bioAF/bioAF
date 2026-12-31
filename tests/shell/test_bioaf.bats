@@ -2988,7 +2988,9 @@ ec2_run() {  # ec2_run <tmp> [env...]: ensure_cloud_logging on the EC2 host, the
     grep -q 'local INSTALLATION = "aws-123456789012-us-west-1"' "$dir/fluent-bit-host.lua"
     grep -q 'region            us-west-1' "$dir/fluent-bit.conf"
     grep -q 'log_group_name    /bioaf/123456789012-us-west-1/application' "$dir/fluent-bit.conf"
-    grep -q 'aws-for-fluent-bit@sha256:940db66f2f06d89f11b32e45b1f7a655f0735bcd10a6ef3bdeec9a2bc3a008e7' "$tmp/etc/systemd/bioaf-log-collector.service"
+    # Owner-approved change (review round 3, finding 7): the image comes from its one definition.
+    image="$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["image"])' "$REPO_ROOT/backend/app/log_collector.json")"
+    [[ "$image" == *@sha256:* ]] && grep -qF "$image" "$tmp/etc/systemd/bioaf-log-collector.service"
     ! grep -rq '@[A-Z_]*@' "$dir" "$tmp/etc/systemd"
     grep -q '^docker run --rm --log-driver none .*--dry-run' "$tmp/log"
     grep -q '^systemd-analyze verify' "$tmp/log"

@@ -18,7 +18,8 @@ PYTHON="${BIOAF_FIXTURE_PYTHON:-$REPO/backend/.venv/bin/python}"
 KIND_VERSION="v0.33.0"
 KUBECTL_VERSION="v1.36.4"
 NODE_IMAGE="kindest/node:v1.36.4@sha256:099e049362a1526b2db71494e1947aae99bd16290d7c895f2b7ea312e3cbfaed"
-COLLECTOR_IMAGE="public.ecr.aws/aws-observability/aws-for-fluent-bit@sha256:940db66f2f06d89f11b32e45b1f7a655f0735bcd10a6ef3bdeec9a2bc3a008e7"  # 3.6.0
+# The collector image by digest, from its one definition (backend/app/log_collector.json).
+COLLECTOR_IMAGE="$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["image"])' "$REPO/backend/app/log_collector.json")"
 WORKLOAD_IMAGE="busybox@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028"  # busybox:1.37
 declare -A KIND_SHA256=(
     [darwin-arm64]=0c8c7dbe5e23594a198b786c4bc13dacc101fa6196b0cb0b23a1ca44e61f4b4f
