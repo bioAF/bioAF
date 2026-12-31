@@ -250,10 +250,13 @@ set_files() {
     printf 'conf: 2\n' > "$T/set/conf.tpl"; printf 'lua: 2\n' > "$T/set/lua.tpl"; printf 'unit: 2\n' > "$T/set/unit.tpl"
 }
 
-# run_set [validate_status] [verify_status] [activate statuses...]
+# run_set [validate_status] [verify_statuses] [activate statuses...]: verify statuses (space-separated) are consumed
+# in order, the last repeating; an activate status of "exit" ends the whole process there, as a killed run would.
+# Owner-approved change (review round 2, finding 5): verify takes a sequence, since a restored set is verified too.
 run_set() {
     local validate_status="${1:-0}" verify_status="${2:-0}"; shift 2 || true
     printf '%s\n' "$@" > "$T/activate_plan"
+    printf '%s\n' $verify_status > "$T/verify_plan"
     run bash -c "
         source '$HELPER'
         validate() {
@@ -267,9 +270,14 @@ run_set() {
                 [ -e \"\$f\" ] || { echo 'activate with an incomplete set' >> '$T/calls'; return 5; }
             done
             echo \"activate \$(tail -1 '$T/etc/c.conf')\" >> '$T/calls'
+            [ \"\$s\" = exit ] && exit 137
             return \${s:-0}
         }
-        verify() { echo verify >> '$T/calls'; return $verify_status; }
+        verify() {
+            local s; s=\$(head -1 '$T/verify_plan')
+            [ \"\$(wc -l < '$T/verify_plan')\" -gt 1 ] && sed -i.bak 1d '$T/verify_plan'
+            echo verify >> '$T/calls'; return \${s:-0}
+        }
         MF_PRIV=''
         managed_files_reconcile '$T/detail' validate activate verify \
             -- c-config/v1 '$T/set/conf.tpl' '$T/etc/c.conf' '' \
@@ -309,11 +317,82 @@ run_set() {
     set_files
     run_set 0 0
     printf 'conf: 3\n' > "$T/set/conf.tpl"; printf 'unit: 3\n' > "$T/set/unit.tpl"; : > "$T/calls"
-    run_set 0 1 0 0
+    run_set 0 "1 0" 0 0
     [ "$status" -ne 0 ] && [[ "$output" == *"outcome=activation_failed"* ]] || { echo "$output"; cat "$T/calls"; false; }
     [ "$(tail -1 "$T/etc/c.conf")" = "conf: 2" ] && [ "$(tail -1 "$T/etc/c.service")" = "unit: 2" ]
     [ "$(grep -c '^activate' "$T/calls")" -eq 2 ]
     [ "$(sed -n 4p "$T/calls")" = "activate conf: 2" ]
+    # Owner-approved change (review round 2, finding 5): the restored set is verified too.
+    [ "$(sed -n 5p "$T/calls")" = "verify" ]
+}
+
+@test "a restored set that does not verify is a failed rollback" {
+    set_files
+    run_set 0 0
+    printf 'conf: 3\n' > "$T/set/conf.tpl"; : > "$T/calls"
+    run_set 0 "1 1" 0 0
+    [ "$status" -ne 0 ] && [[ "$output" == *"outcome=rollback_failed"* ]] || { echo "$output"; cat "$T/calls"; false; }
+    [[ "$output" == *"did not verify"* ]]
+    [ "$(cat "$T/calls")" = "$(printf 'validate 3\nactivate conf: 3\nverify\nactivate conf: 2\nverify')" ]
+}
+
+@test "an activation cut short by a process exit is resumed by the next pass, and a healthy repeat does no work" {
+    set_files
+    run_set 0 0
+    printf 'conf: 3\n' > "$T/set/conf.tpl"; : > "$T/calls"
+    run_set 0 0 exit
+    [ "$status" -eq 137 ]
+    [ "$(tail -1 "$T/etc/c.conf")" = "conf: 3" ]  # installed, but the running service never took it
+    : > "$T/calls"
+    run_set 0 0 0
+    [ "$status" -eq 0 ] && [[ "$output" == *"outcome=migrated"* ]] || { echo "$output"; cat "$T/calls"; false; }
+    [ "$(cat "$T/calls")" = "$(printf 'activate conf: 3\nverify')" ]
+    : > "$T/calls"
+    run_set 0 0
+    [[ "$output" == *"outcome=unchanged"* ]] && [ ! -s "$T/calls" ]
+}
+
+@test "a resumed activation that fails restores what the interrupted pass replaced" {
+    set_files
+    run_set 0 0
+    printf 'conf: 3\n' > "$T/set/conf.tpl"
+    run_set 0 0 exit
+    : > "$T/calls"
+    run_set 0 "1 0" 0 0
+    [ "$status" -ne 0 ] && [[ "$output" == *"outcome=activation_failed"* ]] || { echo "$output"; cat "$T/calls"; false; }
+    [ "$(tail -1 "$T/etc/c.conf")" = "conf: 2" ]
+    [ "$(cat "$T/calls")" = "$(printf 'activate conf: 3\nverify\nactivate conf: 2\nverify')" ]
+}
+
+@test "an interrupted migration from an unsafe predecessor never leaves the predecessor running" {
+    printf 'collect: everything\n' > "$T/broad.yaml"
+    cp "$T/broad.yaml" "$DEST"
+    BROAD_SHA="$(shasum -a 256 < "$T/broad.yaml" | cut -d' ' -f1)"
+    printf 'collect: nothing\n' > "$T/fallback.yaml"
+    reconcile_broad() {  # reconcile_broad ACTIVATE_STATUSES...
+        printf '%s\n' "$@" > "$T/activate_plan"
+        run bash -c "
+            source '$HELPER'
+            validate() { return 0; }
+            activate() {
+                local s; s=\$(head -1 '$T/activate_plan'); sed -i.bak 1d '$T/activate_plan'
+                echo \"activate \$(tail -1 '$DEST')\" >> '$T/calls'
+                [ \"\$s\" = exit ] && exit 137
+                return \${s:-0}
+            }
+            unsafe() { grep -q 'everything' \"\$1\"; }
+            MF_PRIV='' MF_UNSAFE_FN=unsafe MF_FALLBACK_TEMPLATE='$T/fallback.yaml'
+            managed_file_reconcile test-config/v2 '$T/template.yaml' '$DEST' '$BROAD_SHA' validate activate '$T/detail'
+            echo \"outcome=\$MF_OUTCOME\"
+        " </dev/null
+    }
+    reconcile_broad exit
+    [ "$status" -eq 137 ]
+    : > "$T/calls"
+    reconcile_broad 1 0
+    [[ "$output" == *"outcome=rolled_back_safe"* ]] || { echo "$output"; cat "$T/calls"; false; }
+    [ "$(cat "$T/calls")" = "$(printf 'activate   version: 2\nactivate collect: nothing')" ]
+    ! grep -q everything "$DEST"
 }
 
 @test "a failed set is retried cleanly and a healthy second pass changes nothing" {

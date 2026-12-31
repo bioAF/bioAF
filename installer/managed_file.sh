@@ -79,8 +79,9 @@ _mf_quiet() {
 # managed_file_reconcile <identity> <template> <dest> <legacy_sha256s> <validate_fn> <activate_fn> <detail_dir>
 #     One file: managed_files_reconcile with a single entry (validate gets the staged file; activate runs once).
 managed_file_reconcile() {
+    # MF_VERIFY_FN (optional): confirms the running service after an activation, the restored one's included.
     MF_REACTIVATE_WITHOUT_PREVIOUS="${MF_REACTIVATE_WITHOUT_PREVIOUS:-1}" \
-        managed_files_reconcile "$7" "$5" "$6" - -- "$1" "$2" "$3" "$4"
+        managed_files_reconcile "$7" "$5" "$6" "${MF_VERIFY_FN:--}" -- "$1" "$2" "$3" "$4"
 }
 
 # managed_files_reconcile <detail_dir> <validate_fn> <activate_fn> <verify_fn|-> -- <identity> <template> <dest> <legacy> [-- ...]
@@ -124,8 +125,20 @@ managed_files_reconcile() {
         states[i]=$(_mf_state "${dests[i]}" "${rendered[i]}" "${legacies[i]}")
         [ "${states[i]}" = current ] || all_current=false
     done
+    local marker="${dests[0]}.bioaf-activating"
     if [ "$all_current" = true ]; then
-        MF_OUTCOME=unchanged; rm -f "${rendered[@]}"; return 0
+        rm -f "${rendered[@]}"
+        if [ ! -e "$marker" ]; then MF_OUTCOME=unchanged; return 0; fi
+        # A pass that installed these files ended before its activation was verified (review round 2, finding 5):
+        # the running service may still be the previous one. Resume with the states that pass recorded.
+        echo "A previous update of ${dests[0]} did not finish activating; activating it now."
+        mapfile -t states < <(${MF_PRIV:-} cat "$marker")
+        [ "${#states[@]}" -eq "$n" ] || { MF_OUTCOME=install_failed; echo "The record of the unfinished update is unreadable."; return 1; }
+        for ((i = 0; i < n; i++)); do
+            if [ "${states[i]}" = known ]; then any_previous=true; changed_known=true; fi
+        done
+        _mf_activate_set
+        return
     fi
     for ((i = 0; i < n; i++)); do
         if [ "${states[i]}" = operator ]; then
@@ -185,6 +198,14 @@ managed_files_reconcile() {
         fi
         changed_known=true
     done
+    # Recorded before anything is replaced and cleared once the outcome is decided: a pass that ends in between
+    # leaves it, and the next pass resumes the activation instead of taking the installed files as current.
+    if ! printf '%s\n' "${states[@]}" | ${MF_PRIV:-} tee "$marker" > /dev/null; then
+        ${MF_PRIV:-} rm -f "${staged[@]}" 2>/dev/null || true
+        MF_OUTCOME=install_failed
+        echo "Could not record the update of ${dests[0]}, so nothing was changed."
+        return 1
+    fi
     local installed=0
     for ((i = 0; i < n; i++)); do
         if ! ${MF_PRIV:-} mv -f "${staged[i]}" "${dests[i]}"; then
@@ -200,6 +221,20 @@ managed_files_reconcile() {
         fi
         installed=$((i + 1))
     done
+    _mf_activate_set
+}
+
+# _mf_activate_set: activate and verify the installed set of the running reconcile; on failure restore the previous
+# set (or its safe fallback), reactivate it and verify that too. Uses the caller's arrays and settings, and clears
+# the unfinished-update record once the outcome is decided.
+_mf_activate_set() {
+    local status=0
+    _mf_activate_set_once || status=$?
+    ${MF_PRIV:-} rm -f "$marker" 2>/dev/null || true
+    return "$status"
+}
+
+_mf_activate_set_once() {
     if _mf_quiet "$log" "$activate_fn" "${dests[@]}" \
         && { [ "$verify_fn" = - ] || _mf_quiet "$log" "$verify_fn" "${dests[@]}"; }; then
         [ "$changed_known" = true ] && MF_OUTCOME=migrated || MF_OUTCOME=installed
@@ -218,12 +253,18 @@ managed_files_reconcile() {
         if [ -n "${MF_DEACTIVATE_FN:-}" ]; then _mf_quiet "$log" "$MF_DEACTIVATE_FN" "${dests[@]}" || true; fi
         return 1
     fi
-    if _mf_quiet "$log" "$activate_fn" "${dests[@]}"; then
-        [ "$MF_OUTCOME" = rolled_back_safe ] || MF_OUTCOME=activation_failed
-    else
+    if ! _mf_quiet "$log" "$activate_fn" "${dests[@]}"; then
         MF_OUTCOME=rollback_failed
         echo "Reactivating the previous file set also failed. Details: $log"
+        return 1
     fi
+    # The restored set must be running as well as written (review round 2, finding 5).
+    if [ "$verify_fn" != - ] && ! _mf_quiet "$log" "$verify_fn" "${dests[@]}"; then
+        MF_OUTCOME=rollback_failed
+        echo "The previous file set was restored and reactivated but did not verify. Details: $log"
+        return 1
+    fi
+    [ "$MF_OUTCOME" = rolled_back_safe ] || MF_OUTCOME=activation_failed
     return 1
 }
 

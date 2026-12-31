@@ -401,7 +401,7 @@ _reconcile_gce_collection() {
     _render_with "$SCRIPT_DIR/docker/ops-agent-config.yaml" "$rendered" "BIOAF_LOG_INSTALLATION=$installation" || { rm -f "$rendered"; return 1; }
     # Sealed: a release before this one does not take the v3 file for its own, so a downgrade cannot replace it
     # with its wildcard collection. A failed activation never reactivates such a predecessor (installer/managed_file.sh).
-    MF_PRIV=sudo MF_SEALED=1 MF_UNSAFE_FN=ops_agent_unsafe_predecessor \
+    MF_PRIV=sudo MF_SEALED=1 MF_UNSAFE_FN=ops_agent_unsafe_predecessor MF_VERIFY_FN=ops_agent_healthy \
         MF_FALLBACK_TEMPLATE="$SCRIPT_DIR/docker/ops-agent-config-fallback.yaml" \
         managed_file_reconcile ops-agent-config/v3 "$rendered" "$OPS_AGENT_CONFIG" \
         "$OPS_AGENT_LEGACY_SHA256" ops_agent_validate ops_agent_activate "$detail" || status=$?

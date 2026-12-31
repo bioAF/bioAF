@@ -3353,3 +3353,51 @@ $bad"
     [ "$status" -eq 0 ]
     grep -q '^up args=\[.*-f .*docker-compose.logging-ec2.yml up -d --no-deps --force-recreate backend notebook-gateway\]' "$tmp/log"
 }
+
+# Review round 2, finding 5: an activation cut short by the process ending (the restart never verified) is not taken
+# as current by the next pass: that pass activates and verifies it, and a healthy pass after that does nothing.
+@test "an Ops Agent migration cut short at its restart is activated by the next pass, then nothing more" {
+    tmp="$(mktemp -d)"; cloud_env "$tmp"
+    git -C "$REPO_ROOT" show 703b76ac:docker/ops-agent-config.yaml > "$tmp/v2.yaml"
+    (source "$REPO_ROOT/installer/managed_file.sh"; managed_file_render ops-agent-config/v2 "$tmp/v2.yaml") > "$tmp/etc/config.yaml"
+    cat > "$tmp/bin/systemctl" <<STUB
+#!/bin/sh
+echo "systemctl \$* \$(sed -n 1p '$tmp/etc/config.yaml' | cut -d' ' -f3)" >> "\$FAKE_LOG"
+case "\$1" in
+    restart) if [ -n "\${KILL_AT_RESTART:-}" ] && [ ! -e '$tmp/killed' ]; then touch '$tmp/killed'; kill -9 "\$KILL_AT_RESTART"; fi ;;
+esac
+exit 0
+STUB
+    chmod +x "$tmp/bin/systemctl"
+    run env FAKE_LOG="$tmp/log" bash -c "export KILL_AT_RESTART=\$\$; source '$tmp/cloud.sh'; ensure_cloud_logging" </dev/null
+    [ "$status" -ne 0 ] && [ -e "$tmp/killed" ]
+    head -1 "$tmp/etc/config.yaml" | grep -q 'ops-agent-config/v3'  # written, never verified running
+    : > "$tmp/log"
+    run env FAKE_LOG="$tmp/log" bash -c "source '$tmp/cloud.sh'; ensure_cloud_logging" </dev/null
+    [ "$status" -eq 0 ] || { echo "$output"; cat "$tmp/log"; false; }
+    [ "$(grep -c '^systemctl restart google-cloud-ops-agent ops-agent-config/v3' "$tmp/log")" -eq 1 ]
+    grep -q '^systemctl is-active --quiet google-cloud-ops-agent-fluent-bit' "$tmp/log"
+    : > "$tmp/log"
+    run env FAKE_LOG="$tmp/log" bash -c "source '$tmp/cloud.sh'; ensure_cloud_logging" </dev/null
+    [ "$status" -eq 0 ]
+    ! grep -qE '^systemctl restart|^engine' "$tmp/log"
+}
+
+@test "an EC2 collector install cut short at its restart is activated by the next pass, then nothing more" {
+    tmp="$(mktemp -d)"; ec2_env "$tmp"
+    # The first restart ends the whole ./bioaf process, as a killed run would.
+    sed -i.bak "s|    restart) \[ -f|    restart) if [ -n \"\\\${KILL_AT_RESTART:-}\" ] \&\& [ ! -e '$tmp/killed' ]; then touch '$tmp/killed'; kill -9 \"\\\$KILL_AT_RESTART\"; fi; [ -f|" "$tmp/bin/systemctl"
+    run env FAKE_LOG="$tmp/log" FAKE_HOST="ec2 aws-123456789012-us-west-1" \
+        bash -c "export KILL_AT_RESTART=\$\$; source '$tmp/cloud.sh'; ensure_cloud_logging" </dev/null
+    [ "$status" -ne 0 ] && [ -e "$tmp/killed" ] || { echo "$output"; cat "$tmp/bin/systemctl"; false; }
+    [ -f "$tmp/etc/bioaf-log-collector/fluent-bit.conf" ] && [ ! -S "$tmp/run/forward.sock" ]
+    : > "$tmp/log"
+    ec2_run "$tmp"
+    [ "$status" -eq 0 ] || { echo "$output"; cat "$tmp/log"; false; }
+    [ "$(grep -c '^systemctl restart bioaf-log-collector.service' "$tmp/log")" -eq 1 ]
+    [ -S "$tmp/run/forward.sock" ]
+    : > "$tmp/log"
+    ec2_run "$tmp"
+    [ "$status" -eq 0 ]
+    ! grep -qE '^systemctl (restart|daemon-reload)|--dry-run' "$tmp/log"
+}
