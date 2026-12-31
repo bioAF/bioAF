@@ -8,6 +8,7 @@ same configuration interpretation.
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -130,6 +131,9 @@ def test_failure_text_never_carries_provider_detail():
 def adapter(mode_adapter_factory):
     provider = mode_adapter_factory(KubernetesComputeProvider, mode=ComputeMode.KUBERNETES)
     provider._gke.load_cluster_config = AsyncMock(return_value={})
+    # Owner-approved change (review round 1, finding 10): a pass binds one cluster handle before any component
+    # writes; this one carries no configuration of its own, so the pass's snapshot is not contradicted.
+    provider._acquire = AsyncMock(return_value=SimpleNamespace(config={}, instance=None))
     return provider
 
 
@@ -168,6 +172,7 @@ async def test_on_eks_the_autoscaler_is_reconciled_from_freshly_read_configurati
         "cluster_name": "bioaf-x",
         "region": "us-west-1",
         "image": None,
+        "handle": adapter._acquire.return_value,  # the pass's bound handle (review round 1, finding 10)
     }
 
 

@@ -1,0 +1,166 @@
+"""A stateful in-memory Kubernetes API double for bioAF's managed in-cluster objects.
+
+Clients are built from method names the way the Kubernetes Python client names them (``read_namespaced_role``,
+``create_cluster_role``, ``patch_namespaced_daemon_set``, ...), taking positional or keyword arguments. Objects are
+stored as plain dicts by (Kind, namespace, name) with a ``metadata.resourceVersion`` the store advances on every
+write; a patch merges maps and replaces lists, and is refused with HTTP 409 when its body names a resourceVersion
+other than the stored one (the API server's optimistic concurrency). A read returns a copy (``KubeObject``: a dict
+that also answers attribute reads such as ``obj.metadata.labels``). Every call is recorded as (verb, Kind, name).
+
+``on_write(verb, kind, name, body)`` runs after a write is stored (a test can change the stored object there, as a
+mutating webhook or a concurrent writer would, or raise to model a reply that never arrived). Nothing here talks
+to a cluster; the real objects are proved in kind (``tests/integration/kubernetes``).
+"""
+
+from __future__ import annotations
+
+import copy
+from types import SimpleNamespace
+from typing import Any, Callable
+
+from kubernetes.client.rest import ApiException
+
+_SNAKE_TO_KIND = {
+    "namespace": "Namespace",
+    "service_account": "ServiceAccount",
+    "config_map": "ConfigMap",
+    "role": "Role",
+    "role_binding": "RoleBinding",
+    "cluster_role": "ClusterRole",
+    "cluster_role_binding": "ClusterRoleBinding",
+    "daemon_set": "DaemonSet",
+    "deployment": "Deployment",
+    "validating_admission_policy": "ValidatingAdmissionPolicy",
+    "validating_admission_policy_binding": "ValidatingAdmissionPolicyBinding",
+}
+_ARGS = {
+    ("read", True): ("name", "namespace"),
+    ("read", False): ("name",),
+    ("create", True): ("namespace", "body"),
+    ("create", False): ("body",),
+    ("patch", True): ("name", "namespace", "body"),
+    ("patch", False): ("name", "body"),
+}
+
+
+def _camel(key: str) -> str:
+    head, *rest = key.split("_")
+    return head + "".join(part.title() for part in rest)
+
+
+class KubeObject(dict):
+    """A stored object as the client would return it: dict access, and attribute access in snake_case."""
+
+    status: Any = None
+
+    def __getattr__(self, attr: str) -> Any:
+        if attr.startswith("__"):
+            raise AttributeError(attr)
+        value = self.get(attr, self.get(_camel(attr)))
+        return KubeObject(value) if isinstance(value, dict) else value
+
+
+def _merge(stored: dict, patch: dict) -> dict:
+    merged = copy.deepcopy(stored)
+    for key, value in patch.items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = _merge(merged[key], value)
+        else:
+            merged[key] = copy.deepcopy(value)
+    return merged
+
+
+class KubeObjects:
+    def __init__(self) -> None:
+        self.objects: dict[tuple[str, str | None, str], dict] = {}
+        self.calls: list[tuple[str, str, str]] = []
+        self.status = SimpleNamespace(
+            desired_number_scheduled=0, updated_number_scheduled=0, number_ready=0, observed_generation=1
+        )
+        self.foreign_daemon_sets: list = []
+        self.on_write: Callable[[str, str, str, dict], None] | None = None
+        self._version = 0
+
+    # --- what a test reads and changes ---------------------------------------------------------------------
+
+    def get(self, kind: str, namespace: str | None, name: str) -> dict:
+        return self.objects[(kind, namespace, name)]
+
+    def put(self, kind: str, namespace: str | None, body: dict) -> None:
+        """Store an object as someone else wrote it (no call recorded)."""
+        body = copy.deepcopy(body)
+        body.setdefault("metadata", {})["resourceVersion"] = self._next()
+        self.objects[(kind, namespace, body["metadata"]["name"])] = body
+
+    def writes(self) -> list[tuple[str, str, str]]:
+        return [c for c in self.calls if c[0] != "read"]
+
+    def client(self) -> SimpleNamespace:
+        return SimpleNamespace(api=self)
+
+    # --- the API --------------------------------------------------------------------------------------------
+
+    def _next(self) -> str:
+        self._version += 1
+        return str(self._version)
+
+    def call(self, verb: str, snake: str, namespaced: bool, args: tuple, kwargs: dict) -> Any:
+        kind = _SNAKE_TO_KIND[snake]
+        values = dict(zip(_ARGS[(verb, namespaced)], args))
+        values.update({k: v for k, v in kwargs.items() if not k.startswith("_")})
+        namespace = values.get("namespace") if namespaced else None
+        body = values.get("body")
+        name = values.get("name") or (body or {}).get("metadata", {}).get("name")
+        key = (kind, namespace, name)
+        if verb == "read":
+            self.calls.append(("read", kind, name))
+            if key not in self.objects:
+                raise ApiException(status=404, reason="Not Found")
+            found = KubeObject(copy.deepcopy(self.objects[key]))
+            if kind == "DaemonSet":
+                found.status = self.status
+            return found
+        self.calls.append((verb, kind, name))
+        if verb == "create":
+            if key in self.objects:
+                raise ApiException(status=409, reason="AlreadyExists")
+            stored = copy.deepcopy(body)
+        else:
+            if key not in self.objects:
+                raise ApiException(status=404, reason="Not Found")
+            wanted = (body.get("metadata") or {}).get("resourceVersion")
+            if wanted is not None and wanted != self.objects[key]["metadata"].get("resourceVersion"):
+                raise ApiException(status=409, reason="Conflict")
+            stored = _merge(self.objects[key], body)
+        stored.setdefault("metadata", {})["resourceVersion"] = self._next()
+        stored["metadata"]["generation"] = int(stored["metadata"].get("generation") or 0) + 1
+        self.objects[key] = stored
+        if self.on_write is not None:
+            self.on_write(verb, kind, name, stored)
+        return KubeObject(copy.deepcopy(stored))
+
+    def list_daemon_set_for_all_namespaces(self, **_kwargs: Any) -> SimpleNamespace:
+        return SimpleNamespace(items=list(self.foreign_daemon_sets))
+
+
+class Api:
+    """One API group's client over a shared ``KubeObjects`` store."""
+
+    def __init__(self, store: KubeObjects) -> None:
+        self._store = store
+
+    def __getattr__(self, method: str) -> Callable[..., Any]:
+        if method == "list_daemon_set_for_all_namespaces":
+            return self._store.list_daemon_set_for_all_namespaces
+        verb, _, rest = method.partition("_")
+        if verb not in ("read", "create", "patch"):
+            raise AttributeError(method)
+        namespaced = rest.startswith("namespaced_")
+        snake = rest.removeprefix("namespaced_")
+        if snake not in _SNAKE_TO_KIND:
+            raise AttributeError(method)
+
+        def call(*args: Any, **kwargs: Any) -> Any:
+            return self._store.call(verb, snake, namespaced, args, kwargs)
+
+        return call

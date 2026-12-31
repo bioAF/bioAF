@@ -55,6 +55,7 @@ from app.platform.node_capacity import (
 )
 from app.platform.work_dir_layout import work_dir_key
 from app.adapters.compute.cluster_autoscaler import build_cluster_autoscaler_manifests
+from app.adapters.compute.managed_objects import ManagedObjectConflict, ManagedObjectOwnership
 from app.adapters.compute.retained_logs import RecordedLaunch, RetainedLogLimits, RetainedLogSource, read_retained
 from app.adapters.credentials.blocking import SingleFlightBlocking
 from app.adapters.kubernetes.cluster_location import (
@@ -231,77 +232,110 @@ def _foreign_collector(daemon_set) -> bool:
     return False
 
 
-def _apply_log_collector(handle, admission, manifests: dict, desired: str) -> bool:
-    """Read every collector object, refuse foreign ones and overlap, then create or replace what is not current.
+def _apply_log_collector(handle, admission, manifests: dict) -> bool:
+    """Refuse overlap, then reconcile every collector object through the one owner (``managed_objects``).
 
     Blocking (run off the loop). Returns whether anything was written.
     """
     from app.adapters.compute import log_collector as lc
+    from app.adapters.compute import managed_objects
 
     core, rbac, apps = handle.core, handle.rbac, handle.apps
     if any(_foreign_collector(ds) for ds in apps.list_daemon_set_for_all_namespaces(_request_timeout=(10, 30)).items):
         raise _CollectorOverlap()
     ns = lc.NAMESPACE
     pipeline_ns = manifests["role"]["metadata"]["namespace"]
-    ops = {
-        "namespace": (
+    M = managed_objects.ManagedObject
+    objects = [
+        M(
+            "Namespace",
+            manifests["namespace"],
             lambda: core.read_namespace(lc.NAMESPACE),
             lambda b: core.create_namespace(b),
             lambda b: core.patch_namespace(lc.NAMESPACE, b),
         ),
-        "service_account": (
+        M(
+            "ServiceAccount",
+            manifests["service_account"],
             lambda: core.read_namespaced_service_account(lc.SERVICE_ACCOUNT, ns),
             lambda b: core.create_namespaced_service_account(ns, b),
             lambda b: core.patch_namespaced_service_account(lc.SERVICE_ACCOUNT, ns, b),
         ),
-        "role": (
+        M(
+            "Role",
+            manifests["role"],
             lambda: rbac.read_namespaced_role(lc.NAME, pipeline_ns),
             lambda b: rbac.create_namespaced_role(pipeline_ns, b),
             lambda b: rbac.patch_namespaced_role(lc.NAME, pipeline_ns, b),
         ),
-        "role_binding": (
+        M(
+            "RoleBinding",
+            manifests["role_binding"],
             lambda: rbac.read_namespaced_role_binding(lc.NAME, pipeline_ns),
             lambda b: rbac.create_namespaced_role_binding(pipeline_ns, b),
             lambda b: rbac.patch_namespaced_role_binding(lc.NAME, pipeline_ns, b),
         ),
-        "config_map": (
+        M(
+            "ConfigMap",
+            manifests["config_map"],
             lambda: core.read_namespaced_config_map(lc.NAME, ns),
             lambda b: core.create_namespaced_config_map(ns, b),
             lambda b: core.patch_namespaced_config_map(lc.NAME, ns, b),
         ),
-        "admission_policy": (
+        M(
+            "ValidatingAdmissionPolicy",
+            manifests["admission_policy"],
             lambda: admission.read_validating_admission_policy(lc.POLICY_NAME),
             lambda b: admission.create_validating_admission_policy(b),
             lambda b: admission.patch_validating_admission_policy(lc.POLICY_NAME, b),
         ),
-        "admission_binding": (
+        M(
+            "ValidatingAdmissionPolicyBinding",
+            manifests["admission_binding"],
             lambda: admission.read_validating_admission_policy_binding(lc.POLICY_NAME),
             lambda b: admission.create_validating_admission_policy_binding(b),
             lambda b: admission.patch_validating_admission_policy_binding(lc.POLICY_NAME, b),
         ),
-        "daemon_set": (
+        M(
+            "DaemonSet",
+            manifests["daemon_set"],
             lambda: apps.read_namespaced_daemon_set(lc.NAME, ns),
             lambda b: apps.create_namespaced_daemon_set(ns, b),
             lambda b: apps.patch_namespaced_daemon_set(lc.NAME, ns, b),
         ),
-    }
-    plan: list[tuple] = []
-    for role, (read, create, replace) in ops.items():
-        try:
-            existing = read()
-        except ApiException as exc:
-            if exc.status != 404:
-                raise
-            plan.append((create, manifests[role]))
-            continue
-        if not _owned_by_collector(existing):
-            raise _CollectorOwnership(role)
-        current = (existing.metadata.annotations or {}).get(lc.REVISION_ANNOTATION)
-        if current != desired:
-            plan.append((replace, manifests[role]))
-    for write, body in plan:
-        write(body)
-    return bool(plan)
+    ]
+    owned = managed_objects.owned_by({"bioaf.io/managed": "true", "bioaf.io/component": lc.COMPONENT})
+    return managed_objects.reconcile_managed(objects, owned=owned) > 0
+
+
+# The settings that name the cluster a reconcile pass writes to: the bound handle's must equal the pass's snapshot.
+_TARGET_KEYS = ("gke_cluster_endpoint", "gke_cluster_name", "aws_account_id", "aws_region")
+
+
+class _BoundTarget:
+    """One reconcile pass's cluster: acquired once on first use and verified to be the configured one.
+
+    The handle's own configuration (the cluster its clients were built for) must name the same cluster as the
+    configuration the pass read; otherwise the pass writes nothing (``ManagedObjectConflict``: the target changed).
+    """
+
+    def __init__(self, provider, cfg: dict) -> None:
+        self._provider = provider
+        self._cfg = cfg
+        self.handle = None
+
+    async def __call__(self):
+        if self.handle is None:
+            handle = await self._provider._acquire(core=True, rbac=True, apps=True)
+            bound = getattr(handle, "config", None) or {}
+            if bound and any(
+                _configured_value(bound.get(key)) != _configured_value(self._cfg.get(key)) for key in _TARGET_KEYS
+            ):
+                from app.adapters.compute.managed_objects import ManagedObjectConflict
+
+                raise ManagedObjectConflict("cluster")
+            self.handle = handle
+        return self.handle
 
 
 def _retained_log_source_for(cluster_backend: str) -> RetainedLogSource | None:
@@ -962,9 +996,33 @@ class KubernetesComputeProvider(ComputeProvider):
         """
         await self._gke.load_cluster_config(force=True)
         cfg = dict(self._cluster_config or {})
-        return [await self._reconcile_autoscaler(cfg), await self._reconcile_workload_log_collector(cfg)]
+        # One bound target for the whole pass: one handle, acquired once when the first component needs it and
+        # verified to be the configured cluster, serves both components.
+        bind = _BoundTarget(self, cfg)
+        results = [
+            await self._reconcile_autoscaler(cfg, bind=bind),
+            await self._reconcile_workload_log_collector(cfg, bind=bind),
+        ]
+        if bind.handle is not None and not self._still_targets(bind.handle):
+            return [
+                ClusterComponentResult(
+                    component=r.component,
+                    state=ClusterComponentState.FAILED,
+                    failure=ClusterComponentFailure.TARGET_CHANGED,
+                    desired_revision=r.desired_revision,
+                )
+                if r.state not in (ClusterComponentState.NOT_CONFIGURED, ClusterComponentState.NATIVE)
+                else r
+                for r in results
+            ]
+        return results
 
-    async def _reconcile_workload_log_collector(self, cfg: dict) -> ClusterComponentResult:
+    def _still_targets(self, handle) -> bool:
+        """Whether the connection still targets the cluster the pass's handle was bound to."""
+        bound = getattr(handle, "instance", None)
+        return bound is None or self._gke.client_instance() == bound
+
+    async def _reconcile_workload_log_collector(self, cfg: dict, *, bind=None) -> ClusterComponentResult:
         """Bring the EKS workload log collector to this release; GKE collects container output natively.
 
         One cluster handle for every read and write. Every object is read before anything is written: one that
@@ -999,13 +1057,17 @@ class KubernetesComputeProvider(ComputeProvider):
         desired = manifests["daemon_set"]["metadata"]["annotations"][lc.REVISION_ANNOTATION]
         try:
             # The pipeline namespace's existing owner creates it (and the runner's identity) when it is missing.
-            await self.ensure_pipeline_namespace(namespace, gcp_sa_email=self._pipeline_runner_identity(True))
-            handle = await self._acquire(core=True, rbac=True, apps=True)
+            handle = await (bind or _BoundTarget(self, cfg))()
+            await self.ensure_pipeline_namespace(
+                namespace, gcp_sa_email=self._pipeline_runner_identity(True), handle=handle
+            )
             admission = client.AdmissionregistrationV1Api(api_client=handle.api_client)
-            changed = await asyncio.to_thread(_apply_log_collector, handle, admission, manifests, desired)
+            changed = await asyncio.to_thread(_apply_log_collector, handle, admission, manifests)
             state, eligible, ready = await self._log_collector_rollout(handle, desired)
-        except _CollectorOwnership:
+        except (_CollectorOwnership, ManagedObjectOwnership):
             failure = ClusterComponentFailure.OWNERSHIP
+        except ManagedObjectConflict:
+            failure = ClusterComponentFailure.TARGET_CHANGED
         except _CollectorOverlap:
             failure = ClusterComponentFailure.OVERLAP
         except ApiException as exc:
@@ -1052,7 +1114,7 @@ class KubernetesComputeProvider(ComputeProvider):
                 return ClusterComponentState.FAILED, want, ready
             await asyncio.sleep(LOG_COLLECTOR_POLL_SECONDS)
 
-    async def _reconcile_autoscaler(self, cfg: dict) -> ClusterComponentResult:
+    async def _reconcile_autoscaler(self, cfg: dict, *, bind=None) -> ClusterComponentResult:
         """The autoscaler pass, from one interpretation of the recorded configuration (deploy, update, launch)."""
         from app.adapters.compute.cluster_autoscaler import AutoscalerVersionUnknown
 
@@ -1064,16 +1126,20 @@ class KubernetesComputeProvider(ComputeProvider):
             logger.warning("No cluster_autoscaler_role_arn recorded; the Cluster Autoscaler was not installed")
             return ClusterComponentResult(component=component, state=ClusterComponentState.NOT_CONFIGURED)
         try:
-            await self.ensure_cluster_autoscaler(
+            handle = await bind() if bind is not None else None
+            writes = await self.ensure_cluster_autoscaler(
                 role_arn=role_arn,
                 cluster_name=_configured_value(cfg.get("gke_cluster_name")),
                 region=_configured_value(cfg.get("aws_region")),
                 image=_configured_value(cfg.get("cluster_autoscaler_image")) or None,
+                handle=handle,
             )
         except AutoscalerVersionUnknown:
             failure = ClusterComponentFailure.VERSION
         except ClusterComponentOwnership:
             failure = ClusterComponentFailure.OWNERSHIP
+        except ManagedObjectConflict:
+            failure = ClusterComponentFailure.TARGET_CHANGED
         except ApiException as exc:
             failure = (
                 ClusterComponentFailure.DENIED if exc.status in (401, 403) else ClusterComponentFailure.UNAVAILABLE
@@ -1082,7 +1148,9 @@ class KubernetesComputeProvider(ComputeProvider):
             logger.warning("Cluster Autoscaler reconcile failed (error_type=%s)", type(exc).__name__)
             failure = ClusterComponentFailure.UNAVAILABLE
         else:
-            return ClusterComponentResult(component=component, state=ClusterComponentState.CURRENT, changed=True)
+            return ClusterComponentResult(
+                component=component, state=ClusterComponentState.CURRENT, changed=bool(writes)
+            )
         return ClusterComponentResult(component=component, state=ClusterComponentState.FAILED, failure=failure)
 
     async def ensure_cluster_autoscaler(
@@ -1092,7 +1160,8 @@ class KubernetesComputeProvider(ComputeProvider):
         cluster_name: str,
         region: str,
         image: str | None = None,
-    ) -> None:
+        handle=None,
+    ) -> int:
         """Install/refresh the in-cluster Cluster Autoscaler (EKS only).
 
         EKS managed node groups do not pod-autoscale natively (GKE does), so on
@@ -1103,24 +1172,29 @@ class KubernetesComputeProvider(ComputeProvider):
         is fully code-driven, no manual kubectl. The SA is annotated via the
         PodIdentity seam with the IRSA ``role_arn`` the terraform module created;
         the Deployment's auto-discovery flag matches the ASG tags that module
-        stamps. Idempotent: re-running create-or-patches each object, so a
-        redeploy or a repair pass converges.
+        stamps. Reconciled through the one owner (``managed_objects``): read
+        first, written only where the actual fields drifted, guarded against
+        replacement and read back, so a second healthy pass writes nothing.
+        Returns how many objects were written. With ``handle`` (a reconcile pass
+        bound to one cluster) the pass's handle and configuration are used and
+        nothing is reloaded.
 
         This is never called on GCP (the deploy flow gates it on cloud_provider);
         it lives on the shared K8s provider only because it needs the cluster
         connection. ``role_arn``/``cluster_name``/``region`` come from
         platform_config (written by the compute deploy).
         """
-        from kubernetes.client.rest import ApiException
 
         # The cluster was (re)deployed moments ago; force a fresh read of the
         # endpoint/CA/token from platform_config before building the client (the
         # cached config from startup predates this cluster). invalidate_client_on
         # _force=True drops any stale client so it rebuilds against the new cfg.
-        await self._gke.load_cluster_config(force=True)
+        if handle is None:
+            await self._gke.load_cluster_config(force=True)
+            handle = await self._acquire(core=True, rbac=True, apps=True)
 
         if image is None:
-            image = await self._autoscaler_image_for_cluster()
+            image = await self._autoscaler_image_for_cluster(getattr(handle, "api_client", None))
         sa_annotations = self._pod_identity.pod_identity_annotations(role_arn)
         m = build_cluster_autoscaler_manifests(
             role_arn=role_arn,
@@ -1130,74 +1204,65 @@ class KubernetesComputeProvider(ComputeProvider):
             image=image,
         )
 
-        handle = await self._acquire(core=True, rbac=True, apps=True)
+        from app.adapters.compute import managed_objects
+
         core_v1, rbac_v1, apps_v1 = handle.core, handle.rbac, handle.apps
         ns = "kube-system"
-
         name = "cluster-autoscaler"
+        M = managed_objects.ManagedObject
         objects = [
-            (
-                "service account",
+            M(
+                "ServiceAccount",
+                m["service_account"],
                 lambda: core_v1.read_namespaced_service_account(name=name, namespace=ns),
-                lambda: core_v1.create_namespaced_service_account(namespace=ns, body=m["service_account"]),
-                lambda: core_v1.patch_namespaced_service_account(name=name, namespace=ns, body=m["service_account"]),
+                lambda b: core_v1.create_namespaced_service_account(namespace=ns, body=b),
+                lambda b: core_v1.patch_namespaced_service_account(name=name, namespace=ns, body=b),
             ),
-            (
-                "cluster role",
+            M(
+                "ClusterRole",
+                m["cluster_role"],
                 lambda: rbac_v1.read_cluster_role(name=name),
-                lambda: rbac_v1.create_cluster_role(body=m["cluster_role"]),
-                lambda: rbac_v1.patch_cluster_role(name=name, body=m["cluster_role"]),
+                lambda b: rbac_v1.create_cluster_role(body=b),
+                lambda b: rbac_v1.patch_cluster_role(name=name, body=b),
             ),
-            (
-                "cluster role binding",
+            M(
+                "ClusterRoleBinding",
+                m["cluster_role_binding"],
                 lambda: rbac_v1.read_cluster_role_binding(name=name),
-                lambda: rbac_v1.create_cluster_role_binding(body=m["cluster_role_binding"]),
-                lambda: rbac_v1.patch_cluster_role_binding(name=name, body=m["cluster_role_binding"]),
+                lambda b: rbac_v1.create_cluster_role_binding(body=b),
+                lambda b: rbac_v1.patch_cluster_role_binding(name=name, body=b),
             ),
-            (
-                "role",
+            M(
+                "Role",
+                m["role"],
                 lambda: rbac_v1.read_namespaced_role(name=name, namespace=ns),
-                lambda: rbac_v1.create_namespaced_role(namespace=ns, body=m["role"]),
-                lambda: rbac_v1.patch_namespaced_role(name=name, namespace=ns, body=m["role"]),
+                lambda b: rbac_v1.create_namespaced_role(namespace=ns, body=b),
+                lambda b: rbac_v1.patch_namespaced_role(name=name, namespace=ns, body=b),
             ),
-            (
-                "role binding",
+            M(
+                "RoleBinding",
+                m["role_binding"],
                 lambda: rbac_v1.read_namespaced_role_binding(name=name, namespace=ns),
-                lambda: rbac_v1.create_namespaced_role_binding(namespace=ns, body=m["role_binding"]),
-                lambda: rbac_v1.patch_namespaced_role_binding(name=name, namespace=ns, body=m["role_binding"]),
+                lambda b: rbac_v1.create_namespaced_role_binding(namespace=ns, body=b),
+                lambda b: rbac_v1.patch_namespaced_role_binding(name=name, namespace=ns, body=b),
             ),
-            (
-                "deployment",
+            M(
+                "Deployment",
+                m["deployment"],
                 lambda: apps_v1.read_namespaced_deployment(name=name, namespace=ns),
-                lambda: apps_v1.create_namespaced_deployment(namespace=ns, body=m["deployment"]),
-                lambda: apps_v1.patch_namespaced_deployment(name=name, namespace=ns, body=m["deployment"]),
+                lambda b: apps_v1.create_namespaced_deployment(namespace=ns, body=b),
+                lambda b: apps_v1.patch_namespaced_deployment(name=name, namespace=ns, body=b),
             ),
         ]
+        owned = managed_objects.owned_by({"bioaf.io/managed": "true"})
+        try:
+            writes = await asyncio.to_thread(managed_objects.reconcile_managed, objects, owned=owned)
+        except managed_objects.ManagedObjectOwnership as exc:
+            raise ClusterComponentOwnership(f"cluster-autoscaler {exc.kind}") from None
+        logger.info("Cluster autoscaler ensured for cluster %s (writes=%d)", cluster_name, writes)
+        return writes
 
-        def _plan() -> list[tuple[str, Callable[[], object]]]:
-            # One ownership check before any write: every object is read first. A name, or an HTTP 409 on create,
-            # grants no authority; only bioAF's managed label does. An object without it stops the pass unchanged.
-            writes = []
-            for kind, read, create, replace in objects:
-                try:
-                    existing = read()
-                except ApiException as e:
-                    if e.status != 404:
-                        raise
-                    writes.append((f"Created cluster-autoscaler {kind}", create))
-                    continue
-                labels = getattr(getattr(existing, "metadata", None), "labels", None) or {}
-                if labels.get("bioaf.io/managed") != "true":
-                    raise ClusterComponentOwnership(f"cluster-autoscaler {kind}")
-                writes.append((f"Updated cluster-autoscaler {kind}", replace))
-            return writes
-
-        for message, write in await asyncio.to_thread(_plan):
-            await asyncio.to_thread(write)
-            logger.info(message)
-        logger.info("Cluster autoscaler ensured for cluster %s", cluster_name)
-
-    async def _autoscaler_image_for_cluster(self) -> str:
+    async def _autoscaler_image_for_cluster(self, api_client=None) -> str:
         """The CA image pinned for the running cluster's minor.
 
         Raises AutoscalerVersionUnknown, before anything in the cluster is changed, when the version cannot be read
@@ -1206,7 +1271,9 @@ class KubernetesComputeProvider(ComputeProvider):
         from app.adapters.compute.cluster_autoscaler import AutoscalerVersionUnknown, autoscaler_image_for
 
         try:
-            info = await asyncio.to_thread(lambda: self._get_k8s_version_client().get_code(_request_timeout=(10, 30)))
+            info = await asyncio.to_thread(
+                lambda: self._get_k8s_version_client(api_client).get_code(_request_timeout=(10, 30))
+            )
         except Exception as exc:
             raise AutoscalerVersionUnknown(
                 f"Could not read the cluster's Kubernetes version ({type(exc).__name__}), so the Cluster Autoscaler "
@@ -1222,9 +1289,9 @@ class KubernetesComputeProvider(ComputeProvider):
             )
         return image
 
-    def _get_k8s_version_client(self):
-        """Get a Kubernetes VersionApi client. Tests mock this method."""
-        return client.VersionApi(api_client=self._gke.get_api_client())
+    def _get_k8s_version_client(self, api_client=None):
+        """A Kubernetes VersionApi client, on the pass's bound client when given. Tests mock this method."""
+        return client.VersionApi(api_client=api_client or self._gke.get_api_client())
 
     _autoscaler_ready = False
     _autoscaler_ready_for: tuple | None = None
@@ -1283,7 +1350,9 @@ class KubernetesComputeProvider(ComputeProvider):
 
     _namespace_ready = False
 
-    async def ensure_pipeline_namespace(self, namespace: str = "bioaf-pipelines", gcp_sa_email: str = "") -> None:
+    async def ensure_pipeline_namespace(
+        self, namespace: str = "bioaf-pipelines", gcp_sa_email: str = "", *, handle=None
+    ) -> None:
         """Ensure the pipeline namespace, service account, and role binding exist.
 
         When gcp_sa_email is provided, the KSA carries the
@@ -1294,7 +1363,8 @@ class KubernetesComputeProvider(ComputeProvider):
         """
         from kubernetes.client.rest import ApiException
 
-        handle = await self._acquire(core=True, rbac=True)
+        if handle is None:
+            handle = await self._acquire(core=True, rbac=True)
         core_v1, rbac_v1 = handle.core, handle.rbac
 
         # Check if namespace already exists

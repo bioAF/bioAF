@@ -68,25 +68,20 @@ def adapter(mode_adapter_factory):
     provider._gke.load_cluster_config = AsyncMock(return_value={})
     from kubernetes.client.rest import ApiException
 
-    core, rbac, apps = MagicMock(), MagicMock(), MagicMock()
-    # A fresh cluster: the autoscaler's objects are read before anything is written (plan step 12).
-    for read in (
-        core.read_namespaced_service_account,
-        rbac.read_cluster_role,
-        rbac.read_cluster_role_binding,
-        rbac.read_namespaced_role,
-        rbac.read_namespaced_role_binding,
-        apps.read_namespaced_deployment,
-    ):
-        read.side_effect = ApiException(status=404)
-    provider._get_k8s_core_client = MagicMock(return_value=core)
-    provider._get_k8s_rbac_client = MagicMock(return_value=rbac)
-    provider._get_k8s_apps_client = MagicMock(return_value=apps)
+    # Owner-approved change (review round 1, finding 10): the shared stateful double, a fresh cluster.
+    from tests.support.kube_objects import Api, KubeObjects
+
+    store = KubeObjects()
+    api = Api(store)
+    provider._get_k8s_core_client = MagicMock(return_value=api)
+    provider._get_k8s_rbac_client = MagicMock(return_value=api)
+    provider._get_k8s_apps_client = MagicMock(return_value=api)
+    apps = store
     return provider, apps
 
 
-def _deployed_image(apps) -> str:
-    body = apps.create_namespaced_deployment.call_args.kwargs["body"]
+def _deployed_image(store) -> str:
+    body = store.get("Deployment", "kube-system", "cluster-autoscaler")
     return body["spec"]["template"]["spec"]["containers"][0]["image"]
 
 
@@ -127,9 +122,6 @@ async def test_an_unknown_cluster_version_changes_nothing_and_says_why(adapter, 
     version = MagicMock()
     version.get_code = MagicMock(**lookup)
     provider._get_k8s_version_client = MagicMock(return_value=version)
-    rbac = provider._get_k8s_rbac_client.return_value
-    core = provider._get_k8s_core_client.return_value
     with pytest.raises(cluster_autoscaler.AutoscalerVersionUnknown, match="cluster_autoscaler_image"):
         await _ensure(provider)
-    for client_mock in (apps, rbac, core):
-        assert not [c for c in client_mock.mock_calls if c[0].startswith(("create_", "patch_", "replace_"))]
+    assert apps.writes() == []  # the shared double's store (owner-approved change, review round 1, finding 10)

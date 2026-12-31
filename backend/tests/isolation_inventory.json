@@ -3646,6 +3646,11 @@
    "evidence": [],
    "route": "none"
   },
+  "test_managed_cluster_objects.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
   "test_manifest_file_reconciliation.py": {
    "category": "real_commit",
    "evidence": [

@@ -13,6 +13,7 @@ from kubernetes.client.rest import ApiException
 from app.settings_contract import ComputeMode
 from app.adapters.compute.kubernetes import KubernetesComputeProvider
 from app.adapters.pod_identity.aws import EksIrsaPodIdentityProvider
+from tests.support.kube_objects import Api, KubeObjects
 
 ROLE_ARN = "arn:aws:iam::043671579834:role/bioaf-bioaf-8ec3ba-cluster-autoscaler"
 
@@ -28,36 +29,36 @@ def adapter(mode_adapter_factory):
     return provider
 
 
+# Owner-approved change (review round 1, finding 10): the clients are the shared stateful double
+# (tests/support/kube_objects.py) instead of MagicMocks, so what was written, drift and readback are observable.
 def _clients(adapter):
-    core, rbac, apps = MagicMock(), MagicMock(), MagicMock()
-    adapter._get_k8s_core_client = MagicMock(return_value=core)
-    adapter._get_k8s_rbac_client = MagicMock(return_value=rbac)
-    adapter._get_k8s_apps_client = MagicMock(return_value=apps)
+    store = KubeObjects()
+    api = Api(store)
+    adapter._get_k8s_core_client = MagicMock(return_value=api)
+    adapter._get_k8s_rbac_client = MagicMock(return_value=api)
+    adapter._get_k8s_apps_client = MagicMock(return_value=api)
     version = MagicMock()
     version.get_code.return_value = MagicMock(git_version="v1.36.2-eks-0000000")
     adapter._get_k8s_version_client = MagicMock(return_value=version)
-    # A fresh cluster: no autoscaler object exists yet.
-    for read in _reads(core, rbac, apps):
-        read.side_effect = ApiException(status=404, reason="Not Found")
-    return core, rbac, apps
+    return store, api
 
 
-def _reads(core, rbac, apps):
-    return (
-        core.read_namespaced_service_account,
-        rbac.read_cluster_role,
-        rbac.read_cluster_role_binding,
-        rbac.read_namespaced_role,
-        rbac.read_namespaced_role_binding,
-        apps.read_namespaced_deployment,
-    )
+_OBJECTS = (
+    ("ServiceAccount", "kube-system"),
+    ("ClusterRole", None),
+    ("ClusterRoleBinding", None),
+    ("Role", "kube-system"),
+    ("RoleBinding", "kube-system"),
+    ("Deployment", "kube-system"),
+)
 
 
-def _existing(core, rbac, apps, labels):
-    """Every autoscaler object already exists with ``labels``."""
-    for read in _reads(core, rbac, apps):
-        read.side_effect = None
-        read.return_value = MagicMock(metadata=MagicMock(labels=labels))
+def _existing(store, labels, **bodies):
+    """Every autoscaler object already exists with ``labels`` (and an older body where given)."""
+    for kind, ns in _OBJECTS:
+        body = {"metadata": {"name": "cluster-autoscaler", "labels": labels}}
+        body.update(bodies.get(kind, {}))
+        store.put(kind, ns, body)
 
 
 async def _ensure(adapter):
@@ -70,22 +71,14 @@ async def _ensure(adapter):
 
 @pytest.mark.asyncio
 async def test_ensure_creates_all_objects_and_annotates_sa(adapter):
-    core, rbac, apps = _clients(adapter)
+    store, _ = _clients(adapter)
 
     await _ensure(adapter)
 
-    core.create_namespaced_service_account.assert_called_once()
-    assert core.create_namespaced_service_account.call_args.kwargs["namespace"] == "kube-system"
-    sa_body = core.create_namespaced_service_account.call_args.kwargs["body"]
-    assert sa_body["metadata"]["annotations"]["eks.amazonaws.com/role-arn"] == ROLE_ARN
-
-    rbac.create_cluster_role.assert_called_once()
-    rbac.create_cluster_role_binding.assert_called_once()
-    rbac.create_namespaced_role.assert_called_once()
-    rbac.create_namespaced_role_binding.assert_called_once()
-
-    apps.create_namespaced_deployment.assert_called_once()
-    dep = apps.create_namespaced_deployment.call_args.kwargs["body"]
+    assert sorted(kind for verb, kind, _ in store.writes() if verb == "create") == sorted(k for k, _ in _OBJECTS)
+    sa = store.get("ServiceAccount", "kube-system", "cluster-autoscaler")
+    assert sa["metadata"]["annotations"]["eks.amazonaws.com/role-arn"] == ROLE_ARN
+    dep = store.get("Deployment", "kube-system", "cluster-autoscaler")
     cmd = dep["spec"]["template"]["spec"]["containers"][0]["command"]
     assert "--cloud-provider=aws" in cmd
 
@@ -101,29 +94,27 @@ async def test_ensure_reloads_cluster_config(adapter):
 async def test_an_existing_managed_autoscaler_is_patched_never_recreated(adapter):
     # Owner-approved change (plan step 12): every object is read first; one bioAF manages is patched, and a create
     # that would conflict is never attempted (a name or an HTTP 409 alone grants no authority).
-    core, rbac, apps = _clients(adapter)
-    _existing(core, rbac, apps, {"bioaf.io/managed": "true"})
+    store, _ = _clients(adapter)
+    _existing(store, {"bioaf.io/managed": "true"})
 
     await _ensure(adapter)
 
-    core.patch_namespaced_service_account.assert_called_once()
-    apps.patch_namespaced_deployment.assert_called_once()
-    core.create_namespaced_service_account.assert_not_called()
-    apps.create_namespaced_deployment.assert_not_called()
+    verbs = {(verb, kind) for verb, kind, _ in store.writes()}
+    assert ("patch", "ServiceAccount") in verbs and ("patch", "Deployment") in verbs
+    assert not any(verb == "create" for verb, _ in verbs)
 
 
 @pytest.mark.asyncio
 async def test_a_same_named_object_bioaf_does_not_manage_stops_before_any_write(adapter):
     from app.adapters.compute.kubernetes import ClusterComponentOwnership
 
-    core, rbac, apps = _clients(adapter)
-    _existing(core, rbac, apps, {"bioaf.io/managed": "true"})
-    apps.read_namespaced_deployment.return_value = MagicMock(metadata=MagicMock(labels={"team": "ops"}))
+    store, _ = _clients(adapter)
+    _existing(store, {"bioaf.io/managed": "true"})
+    store.put("Deployment", "kube-system", {"metadata": {"name": "cluster-autoscaler", "labels": {"team": "ops"}}})
 
     with pytest.raises(ClusterComponentOwnership):
         await _ensure(adapter)
-    for write in (core.patch_namespaced_service_account, rbac.patch_cluster_role, apps.patch_namespaced_deployment):
-        write.assert_not_called()
+    assert store.writes() == []
 
 
 @pytest.mark.asyncio
@@ -132,28 +123,29 @@ async def test_an_existing_clusters_autoscaler_rbac_is_brought_up_to_date(adapte
     autoscaler could not list the APIs it now watches and never scaled. Existing roles and bindings are updated."""
     from app.adapters.compute.cluster_autoscaler import build_cluster_autoscaler_manifests
 
-    core, rbac, apps = _clients(adapter)
-    _existing(core, rbac, apps, {"bioaf.io/managed": "true"})
+    store, _ = _clients(adapter)
+    old = {"rules": [{"apiGroups": [""], "resources": ["pods"], "verbs": ["get"]}]}
+    _existing(store, {"bioaf.io/managed": "true"}, ClusterRole=old, Role=old)
 
     await _ensure(adapter)
 
     expected = build_cluster_autoscaler_manifests(
         role_arn=ROLE_ARN, cluster_name="bioaf-bioaf-8ec3ba", region="us-west-1"
     )
-    rbac.patch_cluster_role.assert_called_once()
-    assert rbac.patch_cluster_role.call_args.kwargs["name"] == "cluster-autoscaler"
-    assert rbac.patch_cluster_role.call_args.kwargs["body"]["rules"] == expected["cluster_role"]["rules"]
-    rbac.patch_namespaced_role.assert_called_once()
-    assert rbac.patch_namespaced_role.call_args.kwargs["namespace"] == "kube-system"
-    assert rbac.patch_namespaced_role.call_args.kwargs["body"]["rules"] == expected["role"]["rules"]
-    rbac.patch_cluster_role_binding.assert_called_once()
-    rbac.patch_namespaced_role_binding.assert_called_once()
+    assert store.get("ClusterRole", None, "cluster-autoscaler")["rules"] == expected["cluster_role"]["rules"]
+    assert store.get("Role", "kube-system", "cluster-autoscaler")["rules"] == expected["role"]["rules"]
+    patched = {kind for verb, kind, _ in store.writes() if verb == "patch"}
+    assert {"ClusterRole", "Role", "ClusterRoleBinding", "RoleBinding"} <= patched
 
 
 @pytest.mark.asyncio
 async def test_ensure_propagates_non_conflict_errors(adapter):
-    core, _, _ = _clients(adapter)
-    core.create_namespaced_service_account.side_effect = ApiException(status=403, reason="Forbidden")
+    _, api = _clients(adapter)
+
+    def forbidden(*args, **kwargs):
+        raise ApiException(status=403, reason="Forbidden")
+
+    api.create_namespaced_service_account = forbidden
 
     with pytest.raises(ApiException):
         await _ensure(adapter)
