@@ -29,7 +29,9 @@ import sys
 from pathlib import Path
 
 VERSION = 3
-PROJECT = "docker"  # Compose's project name for docker/docker-compose.yml (its directory)
+PROJECT = (
+    "docker"  # Compose's project name for docker/docker-compose.yml (its directory)
+)
 SERVICES = ("db", "backend-init", "backend", "notebook-gateway", "frontend", "nginx")
 INSTALLATION_PLACEHOLDER = "@BIOAF_LOG_INSTALLATION@"
 
@@ -39,6 +41,8 @@ LABEL_PROJECT = "com.docker.compose.project"
 LABEL_SERVICE = "com.docker.compose.service"
 LABEL_ONEOFF = "com.docker.compose.oneoff"
 LOG_LABELS = (LABEL_INSTALLATION, LABEL_PROJECT, LABEL_SERVICE, LABEL_ONEOFF)
+# The Docker logging driver each host's Compose override selects; ./bioaf checks running containers against it.
+DRIVERS = {"gce": "json-file", "ec2": "fluentd"}
 
 SEVERITIES = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
 
@@ -86,7 +90,9 @@ def app_record_regex(*, posix: bool) -> str:
             key("message", string),
         ]
     )
-    tail = "".join(f"(?:{ws},{ws}{key(name, string)})?" for name in APP_OPTIONAL_STRINGS)
+    tail = "".join(
+        f"(?:{ws},{ws}{key(name, string)})?" for name in APP_OPTIONAL_STRINGS
+    )
     tail += f"(?:{ws},{ws}{key(APP_FIELDS, fields)})?"
     return f"^{ws}[{{]{ws}{head}{tail}{ws}[}}]{ws}$"
 
@@ -126,8 +132,16 @@ def is_application_record(text: str) -> bool:
 
 # Recognized events: (service, stream, event, literal phrases). A line containing a phrase is that event; only the
 # event name is exported, never the line.
-UVICORN_STARTUP = ("Started server process", "Waiting for application startup.", "Application startup complete.")
-UVICORN_SHUTDOWN = ("Shutting down", "Waiting for application shutdown.", "Application shutdown complete.")
+UVICORN_STARTUP = (
+    "Started server process",
+    "Waiting for application startup.",
+    "Application startup complete.",
+)
+UVICORN_SHUTDOWN = (
+    "Shutting down",
+    "Waiting for application shutdown.",
+    "Application shutdown complete.",
+)
 EVENTS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
     ("backend", "stderr", "startup", UVICORN_STARTUP),
     ("backend", "stderr", "shutdown", UVICORN_SHUTDOWN),
@@ -145,7 +159,11 @@ EVENTS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
 # stdout; the gateway's Uvicorn access log goes to stdout as well.
 HTTP_METHODS = ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS")
 HTTP_SERVICES = (("nginx", "stdout"), ("notebook-gateway", "stdout"))
-HTTP_REQUEST = r'"(?P<method>' + "|".join(HTTP_METHODS) + r') [^" ]+ HTTP/[0-9.]+" (?P<status>[1-5][0-9][0-9])'
+HTTP_REQUEST = (
+    r'"(?P<method>'
+    + "|".join(HTTP_METHODS)
+    + r') [^" ]+ HTTP/[0-9.]+" (?P<status>[1-5][0-9][0-9])'
+)
 
 
 # --- the reference semantics (what both renderings must do) -----------------------------------------------
@@ -164,7 +182,11 @@ def project(service: str, stream: str, line: str) -> dict:
     """The exported fields for an admitted line (without time, which both collectors take from the envelope)."""
     out: dict = {"service": service, "stream": stream}
     text = line.rstrip("\n")
-    record = application_record(text) if service == "backend" and stream == "stdout" else None
+    record = (
+        application_record(text)
+        if service == "backend" and stream == "stdout"
+        else None
+    )
     if isinstance(record, dict):
         out.update({key: value for key, value in record.items() if key != "time"})
         return out
@@ -177,7 +199,11 @@ def project(service: str, stream: str, line: str) -> dict:
     if (service, stream) in HTTP_SERVICES:
         match = re.search(HTTP_REQUEST, text)
         if match:
-            out.update(event="request", method=match.group("method"), status=int(match.group("status")))
+            out.update(
+                event="request",
+                method=match.group("method"),
+                status=int(match.group("status")),
+            )
     return out
 
 
@@ -313,7 +339,11 @@ def render_ops_agent() -> str:
     for index, (service, stream, event, phrases) in enumerate(EVENTS):
         field = f"jsonPayload.bioaf_event_{index}"
         rule_fields.append(field)
-        match = _oa_in(service, stream) + " AND jsonPayload.bioaf_text =~ " + _qre(_re_alt(phrases))
+        match = (
+            _oa_in(service, stream)
+            + " AND jsonPayload.bioaf_text =~ "
+            + _qre(_re_alt(phrases))
+        )
         lines += [
             f"    bioaf_rule_{index}:",
             "      type: modify_fields",
@@ -363,7 +393,12 @@ def render_ops_agent() -> str:
             f"          copy_from: {field}",
         ]
         names.append(name)
-    cleanup = ["jsonPayload.bioaf_text", "jsonPayload.bioaf_app", *rule_fields, "jsonPayload.bioaf_event_request"]
+    cleanup = [
+        "jsonPayload.bioaf_text",
+        "jsonPayload.bioaf_app",
+        *rule_fields,
+        "jsonPayload.bioaf_event_request",
+    ]
     cleanup += [f"jsonPayload.bioaf_request_{i}" for i, _ in enumerate(HTTP_SERVICES)]
     lines += [
         "    bioaf_finish:",
@@ -546,11 +581,20 @@ def render_fluent_bit_lua() -> str:
     methods = ", ".join(f"[{_lua_str(m)}] = true" for m in HTTP_METHODS)
     events = ",\n".join(
         "  {"
-        + ", ".join([_lua_str(svc), _lua_str(strm), _lua_str(ev), "{" + ", ".join(_lua_str(p) for p in ph) + "}"])
+        + ", ".join(
+            [
+                _lua_str(svc),
+                _lua_str(strm),
+                _lua_str(ev),
+                "{" + ", ".join(_lua_str(p) for p in ph) + "}",
+            ]
+        )
         + "}"
         for svc, strm, ev, ph in EVENTS
     )
-    http = ", ".join("[" + _lua_str(f"{svc}/{strm}") + "] = true" for svc, strm in HTTP_SERVICES)
+    http = ", ".join(
+        "[" + _lua_str(f"{svc}/{strm}") + "] = true" for svc, strm in HTTP_SERVICES
+    )
     return f"""-- AWS for Fluent Bit: bioAF host log policy (managed by ./bioaf; schema v{VERSION})
 -- Generated by installer/host_log_policy.py; do not edit by hand. Admits only this installation's Compose
 -- services (the labels Docker's fluentd driver sends with each record) and exports the backend's sanitized
@@ -720,8 +764,8 @@ def render() -> dict[str, str]:
         "docker/ops-agent-config-fallback.yaml": render_ops_agent_fallback(),
         "docker/fluent-bit-host.conf": render_fluent_bit_conf(),
         "docker/fluent-bit-host.lua": render_fluent_bit_lua(),
-        "docker/docker-compose.logging-gce.yml": render_compose("json-file"),
-        "docker/docker-compose.logging-ec2.yml": render_compose("fluentd"),
+        "docker/docker-compose.logging-gce.yml": render_compose(DRIVERS["gce"]),
+        "docker/docker-compose.logging-ec2.yml": render_compose(DRIVERS["ec2"]),
     }
 
 
@@ -729,8 +773,18 @@ def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="command", required=True)
     write = sub.add_parser("write")
-    write.add_argument("--check", action="store_true", help="fail when a committed file differs")
+    write.add_argument(
+        "--check", action="store_true", help="fail when a committed file differs"
+    )
+    binding = sub.add_parser(
+        "binding",
+        help="print the project, driver and installation label a host's containers need",
+    )
+    binding.add_argument("host", choices=sorted(DRIVERS))
     args = parser.parse_args(argv)
+    if args.command == "binding":
+        print(PROJECT, DRIVERS[args.host], LABEL_INSTALLATION)
+        return 0
     root = Path(__file__).resolve().parents[1]
     stale = []
     for rel, text in render().items():
@@ -741,7 +795,11 @@ def main(argv: list[str]) -> int:
         else:
             path.write_text(text)
     if stale:
-        print("Out of date (run python3 installer/host_log_policy.py write): " + ", ".join(stale), file=sys.stderr)
+        print(
+            "Out of date (run python3 installer/host_log_policy.py write): "
+            + ", ".join(stale),
+            file=sys.stderr,
+        )
         return 1
     return 0
 

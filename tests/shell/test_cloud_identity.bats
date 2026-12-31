@@ -280,3 +280,15 @@ STUB
     run cloud_identity_host "$ENV_FILE"
     [ "$status" -ne 0 ]
 }
+
+@test "a host configured for a cloud whose metadata does not answer is unverifiable, never local" {
+    # Review round 1, finding 4: a configured AWS host whose metadata timed out returned none and success.
+    metadata_host none
+    for config in 'BIOAF_CLOUD_PROVIDER=aws' 'BIOAF_CLOUD_PROVIDER=gcp' 'BIOAF_AWS_ACCOUNT_ID=043671579834' 'BIOAF_AWS_REGION=us-west-2'; do
+        printf '%s\n' "$config" > "$ENV_FILE"
+        run cloud_identity_host "$ENV_FILE"
+        [ "$status" -ne 0 ] || { echo "$config: $output"; return 1; }
+        [[ "$output" == *"could not be verified"* ]]
+        [[ "$output" != *none* ]]
+    done
+}

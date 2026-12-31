@@ -451,12 +451,38 @@ _reconcile_ec2_collection() {
 # each reconcile once, before anything is replaced).
 HOST_LOG_COLLECTION=""
 
+host_has_managed_collection() {
+    # True when a collector config or unit bioAF installed is here (its marker line), or one exists that cannot be
+    # read to tell. Read without privileges, so a local development host is never asked for sudo.
+    local file
+    for file in "$OPS_AGENT_CONFIG" "$LOG_COLLECTOR_UNIT" "$LOG_COLLECTOR_DIR/fluent-bit.conf"; do
+        [ -e "$file" ] || continue
+        [ -r "$file" ] || return 0
+        head -1 "$file" 2>/dev/null | grep -q '^# bioaf-managed: [^[:space:]]* sha256=' && return 0
+    done
+    return 1
+}
+
+log_policy_binding() {
+    # log_policy_binding gce|ec2: "<Compose project> <logging driver> <installation label>" the host's collector
+    # admits, from the one policy (installer/host_log_policy.py).
+    python3 -I "$SCRIPT_DIR/installer/host_log_policy.py" binding "$1"
+}
+
 host_log_collection_mode() {
     # Prints the managed collection this host needs without changing anything: "gce <installation>",
     # "ec2 <installation>", "direct gce", "direct ec2" or "none". Fails when the host or the route cannot be verified.
     local host delivery
     host=$(cloud_identity_host "$ENV_FILE") || { red "This host could not be verified, so host log collection was not changed." >&2; return 1; }
-    [ "$host" = none ] && { echo none; return 0; }
+    if [ "$host" = none ]; then
+        # No metadata answered. A host that already runs bioAF's managed collector is a cloud host that cannot be
+        # verified right now, never a local one: its containers are not started without their collector.
+        if host_has_managed_collection; then
+            red "This host runs bioAF's managed log collector, but its cloud metadata did not answer, so it could not be verified; host log collection was not changed." >&2
+            return 1
+        fi
+        echo none; return 0
+    fi
     host_python_require >&2 || return 1
     delivery=$(effective_log_delivery) || { red "Could not read the Compose configuration to find BIOAF_LOG_DELIVERY; host log collection was not changed." >&2; return 1; }
     case "$delivery" in
@@ -507,14 +533,22 @@ ensure_cloud_logging() {
         red "Remove container collection from that agent (see the deployment guide), then retry."
         return 1
     fi
-    # The override and the marker label, then the same route and project as the base configuration.
+    # The override and the marker label, then the same route, and the project the collectors admit.
+    local binding project actual
+    binding=$(log_policy_binding "$cloud") || { red "The host log policy could not be read; host log collection was not changed."; return 1; }
+    project="${binding%% *}"
     export BIOAF_LOG_INSTALLATION="$installation"
-    local base_project
-    base_project=$(compose_project) || base_project=""
     COMPOSE_LOGGING_FILE="$SCRIPT_DIR/docker/docker-compose.logging-${cloud}.yml"
     compose_commands
-    if [ "$(effective_log_delivery 2>/dev/null)" != stdout ] || [ "$(compose_project)" != "$base_project" ]; then
-        red "The Compose logging override changed the delivery or the project; host log collection was not changed."
+    if [ "$(effective_log_delivery 2>/dev/null)" != stdout ]; then
+        red "The Compose logging override changed the delivery; host log collection was not changed."
+        COMPOSE_LOGGING_FILE=""; compose_commands
+        return 1
+    fi
+    actual=$(compose_project 2>/dev/null) || actual=""
+    if [ "$actual" != "$project" ]; then
+        red "This installation's Compose project is '${actual:-unknown}', but bioAF's host collector admits only project '${project}'."
+        red "Remove COMPOSE_PROJECT_NAME (or a name: override) so the project is '${project}', then retry; host log collection was not changed."
         COMPOSE_LOGGING_FILE=""; compose_commands
         return 1
     fi
@@ -523,6 +557,52 @@ ensure_cloud_logging() {
         ec2) _reconcile_ec2_collection "$installation" "$detail" || return 1 ;;
     esac
     HOST_LOG_COLLECTION="$mode"
+}
+
+compose_up() {
+    # compose_up <docker compose up arguments>: the one way bioAF creates or recreates its containers (start,
+    # restart, setup, update, reset-db, keyring preparation, stale-gate recovery, key activation and recovery).
+    # The host's log route is resolved first (ensure_cloud_logging, once per process), so no path starts a
+    # container without this host's logging override, and nothing starts when the route cannot be resolved. On a
+    # managed route the containers it started are then checked for the collector's driver and installation label.
+    if ! ensure_cloud_logging; then
+        red "Host log collection could not be resolved (above), so no container was started or recreated." >&2
+        return 1
+    fi
+    $DC up "$@" || return
+    verify_container_logging "$@"
+}
+
+verify_container_logging() {
+    # verify_container_logging <up arguments>: on a managed route, every running container of the services named
+    # (all when none is named) uses the policy's logging driver, this installation's label and the admitted
+    # project. --no-recreate starts what is missing and leaves existing containers alone: nothing to check.
+    case "$HOST_LOG_COLLECTION" in gce\ * | ec2\ *) ;; *) return 0 ;; esac
+    local cloud="${HOST_LOG_COLLECTION%% *}" installation="${HOST_LOG_COLLECTION#* }" arg binding project driver label
+    local -a services=()
+    for arg in "$@"; do
+        case "$arg" in
+            --no-recreate) return 0 ;;
+            -*) ;;
+            *) services+=("$arg") ;;
+        esac
+    done
+    binding=$(log_policy_binding "$cloud") || { red "The host log policy could not be read to check the containers."; return 1; }
+    read -r project driver label <<<"$binding"
+    local ids name type value owner bad=""
+    ids=$($DC ps -q "${services[@]}") || { red "The running containers could not be listed to check their log delivery."; return 1; }
+    [ -n "$ids" ] || return 0
+    # shellcheck disable=SC2086  # one argument per container id
+    while read -r name type value owner; do
+        [ -n "$name" ] || continue
+        if [ "$type" != "$driver" ] || [ "$value" != "$installation" ] || [ "$owner" != "$project" ]; then
+            bad="$bad ${name#/}"
+        fi
+    done < <(docker inspect --format "{{.Name}} {{.HostConfig.LogConfig.Type}} {{index .Config.Labels \"$label\"}} {{index .Config.Labels \"com.docker.compose.project\"}}" $ids)
+    if [ -n "$bad" ]; then
+        red "These containers do not deliver their logs to the host collector:${bad}. Run ./bioaf restart, then check again."
+        return 1
+    fi
 }
 
 
@@ -1042,7 +1122,7 @@ for v in cfg.get('volumes', {}).values():
     ensure_backups_dir
     ensure_host_dirs
     ensure_update_gate_dir
-    step "Start services (docker compose up -d)" -- $DC up -d
+    step "Start services (docker compose up -d)" -- compose_up -d
 
     # Wait for DB
     step "Wait for database to accept connections" -- wait_for_db
@@ -1255,7 +1335,7 @@ cmd_start() {
 
     for svc in db backend notebook-gateway frontend nginx; do
         echo "Starting $svc..."
-        $DC up -d "$svc"
+        compose_up -d "$svc"
 
         if [ "$svc" = "db" ]; then
             wait_for_db
@@ -1452,7 +1532,7 @@ cmd_prepare_backend_init() {
     ensure_host_dirs || return 1
     # --no-recreate: a running database keeps its container (and its logging configuration) during keyring
     # preparation; the update's own restart applies any change.
-    $DC up -d --no-recreate db >/dev/null 2>&1 || return 1
+    compose_up -d --no-recreate db >/dev/null || return 1
     wait_for_db
     maintenance_op prepare
 }
@@ -2073,7 +2153,7 @@ print(ok(d.get("from_version")) or "-", ok(d.get("to_version")) or "-")
             running)
                 message="$STALE_GATE_RESTARTED" ;;
             *)
-                $DC up -d backend >/dev/null 2>&1
+                compose_up -d backend >/dev/null || true
                 message="$STALE_GATE_RESTARTED" ;;
         esac
 
@@ -2144,7 +2224,7 @@ update_work_node_gate() {
     # application state); the backend holding any older keys keeps running.
     "$_gate_status" in_progress work_node_admission
     ensure_update_gate_dir
-    if ! $DC up -d --no-deps nginx; then
+    if ! compose_up -d --no-deps nginx; then
         "$_gate_fail" work_node_admission "Work node launches could not be paused for the update. The running services were not changed. Try again shortly."
     fi
     printf '%s\n' "${_update_operation:-update}" > "$(launch_gate_marker)" \
@@ -2369,7 +2449,7 @@ cmd_update() {
     # Created by this user before Compose would create them as root (plan 03.5A certificate uploads
     # and the certificate report).
     ensure_host_dirs || update_failed restart "The host directories for v${target_version} could not be created."
-    $DC up -d || update_failed restart "Could not start the v${target_version} containers."
+    compose_up -d || update_failed restart "Could not start the v${target_version} containers."
     wait_for_db
 
     # The shared lifecycle again, through backend-init: after its bootstrap it finds nothing to do; after a
@@ -2501,7 +2581,7 @@ cmd_reset_db() {
     db_state=$($DC ps --format "{{.State}}" db 2>/dev/null || echo "not created")
     if [ "$db_state" != "running" ]; then
         echo "Starting database..."
-        $DC up -d db
+        compose_up -d db
     fi
     wait_for_db
 
@@ -2524,10 +2604,10 @@ cmd_reset_db() {
             exit 1
         fi
         echo "Starting services..."
-        $DC up -d
+        compose_up -d
     else
         echo "Starting backend..."
-        $DC up -d backend
+        compose_up -d backend
         wait_for_db
 
         echo "Running migrations..."
@@ -2582,7 +2662,7 @@ activate_encryption_keys() {
         3) red "$OLDER_NODES_MESSAGE"; return 1 ;;
         *) red "bioAF could not check whether older work nodes need the running backend; nothing was restarted."; return 1 ;;
     esac
-    $DC up -d --no-deps --force-recreate backend notebook-gateway || { red "The backend and gateway could not be recreated."; return 1; }
+    compose_up -d --no-deps --force-recreate backend notebook-gateway || { red "The backend and gateway could not be recreated."; return 1; }
     wait_for_backend_ready || { red "The backend did not report ready with the new keyring. Check ./bioaf logs backend."; return 1; }
 }
 
@@ -2776,6 +2856,10 @@ cmd_recover_encryption_keys() {
     BIOAF_IMAGE_TAG="$rtag" maintenance_op recovery-project \
         || { red "The keyring in docker/.env could not be projected for recovery's checks (above); nothing was changed."; exit 1; }
 
+    # The host's log route is resolved (its managed collector reconciled) before anything stops, so the services
+    # restart with this host's logging override; a host whose route cannot be resolved changes nothing.
+    ensure_cloud_logging || { red "Host log collection could not be resolved (above); nothing was changed."; exit 1; }
+
     # A running backend may hold older Work Nodes' keys only in memory, so it is stopped only through the update's
     # Work Node gate (with the recovery release's checker: older releases have none): check, close launches at the
     # proxy, freeze the backend, let the provider settle, check again. A failure resumes it and changes nothing.
@@ -2852,7 +2936,7 @@ cmd_recover_encryption_keys() {
         green "Recovered and upgraded to $rtag: no published key remains in use."
         return 0
     fi
-    $DC up -d --no-deps --force-recreate backend notebook-gateway \
+    compose_up -d --no-deps --force-recreate backend notebook-gateway \
         || recovery_stopped "The backend and gateway could not be started with the recovered keyring."
     wait_for_backend_ready \
         || recovery_stopped "The backend did not report ready with the recovered keyring. Check ./bioaf logs backend."

@@ -9,6 +9,9 @@ load network
 # images and build cache. This stand-in answers every docker call with a failure, and the space check gets a
 # floor of zero so it never depends on the host's free disk.
 setup() {
+    # Owner-approved change (review round 1, finding 4): every container start resolves the host's log route, so no
+    # test may reach a real metadata service; this address refuses at once and the host reads as local.
+    export CLOUD_IDENTITY_METADATA=http://127.0.0.1:9
     printf '#!/bin/sh\nexit 1\n' > "$BATS_TEST_TMPDIR/no-docker"
     chmod +x "$BATS_TEST_TMPDIR/no-docker"
     export DEPLOY_DOCKER="$BATS_TEST_TMPDIR/no-docker"
@@ -1084,7 +1087,8 @@ cloud_env() {
     # FAKE_SUDO_FAIL names one privileged command that fails (e.g. cat: an unreadable config).
     printf '#!/bin/sh\n[ -n "$FAKE_SUDO_FAIL" ] && [ "$1" = "$FAKE_SUDO_FAIL" ] && exit 2\n"$@"\n' > "$tmp/bin/sudo"
     # docker info reports Docker's root directory, where container logs live.
-    printf '#!/bin/sh\n[ "$1" = info ] || exit 1\n[ "${FAKE_DOCKER_STATUS:-0}" = 0 ] || exit "$FAKE_DOCKER_STATUS"\necho "${FAKE_DOCKER_ROOT:-/var/lib/docker}"\n' > "$tmp/bin/docker"
+    # docker inspect answers FAKE_INSPECT (name, log driver, installation label, project per running container).
+    printf '#!/bin/sh\n[ "$1" = inspect ] && { printf "%%s\\n" "$FAKE_INSPECT"; exit 0; }\n[ "$1" = info ] || exit 1\n[ "${FAKE_DOCKER_STATUS:-0}" = 0 ] || exit "$FAKE_DOCKER_STATUS"\necho "${FAKE_DOCKER_ROOT:-/var/lib/docker}"\n' > "$tmp/bin/docker"
     # Never fetch or run the real agent installer from a test.
     printf '#!/bin/sh\necho "curl $*" >> "$FAKE_LOG"\nexit 1\n' > "$tmp/bin/curl"
     cat > "$tmp/bin/systemctl" <<'STUB'
@@ -1102,12 +1106,17 @@ echo "ENGINE-DETAIL-MARKER"
 exit "${FAKE_ENGINE_STATUS:-0}"
 STUB
     # The effective Compose configuration: FAKE_DELIVERY is what Compose resolves for the backend.
+    # Owner-approved change (review round 1, finding 4): it also names the Compose project (FAKE_PROJECT), lists the
+    # running containers (FAKE_PS_IDS) and logs each up, so the project binding and compose_up can be checked.
     cat > "$tmp/fake-config" <<'STUB'
 #!/bin/sh
 [ "${FAKE_CONFIG_STATUS:-0}" = 0 ] || exit "$FAKE_CONFIG_STATUS"
 case "$*" in
     *"config --format json"*)
-        printf '{"services": {"backend": {"environment": {"BIOAF_LOG_DELIVERY": "%s"}}}}' "${FAKE_DELIVERY-stdout}" ;;
+        printf '{"name": "%s", "services": {"backend": {"environment": {"BIOAF_LOG_DELIVERY": "%s"}}}}' \
+            "${FAKE_PROJECT-docker}" "${FAKE_DELIVERY-stdout}" ;;
+    *" ps -q"*) [ -n "${FAKE_PS_IDS-}" ] && printf '%s\n' $FAKE_PS_IDS; exit 0 ;;
+    "up "*|*" up "*) echo "up $0 $*" >> "$FAKE_LOG"; exit "${FAKE_UP_STATUS:-0}" ;;
     *) exit 1 ;;
 esac
 STUB
@@ -1260,8 +1269,10 @@ STUB
     tmp="$(mktemp -d)"; make_fake_dc "$tmp"; update_env "$tmp" v2.0.0
     printf 'BIOAF_IMAGE_TAG=v2.0.0\n' > "$tmp/.env"
     run env -u BIOAF_IMAGE_TAG FAKE_LOG="$tmp/log" FAKE_STATE="$tmp/state" FAKE_STATUS_EXEC_FAILS=1 bash -c "
-        source '$tmp/harness.sh'; ensure_cloud_logging() { echo cloud_logging >> '$tmp/log'; }; cmd_update 2.0.0 --yes"
+        source '$tmp/harness.sh'; ensure_cloud_logging() { [ -n \"\$HOST_LOG_COLLECTION\" ] && return 0; echo cloud_logging >> '$tmp/log'; HOST_LOG_COLLECTION=none; }; cmd_update 2.0.0 --yes"
     [ "$status" -eq 0 ]
+    # Owner-approved change (review round 1, finding 4): the stub reconciles once per process like the real one,
+    # since compose_up resolves the route again before each start.
     [ "$(grep -E '^(cloud_logging|up)' "$tmp/log" | cut -d' ' -f1)" = "$(printf 'cloud_logging\nup')" ]
 }
 
@@ -1281,8 +1292,9 @@ STUB
     tmp="$(mktemp -d)"; make_fake_dc "$tmp"
     stubs="DC='$tmp/fake-dc --env-file $tmp/.env'; ensure_pinned_image_tag() { :; }; ensure_backups_dir() { :; }; wait_for_db() { :; }; cmd_status() { :; }; sleep() { :; }"
     run env FAKE_LOG="$tmp/log" bash -c "source '$BIOAF_SCRIPT' >/dev/null; $stubs
-        ensure_cloud_logging() { echo cloud_logging >> '$tmp/log'; }; cmd_start"
+        ensure_cloud_logging() { [ -n \"\$HOST_LOG_COLLECTION\" ] && return 0; echo cloud_logging >> '$tmp/log'; HOST_LOG_COLLECTION=none; }; cmd_start"
     [ "$status" -eq 0 ]
+    # Owner-approved change (review round 1, finding 4): the stub reconciles once per process like the real one.
     [ "$(grep -E '^(cloud_logging|up)' "$tmp/log" | head -2 | cut -d' ' -f1)" = "$(printf 'cloud_logging\nup')" ]
     : > "$tmp/log"
     run env FAKE_LOG="$tmp/log" bash -c "source '$BIOAF_SCRIPT' >/dev/null; $stubs
@@ -2925,6 +2937,7 @@ ec2_env() {
 #!/bin/sh
 echo "docker $*" >> "$FAKE_LOG"
 case "$*" in *--dry-run*) echo "DRYRUN-DETAIL-MARKER"; exit "${FAKE_DRYRUN_STATUS:-0}" ;; esac
+[ "$1" = inspect ] && printf '%s\n' "$FAKE_INSPECT"
 exit 0
 STUB
     # systemctl behaves like systemd for the collector: enable and restart need the unit file, and the collector
@@ -3087,7 +3100,8 @@ ec2_run() {  # ec2_run <tmp> [env...]: ensure_cloud_logging on the EC2 host, the
 
 @test "keyring preparation never recreates a running database" {
     run bash -c "grep -A12 '^cmd_prepare_backend_init()' '$BIOAF_SCRIPT'"
-    [[ "$output" == *'$DC up -d --no-recreate db'* ]]
+    # Owner-approved change (review round 1, finding 4): the start goes through compose_up, the one route owner.
+    [[ "$output" == *'compose_up -d --no-recreate db'* ]]
 }
 
 @test "setup configures host log collection after checking out the requested release" {
@@ -3229,4 +3243,113 @@ STUB
     echo 'is_gce() { return 0; }' >> "$tmp/old-cloud.sh"
     run env FAKE_LOG="$tmp/log" bash -c "source '$tmp/old-cloud.sh'; SCRIPT_DIR='$tmp/oldrepo'; ensure_cloud_logging" </dev/null
     cmp -s "$tmp/etc/config.yaml" "$tmp/v3.before" || { echo "the older release replaced the v3 config"; false; }
+}
+
+# --- One route owner for every container creation (review round 1, finding 4) ------------------------------
+
+@test "every container creation or recreation goes through compose_up" {
+    # Stale-gate recovery, key activation and key recovery used to call Compose directly and, in a fresh process,
+    # recreate containers with the base file alone.
+    run bash -c "awk '/^compose_up\\(\\)/,/^}/ { next } { sub(/^[[:space:]]+/, \"\") } /^(#|echo |red |yellow |green |bold )/ { next } { gsub(/\"[^\"]*\"/, \"\") } /(\\\$DC|\\\$TLS_COMPOSE|docker compose)[^|;&]* up( |\$)/ { print FILENAME \":\" FNR \": \" \$0 }' '$BIOAF_SCRIPT' '$REPO_ROOT/installer/host_maintenance_steps.sh'"
+    [ "$status" -eq 0 ]
+    [ -z "$output" ] || { echo "direct Compose up outside compose_up:"; echo "$output"; return 1; }
+    [ "$(grep -c '^compose_up()' "$BIOAF_SCRIPT")" -eq 1 ]
+}
+
+@test "a managed host whose metadata does not answer is unverifiable, never local" {
+    tmp="$(mktemp -d)"; ec2_env "$tmp"
+    mkdir -p "$tmp/etc/systemd"
+    printf '# bioaf-managed: log-collector-unit/v1 sha256=%064d\n' 0 > "$tmp/etc/systemd/bioaf-log-collector.service"
+    run env FAKE_LOG="$tmp/log" FAKE_HOST=none bash -c "source '$tmp/cloud.sh'; ensure_cloud_logging" </dev/null
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"could not be verified"* ]]
+    rm -f "$tmp/etc/systemd/bioaf-log-collector.service"
+    printf '# bioaf-managed: ops-agent-config/v3 sha256=%064d sealed\n' 0 > "$tmp/etc/config.yaml"
+    run env FAKE_LOG="$tmp/log" FAKE_HOST=none bash -c "source '$tmp/cloud.sh'; ensure_cloud_logging" </dev/null
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"could not be verified"* ]]
+    [ ! -e "$tmp/etc/bioaf-log-collector" ]
+}
+
+@test "a Compose project the collectors do not admit is refused before anything is installed" {
+    tmp="$(mktemp -d)"; ec2_env "$tmp"
+    ec2_run "$tmp" FAKE_PROJECT=lab-bioaf
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"lab-bioaf"* && "$output" == *"docker"* ]]
+    [ ! -e "$tmp/etc/bioaf-log-collector/fluent-bit.conf" ] && [ ! -e "$tmp/etc/systemd/bioaf-log-collector.service" ]
+}
+
+compose_up_run() {  # compose_up_run <tmp> [env...]: compose_up -d on the EC2 host
+    local tmp="$1"; shift
+    run env FAKE_LOG="$tmp/log" FAKE_HOST="ec2 aws-123456789012-us-west-1" FAKE_PS_IDS="c1 c2" "$@" \
+        bash -c "source '$tmp/cloud.sh'; compose_up -d" </dev/null
+}
+
+@test "compose_up starts with the collector's override, then requires it on every running container" {
+    tmp="$(mktemp -d)"; ec2_env "$tmp"
+    good="/docker-backend-1 fluentd aws-123456789012-us-west-1 docker
+/docker-nginx-1 fluentd aws-123456789012-us-west-1 docker"
+    compose_up_run "$tmp" FAKE_INSPECT="$good"
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    grep -q "^up $tmp/fake-config -f .*docker/docker-compose.logging-ec2.yml up -d$" "$tmp/log"
+    grep -q '^docker inspect .* c1 c2$' "$tmp/log"
+    for bad in "/docker-nginx-1 json-file aws-123456789012-us-west-1 docker" \
+               "/docker-nginx-1 fluentd <no value> docker" \
+               "/docker-nginx-1 fluentd aws-999999999999-us-west-1 docker"; do
+        compose_up_run "$tmp" FAKE_INSPECT="/docker-backend-1 fluentd aws-123456789012-us-west-1 docker
+$bad"
+        [ "$status" -ne 0 ] || { echo "accepted: $bad"; return 1; }
+        [[ "$output" == *"docker-nginx-1"* && "$output" != *"docker-backend-1"* ]]
+    done
+}
+
+@test "compose_up starts nothing when the host's log route cannot be resolved" {
+    tmp="$(mktemp -d)"; ec2_env "$tmp"
+    run env FAKE_LOG="$tmp/log" bash -c "source '$tmp/cloud.sh'; cloud_identity_host() { return 1; }; compose_up -d backend" </dev/null
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"no container was started or recreated"* ]]
+    absent '^up ' "$tmp/log"
+}
+
+@test "a local host's compose_up uses the base file and checks no collector" {
+    tmp="$(mktemp -d)"; ec2_env "$tmp"
+    compose_up_run "$tmp" FAKE_HOST=none
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    grep -q "^up $tmp/fake-config up -d$" "$tmp/log"
+    absent '^docker inspect' "$tmp/log"
+}
+
+@test "stale-gate recovery starts a stopped backend only through the resolved route" {
+    stale_gate_env
+    printf 'BIOAF_IMAGE_TAG=v2.0.0\n' > "$tmp/.env"
+    stale_route() {
+        run env FAKE_LOG="$tmp/log" BIOAF_READY_TIMEOUT_SECONDS=1 FAKE_BACKEND_STATE=exited bash -c "source '$BIOAF_SCRIPT' >/dev/null
+            DC='$tmp/fake-dc --env-file $tmp/.env'; SCRIPT_DIR='$tmp'; ENV_FILE='$tmp/.env'; sleep() { :; }
+            $1
+            cmd_release_stale_update_gate"
+    }
+    stale_route "ensure_cloud_logging() { return 1; }"
+    absent '^up ' "$tmp/log"
+    stale_gate_env; printf 'BIOAF_IMAGE_TAG=v2.0.0\n' > "$tmp/.env"
+    stale_route "ensure_cloud_logging() { DC=\"\$DC -f $tmp/docker-compose.logging-gce.yml\"; HOST_LOG_COLLECTION=none; }"
+    grep -q '^up args=\[.*-f .*docker-compose.logging-gce.yml up -d backend\]' "$tmp/log"
+}
+
+@test "key activation recreates nothing when the route cannot be resolved, and uses it when it can" {
+    tmp="$(mktemp -d)"; make_fake_dc "$tmp"
+    activation() {
+        run env FAKE_LOG="$tmp/log" FAKE_SERVICES="$INIT_SERVICES" bash -c "source '$BIOAF_SCRIPT' >/dev/null
+            DC='$tmp/fake-dc --env-file $tmp/.env'; SCRIPT_DIR='$tmp'; ENV_FILE='$tmp/.env'
+            wait_for_db() { :; }; deploy_lock() { :; }; get_running_version() { echo 2.0.0; }
+            wait_for_backend_ready() { echo ready >> '$tmp/log'; }
+            $1
+            cmd_activate_encryption_keys"
+    }
+    activation "ensure_cloud_logging() { return 1; }"
+    [ "$status" -ne 0 ]
+    absent '^up ' "$tmp/log"
+    rm -f "$tmp/log"
+    activation "ensure_cloud_logging() { DC=\"\$DC -f $tmp/docker-compose.logging-ec2.yml\"; HOST_LOG_COLLECTION=none; }"
+    [ "$status" -eq 0 ]
+    grep -q '^up args=\[.*-f .*docker-compose.logging-ec2.yml up -d --no-deps --force-recreate backend notebook-gateway\]' "$tmp/log"
 }

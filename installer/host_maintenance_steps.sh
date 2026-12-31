@@ -338,7 +338,7 @@ _hm_stop_app_services() {
 _hm_database_only() {
     # Start the database alone and wait until it accepts connections.
     local tries=0
-    $DC up -d db >/dev/null 2>&1 || return 1
+    compose_up -d db >/dev/null || return 1
     until $DC exec -T db pg_isready -U bioaf >/dev/null 2>&1; do
         tries=$((tries + 1))
         [ "$tries" -lt "${HM_DB_READY_TRIES:-60}" ] || return 1

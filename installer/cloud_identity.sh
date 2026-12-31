@@ -100,7 +100,8 @@ cloud_identity_stage() {
 # GCE is identified by its metadata project, EC2 by its IMDSv2 instance identity document; every metadata request
 # is bounded (2 s). docker/.env's identity mirrors (BIOAF_CLOUD_PROVIDER, BIOAF_AWS_ACCOUNT_ID, BIOAF_AWS_REGION),
 # when set, must agree with the host: a contradiction or an incomplete answer fails (reason on stderr) and
-# authorizes no collection. A host that is neither collects nothing. The application's own stored cloud is not
+# authorizes no collection, and so does a host configured for a cloud whose metadata does not answer. A host that
+# is neither, and configures no cloud, collects nothing. The application's own stored cloud is not
 # read or changed here.
 # ---------------------------------------------------------------------------
 CLOUD_IDENTITY_METADATA="${CLOUD_IDENTITY_METADATA:-http://169.254.169.254}"
@@ -155,6 +156,12 @@ cloud_identity_host() {
         fi
         printf 'ec2 aws-%s-%s\n' "$account" "$region"
         return 0
+    fi
+    # Neither metadata service answered. A host whose docker/.env names a cloud is a managed host that cannot be
+    # verified right now (a timeout, a blocked route), never a local one: nothing is authorized or skipped.
+    if [ -n "$configured$(_cloud_identity_env "$env_file" BIOAF_AWS_ACCOUNT_ID)$(_cloud_identity_env "$env_file" BIOAF_AWS_REGION)" ]; then
+        echo "docker/.env configures a cloud host, but its metadata service did not answer, so this host could not be verified." >&2
+        return 1
     fi
     echo none
 }

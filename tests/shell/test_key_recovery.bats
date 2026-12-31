@@ -10,6 +10,9 @@ BIOAF_SCRIPT="$BATS_TEST_DIRNAME/../../bioaf"
 DEPLOYMENTS="$BATS_TEST_DIRNAME/../../installer/deployments.sh"
 
 setup() {
+    # Owner-approved change (review round 1, finding 4): starting services resolves the host's log route; no test
+    # reaches a real metadata service (this address refuses at once, so the host reads as local).
+    export CLOUD_IDENTITY_METADATA=http://127.0.0.1:9
     tmp="$BATS_TEST_TMPDIR"
     mkdir -p "$tmp/backend/app/platform" "$tmp/backups" "$tmp/docker"
     printf 'BIOAF_IMAGE_TAG=v2.0.0\n' > "$tmp/docker/.env"
@@ -432,4 +435,19 @@ release_lock() { pkill -P "$holder" 2>/dev/null || true; kill "$holder" 2>/dev/n
     lifecycle "host_python_check() { return 1; }; cmd_stop"
     [ "$status" -eq 0 ]
     grep -q '^stop ' "$tmp/log"
+}
+
+@test "recovery resolves the host's log route before it stops anything, and refuses when it cannot" {
+    # Review round 1, finding 4: same-version recovery recreated the backend and gateway without the logging override.
+    recover EXTRA="ensure_cloud_logging() { echo route >> '$tmp/log'; return 1; }"
+    [ "$status" -ne 0 ]
+    grep -q '^route' "$tmp/log"
+    ! grep -qE '^(stop|backup|recover-begin|up)' "$tmp/log"
+    [ ! -e "$(marker)" ]
+}
+
+@test "recovery starts the services through the resolved route, with its logging override" {
+    recover EXTRA="ensure_cloud_logging() { DC=\"\$DC -f $tmp/docker/docker-compose.logging-ec2.yml\"; HOST_LOG_COLLECTION=none; }"
+    [ "$status" -eq 0 ]
+    grep -q '^up .*-f .*docker-compose.logging-ec2.yml.*up -d --no-deps --force-recreate backend notebook-gateway\]' "$tmp/log"
 }

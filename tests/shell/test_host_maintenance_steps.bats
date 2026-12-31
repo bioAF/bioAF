@@ -8,6 +8,9 @@
 REPO="$(cd "$BATS_TEST_DIRNAME/../.." && pwd)"
 
 setup() {
+    # Owner-approved change (review round 1, finding 4): starting a container resolves the host's log route, so no
+    # test may reach a real metadata service; this address refuses at once and the host reads as local.
+    export CLOUD_IDENTITY_METADATA=http://127.0.0.1:9
     TEST_DIR="$(mktemp -d)"
     ROOT="$TEST_DIR/root"
     STUBS="$TEST_DIR/bin"
