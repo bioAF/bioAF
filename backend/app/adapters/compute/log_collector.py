@@ -7,10 +7,12 @@ controlling Job's name and UID from the pod's owner references), and ships to th
 with its own IRSA identity. It exports only the container named ``pipeline`` of pods controlled by a Job in the
 pipeline namespace; task, init, sidecar and its own output never leave the node.
 
-Owner references and labels are only trustworthy if nothing but the Job controller can write them, but the runner
-identity holds ``edit`` in the pipeline namespace. The ValidatingAdmissionPolicy below closes that: in the pipeline
-namespace, no one except the Job controller (and the garbage collector) may create or change a pod that claims a
-Job owner, carries a Job's labels, or names a container ``pipeline``.
+Owner references and labels are only trustworthy if nothing but the Job controller can write them, and a Job only
+if bioAF launched it, but the runner identity holds ``edit`` in the pipeline namespace (and every task pod runs as
+the runner). The ValidatingAdmissionPolicy below closes both: in the pipeline namespace, no one except the Job
+controller (and the garbage collector) may create or change a pod that claims a Job owner, carries a Job's labels,
+or names a container ``pipeline``; and no service account of that namespace may create or change a Job or a
+CronJob, so every Job there was created by bioAF's own cluster identity (Nextflow's tasks are plain pods).
 """
 
 from __future__ import annotations
@@ -36,6 +38,8 @@ JOB_WRITERS = (
     "system:serviceaccount:kube-system:generic-garbage-collector",
 )
 JOB_LABELS = ("job-name", "controller-uid", "batch.kubernetes.io/job-name", "batch.kubernetes.io/controller-uid")
+# The pod rules' guard: the same policy also admits Jobs and CronJobs, which carry a pod template, not a pod.
+POD_ONLY = "request.kind.kind != 'Pod' || "
 
 
 def _lua(installation: str, cluster: str, namespace: str) -> str:
@@ -199,7 +203,13 @@ def build_log_collector_manifests(
                             "apiVersions": ["v1"],
                             "operations": ["CREATE", "UPDATE"],
                             "resources": ["pods"],
-                        }
+                        },
+                        {
+                            "apiGroups": ["batch"],
+                            "apiVersions": ["v1"],
+                            "operations": ["CREATE", "UPDATE"],
+                            "resources": ["jobs", "cronjobs"],
+                        },
                     ],
                 },
                 "matchConditions": [
@@ -210,19 +220,25 @@ def build_log_collector_manifests(
                 ],
                 "validations": [
                     {
-                        "expression": "!has(object.metadata.ownerReferences) || "
+                        "expression": f"{POD_ONLY}!has(object.metadata.ownerReferences) || "
                         "!object.metadata.ownerReferences.exists(r, r.kind == 'Job')",
                         "message": "Only the Job controller may create or change a pod owned by a Job.",
                     },
                     {
-                        "expression": "!has(object.metadata.labels) || !("
+                        "expression": f"{POD_ONLY}!has(object.metadata.labels) || !("
                         + " || ".join(f"'{label}' in object.metadata.labels" for label in JOB_LABELS)
                         + ")",
                         "message": "Only the Job controller may set a Job's labels on a pod.",
                     },
                     {
-                        "expression": f"!object.spec.containers.exists(c, c.name == '{HEAD_CONTAINER}')",
+                        "expression": f"{POD_ONLY}!object.spec.containers.exists(c, c.name == '{HEAD_CONTAINER}')",
                         "message": "Only a pipeline's head pod may run a container named pipeline.",
+                    },
+                    {
+                        "expression": "request.kind.group != 'batch' || "
+                        f"!request.userInfo.username.startsWith('system:serviceaccount:{pipeline_namespace}:')",
+                        "message": "Only bioAF launches Jobs in the pipeline namespace; its service accounts may not "
+                        "create or change a Job or CronJob.",
                     },
                 ],
             },

@@ -60,7 +60,9 @@ The run page asks for the system log and bioAF tries, in order, stopping at the 
      takes from Kubernetes, never from the log text; one that does not makes the whole read unusable. A run
      without a recorded Job UID (launched before UIDs were recorded) is not read here. In the pipeline namespace
      only the Job controller may create a pod that claims a Job's ownership or labels or has a container named
-     `pipeline` (an admission policy bioAF installs with the collector), so a task pod cannot pass for a head.
+     `pipeline`, and no service account of that namespace (the pipeline runner, and every task pod, which runs as
+     it) may create or change a Job or CronJob (an admission policy bioAF installs with the collector). Every Job
+     there is one bioAF launched, so neither a task pod nor a Job it creates can pass for a head.
 3. **The saved copy** in the RAW bucket (above).
 4. **The pod's termination details** (exit code, reason), if the pod still exists.
 

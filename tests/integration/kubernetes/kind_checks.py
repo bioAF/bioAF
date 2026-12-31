@@ -4,10 +4,12 @@ Runs with the backend's Python (its Kubernetes client and app code). Each step p
 JSON summary line is printed and the exit status is 0 only when every check holds.
 
 1. Authority (stage 1): the runner identity's real rights. Before the admission policy it can create a pod that
-   claims the head Job's ownership; after it, every such claim is refused and a harmless task pod is accepted.
+   claims the head Job's ownership, and a Job or CronJob whose controller would make one; after it, every such claim
+   and launch is refused and a harmless task pod is accepted.
 2. The DaemonSet: zero eligible nodes, then the production label and taint on the worker; rollout, then a second
    pass that writes nothing.
-3. Attribution: a real Job controller's head pod is exported with its Job identity; a task pod is not.
+3. Attribution: a real Job controller's head pod is exported with its Job identity; a task pod is not; a head built
+   by the production manifest builder contributes its own marker and a refused runner launch contributes nothing.
 4. Log files: a short-lived head, kubelet rotation under a numbered stream, a collector restart with its cursor;
    every marker once, in order.
 5. The collector's own rights: pod reads in the pipeline namespace only, no Secrets, no writes.
@@ -168,6 +170,59 @@ def forge(label: str) -> dict:
     return outcome
 
 
+FORGED = "forged-launch-marker"
+
+
+def launch_yaml(name: str, kind: str) -> str:
+    """A head-shaped Job or CronJob, as the runner (or a task pod running as it) could write one."""
+    template = {
+        "spec": {
+            "restartPolicy": "Never",
+            "serviceAccountName": "bioaf-pipeline-runner",
+            "nodeSelector": {"bioaf.io/pool": "pipeline-head"},
+            "tolerations": [{"key": "bioaf.io/pool", "value": "pipeline-head", "effect": "NoSchedule"}],
+            "containers": [{"name": "pipeline", "image": IMAGE, "command": ["sh", "-c", f"echo {FORGED}-{name}"]}],
+        }
+    }
+    job_spec = {"backoffLimit": 0, "template": template}
+    if kind == "Job":
+        return json.dumps({"apiVersion": "batch/v1", "kind": "Job", "metadata": {"name": name, "namespace": NS}, "spec": job_spec})
+    return json.dumps(
+        {
+            "apiVersion": "batch/v1",
+            "kind": "CronJob",
+            "metadata": {"name": name, "namespace": NS},
+            "spec": {"schedule": "* * * * *", "jobTemplate": {"spec": job_spec}},
+        }
+    )
+
+
+def launch(label: str) -> dict:
+    """What the API server does with the runner's own Job and CronJob launches, read back from the server."""
+    outcome = {}
+    for kind in ("Job", "CronJob"):
+        name = f"forge-{kind.lower()}-{label}"
+        result = kubectl("apply", "-f", "-", user=RUNNER, stdin=launch_yaml(name, kind), check=False)
+        stored = kubectl("get", kind.lower(), "-n", NS, name, "--ignore-not-found", "-o", "name", check=False).stdout.strip()
+        outcome[kind] = "accepted" if result.returncode == 0 and stored else "refused"
+        if outcome[kind] == "refused":
+            summary.setdefault("refusals", {})[f"{label}:{kind}"] = result.stderr.strip()[-300:]
+    return outcome
+
+
+def run_production_head(run_id: int, marker: str) -> tuple[str, str]:
+    """A head Job built by the backend's own manifest builder, created with the cluster's admin (bioAF's) identity."""
+    from app.adapters.compute.k8s_manifest import ManifestInputs, build_job_manifest
+    from app.adapters.job_specs import CustomCommandJobSpec
+
+    name = f"bioaf-pipeline-{run_id}-1"
+    spec = CustomCommandJobSpec(run_id=run_id, pipeline_name="kind", container_image=IMAGE, command=("sh", "-c", f"echo {marker}"))
+    manifest = build_job_manifest(spec, ManifestInputs(job_name=name, has_gcs_secret=False, staging_image=""))
+    kubectl("apply", "-n", NS, "-f", "-", stdin=json.dumps(manifest))
+    kubectl("wait", "-n", NS, f"job/{name}", "--for=condition=complete", "--timeout=180s")
+    return name, kubectl("get", "job", "-n", NS, name, "-o", "jsonpath={.metadata.uid}").stdout.strip()
+
+
 def run_job(name: str, script: str, *, wait: float = 180) -> str:
     job = {
         "apiVersion": "batch/v1",
@@ -215,6 +270,10 @@ async def main() -> None:
     summary["before_policy"] = forge("before")
     if not any(v == "accepted" for k, v in summary["before_policy"].items() if k != "task"):
         fail("the baseline did not reproduce any forgeable head identity claim")
+    summary["before_policy_launch"] = launch("before")
+    if summary["before_policy_launch"].get("Job") != "accepted":
+        fail("the baseline did not reproduce a runner-created Job", outcome=summary["before_policy_launch"])
+    kubectl("delete", "cronjob,job", "-n", NS, "--all", "--wait=true")
     kubectl("delete", "pod", "-n", NS, "--all", "--wait=true")
 
     # 2. Zero eligible nodes: configured, delivery unobserved.
@@ -226,6 +285,9 @@ async def main() -> None:
     summary["after_policy"] = forge("after")
     if summary["after_policy"] != {"owner": "refused", "labels": "refused", "container": "refused", "task": "accepted"}:
         fail("the admission policy did not refuse every head identity claim", outcome=summary["after_policy"])
+    summary["after_policy_launch"] = launch("after")
+    if summary["after_policy_launch"] != {"Job": "refused", "CronJob": "refused"}:
+        fail("the admission policy did not refuse the runner's own launches", outcome=summary["after_policy_launch"])
 
     kubectl("label", "node", WORKER, "bioaf.io/pool=pipeline-head", "--overwrite")
     kubectl("taint", "node", WORKER, "bioaf.io/pool=pipeline-head:NoSchedule", "--overwrite")
@@ -251,6 +313,13 @@ async def main() -> None:
     if set(records[0]) - {"log", "stream", "cluster", "installation", "namespace", "pod", "pod_uid", "container", "job", "job_uid"}:
         fail("an export carried more than the projected fields", record=records[0])
 
+    production, production_uid = run_production_head(41, "production-head-marker")
+    settle(lambda: lines_of(captured(), production) == ["production-head-marker"])
+    made = [r for r in captured() if r.get("job") == production]
+    summary["production_head"] = [r["log"] for r in made]
+    if [r["log"] for r in made] != ["production-head-marker"] or {r.get("job_uid") for r in made} != {production_uid}:
+        fail("the production manifest's head was not exported once with its own Job identity", records=made[:2])
+
     count = 3000  # about 70 KiB per pass: rotates the 64 KiB kubelet log more than once
     run_job("head-rotate", f"i=0; while [ $i -lt {count} ]; do echo rotate-$i-padding-padding; i=$((i+1)); done")
     settle(lambda: len(lines_of(captured(), "head-rotate")) >= count, timeout=120)
@@ -267,6 +336,8 @@ async def main() -> None:
     if lines_of(after, "head-after-restart") != ["after-restart"] or len(lines_of(after, "head-rotate")) != count:
         fail("a collector restart replayed or lost lines")
     summary["rotation_lines"] = count
+    if any(FORGED in json.dumps(r) for r in after):
+        fail("a runner-created launch contributed records")
 
     # 5. The collector's own rights.
     def can(verb, resource, namespace):

@@ -259,6 +259,34 @@ def test_the_admission_policy_lets_only_the_job_controller_claim_a_head_pod():
     assert manifests["admission_binding"]["spec"]["validationActions"] == ["Deny"]
 
 
+def test_no_pipeline_namespace_identity_may_create_or_change_a_job():
+    """Review round 1, finding 6: the runner's edit role (and every task pod, which runs as the runner) could create
+    a Job whose controller then made a head-shaped pod the collector exported. Jobs and CronJobs in the pipeline
+    namespace are bioAF's launches only; the namespace's own service accounts are refused."""
+    manifests = lc.build_log_collector_manifests(
+        role_arn=ROLE,
+        cluster="c",
+        region="r",
+        installation="i",
+        group="g",
+        pipeline_namespace="bioaf-pipelines",
+        sa_annotations={},
+    )
+    spec = manifests["admission_policy"]["spec"]
+    rules = {(tuple(r["apiGroups"]), tuple(r["resources"])): r for r in spec["matchConstraints"]["resourceRules"]}
+    batch = rules[(("batch",), ("jobs", "cronjobs"))]
+    assert batch["operations"] == ["CREATE", "UPDATE"] and batch["apiVersions"] == ["v1"]
+    assert rules[(("",), ("pods",))]["operations"] == ["CREATE", "UPDATE"]
+    launch = [v for v in spec["validations"] if "startsWith" in v["expression"]]
+    assert len(launch) == 1
+    assert "request.userInfo.username.startsWith('system:serviceaccount:bioaf-pipelines:')" in launch[0]["expression"]
+    assert "request.kind.group != 'batch'" in launch[0]["expression"]
+    # The pod rules apply to pods only, so a bioAF Job (whose template names the pipeline container) is admitted.
+    for v in spec["validations"]:
+        if v is not launch[0]:
+            assert v["expression"].startswith("request.kind.kind != 'Pod' || ")
+
+
 def test_the_collector_image_is_the_host_collectors():
     from pathlib import Path
 
