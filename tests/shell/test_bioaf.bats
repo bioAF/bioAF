@@ -2937,7 +2937,7 @@ ec2_env() {
 #!/bin/sh
 echo "docker $*" >> "$FAKE_LOG"
 case "$*" in *--dry-run*) echo "DRYRUN-DETAIL-MARKER"; exit "${FAKE_DRYRUN_STATUS:-0}" ;; esac
-[ "$1" = inspect ] && printf '%s\n' "$FAKE_INSPECT"
+[ "$1" = inspect ] && { printf '%s\n' "$FAKE_INSPECT"; exit "${FAKE_INSPECT_STATUS:-0}"; }
 exit 0
 STUB
     # systemctl behaves like systemd for the collector: enable and restart need the unit file, and the collector
@@ -3285,22 +3285,94 @@ compose_up_run() {  # compose_up_run <tmp> [env...]: compose_up -d on the EC2 ho
         bash -c "source '$tmp/cloud.sh'; compose_up -d" </dev/null
 }
 
+# inspect_json "id name driver installation project [option=value...]"...: docker inspect's JSON for containers
+# started with the EC2 override (its options, unless an option=value replaces one, or option= removes it).
+# Owner-approved change (review round 2, finding 6): the check reads the full inspection, options included.
+inspect_json() {
+    python3 -I - "$REPO_ROOT/installer/host_log_policy.py" "$@" <<'PY'
+import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location("policy", sys.argv[1]); policy = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(policy)
+out = []
+for row in sys.argv[2:]:
+    cid, name, driver, installation, project, *changes = row.split()
+    options = dict(policy.log_options("fluentd"))
+    for change in changes:
+        key, _, value = change.partition("=")
+        if value: options[key] = value
+        else: options.pop(key, None)
+    labels = {"com.docker.compose.project": project}
+    if installation != "-": labels[policy.LABEL_INSTALLATION] = installation
+    out.append({"Id": cid + "0" * 52, "Name": "/" + name,
+                "HostConfig": {"LogConfig": {"Type": driver, "Config": options}}, "Config": {"Labels": labels}})
+print(json.dumps(out))
+PY
+}
+
 @test "compose_up starts with the collector's override, then requires it on every running container" {
     tmp="$(mktemp -d)"; ec2_env "$tmp"
-    good="/docker-backend-1 fluentd aws-123456789012-us-west-1 docker
-/docker-nginx-1 fluentd aws-123456789012-us-west-1 docker"
+    I=aws-123456789012-us-west-1
+    good="$(inspect_json "c1 docker-backend-1 fluentd $I docker" "c2 docker-nginx-1 fluentd $I docker")"
     compose_up_run "$tmp" FAKE_INSPECT="$good"
     [ "$status" -eq 0 ] || { echo "$output"; return 1; }
     grep -q "^up $tmp/fake-config -f .*docker/docker-compose.logging-ec2.yml up -d$" "$tmp/log"
-    grep -q '^docker inspect .* c1 c2$' "$tmp/log"
-    for bad in "/docker-nginx-1 json-file aws-123456789012-us-west-1 docker" \
-               "/docker-nginx-1 fluentd <no value> docker" \
-               "/docker-nginx-1 fluentd aws-999999999999-us-west-1 docker"; do
-        compose_up_run "$tmp" FAKE_INSPECT="/docker-backend-1 fluentd aws-123456789012-us-west-1 docker
-$bad"
+    grep -q '^docker inspect c1 c2$' "$tmp/log"
+    for bad in "c2 docker-nginx-1 json-file $I docker" \
+               "c2 docker-nginx-1 fluentd - docker" \
+               "c2 docker-nginx-1 fluentd aws-999999999999-us-west-1 docker" \
+               "c2 docker-nginx-1 fluentd $I other-project" \
+               "c2 docker-nginx-1 fluentd $I docker mode=blocking" \
+               "c2 docker-nginx-1 fluentd $I docker fluentd-address=unix:///tmp/elsewhere.sock" \
+               "c2 docker-nginx-1 fluentd $I docker fluentd-buffer-limit="; do
+        compose_up_run "$tmp" FAKE_INSPECT="$(inspect_json "c1 docker-backend-1 fluentd $I docker" "$bad")"
         [ "$status" -ne 0 ] || { echo "accepted: $bad"; return 1; }
         [[ "$output" == *"docker-nginx-1"* && "$output" != *"docker-backend-1"* ]]
     done
+}
+
+# Review round 2, finding 6: missing evidence is never accepted as delivery.
+@test "compose_up fails when the running containers cannot be inspected" {
+    tmp="$(mktemp -d)"; ec2_env "$tmp"
+    compose_up_run "$tmp" FAKE_INSPECT="" FAKE_INSPECT_STATUS=1
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"could not be inspected"* ]]
+}
+
+@test "compose_up fails when a listed container is missing from the inspection" {
+    tmp="$(mktemp -d)"; ec2_env "$tmp"
+    compose_up_run "$tmp" FAKE_INSPECT="$(inspect_json "c1 docker-backend-1 fluentd aws-123456789012-us-west-1 docker")"
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"c2 (not inspected)"* ]]
+}
+
+@test "compose_up fails on an inspection it cannot read" {
+    tmp="$(mktemp -d)"; ec2_env "$tmp"
+    compose_up_run "$tmp" FAKE_INSPECT="not json"
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"could not be read"* ]]
+}
+
+@test "a genuinely empty selection after compose_up has nothing to check" {
+    tmp="$(mktemp -d)"; ec2_env "$tmp"
+    compose_up_run "$tmp" FAKE_PS_IDS=""
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    absent '^docker inspect' "$tmp/log"
+}
+
+@test "a CloudWatch agent configuration that cannot be read is unknown, never no overlap" {
+    tmp="$(mktemp -d)"; ec2_env "$tmp"
+    mkdir -p "$tmp/opt/amazon-cloudwatch-agent/etc"
+    printf '{"logs": {}}\n' > "$tmp/opt/amazon-cloudwatch-agent/etc/readable.json"
+    printf '{"logs": {"collect_list": [{"file_path": "/var/lib/docker/containers/*"}]}}\n' > "$tmp/opt/amazon-cloudwatch-agent/etc/secret.json"
+    chmod 000 "$tmp/opt/amazon-cloudwatch-agent/etc/secret.json"
+    run bash -c "source '$tmp/cloud.sh'; cloudwatch_agent_container_collection" </dev/null
+    chmod 600 "$tmp/opt/amazon-cloudwatch-agent/etc/secret.json"
+    [ "$output" = unknown ] || { echo "$output"; false; }
+    chmod 000 "$tmp/opt/amazon-cloudwatch-agent/etc/secret.json"
+    ec2_run "$tmp"
+    chmod 600 "$tmp/opt/amazon-cloudwatch-agent/etc/secret.json"
+    [ "$status" -ne 0 ]
+    [ ! -e "$tmp/etc/bioaf-log-collector/fluent-bit.conf" ]
 }
 
 @test "compose_up starts nothing when the host's log route cannot be resolved" {

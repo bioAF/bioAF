@@ -720,21 +720,29 @@ def render_fluent_bit_conf() -> str:
 """
 
 
-def render_compose(driver: str) -> str:
+def log_options(driver: str) -> dict[str, str]:
+    """The Docker logging options every service's container must carry for ``driver``: the Compose override and
+    ./bioaf's check of the running containers (``containers``) read this one definition."""
+    labels = ",".join(LOG_LABELS)
     if driver == "json-file":
-        options = [f'      labels: "{",".join(LOG_LABELS)}"']
+        return {"labels": labels}
+    return {
+        "fluentd-address": "unix:///run/bioaf-log-collector/forward.sock",
+        "fluentd-async": "true",
+        "fluentd-buffer-limit": str(FLUENTD_BUFFER_EVENTS),
+        "fluentd-max-retries": "5",
+        "mode": "non-blocking",
+        "max-buffer-size": RING_BUFFER,
+        "tag": "bioaf.host",
+        "labels": labels,
+    }
+
+
+def render_compose(driver: str) -> str:
+    options = [f'      {key}: "{value}"' for key, value in log_options(driver).items()]
+    if driver == "json-file":
         header = "GCE: Docker's json-file driver, read by the Ops Agent"
     else:
-        options = [
-            '      fluentd-address: "unix:///run/bioaf-log-collector/forward.sock"',
-            '      fluentd-async: "true"',
-            f'      fluentd-buffer-limit: "{FLUENTD_BUFFER_EVENTS}"',
-            '      fluentd-max-retries: "5"',
-            '      mode: "non-blocking"',
-            f'      max-buffer-size: "{RING_BUFFER}"',
-            '      tag: "bioaf.host"',
-            f'      labels: "{",".join(LOG_LABELS)}"',
-        ]
         header = "EC2: Docker's fluentd driver, to the host's AWS for Fluent Bit over a Unix socket"
     services = []
     for service in SERVICES:
@@ -788,6 +796,38 @@ def render() -> dict[str, str]:
     }
 
 
+def check_containers(host: str, installation: str, ids: list[str], inspected: str) -> list[str]:
+    """What is wrong with the running containers ``ids`` (``docker inspect`` JSON for them): each one missing from
+    the inspection, and each one whose logging driver, options, installation label or Compose project differ from
+    this policy's. Empty when every one is as the host collector requires."""
+    try:
+        objects = json.loads(inspected)
+    except ValueError:
+        return ["the inspection could not be read"]
+    if not isinstance(objects, list):
+        return ["the inspection could not be read"]
+    driver, options = DRIVERS[host], log_options(DRIVERS[host])
+    problems, seen = [], set()
+    for obj in objects:
+        if not isinstance(obj, dict):
+            return ["the inspection could not be read"]
+        full = str(obj.get("Id") or "")
+        name = str(obj.get("Name") or full[:12]).lstrip("/")
+        seen.update(i for i in ids if full.startswith(i))
+        log = (obj.get("HostConfig") or {}).get("LogConfig") or {}
+        config = log.get("Config") or {}
+        labels = (obj.get("Config") or {}).get("Labels") or {}
+        if (
+            log.get("Type") != driver
+            or any(config.get(key) != value for key, value in options.items())
+            or labels.get(LABEL_INSTALLATION) != installation
+            or labels.get(LABEL_PROJECT) != PROJECT
+        ):
+            problems.append(name)
+    problems += [f"{i} (not inspected)" for i in ids if i not in seen]
+    return problems
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="command", required=True)
@@ -800,10 +840,21 @@ def main(argv: list[str]) -> int:
         help="print the project, driver and installation label a host's containers need",
     )
     binding.add_argument("host", choices=sorted(DRIVERS))
+    containers = sub.add_parser(
+        "containers",
+        help="check running containers (docker inspect JSON on stdin) against the policy; print what is wrong",
+    )
+    containers.add_argument("host", choices=sorted(DRIVERS))
+    containers.add_argument("installation")
+    containers.add_argument("ids", nargs="+")
     args = parser.parse_args(argv)
     if args.command == "binding":
         print(PROJECT, DRIVERS[args.host], LABEL_INSTALLATION)
         return 0
+    if args.command == "containers":
+        problems = check_containers(args.host, args.installation, args.ids, sys.stdin.read())
+        print(" ".join(problems))
+        return 1 if problems else 0
     root = Path(__file__).resolve().parents[1]
     stale = []
     for rel, text in render().items():

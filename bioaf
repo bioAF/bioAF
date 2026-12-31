@@ -308,9 +308,12 @@ log_collector_container_collection() {
 cloudwatch_agent_container_collection() {
     # The CloudWatch agent, when installed: overlap when its configuration reads Docker's container logs, unknown
     # when it cannot be inspected, none otherwise. bioAF never changes or disables it.
+    local status=0
     if [ -e "$CLOUDWATCH_AGENT_CONFIG_DIR" ]; then
         if ! sudo test -r "$CLOUDWATCH_AGENT_CONFIG_DIR"; then echo unknown; return; fi
-        if sudo grep -rqsE '/var/lib/docker/containers|"docker"' "$CLOUDWATCH_AGENT_CONFIG_DIR"; then echo overlap; return; fi
+        # 0 a match, 1 none in anything read; anything else (a file that could not be read) is unknown, never none.
+        sudo grep -rqE '/var/lib/docker/containers|"docker"' "$CLOUDWATCH_AGENT_CONFIG_DIR" 2>/dev/null || status=$?
+        case "$status" in 0) echo overlap; return ;; 1) ;; *) echo unknown; return ;; esac
     fi
     echo none
 }
@@ -578,7 +581,7 @@ verify_container_logging() {
     # (all when none is named) uses the policy's logging driver, this installation's label and the admitted
     # project. --no-recreate starts what is missing and leaves existing containers alone: nothing to check.
     case "$HOST_LOG_COLLECTION" in gce\ * | ec2\ *) ;; *) return 0 ;; esac
-    local cloud="${HOST_LOG_COLLECTION%% *}" installation="${HOST_LOG_COLLECTION#* }" arg binding project driver label
+    local cloud="${HOST_LOG_COLLECTION%% *}" installation="${HOST_LOG_COLLECTION#* }" arg
     local -a services=()
     for arg in "$@"; do
         case "$arg" in
@@ -587,20 +590,20 @@ verify_container_logging() {
             *) services+=("$arg") ;;
         esac
     done
-    binding=$(log_policy_binding "$cloud") || { red "The host log policy could not be read to check the containers."; return 1; }
-    read -r project driver label <<<"$binding"
-    local ids name type value owner bad=""
+    local ids inspected bad
     ids=$($DC ps -q "${services[@]}") || { red "The running containers could not be listed to check their log delivery."; return 1; }
+    # Nothing running for the services named (a one-off that already exited) is a genuine empty selection.
     [ -n "$ids" ] || return 0
+    # Every listed container must be inspected and match the policy's driver, options and labels (review round 2,
+    # finding 6): a failed or incomplete inspection is unverified, never accepted.
     # shellcheck disable=SC2086  # one argument per container id
-    while read -r name type value owner; do
-        [ -n "$name" ] || continue
-        if [ "$type" != "$driver" ] || [ "$value" != "$installation" ] || [ "$owner" != "$project" ]; then
-            bad="$bad ${name#/}"
-        fi
-    done < <(docker inspect --format "{{.Name}} {{.HostConfig.LogConfig.Type}} {{index .Config.Labels \"$label\"}} {{index .Config.Labels \"com.docker.compose.project\"}}" $ids)
-    if [ -n "$bad" ]; then
-        red "These containers do not deliver their logs to the host collector:${bad}. Run ./bioaf restart, then check again."
+    if ! inspected=$(docker inspect $ids); then
+        red "The running containers could not be inspected to check their log delivery. Run ./bioaf restart, then check again."
+        return 1
+    fi
+    # shellcheck disable=SC2086
+    if ! bad=$(printf '%s' "$inspected" | python3 -I "$SCRIPT_DIR/installer/host_log_policy.py" containers "$cloud" "$installation" $ids); then
+        red "These containers do not deliver their logs to the host collector: ${bad:-unknown}. Run ./bioaf restart, then check again."
         return 1
     fi
 }
