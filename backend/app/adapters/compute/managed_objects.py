@@ -12,6 +12,13 @@ of one bound cluster handle) and brings them to the desired state:
    server (409) and never overwritten; a create that finds the object already there is refused too.
 4. Every object is read back afterwards and must be owned and carry the desired fields; one the cluster did not
    keep (a mutating webhook, a concurrent writer) fails the pass.
+5. Fields the manifest owns for routing and security (``EXACT``: where pods may run and as whom, what their
+   containers may do, a collector's configuration, RBAC rules and bindings, admission validations) must equal the
+   desired value exactly: anything added there is drift and the patch removes it. Elsewhere a field the cluster
+   adds (a server default) is allowed (review round 2, finding 7).
+6. A workload whose inputs were repaired (``ManagedObject.restart_for``: its ConfigMap, the identity on its
+   service account) gets a new pod-template annotation, so its pods restart and load the repaired input; a pass
+   that only changed RBAC restarts nothing.
 
 Blocking (run off the loop). Provider exceptions other than the conflicts above propagate unchanged.
 """
@@ -19,6 +26,7 @@ Blocking (run off the loop). Provider exceptions other than the conflicts above 
 from __future__ import annotations
 
 import copy
+import hashlib
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -50,6 +58,40 @@ class ManagedObject:
     read: Callable[[], Any]
     create: Callable[[dict], Any]
     patch: Callable[[dict], Any]
+    # The kinds of this pass's objects whose repair restarts this workload's pods (rule 6).
+    restart_for: frozenset[str] = frozenset()
+
+
+# The pod-template annotation a restart sets: a digest of the repaired inputs' resource versions.
+RESTART_ANNOTATION = "bioaf.io/inputs-repaired"
+
+_POD = ("spec", "template", "spec")
+_POD_EXACT: tuple[tuple[str, ...], ...] = tuple(
+    _POD + (field,)
+    for field in (
+        "nodeSelector",
+        "tolerations",
+        "affinity",
+        "serviceAccountName",
+        "hostNetwork",
+        "hostPID",
+        "hostIPC",
+        "securityContext",
+        "priorityClassName",
+    )
+) + (_POD + ("containers", "*", "securityContext"),)
+# Rule 5: the owned routing and security fields, compared exactly, per kind.
+EXACT: dict[str, tuple[tuple[str, ...], ...]] = {
+    "ConfigMap": (("data",),),
+    "Role": (("rules",),),
+    "ClusterRole": (("rules",),),
+    "RoleBinding": (("roleRef",), ("subjects",)),
+    "ClusterRoleBinding": (("roleRef",), ("subjects",)),
+    "DaemonSet": _POD_EXACT,
+    "Deployment": _POD_EXACT,
+    "ValidatingAdmissionPolicy": (("spec", "validations"), ("spec", "matchConditions"), ("spec", "failurePolicy")),
+    "ValidatingAdmissionPolicyBinding": (("spec", "policyName"), ("spec", "validationActions")),
+}
 
 
 _SERIALIZER = client.ApiClient
@@ -77,6 +119,86 @@ def drifted(actual: Any, desired: Any) -> bool:
             return True
         return any(drifted(a, d) for a, d in zip(actual, desired))
     return actual != desired
+
+
+def _empty(value: Any) -> bool:
+    return value is None or value == {} or value == []
+
+
+def _same(actual: Any, desired: Any) -> bool:
+    """Exact equality, with an absent, null, empty map and empty list all meaning "not set"."""
+    if _empty(actual) and _empty(desired):
+        return True
+    if isinstance(desired, Mapping):
+        if not isinstance(actual, Mapping):
+            return False
+        keys = {k for k, v in actual.items() if not _empty(v)} | {k for k, v in desired.items() if not _empty(v)}
+        return all(_same(actual.get(k), desired.get(k)) for k in keys)
+    if isinstance(desired, list):
+        return isinstance(actual, list) and len(actual) == len(desired) and all(map(_same, actual, desired))
+    return actual == desired
+
+
+def _named(actual: Any, desired_item: Any) -> Any:
+    """The actual list item a desired one names (containers are merged by name)."""
+    name = desired_item.get("name") if isinstance(desired_item, Mapping) else None
+    for item in actual if isinstance(actual, list) else []:
+        if isinstance(item, Mapping) and item.get("name") == name:
+            return item
+    return None
+
+
+def _exact_pairs(actual: Any, desired: dict, kind: str):
+    """(actual value, desired value, concrete path in the desired body) for every owned exact field."""
+    for path in EXACT.get(kind, ()):
+        if "*" not in path:
+            yield _get(actual, path), _get(desired, path), path
+            continue
+        star = path.index("*")
+        head, tail = path[:star], path[star + 1 :]
+        for i, item in enumerate(_get(desired, head) or []):
+            other = _named(_get(actual, head), item)
+            yield _get(other, tail), _get(item, tail), head + (i,) + tail
+
+
+def _get(obj: Any, path) -> Any:
+    for step in path:
+        if isinstance(step, int):
+            obj = obj[step] if isinstance(obj, list) and step < len(obj) else None
+        else:
+            obj = obj.get(step) if isinstance(obj, Mapping) else None
+    return obj
+
+
+def _with_removals(actual: Any, desired: Any) -> Any:
+    """``desired`` plus a null for every map key only ``actual`` has (the patch then removes it)."""
+    if not isinstance(actual, Mapping):
+        return copy.deepcopy(desired)
+    if not isinstance(desired, Mapping):
+        return copy.deepcopy(desired)
+    body = {k: _with_removals(actual.get(k), v) for k, v in desired.items()}
+    for key in actual:
+        if key not in desired:
+            body[key] = None
+    return body
+
+
+def _patch_body(existing: dict, desired: dict, kind: str) -> dict:
+    body = copy.deepcopy(desired)
+    for actual, wanted, path in _exact_pairs(existing, desired, kind):
+        if _same(actual, wanted):
+            continue
+        target = body
+        for step in path[:-1]:
+            target = target[step] if isinstance(step, int) else target.setdefault(step, {})
+        target[path[-1]] = _with_removals(actual, wanted) if wanted is not None else None
+    body["metadata"]["resourceVersion"] = (existing.get("metadata") or {}).get("resourceVersion")
+    return body
+
+
+def out_of_date(actual: Any, desired: dict, kind: str) -> bool:
+    """Whether ``actual`` lacks a field the manifest sets (rule 2) or differs in an owned exact field (rule 5)."""
+    return drifted(actual, desired) or any(not _same(a, d) for a, d, _ in _exact_pairs(actual, desired, kind))
 
 
 def owned_by(labels: Mapping[str, str]) -> Callable[[dict], bool]:
@@ -107,14 +229,13 @@ def reconcile_managed(objects: list[ManagedObject], *, owned: Callable[[dict], b
             raise ManagedObjectOwnership(obj.kind)
         found.append(existing)
     writes = 0
+    written: list[ManagedObject] = []
     for obj, existing in zip(objects, found):
         try:
             if existing is None:
                 obj.create(obj.desired)
-            elif drifted(existing, obj.desired):
-                body = copy.deepcopy(obj.desired)
-                body["metadata"]["resourceVersion"] = (existing.get("metadata") or {}).get("resourceVersion")
-                obj.patch(body)
+            elif out_of_date(existing, obj.desired, obj.kind):
+                obj.patch(_patch_body(existing, obj.desired, obj.kind))
             else:
                 continue
         except ApiException as exc:
@@ -122,8 +243,37 @@ def reconcile_managed(objects: list[ManagedObject], *, owned: Callable[[dict], b
                 raise ManagedObjectConflict(obj.kind) from None
             raise
         writes += 1
+        written.append(obj)
+    for obj, existing in zip(objects, found):
+        inputs = [w for w in written if w.kind in obj.restart_for]
+        if existing is None or not inputs:
+            continue  # a workload created now starts on the current inputs; nothing to reload otherwise
+        writes += _restart(obj, inputs)
     for obj in objects:
         now = _read(obj)
-        if now is None or not owned(now) or drifted(now, obj.desired):
+        if now is None or not owned(now) or out_of_date(now, obj.desired, obj.kind):
             raise ManagedObjectConflict(obj.kind)
     return writes
+
+
+def _restart(workload: ManagedObject, inputs: list[ManagedObject]) -> int:
+    """Rule 6: a new pod-template annotation from the repaired inputs' resource versions, guarded like any patch."""
+    versions = []
+    for obj in inputs:
+        now = _read(obj)
+        versions.append(f"{obj.kind}={((now or {}).get('metadata') or {}).get('resourceVersion')}")
+    current = _read(workload)
+    if current is None:
+        raise ManagedObjectConflict(workload.kind)
+    digest = hashlib.sha256("\n".join(sorted(versions)).encode()).hexdigest()[:16]
+    body = {
+        "metadata": {"resourceVersion": (current.get("metadata") or {}).get("resourceVersion")},
+        "spec": {"template": {"metadata": {"annotations": {RESTART_ANNOTATION: digest}}}},
+    }
+    try:
+        workload.patch(body)
+    except ApiException as exc:
+        if exc.status == 409:
+            raise ManagedObjectConflict(workload.kind) from None
+        raise
+    return 1

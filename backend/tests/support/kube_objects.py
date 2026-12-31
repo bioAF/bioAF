@@ -3,7 +3,7 @@
 Clients are built from method names the way the Kubernetes Python client names them (``read_namespaced_role``,
 ``create_cluster_role``, ``patch_namespaced_daemon_set``, ...), taking positional or keyword arguments. Objects are
 stored as plain dicts by (Kind, namespace, name) with a ``metadata.resourceVersion`` the store advances on every
-write; a patch merges maps and replaces lists, and is refused with HTTP 409 when its body names a resourceVersion
+write; a patch merges maps (a null value removes the key, as a merge patch does) and replaces lists, and is refused with HTTP 409 when its body names a resourceVersion
 other than the stored one (the API server's optimistic concurrency). A read returns a copy (``KubeObject``: a dict
 that also answers attribute reads such as ``obj.metadata.labels``). Every call is recorded as (verb, Kind, name).
 
@@ -60,13 +60,24 @@ class KubeObject(dict):
         return KubeObject(value) if isinstance(value, dict) else value
 
 
+def _pruned(value: Any) -> Any:
+    """A replaced value without its null map entries (a strategic merge removes those keys inside list items too)."""
+    if isinstance(value, dict):
+        return {k: _pruned(v) for k, v in value.items() if v is not None}
+    if isinstance(value, list):
+        return [_pruned(v) for v in value]
+    return copy.deepcopy(value)
+
+
 def _merge(stored: dict, patch: dict) -> dict:
     merged = copy.deepcopy(stored)
     for key, value in patch.items():
-        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+        if value is None:
+            merged.pop(key, None)
+        elif isinstance(value, dict) and isinstance(merged.get(key), dict):
             merged[key] = _merge(merged[key], value)
         else:
-            merged[key] = copy.deepcopy(value)
+            merged[key] = _pruned(value)
     return merged
 
 
@@ -75,7 +86,7 @@ class KubeObjects:
         self.objects: dict[tuple[str, str | None, str], dict] = {}
         self.calls: list[tuple[str, str, str]] = []
         self.status = SimpleNamespace(
-            desired_number_scheduled=0, updated_number_scheduled=0, number_ready=0, observed_generation=1
+            desired_number_scheduled=0, updated_number_scheduled=0, number_ready=0, observed_generation=None
         )
         self.foreign_daemon_sets: list = []
         self.on_write: Callable[[str, str, str, dict], None] | None = None
@@ -118,7 +129,11 @@ class KubeObjects:
                 raise ApiException(status=404, reason="Not Found")
             found = KubeObject(copy.deepcopy(self.objects[key]))
             if kind == "DaemonSet":
-                found.status = self.status
+                # The DaemonSet controller: caught up with every write unless a test pins observed_generation.
+                status = copy.copy(self.status)
+                if status.observed_generation is None:
+                    status.observed_generation = int(found["metadata"].get("generation") or 0)
+                found.status = status
             return found
         self.calls.append((verb, kind, name))
         if verb == "create":

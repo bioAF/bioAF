@@ -309,6 +309,8 @@ def _apply_log_collector(handle, admission, manifests: dict) -> bool:
             lambda: apps.read_namespaced_daemon_set(lc.NAME, ns),
             lambda b: apps.create_namespaced_daemon_set(ns, b),
             lambda b: apps.patch_namespaced_daemon_set(lc.NAME, ns, b),
+            # A repaired configuration or identity reaches the running collector (review round 2, finding 7).
+            restart_for=frozenset({"ConfigMap", "ServiceAccount"}),
         ),
     ]
     owned = managed_objects.owned_by({"bioaf.io/managed": "true", "bioaf.io/component": lc.COMPONENT})
@@ -1264,6 +1266,7 @@ class KubernetesComputeProvider(ComputeProvider):
                 lambda: apps_v1.read_namespaced_deployment(name=name, namespace=ns),
                 lambda b: apps_v1.create_namespaced_deployment(namespace=ns, body=b),
                 lambda b: apps_v1.patch_namespaced_deployment(name=name, namespace=ns, body=b),
+                restart_for=frozenset({"ServiceAccount"}),  # a repaired identity reaches the running autoscaler
             ),
         ]
         owned = managed_objects.owned_by({"bioaf.io/managed": "true"})

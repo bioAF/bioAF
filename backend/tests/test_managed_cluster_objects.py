@@ -96,7 +96,9 @@ async def test_changed_collector_content_under_the_same_revision_is_restored(clu
     wanted = copy.deepcopy(stored["data"])
     stored["data"]["fluent-bit.conf"] = stored["data"]["fluent-bit.conf"].replace("auto_create_group false", "")
     _, collector = await _pass(cluster)
-    assert cluster.writes() == [("patch", "ConfigMap", lc.NAME)]
+    # Owner-approved change (review round 2, finding 7): the restored configuration also restarts the collector's
+    # pods (a new pod-template annotation), so the running collector loads it; a ConfigMap patch alone did not.
+    assert cluster.writes() == [("patch", "ConfigMap", lc.NAME), ("patch", "DaemonSet", lc.NAME)]
     assert cluster.get("ConfigMap", lc.NAMESPACE, lc.NAME)["data"] == wanted
     assert collector.changed and collector.state is ClusterComponentState.CURRENT
 
