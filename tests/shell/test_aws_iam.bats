@@ -94,6 +94,22 @@ case "$*" in
     *"describe-instances"*"--instance-ids"*VpcId*) echo vpc-app ;;
     *describe-instances*) if [ "${FAKE_EXISTING:-0}" = 1 ]; then echo i-app; else echo None; fi ;;
     *"run-instances"*) echo i-new ;;
+    # CloudWatch Logs groups. FAKE_LOG_GROUPS: unset (none exist), owned (this installation's, 90-day retention),
+    # foreign (same name, another tag) or unretained (this installation's, never expiring). Created groups are
+    # remembered in $TEST_DIR/groups.
+    *"logs describe-log-groups"*) name=""; prev=""; for arg in "$@"; do [ "$prev" = --log-group-name-prefix ] && name="$arg"; prev="$arg"; done
+        if [ -n "${FAKE_LOG_GROUPS:-}" ] || grep -qxF "$name" "$TEST_DIR/groups" 2>/dev/null; then
+            case "$*" in
+                *retentionInDays*) if grep -qxF "$name" "$TEST_DIR/groups" 2>/dev/null; then cat "$TEST_DIR/retention-$(basename "$name")" 2>/dev/null || echo None
+                    elif [ "${FAKE_LOG_GROUPS:-}" = unretained ]; then echo None; else echo 90; fi ;;
+                *) echo "$name" ;;
+            esac
+        fi ;;
+    *"logs create-log-group"*) [ "${FAKE_CREATE_GROUP_FAIL:-0}" = 1 ] && { echo "AccessDeniedException" >&2; exit 254; }
+        prev=""; for arg in "$@"; do [ "$prev" = --log-group-name ] && echo "$arg" >> "$TEST_DIR/groups"; prev="$arg"; done ;;
+    *"logs put-retention-policy"*) prev=""; name=""; days=""; for arg in "$@"; do [ "$prev" = --log-group-name ] && name="$arg"; [ "$prev" = --retention-in-days ] && days="$arg"; prev="$arg"; done
+        echo "$days" > "$TEST_DIR/retention-$(basename "$name")" ;;
+    *"logs list-tags-for-resource"*) if [ "${FAKE_LOG_GROUPS:-}" = foreign ]; then echo 999999999999-us-west-1; else echo 123456789012-us-west-1; fi ;;
 esac
 exit 0
 STUB
@@ -277,4 +293,77 @@ app_policies=(bioaf-app-access-core bioaf-app-access-control bioaf-app-access-ro
     [[ "$output" == *"AccessDeniedException"* ]]
     [ -z "$(calls 'iam attach-role-policy --role-name bioaf-app')" ]
     [ -z "$(calls 'iam delete-role-policy --role-name bioaf-app')" ]
+}
+
+# ---------------------------------------------------------------------------
+# CloudWatch Logs groups (plan step 12): the installer alone creates this installation's application and workload
+# groups, tags them and sets a 30-day retention on creation; an existing group of this installation keeps its own
+# retention; a same-named group of anything else is never adopted.
+# ---------------------------------------------------------------------------
+
+groups_app="/bioaf/123456789012-us-west-1/application"
+groups_work="/bioaf/123456789012-us-west-1/workload"
+
+@test "a fresh install creates both log groups with the ownership tag and a 30-day retention" {
+    answers n
+    run bash "$REPO/install-aws.sh" </dev/null
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    for name in "$groups_app" "$groups_work"; do
+        [ -n "$(calls "logs create-log-group --region us-west-1 --log-group-name $name --tags bioaf:installation=123456789012-us-west-1")" ]
+        [ -n "$(calls "logs put-retention-policy --region us-west-1 --log-group-name $name --retention-in-days 30")" ]
+    done
+    # Before the app's policies are attached, so host logging works from the first boot.
+    [ "$(line_of 'logs create-log-group')" -lt "$(line_of 'attach-role-policy --role-name bioaf-app')" ]
+}
+
+@test "an existing group of this installation keeps its own retention" {
+    answers n
+    FAKE_LOG_GROUPS=owned run bash "$REPO/install-aws.sh" </dev/null
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [ -z "$(calls 'logs create-log-group')" ]
+    [ -z "$(calls 'logs put-retention-policy')" ]
+}
+
+@test "an existing never-expiring group of this installation is not given a retention" {
+    answers n
+    FAKE_LOG_GROUPS=unretained run bash "$REPO/install-aws.sh" </dev/null
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [ -z "$(calls 'logs put-retention-policy')" ]
+}
+
+@test "a same-named group of another installation is never adopted" {
+    answers n
+    FAKE_LOG_GROUPS=foreign run bash "$REPO/install-aws.sh" </dev/null
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"$groups_app"* && "$output" == *"not this installation"* ]] || { echo "$output"; return 1; }
+    [ -z "$(calls 'logs create-log-group')" ]
+    [ -z "$(calls 'logs put-retention-policy')" ]
+    [ -z "$(calls 'iam attach-role-policy --role-name bioaf-app')" ]
+}
+
+@test "a group that could not be created stops the install before the app's policies are attached" {
+    answers n
+    FAKE_CREATE_GROUP_FAIL=1 run bash "$REPO/install-aws.sh" </dev/null
+    [ "$status" -ne 0 ]
+    [ -z "$(calls 'iam attach-role-policy --role-name bioaf-app')" ]
+}
+
+@test "reconcile lists the log groups and creates the missing ones only after confirmation" {
+    answers n
+    FAKE_EXISTING=1 run bash "$REPO/install-aws.sh" --reconcile-permissions </dev/null
+    [[ "$output" == *"$groups_app"* && "$output" == *"$groups_work"* ]]
+    [ -z "$(calls 'logs create-log-group')" ]
+    answers y
+    FAKE_EXISTING=1 run bash "$REPO/install-aws.sh" --reconcile-permissions </dev/null
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [ -n "$(calls "logs create-log-group --region us-west-1 --log-group-name $groups_work")" ]
+    [ "$(line_of 'logs create-log-group')" -lt "$(line_of 'attach-role-policy --role-name bioaf-app')" ]
+}
+
+@test "the collector policy is created with the others" {
+    answers n
+    run bash "$REPO/install-aws.sh" </dev/null
+    [ -n "$(calls 'iam create-policy --policy-name bioaf-role-workload-log-collector')" ]
+    # Never attached to the app role.
+    [ -z "$(calls 'iam attach-role-policy --role-name bioaf-app --policy-arn arn:aws:iam::123456789012:policy/bioaf-role-workload-log-collector')" ]
 }

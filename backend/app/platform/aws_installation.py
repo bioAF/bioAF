@@ -58,3 +58,22 @@ def iam_paths_from_state(state: dict) -> dict[str, dict[str, str]]:
             if attributes.get("name") and attributes.get("path"):
                 paths[kind][attributes["name"]] = attributes["path"]
     return paths
+
+
+# This installation's CloudWatch Logs groups (plan step 12). Only the installer creates them, tags them with the
+# ownership tag and sets their retention; ``installer/aws_iam.sh`` (aws_iam_log_group) and the AWS compute
+# module's ``workload_log_group`` local name them by the same rule.
+LOG_GROUP_KINDS = ("application", "workload")
+
+
+def log_group_name(account_id: str | None, region: str | None, kind: str) -> str | None:
+    """``/bioaf/<installation>/<kind>``, or None before the account and region are known."""
+    if kind not in LOG_GROUP_KINDS:
+        raise ValueError(f"Unknown log group kind {kind!r}.")
+    installation = installation_id(account_id, region)
+    return f"/bioaf/{installation}/{kind}" if installation else None
+
+
+def log_group_arn(account_id: str | None, region: str | None, kind: str) -> str | None:
+    name = log_group_name(account_id, region, kind)
+    return f"arn:aws:logs:{region}:{account_id}:log-group:{name}" if name else None

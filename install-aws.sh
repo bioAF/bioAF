@@ -325,7 +325,8 @@ CALLER_ARN="$(aws sts get-caller-identity --query Arn --output text)"
 # reconciliation (security plan 04B). Loaded once credentials work, like the later helpers.
 bioaf_load_helper installer/aws_iam.sh required aws_iam_installation_id aws_iam_policy_document \
     aws_iam_ensure_policies aws_iam_put_app_policy aws_iam_owned_roles aws_iam_owned_profiles \
-    aws_iam_owned_ec2 aws_iam_tag_resources aws_iam_claim aws_iam_legacy_work_node_roles || exit 1
+    aws_iam_owned_ec2 aws_iam_tag_resources aws_iam_claim aws_iam_legacy_work_node_roles aws_iam_log_group \
+    aws_iam_ensure_log_groups || exit 1
 step "Authenticated as ${CALLER_ARN}" -- true
 note "Account: ${ACCOUNT_ID}"
 
@@ -417,6 +418,9 @@ if [ "$RECONCILE_PERMISSIONS" = yes ]; then
     sed 's/^/    /' "$RECONCILE_PROFILES"
     echo "  EC2 resources to tag ($(grep -c . "$RECONCILE_EC2" || true)):"
     sed 's/^/    /' "$RECONCILE_EC2"
+    echo "  Log groups to create or verify (never adopted if another installation's):"
+    echo "    $(aws_iam_log_group "$ACCOUNT_ID" "$REGION" application)"
+    echo "    $(aws_iam_log_group "$ACCOUNT_ID" "$REGION" workload)"
     echo ""
     echo "  Review the lists: anything here becomes this installation's to change and clean up."
     read -rp "  Apply? [y/N] " reconcile_answer || true
@@ -427,6 +431,8 @@ if [ "$RECONCILE_PERMISSIONS" = yes ]; then
     fi
     step "Create or update bioAF's managed policies and the role boundary" -- \
         aws_iam_ensure_policies "$ACCOUNT_ID" "$REGION" "$APP_VPC" "$VPC_ID" "$RECONCILE_ROLES"
+    step "Create or verify this installation's log groups" -- \
+        aws_iam_ensure_log_groups "$ACCOUNT_ID" "$REGION"
     step "Bound and tag bioAF's roles, tag its profiles, EC2 resources and the app VM" -- \
         aws_iam_claim "$ACCOUNT_ID" "$REGION" "$RECONCILE_ROLES" "$RECONCILE_PROFILES" "$RECONCILE_EC2" "$APP_VM"
     step "Attach the narrowed ${APP_ROLE_NAME} policies and remove the starter policy" -- \
@@ -578,6 +584,8 @@ fi
 # its own role or the boundary.
 step "Create or update bioAF's managed policies and the role boundary" -- \
     aws_iam_ensure_policies "$ACCOUNT_ID" "$REGION" "$VPC_ID" "$VPC_ID"
+step "Create or verify this installation's log groups" -- \
+    aws_iam_ensure_log_groups "$ACCOUNT_ID" "$REGION"
 step "Attach the ${APP_ROLE_NAME} policies" -- \
     aws_iam_put_app_policy "$ACCOUNT_ID" "$REGION" "$VPC_ID" "$VPC_ID" "$APP_ROLE_NAME"
 

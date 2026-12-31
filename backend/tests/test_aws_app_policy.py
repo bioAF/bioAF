@@ -30,6 +30,7 @@ ALL_POLICIES = (
     "bioaf-role-s3-readonly",
     "bioaf-role-cluster-autoscaler",
     "bioaf-role-image-build",
+    "bioaf-role-workload-log-collector",
     *APP_POLICIES,
 )
 ID = f"{A}-{R}"

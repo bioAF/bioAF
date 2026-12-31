@@ -11,7 +11,8 @@
 #   bioaf-app-created-role-boundary
 #                              the permissions boundary on every role the app creates
 #   bioaf-role-s3-readwrite / bioaf-role-s3-readonly / bioaf-role-cluster-autoscaler /
-#   bioaf-role-image-build     the only customer policies the app may attach to its roles
+#   bioaf-role-image-build / bioaf-role-workload-log-collector
+#                              the only customer policies the app may attach to its roles
 #
 # The app cannot write a role policy itself (no iam:PutRolePolicy): an app-created role can hold
 # only AWS's EKS policies and the bioaf-role-* policies above, capped by the boundary, which carries
@@ -30,13 +31,19 @@
 # aws_iam_ensure_policies ACCOUNT REGION APP_VPC DEFAULT_VPC
 #                                          create or update every document (the boundary first)
 
-AWS_IAM_POLICIES="bioaf-app-created-role-boundary bioaf-role-s3-readwrite bioaf-role-s3-readonly bioaf-role-cluster-autoscaler bioaf-role-image-build bioaf-app-access-core bioaf-app-access-control bioaf-app-access-roles bioaf-app-access-services"
+AWS_IAM_POLICIES="bioaf-app-created-role-boundary bioaf-role-s3-readwrite bioaf-role-s3-readonly bioaf-role-cluster-autoscaler bioaf-role-image-build bioaf-role-workload-log-collector bioaf-app-access-core bioaf-app-access-control bioaf-app-access-roles bioaf-app-access-services"
 AWS_IAM_APP_POLICIES="bioaf-app-access-core bioaf-app-access-control bioaf-app-access-roles bioaf-app-access-services"
 
 aws_iam_installation_id() { printf '%s-%s' "$1" "$2"; }
 aws_iam_policy_arn() { printf 'arn:aws:iam::%s:policy/%s' "$1" "$2"; }
 aws_iam_boundary_name() { printf 'bioaf-app-created-role-boundary'; }
 aws_iam_boundary_arn() { aws_iam_policy_arn "$1" "$(aws_iam_boundary_name)"; }
+# aws_iam_log_group ACCOUNT REGION KIND: this installation's application or workload log group
+# (backend/app/platform/aws_installation.py log_group_name).
+aws_iam_log_group() {
+    case "$3" in application | workload) ;; *) return 1 ;; esac
+    printf '/bioaf/%s/%s' "$(aws_iam_installation_id "$1" "$2")" "$3"
+}
 
 aws_iam_policy_document() {
     local name="$1" a="$2" r="$3" vpc="${4:-}" dvpc="${5:-}" legacy="${6:-}" id ec2 owned tagged retag share logdel
@@ -71,6 +78,7 @@ aws_iam_policy_document() {
 {"Sid":"ImagesPush","Effect":"Allow","Action":["ecr:InitiateLayerUpload","ecr:UploadLayerPart","ecr:CompleteLayerUpload","ecr:PutImage","ecr:CreateRepository"],"Resource":"arn:aws:ecr:${r}:${a}:repository/bioaf-*"},
 {"Sid":"Data","Effect":"Allow","Action":"s3:*","Resource":["arn:aws:s3:::bioaf-*","arn:aws:s3:::bioaf-*/*"],"Condition":{"StringEquals":{"aws:ResourceAccount":"${a}"}}},
 {"Sid":"BuildLogs","Effect":"Allow","Action":["logs:CreateLogGroup","logs:CreateLogStream","logs:PutLogEvents"],"Resource":["arn:aws:logs:${r}:${a}:log-group:/aws/codebuild/bioaf-*","arn:aws:logs:${r}:${a}:log-group:/aws/codebuild/bioaf-*:*"]},
+{"Sid":"WorkloadLogs","Effect":"Allow","Action":["logs:CreateLogStream","logs:PutLogEvents"],"Resource":["arn:aws:logs:${r}:${a}:log-group:/bioaf/${id}/workload","arn:aws:logs:${r}:${a}:log-group:/bioaf/${id}/workload:log-stream:*"]},
 {"Sid":"DenyUnownedInstances","Effect":"Deny","Action":["ec2:TerminateInstances","ec2:StopInstances"],"Resource":"*","Condition":{"StringNotEquals":{"aws:ResourceTag/bioaf:installation":"${id}"}}},
 {"Sid":"DenyUnownedStorage","Effect":"Deny","Action":["ec2:DeleteVolume","ec2:DeleteSnapshot"],"Resource":"*","Condition":{"StringNotEquals":{"aws:ResourceTag/bioaf:installation":"${id}","aws:ResourceTag/ebs.csi.aws.com/cluster":"true"}}},
 {"Sid":"DenyUnownedImageRemoval","Effect":"Deny","Action":"ec2:DeregisterImage","Resource":"*","Condition":{"StringNotEquals":{"aws:ResourceTag/bioaf:installation":"${id}"}}},
@@ -101,6 +109,15 @@ JSON
 {"Sid":"Discover","Effect":"Allow","Action":["autoscaling:DescribeAutoScalingGroups","autoscaling:DescribeAutoScalingInstances","autoscaling:DescribeLaunchConfigurations","autoscaling:DescribeScalingActivities","autoscaling:DescribeTags","ec2:DescribeImages","ec2:DescribeInstanceTypes","ec2:DescribeLaunchTemplateVersions","ec2:GetInstanceTypesFromInstanceRequirements"],"Resource":"*"},
 {"Sid":"NodeGroups","Effect":"Allow","Action":"eks:DescribeNodegroup","Resource":"arn:aws:eks:${r}:${a}:nodegroup/\${aws:PrincipalTag/bioaf:cluster}/*"},
 {"Sid":"Scale","Effect":"Allow","Action":["autoscaling:SetDesiredCapacity","autoscaling:TerminateInstanceInAutoScalingGroup"],"Resource":"*","Condition":{"StringEquals":{"aws:ResourceTag/k8s.io/cluster-autoscaler/enabled":"true","aws:ResourceTag/eks:cluster-name":"\${aws:PrincipalTag/bioaf:cluster}"}}}
+]}
+JSON
+        ;;
+    bioaf-role-workload-log-collector)
+        # The EKS head-container collector (its own IRSA role): new streams and events in this installation's
+        # workload group only. It never creates the group or changes its retention (the installer owns both).
+        cat <<JSON
+{"Version":"2012-10-17","Statement":[
+{"Sid":"WorkloadStreams","Effect":"Allow","Action":["logs:CreateLogStream","logs:PutLogEvents"],"Resource":["arn:aws:logs:${r}:${a}:log-group:/bioaf/${id}/workload","arn:aws:logs:${r}:${a}:log-group:/bioaf/${id}/workload:log-stream:*"]}
 ]}
 JSON
         ;;
@@ -187,6 +204,7 @@ JSON
 {"Sid":"AttachRunner","Effect":"Allow","Action":"iam:AttachRolePolicy","Resource":["${iam}:role/bioaf/bioaf-*-runner-*","${iam}:role/bioaf-*-runner-*"],"Condition":{${bounded},"ArnEquals":{"iam:PolicyARN":["${iam}:policy/bioaf-role-s3-readwrite","${iam}:policy/bioaf-role-s3-readonly"]}}},
 {"Sid":"AttachWorkNode","Effect":"Allow","Action":"iam:AttachRolePolicy","Resource":["${iam}:role/bioaf/bioaf-work-node-*","${iam}:role/bioaf-work-node-*"],"Condition":{${bounded},"ArnEquals":{"iam:PolicyARN":["${iam}:policy/bioaf-role-s3-readwrite"]}}},
 {"Sid":"AttachAutoscaler","Effect":"Allow","Action":"iam:AttachRolePolicy","Resource":["${iam}:role/bioaf/bioaf-*-cluster-autoscaler","${iam}:role/bioaf-*-cluster-autoscaler"],"Condition":{${bounded},"ArnEquals":{"iam:PolicyARN":["${iam}:policy/bioaf-role-cluster-autoscaler"]}}},
+{"Sid":"AttachLogCollector","Effect":"Allow","Action":"iam:AttachRolePolicy","Resource":"${iam}:role/bioaf/bioaf-*-workload-log-collector","Condition":{${bounded},"ArnEquals":{"iam:PolicyARN":["${iam}:policy/bioaf-role-workload-log-collector"]}}},
 {"Sid":"AttachBuild","Effect":"Allow","Action":"iam:AttachRolePolicy","Resource":["${iam}:role/bioaf/bioaf-codebuild-image-build","${iam}:role/bioaf-codebuild-image-build"],"Condition":{${bounded},"ArnEquals":{"iam:PolicyARN":["${iam}:policy/bioaf-role-image-build"]}}},
 {"Sid":"RoleManageNew","Effect":"Allow","Action":["iam:DetachRolePolicy","iam:DeleteRolePolicy","iam:DeleteRole","iam:TagRole","iam:UntagRole","iam:UpdateRoleDescription"],"Resource":"${iam}:role/bioaf/*"},
 {"Sid":"RoleManageOwned","Effect":"Allow","Action":["iam:DetachRolePolicy","iam:DeleteRolePolicy","iam:DeleteRole","iam:TagRole","iam:UntagRole","iam:UpdateRoleDescription"],"Resource":"${iam}:role/bioaf-*","Condition":{${owned}}},
@@ -196,11 +214,14 @@ JSON
 JSON
         ;;
     bioaf-app-access-services)
+        id="$(aws_iam_installation_id "$a" "$r")"
         cat <<JSON
 {"Version":"2012-10-17","Statement":[
 {"Sid":"Images","Effect":"Allow","Action":["ecr:CreateRepository","ecr:BatchGetImage","ecr:GetDownloadUrlForLayer","ecr:ListImages","ecr:TagResource"],"Resource":"arn:aws:ecr:${r}:${a}:repository/bioaf-*"},
 {"Sid":"Builds","Effect":"Allow","Action":["codebuild:CreateProject","codebuild:UpdateProject","codebuild:DeleteProject","codebuild:StartBuild","codebuild:StopBuild"],"Resource":"arn:aws:codebuild:${r}:${a}:project/bioaf-*"},
 {"Sid":"BuildLogs","Effect":"Allow","Action":["logs:GetLogEvents","logs:FilterLogEvents"],"Resource":["arn:aws:logs:${r}:${a}:log-group:/aws/codebuild/bioaf-*","arn:aws:logs:${r}:${a}:log-group:/aws/codebuild/bioaf-*:*"]},
+{"Sid":"ApplicationLogs","Effect":"Allow","Action":["logs:CreateLogStream","logs:PutLogEvents"],"Resource":["arn:aws:logs:${r}:${a}:log-group:/bioaf/${id}/application","arn:aws:logs:${r}:${a}:log-group:/bioaf/${id}/application:log-stream:*"]},
+{"Sid":"WorkloadLogsRead","Effect":"Allow","Action":"logs:FilterLogEvents","Resource":["arn:aws:logs:${r}:${a}:log-group:/bioaf/${id}/workload","arn:aws:logs:${r}:${a}:log-group:/bioaf/${id}/workload:*"]},
 {"Sid":"ControlPlaneLogGroup","Effect":"Allow","Action":["logs:CreateLogGroup","logs:PutRetentionPolicy","logs:DeleteRetentionPolicy","logs:TagResource","logs:UntagResource","logs:ListTagsForResource","logs:TagLogGroup","logs:UntagLogGroup","logs:ListTagsLogGroup"],"Resource":["arn:aws:logs:${r}:${a}:log-group:/aws/eks/bioaf-*/cluster","arn:aws:logs:${r}:${a}:log-group:/aws/eks/bioaf-*/cluster:*"]},
 {"Sid":"QuotaObservation","Effect":"Allow","Action":"servicequotas:GetServiceQuota","Resource":["arn:aws:servicequotas:${r}:${a}:ec2/L-1216C47A","arn:aws:servicequotas:${r}:${a}:ec2/L-34B43A08","arn:aws:servicequotas:${r}:${a}:ebs/L-7A658B76","arn:aws:servicequotas:${r}:${a}:ebs/L-D18FCD1D"]},
 {"Sid":"UsageMetrics","Effect":"Allow","Action":"cloudwatch:GetMetricData","Resource":"*","Condition":{"StringEquals":{"aws:RequestedRegion":"${r}"}}},
@@ -389,4 +410,51 @@ aws_iam_claim() {
     if [ -n "$vm" ]; then
         aws ec2 create-tags --region "$r" --resources "$vm" --tags "Key=bioaf:installation,Value=${id}" || return 1
     fi
+}
+
+# Retention, in days, of a log group the installer creates. An existing group keeps whatever an operator set.
+AWS_IAM_LOG_RETENTION_DAYS=30
+
+# aws_iam_ensure_log_group ACCOUNT REGION KIND
+#     Create this installation's KIND log group (application or workload) tagged with the ownership tag and the
+#     default retention, or verify an existing one is this installation's. A same-named group with another tag (or
+#     none) is never adopted: the call fails and nothing is changed. An existing group's retention is never
+#     shortened or replaced. Verified by reading back the tag (and, for a group created here, its retention).
+aws_iam_ensure_log_group() {
+    local a="$1" r="$2" kind="$3" id name arn found created="" tag retention
+    id="$(aws_iam_installation_id "$a" "$r")"
+    name="$(aws_iam_log_group "$a" "$r" "$kind")" || return 1
+    arn="arn:aws:logs:${r}:${a}:log-group:${name}"
+    found="$(aws logs describe-log-groups --region "$r" --log-group-name-prefix "$name" \
+        --query "logGroups[?logGroupName=='${name}'].logGroupName" --output text)" || return 1
+    if [ -z "$found" ] || [ "$found" = None ]; then
+        # A create that races another one fails with ResourceAlreadyExists; the tag readback below decides then.
+        aws logs create-log-group --region "$r" --log-group-name "$name" --tags "bioaf:installation=${id}" \
+            || echo "  Could not create the log group ${name}; checking whether it exists." >&2
+        created=yes
+    fi
+    tag="$(aws logs list-tags-for-resource --region "$r" --resource-arn "$arn" \
+        --query 'tags."bioaf:installation"' --output text 2>/dev/null)" || tag=""
+    if [ "$tag" != "$id" ]; then
+        if [ -n "$created" ] && [ -z "$tag" ]; then
+            echo "  The log group ${name} could not be created or read, so nothing else was changed." >&2
+        else
+            echo "  The log group ${name} exists but is not this installation's (bioaf:installation=${tag:-none}), so it was not used and nothing else was changed." >&2
+        fi
+        return 1
+    fi
+    [ -n "$created" ] || return 0
+    aws logs put-retention-policy --region "$r" --log-group-name "$name" \
+        --retention-in-days "$AWS_IAM_LOG_RETENTION_DAYS" || return 1
+    retention="$(aws logs describe-log-groups --region "$r" --log-group-name-prefix "$name" \
+        --query "logGroups[?logGroupName=='${name}'].retentionInDays" --output text)" || return 1
+    if [ "$retention" != "$AWS_IAM_LOG_RETENTION_DAYS" ]; then
+        echo "  The log group ${name} did not report its ${AWS_IAM_LOG_RETENTION_DAYS}-day retention; retry the installer." >&2
+        return 1
+    fi
+}
+
+# aws_iam_ensure_log_groups ACCOUNT REGION: both of this installation's log groups.
+aws_iam_ensure_log_groups() {
+    aws_iam_ensure_log_group "$1" "$2" application && aws_iam_ensure_log_group "$1" "$2" workload
 }

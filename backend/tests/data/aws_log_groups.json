@@ -1,0 +1,21 @@
+{
+  "comment": "One naming rule for the installation's CloudWatch Logs groups, checked at the shell, Terraform and Python boundaries (installer/aws_iam.sh aws_iam_log_group, the AWS compute module's workload_log_group local, app.platform.aws_installation.log_group_name).",
+  "cases": [
+    {
+      "account": "123456789012",
+      "region": "us-west-1",
+      "application": "/bioaf/123456789012-us-west-1/application",
+      "workload": "/bioaf/123456789012-us-west-1/workload",
+      "application_arn": "arn:aws:logs:us-west-1:123456789012:log-group:/bioaf/123456789012-us-west-1/application",
+      "workload_arn": "arn:aws:logs:us-west-1:123456789012:log-group:/bioaf/123456789012-us-west-1/workload"
+    },
+    {
+      "account": "043671579834",
+      "region": "ap-southeast-3",
+      "application": "/bioaf/043671579834-ap-southeast-3/application",
+      "workload": "/bioaf/043671579834-ap-southeast-3/workload",
+      "application_arn": "arn:aws:logs:ap-southeast-3:043671579834:log-group:/bioaf/043671579834-ap-southeast-3/application",
+      "workload_arn": "arn:aws:logs:ap-southeast-3:043671579834:log-group:/bioaf/043671579834-ap-southeast-3/workload"
+    }
+  ]
+}
