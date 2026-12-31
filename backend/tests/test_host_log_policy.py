@@ -106,3 +106,15 @@ def test_a_reserved_name_inside_the_message_is_still_an_application_record():
 def test_a_request_exports_its_method_and_status_never_its_target():
     out = policy.project("nginx", "stdout", '1.2.3.4 - - [x] "GET /a?token=s3cr3t HTTP/1.1" 404 1 "-" "-"')
     assert out == {"service": "nginx", "stream": "stdout", "event": "request", "method": "GET", "status": 404}
+
+
+def _pins(path: Path) -> set[str]:
+    import re
+
+    return set(re.findall(r"aws-for-fluent-bit@sha256:[0-9a-f]{64}", path.read_text()))
+
+
+def test_one_collector_image_pin_for_the_host_and_its_fixture():
+    host = _pins(REPO / "bioaf")
+    assert len(host) == 1
+    assert _pins(REPO / "tests/integration/host_logging/fluent_bit_fixture.sh") == host

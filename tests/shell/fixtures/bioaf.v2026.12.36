@@ -1,0 +1,2901 @@
+#!/usr/bin/env bash
+# bioAF Management Script
+# Usage: ./bioaf <command> [args]
+
+set -euo pipefail
+
+# ---------------------------------------------------------------------------
+# Paths
+# ---------------------------------------------------------------------------
+# BASH_SOURCE, not $0: the same when run, and still this checkout when sourced (the update-agent waiter).
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+COMPOSE_FILE="${BIOAF_COMPOSE_FILE:-$SCRIPT_DIR/docker/docker-compose.yml}"
+ENV_FILE="${BIOAF_ENV_FILE:-$SCRIPT_DIR/docker/.env}"
+
+DC="docker compose -f $COMPOSE_FILE --env-file $ENV_FILE"
+
+# --progress is a global docker compose flag; must precede the build subcommand.
+# Use the fancy TTY display when stdout is a real terminal, plain text otherwise.
+[ -t 1 ] && _progress="auto" || _progress="plain"
+DC_BUILD="docker compose --progress=$_progress -f $COMPOSE_FILE --env-file $ENV_FILE build"
+
+# Every image build goes through dc_build. It gives the build a value of its own for BIOAF_SECURITY_REFRESH, which
+# docker-compose.yml passes to the service images as SECURITY_REFRESH; their apt/apk upgrade layers consume it, so no
+# build (build, setup --local-build, or setup's fallback when no release image can be pulled) reuses a cached layer
+# with stale distribution packages.
+security_refresh_token() {
+    printf '%s-%s-%s' "$(date -u +%Y%m%dT%H%M%SZ)" "$$" "$RANDOM"
+}
+
+dc_build() {
+    BIOAF_SECURITY_REFRESH="$(security_refresh_token)" $DC_BUILD "$@"
+}
+DC_PULL="docker compose -f $COMPOSE_FILE --env-file $ENV_FILE pull"
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+red()    { printf '\033[0;31m%s\033[0m\n' "$*"; }
+green()  { printf '\033[0;32m%s\033[0m\n' "$*"; }
+yellow() { printf '\033[0;33m%s\033[0m\n' "$*"; }
+bold()   { printf '\033[1m%s\033[0m\n' "$*"; }
+
+# Structured per-step output helpers (step / maybe_step / warn / io_finish).
+# Sourced unconditionally so any command can use them, but io_init is only
+# called from commands that actually want the install-log + step UI
+# treatment (currently cmd_setup).
+if [ -f "$SCRIPT_DIR/installer/output.sh" ]; then
+    # shellcheck source=installer/output.sh
+    source "$SCRIPT_DIR/installer/output.sh"
+fi
+# Reconciliation of host files bioAF manages (the Ops Agent config).
+if [ -f "$SCRIPT_DIR/installer/deployments.sh" ]; then
+    # shellcheck source=installer/deployments.sh
+    source "$SCRIPT_DIR/installer/deployments.sh"
+fi
+if [ -f "$SCRIPT_DIR/installer/managed_file.sh" ]; then
+    # shellcheck source=installer/managed_file.sh
+    source "$SCRIPT_DIR/installer/managed_file.sh"
+fi
+# Optional bootstrap cloud identity, staged from the setup prefill into docker/.env (plan step 05).
+if [ -f "$SCRIPT_DIR/installer/cloud_identity.sh" ]; then
+    # shellcheck source=installer/cloud_identity.sh
+    source "$SCRIPT_DIR/installer/cloud_identity.sh"
+fi
+# The host python3 check. Sourced now, like the host I/O program below, so an update that checks out another
+# release keeps using the code this process started with.
+if [ -f "$SCRIPT_DIR/installer/host_prereqs.sh" ]; then
+    # shellcheck source=installer/host_prereqs.sh
+    source "$SCRIPT_DIR/installer/host_prereqs.sh"
+fi
+# HTTPS certificates (plan 03.5A): Let's Encrypt IP certificates and organization-CA uploads.
+if [ -f "$SCRIPT_DIR/installer/tls.sh" ]; then
+    # A plain assignment: a prefix assignment (VAR=x source ...) would last only while the file is read.
+    TLS_COMPOSE="$DC"
+    # shellcheck source=installer/tls.sh
+    source "$SCRIPT_DIR/installer/tls.sh"
+fi
+# The supported Ubuntu host policy and host OS maintenance commands (dec-sec step 00).
+if [ -f "$SCRIPT_DIR/installer/host_os_policy.sh" ] && [ -f "$SCRIPT_DIR/installer/host_os.sh" ]; then
+    # shellcheck source=installer/host_os_policy.sh
+    source "$SCRIPT_DIR/installer/host_os_policy.sh"
+    # shellcheck source=installer/host_os.sh
+    source "$SCRIPT_DIR/installer/host_os.sh"
+    if [ -f "$SCRIPT_DIR/installer/host_maintenance_steps.sh" ]; then
+        # shellcheck source=installer/host_maintenance_steps.sh
+        source "$SCRIPT_DIR/installer/host_maintenance_steps.sh"
+    fi
+fi
+# The host I/O program shared with the update agent, read now so an update that checks out another
+# release keeps using the code this process started with.
+HOST_IO_PY="$(cat "$SCRIPT_DIR/scripts/update_host_io.py" 2>/dev/null || true)"
+
+host_python_require() {
+    # The host python3 check (installer/host_prereqs.sh). Every command that runs python3 on the host calls
+    # this before it changes anything; commands that only reach the backend container (its own
+    # interpreter), and help, never do. Fails with a diagnostic on stderr.
+    if ! declare -F host_python_check >/dev/null; then
+        red "ERROR: installer/host_prereqs.sh is missing from this checkout, so python3 could not be checked." >&2
+        return 1
+    fi
+    host_python_check
+}
+
+wait_for_db() {
+    echo "Waiting for database to be ready..."
+    local retries=30
+    while [ $retries -gt 0 ]; do
+        if $DC exec -T db pg_isready -U bioaf -q 2>/dev/null; then
+            green "Database is ready."
+            return 0
+        fi
+        retries=$((retries - 1))
+        sleep 2
+    done
+    red "ERROR: Database did not become ready in time."
+    exit 1
+}
+
+slugify() {
+    echo "$1" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9]/-/g' | sed 's/--*/-/g' | sed 's/^-//;s/-$//'
+}
+
+get_access_url() {
+    # Try to detect the best URL for accessing the web UI.
+    # On a cloud VM the external IP is NAT'd and not visible to the OS, so we
+    # query the cloud's metadata server for it (GCE first, then EC2). Falling
+    # back to hostname -I would return the private IP, which is unroutable from
+    # the operator's browser.
+    local host=""
+
+    if is_gce; then
+        host=$(curl -sf -m 2 -H "Metadata-Flavor: Google" \
+            "http://169.254.169.254/computeMetadata/v1/instance/network-interfaces/0/access-configs/0/external-ip" \
+            2>/dev/null) || true
+    fi
+
+    # On EC2 the public IP is likewise not on the OS interface; read it from
+    # IMDSv2 (a session-token PUT first, then the public-ipv4 metadata key).
+    if [ -z "$host" ] && is_ec2; then
+        local imds_token
+        imds_token=$(curl -sf -m 2 -X PUT \
+            -H "X-aws-ec2-metadata-token-ttl-seconds: 60" \
+            "http://169.254.169.254/latest/api/token" 2>/dev/null) || true
+        if [ -n "$imds_token" ]; then
+            host=$(curl -sf -m 2 -H "X-aws-ec2-metadata-token: ${imds_token}" \
+                "http://169.254.169.254/latest/meta-data/public-ipv4" 2>/dev/null) || true
+        fi
+    fi
+
+    if [ -z "$host" ]; then
+        host=$(hostname -I 2>/dev/null | awk '{print $1}') || true
+    fi
+    if [ -z "$host" ]; then
+        host=$(ipconfig getifaddr en0 2>/dev/null) || true
+    fi
+    host=${host:-localhost}
+    echo "https://${host}"
+}
+
+is_gce() {
+    curl -sf -m 1 -H "Metadata-Flavor: Google" \
+        "http://169.254.169.254/computeMetadata/v1/project/project-id" \
+        >/dev/null 2>&1
+}
+
+is_ec2() {
+    # The IMDSv2 token PUT succeeds only on EC2; -m 1 keeps non-cloud hosts fast.
+    curl -sf -m 1 -X PUT \
+        -H "X-aws-ec2-metadata-token-ttl-seconds: 60" \
+        "http://169.254.169.254/latest/api/token" \
+        >/dev/null 2>&1
+}
+
+# The Ops Agent config bioAF manages, its validator, and the one config earlier releases installed
+# without a marker (v0.6.3 through v2026.11.21), recognized by its whole-file sha256.
+OPS_AGENT_CONFIG="/etc/google-cloud-ops-agent/config.yaml"
+OPS_AGENT_ENGINE="/opt/google-cloud-ops-agent/libexec/google_cloud_ops_agent_engine"
+OPS_AGENT_LEGACY_SHA256="c22d2ac0a7deaedcd683f0f37fea7f9f99e518d00b9e6a521d19cfd3d4235b2f"
+OPS_AGENT_DETAIL_DIR=""      # host-only; defaults to $SCRIPT_DIR/host-only (never a backend mount)
+OPS_AGENT_ACTIVE_WAIT=10     # seconds to wait for the agent's log collector after a restart
+
+ops_agent_validate() {
+    # Generate the agent's collector config from the candidate, as the service does at start.
+    local out status=0
+    out=$(mktemp -d)
+    sudo "$OPS_AGENT_ENGINE" -service=fluentbit -in "$1" -out "$out" -logs "$out" -state "$out" || status=$?
+    sudo rm -rf "$out"
+    return "$status"
+}
+
+ops_agent_activate() {
+    # Restart, then require the log collector to be running on the new config.
+    local waited=0
+    sudo systemctl restart google-cloud-ops-agent || return 1
+    until sudo systemctl is-active --quiet google-cloud-ops-agent-fluent-bit; do
+        [ "$waited" -ge "$OPS_AGENT_ACTIVE_WAIT" ] && return 1
+        sleep 1; waited=$((waited + 1))
+    done
+}
+
+effective_log_delivery() {
+    # The BIOAF_LOG_DELIVERY Compose will give the backend (selected Compose and env files and the
+    # caller's environment, resolved by Compose itself), lowercased and trimmed. Fails when Compose
+    # cannot render its configuration.
+    local rendered
+    rendered=$($DC config --format json 2>/dev/null) || return 1
+    printf '%s' "$rendered" | python3 -c '
+import json, sys
+env = json.load(sys.stdin).get("services", {}).get("backend", {}).get("environment") or {}
+print(str(env.get("BIOAF_LOG_DELIVERY") or "stdout").strip().lower())
+'
+}
+
+# The line an operator adds to their own agent config to declare that it reads no container logs.
+OPS_AGENT_NO_CONTAINER_LOGS_MARKER="# bioaf-log-delivery: no-container-logs"
+
+ops_agent_container_collection() {
+    # For direct delivery: prints none (verifiably no container collection), overlap (a bioAF config,
+    # which collects container logs), or unknown (anything else, including a config or directory that
+    # cannot be inspected). Deliberately an allowlist: whether an arbitrary agent config reads
+    # container logs is not decided here, so only an absent or comment-only config, or one the
+    # operator marked, counts as none.
+    local dir config
+    dir=$(dirname "$OPS_AGENT_CONFIG")
+    if [ ! -e "$dir" ] && [ -x "$(dirname "$dir")" ]; then echo none; return; fi
+    if [ ! -d "$dir" ] || [ ! -x "$dir" ]; then echo unknown; return; fi
+    if [ ! -e "$OPS_AGENT_CONFIG" ] && [ ! -L "$OPS_AGENT_CONFIG" ]; then echo none; return; fi
+    if ! config=$(sudo cat "$OPS_AGENT_CONFIG"); then echo unknown; return; fi
+    if printf '%s\n' "$config" | grep -q '^# bioaf-managed: ops-agent-config/' \
+        || [ "$(sudo cat "$OPS_AGENT_CONFIG" | _mf_sha256)" = "$OPS_AGENT_LEGACY_SHA256" ]; then
+        echo overlap; return
+    fi
+    if printf '%s\n' "$config" | grep -qxF "$OPS_AGENT_NO_CONTAINER_LOGS_MARKER"; then echo none; return; fi
+    if ! printf '%s\n' "$config" | grep -qvE '^[[:space:]]*(#.*)?$'; then echo none; return; fi
+    echo unknown
+}
+
+ensure_cloud_logging() {
+    # GCE only, stdout delivery only: install the Ops Agent if missing and reconcile its config with
+    # the one this release ships, so the backend's JSON stdout is parsed before it becomes the centralized route. Safe to
+    # call on every setup, start and update. Fails (non-zero) when the config could not be brought to
+    # this release's version: a custom file, a rejected candidate, or an agent that did not come back
+    # (the previous config is then restored). Never disables collection.
+    if ! is_gce; then
+        return 0
+    fi
+    host_python_require || return 1
+
+    # One centralized path (plan 22, D1). Direct delivery ships from the backend itself, so the host
+    # must not also collect its stdout: install and reconcile nothing, and refuse an agent that
+    # already reads container logs rather than ingest every backend record twice.
+    local delivery
+    if ! delivery=$(effective_log_delivery); then
+        red "Could not read the Compose configuration to find BIOAF_LOG_DELIVERY; the Ops Agent was not changed."
+        return 1
+    fi
+    case "$delivery" in
+        stdout) ;;
+        direct)
+            case "$(ops_agent_container_collection)" in
+                none) return 0 ;;
+                overlap)
+                    red "BIOAF_LOG_DELIVERY=direct, but the Ops Agent on this host also collects container logs ($OPS_AGENT_CONFIG), so every backend record would be ingested twice."
+                    red "Use BIOAF_LOG_DELIVERY=stdout, or remove container collection from the agent config." ;;
+                *)
+                    red "BIOAF_LOG_DELIVERY=direct, but the Ops Agent config ($OPS_AGENT_CONFIG) is not recognized or could not be inspected, so direct delivery was not accepted."
+                    red "If that config reads no container logs, add the line '$OPS_AGENT_NO_CONTAINER_LOGS_MARKER' to it; otherwise use BIOAF_LOG_DELIVERY=stdout." ;;
+            esac
+            return 1 ;;
+        *)
+            red "BIOAF_LOG_DELIVERY must be stdout or direct; the Ops Agent was not changed."
+            return 1 ;;
+    esac
+
+    if [ ! -x "$OPS_AGENT_ENGINE" ] && ! command -v google_cloud_ops_agent_engine &>/dev/null; then
+        local had_config=false
+        sudo test -e "$OPS_AGENT_CONFIG" && had_config=true
+        bold "Installing Google Cloud Ops Agent..."
+        curl -sSO https://dl.google.com/cloudagents/add-google-cloud-ops-agent-repo.sh
+        sudo bash add-google-cloud-ops-agent-repo.sh --also-install
+        rm -f add-google-cloud-ops-agent-repo.sh
+        # The package writes its own default config. bioAF installed the agent just now, so a config
+        # that was not there before is the package's, not the operator's: keep it aside and install
+        # bioAF's. An operator's config that predates the install is still never replaced.
+        if [ "$had_config" = false ] && sudo test -e "$OPS_AGENT_CONFIG"; then
+            sudo mv "$OPS_AGENT_CONFIG" "$OPS_AGENT_CONFIG.package-default"
+        fi
+    fi
+
+    local status=0
+    MF_PRIV=sudo managed_file_reconcile ops-agent-config/v2 "$SCRIPT_DIR/docker/ops-agent-config.yaml" \
+        "$OPS_AGENT_CONFIG" "$OPS_AGENT_LEGACY_SHA256" ops_agent_validate ops_agent_activate \
+        "${OPS_AGENT_DETAIL_DIR:-$SCRIPT_DIR/host-only}" || status=$?
+    case "$MF_OUTCOME" in
+        unchanged) ;;
+        installed|migrated) green "Ops Agent config ${MF_OUTCOME}: backend logs are parsed into Cloud Logging." ;;
+        operator_managed) yellow "Ops Agent config is operator-managed; bioAF did not change it." ;;
+        *) red "Ops Agent config not updated (${MF_OUTCOME})." ;;
+    esac
+    return "$status"
+}
+
+# The update agent's systemd unit bioAF manages. It is rendered from docker/bioaf-update-agent.service
+# with this checkout's path and the invoking account, then reconciled by managed_file_reconcile; units
+# earlier releases wrote without a marker are recognized by rendering their templates
+# (installer/update-agent-legacy/) with the same inputs.
+UPDATE_AGENT_SERVICE="bioaf-update-agent"
+UPDATE_AGENT_UNIT="/etc/systemd/system/bioaf-update-agent.service"
+UPDATE_AGENT_DETAIL_DIR=""   # host-only; defaults to $SCRIPT_DIR/host-only (never a backend mount)
+UPDATE_AGENT_ACTIVE_WAIT=10  # seconds to wait for the agent to be active after a start or restart
+UPDATE_AGENT_SETTLE=3        # then it must still be active this many seconds later (not crash-looping)
+
+update_agent_render() {
+    # update_agent_render <template> <dir> <user> <group>: the unit text, placeholders replaced.
+    local text
+    text="$(cat "$1")" || return 1
+    text="${text//__BIOAF_DIR__/$2}"
+    text="${text//__BIOAF_USER__/$3}"
+    printf '%s\n' "${text//__BIOAF_GROUP__/$4}"
+}
+
+update_agent_inputs_valid() {
+    # The unit carries these values unquoted, so only values that need no systemd quoting or escaping
+    # (no whitespace, quotes, backslashes, % specifiers or $) are accepted.
+    [[ "$1" =~ ^/[A-Za-z0-9._/+@-]+$ ]] && [[ "$2" =~ ^[a-z_][a-z0-9_-]*$ ]] && [[ "$3" =~ ^[a-z_][a-z0-9_-]*$ ]]
+}
+
+update_agent_validate() {
+    # systemd-analyze judges a unit by its file name, so verify a copy under the real name.
+    local dir status=0
+    dir=$(mktemp -d) || return 1
+    cp "$1" "$dir/$UPDATE_AGENT_SERVICE.service" && systemd-analyze verify "$dir/$UPDATE_AGENT_SERVICE.service" || status=$?
+    rm -rf "$dir"
+    return "$status"
+}
+
+update_agent_main_pid() {
+    # The agent's main PID (0: not running). Fails when systemd cannot be asked: an unknown state is
+    # never taken for a stopped agent.
+    local main
+    main=$(systemctl show -p MainPID --value "$UPDATE_AGENT_SERVICE" 2>/dev/null) || return 1
+    [[ "$main" =~ ^[0-9]+$ ]] || return 1
+    echo "$main"
+}
+
+update_agent_between_polls() {
+    # True when every child of <pid> is the agent's poll `sleep`, and there is one: the agent is
+    # waiting for its next poll. Any other child (an updater, possibly this very process; a trigger
+    # being read) or none at all (between commands) is not provably idle.
+    local child name idle=false
+    for child in $(pgrep -P "$1" 2>/dev/null); do
+        name=$(ps -o comm= -p "$child" 2>/dev/null)
+        if [ "${name##*/}" = sleep ]; then idle=true; else return 1; fi
+    done
+    [ "$idle" = true ]
+}
+
+_update_agent_signal() {
+    kill -"$1" "$2" 2>/dev/null || sudo kill -"$1" "$2" 2>/dev/null
+}
+
+UPDATE_AGENT_HELD=""
+update_agent_hold() {
+    # Stop (SIGSTOP) the running agent, then keep it stopped only if it was between polls. A stopped
+    # agent cannot pick up a trigger, so nothing can start between this check and the restart: no
+    # cooperation from the agent is needed, so this holds an older release's agent too. systemd
+    # sends SIGCONT with SIGTERM when it stops a unit. Returns UPDATE_AGENT_BUSY, with the agent
+    # running again, when it is busy; 1 when its state cannot be read. Nothing to hold when it is not
+    # running. The caller's EXIT trap (update_agent_release) must already be set: the target is
+    # recorded before it is stopped, so an interruption at any point resumes it.
+    local main
+    if ! main=$(update_agent_main_pid); then
+        red "Could not read the update agent's state from systemd; nothing was changed."
+        return 1
+    fi
+    [ "$main" = 0 ] && return 0
+    UPDATE_AGENT_HELD="$main"
+    _update_agent_signal STOP "$main" || { update_agent_release; return "$UPDATE_AGENT_BUSY"; }
+    update_agent_between_polls "$main" && return 0
+    update_agent_release
+    return "$UPDATE_AGENT_BUSY"
+}
+
+update_agent_release() {
+    # Resume a held agent (a no-op once a restart has replaced it).
+    [ -n "$UPDATE_AGENT_HELD" ] && { _update_agent_signal CONT "$UPDATE_AGENT_HELD" || true; }
+    UPDATE_AGENT_HELD=""
+}
+
+update_agent_wait_active() {
+    # Active, and still active a moment later: a Type=simple service reports active as soon as it is
+    # started, even when its process exits at once and systemd is about to restart it.
+    local waited=0
+    until sudo systemctl is-active --quiet "$UPDATE_AGENT_SERVICE"; do
+        [ "$waited" -ge "$UPDATE_AGENT_ACTIVE_WAIT" ] && return 1
+        sleep 1; waited=$((waited + 1))
+    done
+    sleep "$UPDATE_AGENT_SETTLE"
+    sudo systemctl is-active --quiet "$UPDATE_AGENT_SERVICE"
+}
+
+update_agent_restart() {
+    sudo systemctl restart "$UPDATE_AGENT_SERVICE" && update_agent_wait_active
+}
+
+update_agent_activate() {
+    sudo systemctl daemon-reload && sudo systemctl enable "$UPDATE_AGENT_SERVICE" && update_agent_restart
+}
+
+update_agent_code_current() {
+    # The running agent recorded which code it started with; compare it with the code on disk.
+    [ -n "$HOST_IO_PY" ] && python3 -I -c "$HOST_IO_PY" agent-code-current "$SCRIPT_DIR" 2>/dev/null
+}
+
+update_agent_identity() {
+    # Sets UPDATE_AGENT_USER/GROUP to the account the unit runs as, if the unit can carry them.
+    UPDATE_AGENT_USER=$(whoami) && UPDATE_AGENT_GROUP=$(id -gn) || return 1
+    if ! update_agent_inputs_valid "$SCRIPT_DIR" "$UPDATE_AGENT_USER" "$UPDATE_AGENT_GROUP"; then
+        red "The update agent unit cannot carry this checkout path or account name safely; nothing was changed."
+        red "Use a path made of letters, digits and . _ / + @ - and a standard account name."
+        return 1
+    fi
+}
+
+update_agent_reconcile_now() {
+    # Bring the unit to this checkout's template and the agent to the code on disk. Called with the
+    # agent held (or not running). Every activation is health-checked; a failed one restores the
+    # previous unit (managed_file_reconcile).
+    local work legacy="" old status=0
+    work=$(mktemp -d) || return 1
+    if ! update_agent_render "$SCRIPT_DIR/docker/$UPDATE_AGENT_SERVICE.service" "$SCRIPT_DIR" \
+        "$UPDATE_AGENT_USER" "$UPDATE_AGENT_GROUP" > "$work/unit"; then
+        rm -rf "$work"
+        red "Could not render the update agent unit; nothing was changed."
+        return 1
+    fi
+    for old in "$SCRIPT_DIR"/installer/update-agent-legacy/*.service; do
+        [ -f "$old" ] || continue
+        legacy="$legacy $(update_agent_render "$old" "$SCRIPT_DIR" "$UPDATE_AGENT_USER" "$UPDATE_AGENT_GROUP" | _mf_sha256)"
+    done
+    MF_PRIV=sudo managed_file_reconcile update-agent-unit/v1 "$work/unit" "$UPDATE_AGENT_UNIT" "$legacy" \
+        update_agent_validate update_agent_activate "${UPDATE_AGENT_DETAIL_DIR:-$SCRIPT_DIR/host-only}" || status=$?
+    rm -rf "$work"
+
+    case "$MF_OUTCOME" in
+        installed|migrated)
+            green "Update agent unit ${MF_OUTCOME}."
+            return 0 ;;
+        unchanged|operator_managed)
+            [ "$MF_OUTCOME" = operator_managed ] && yellow "Update agent unit is operator-managed; bioAF did not change it."
+            if ! sudo systemctl is-active --quiet "$UPDATE_AGENT_SERVICE"; then
+                bold "Starting the update agent..."
+                if ! { sudo systemctl start "$UPDATE_AGENT_SERVICE" && update_agent_wait_active; }; then
+                    red "The update agent could not be started. Check: sudo journalctl -u $UPDATE_AGENT_SERVICE"
+                    return 1
+                fi
+            elif ! update_agent_code_current; then
+                bold "Restarting the update agent to run the code on disk..."
+                if ! update_agent_restart; then
+                    red "The update agent did not stay up after a restart. Check: sudo journalctl -u $UPDATE_AGENT_SERVICE"
+                    return 1
+                fi
+            fi
+            return 0 ;;
+        *)
+            red "Update agent unit not updated (${MF_OUTCOME})."
+            return "$(( status == 0 ? 1 : status ))" ;;
+    esac
+}
+
+# Status of update_agent_reconcile_held when the agent is busy (nothing was changed).
+UPDATE_AGENT_BUSY=75
+UPDATE_AGENT_LOCK_WAIT=300   # seconds to wait for another caller's hold to finish
+
+update_agent_lock() {
+    # Take the activation lock on fd 8 (host-state/agent-activation.lock), waiting up to
+    # UPDATE_AGENT_LOCK_WAIT for another caller (a manual command or the waiter). The lock belongs
+    # to the open file, so it is held until fd 8 is closed: when the calling (sub)shell exits, however
+    # it exits. Python takes it because macOS has no flock(1).
+    local dir="$SCRIPT_DIR/host-state"
+    [ -d "$dir" ] || mkdir -m 700 "$dir" || return 1
+    exec 8>>"$dir/agent-activation.lock" || return 1
+    python3 -I -c '
+import fcntl, sys, time
+deadline = time.monotonic() + float(sys.argv[1])
+while True:
+    try:
+        fcntl.flock(8, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        sys.exit(0)
+    except BlockingIOError:
+        if time.monotonic() >= deadline:
+            sys.exit(1)
+        time.sleep(0.2)
+' "$UPDATE_AGENT_LOCK_WAIT"
+}
+
+update_agent_reconcile_held() (
+    # One caller at a time (manual commands and the waiter alike), so no caller can resume the agent
+    # during another's hold. In a subshell whose cleanup is in place before anything is stopped:
+    # the agent is resumed on every way out (return, error, SIGTERM/INT/HUP), and the lock is
+    # released when the subshell's fd 8 closes, after that.
+    host_python_require || exit 1
+    UPDATE_AGENT_HELD=""
+    trap update_agent_release EXIT
+    trap 'exit 143' TERM INT HUP
+    if ! update_agent_lock; then
+        yellow "Another bioAF command is updating the update agent."
+        exit "$UPDATE_AGENT_BUSY"
+    fi
+    update_agent_hold || exit $?
+    update_agent_reconcile_now
+)
+
+update_agent_schedule() {
+    # The agent is busy (possibly running the update this process belongs to; restarting it would
+    # stop that update). Leave everything as it is and have a transient unit, outside the agent's
+    # cgroup and running as this account, do the whole reconciliation once the agent is idle:
+    # scripts/update-agent-activate.sh. Its command is one line with no $ or %, because systemd
+    # stores it in a unit file and reads it back on daemon-reload.
+    if sudo systemctl is-active --quiet "$UPDATE_AGENT_SERVICE-activation" 2>/dev/null; then
+        yellow "The update agent is busy; it is already scheduled to be brought up to date when that update finishes."
+        return 0
+    fi
+    if ! sudo systemd-run --unit="$UPDATE_AGENT_SERVICE-activation" --collect --quiet \
+        --uid="$UPDATE_AGENT_USER" --gid="$UPDATE_AGENT_GROUP" \
+        /bin/bash "$SCRIPT_DIR/scripts/update-agent-activate.sh"; then
+        red "The update agent is busy, and its update could not be scheduled for later."
+        return 1
+    fi
+    yellow "The update agent is running an update; its unit and code will be brought up to date when that update finishes."
+    yellow "Outcome: sudo journalctl -u $UPDATE_AGENT_SERVICE-activation"
+}
+
+ensure_update_agent() {
+    # Reconcile the update agent's systemd unit with this checkout's template, then make sure the
+    # agent is running the code on disk: start it if stopped, restart it if the unit changed or it
+    # runs older code. All of it happens with the agent held between polls, so no trigger can start
+    # meanwhile; when the agent is busy nothing changes now and the same reconciliation runs once it
+    # is idle. Custom units are left alone and fail the step; units marked operator-managed are left
+    # alone but the agent is still kept running. Every failure is returned, so callers may use this
+    # under `if`, `||` or `step`.
+    if ! command -v systemctl &>/dev/null; then
+        return 0
+    fi
+    host_python_require || return 1
+    mkdir -p "$SCRIPT_DIR/update-requests"
+    # Private: an uploaded certificate's key passes through here (plan 03.5A).
+    [ -d "$SCRIPT_DIR/tls-upload" ] || mkdir -m 700 "$SCRIPT_DIR/tls-upload"
+    # Host-written certificate report the backend reads (Settings > Networking).
+    [ -d "$SCRIPT_DIR/tls-report" ] || mkdir -m 755 "$SCRIPT_DIR/tls-report"
+    [ -d "$SCRIPT_DIR/update-status" ] || mkdir -m 755 "$SCRIPT_DIR/update-status"
+    update_agent_identity || return 1
+
+    local status=0
+    update_agent_reconcile_held || status=$?
+    if [ "$status" = "$UPDATE_AGENT_BUSY" ]; then
+        update_agent_schedule
+        return
+    fi
+    return "$status"
+}
+
+build_setup_reexec_cmd() {
+    # Build the single command string handed to `sg docker -c` when setup
+    # re-execs itself to activate docker-group membership. `sg ... -c` takes
+    # one string, so we shell-quote the script path plus EVERY original
+    # argument. Preserving them all is the whole point: a prior version hard-
+    # coded `setup [--version X]` and silently dropped --prefill/--local-build,
+    # so anyone whose shell lacked the docker group got a flagless setup.
+    local self="$1"
+    shift
+    local cmd
+    printf -v cmd '%q ' "$self" setup "$@"
+    printf '%s' "${cmd% }"
+}
+
+setup_prefill_path() {
+    # The prefill `./bioaf setup` applies: the explicit --prefill path, else (with --local-build) the one this host
+    # already holds (discover_prefill_file), else nothing. Usage: setup_prefill_path <explicit> <local_build>
+    if [ -n "$1" ]; then
+        echo "$1"
+    elif [ "$2" = true ]; then
+        discover_prefill_file
+    fi
+}
+
+stage_setup_cloud_identity() {
+    # Copy the prefill's non-secret cloud identity into docker/.env before the backend first starts, so it knows
+    # its cloud before the database is available. Optional: a prefill without identity changes nothing, and a
+    # failure here leaves the earlier file and does not stop setup (the prefill's platform_config write still
+    # records the identity). Usage: stage_setup_cloud_identity <prefill>
+    [ -n "$1" ] || return 0
+    command -v cloud_identity_stage >/dev/null 2>&1 || return 0
+    if ! cloud_identity_stage "$1" "$ENV_FILE"; then
+        yellow "Could not stage the cloud identity into docker/.env; setup continues and the stored configuration applies."
+    fi
+    return 0
+}
+
+discover_prefill_file() {
+    # Echo the first prefill file present on this host, in priority order:
+    # the install-gcp.sh handoff drop (~/.bioaf-prefill.yaml), then the
+    # locally-generated copy (~/.bioaf/prefill.yaml). Echo nothing if neither
+    # exists. Used by --local-build so `./bioaf setup --local-build` fills
+    # platform_config from the values install-gcp.sh already produced, without
+    # requiring an explicit --prefill.
+    local candidate
+    for candidate in "$HOME/.bioaf-prefill.yaml" "$HOME/.bioaf/prefill.yaml"; do
+        if [ -f "$candidate" ]; then
+            printf '%s' "$candidate"
+            return 0
+        fi
+    done
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# Commands
+# ---------------------------------------------------------------------------
+cmd_setup() {
+    # Capture the full, original argument list up front. If we later have to
+    # re-exec under `sg docker` to activate docker-group membership, every flag
+    # (--prefill, --local-build, --version, --verbose) must survive the hop.
+    local -a _setup_args=("$@")
+    refuse_during_host_maintenance "set up" || exit 1
+
+    # Parse flags
+    local setup_version=""
+    local prefill_path=""
+    local local_build=false
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --version)
+                setup_version="${2:-}"
+                if [ -z "$setup_version" ]; then
+                    red "ERROR: --version requires a value, a release in YYYY.M.N form (e.g., --version 2026.11.21)"
+                    exit 1
+                fi
+                setup_version="${setup_version#v}"
+                shift 2
+                ;;
+            --prefill)
+                prefill_path="${2:-}"
+                if [ -z "$prefill_path" ]; then
+                    red "ERROR: --prefill requires a YAML file path"
+                    exit 1
+                fi
+                if [ ! -f "$prefill_path" ]; then
+                    red "ERROR: prefill file not found: $prefill_path"
+                    exit 1
+                fi
+                shift 2
+                ;;
+            --local-build)
+                # Force build-from-source, skipping the GitHub Releases lookup
+                # and registry pulls. Use this when testing an unreleased branch
+                # so the running images match the local source tree.
+                local_build=true
+                shift
+                ;;
+            --verbose|-v)
+                BIOAF_VERBOSE=1
+                shift
+                ;;
+            *)
+                red "Unknown option: $1"
+                exit 1
+                ;;
+        esac
+    done
+
+    # OS gate -- catch macOS/Windows before anything else
+    local os
+    os="$(uname -s)"
+    case "$os" in
+        Darwin)
+            echo ""
+            red "bioAF cannot be installed on macOS."
+            echo ""
+            echo "bioAF requires a Linux server, typically a VM in Google Cloud."
+            echo "See the installation guide for step-by-step instructions:"
+            echo ""
+            bold "  https://bioaf.co/docs/installation/gcp-setup/"
+            echo ""
+            exit 1
+            ;;
+        MINGW*|MSYS*|CYGWIN*|Windows_NT)
+            echo ""
+            red "bioAF cannot be installed on Windows."
+            echo ""
+            echo "bioAF requires a Linux server, typically a VM in Google Cloud."
+            echo "See the installation guide for step-by-step instructions:"
+            echo ""
+            bold "  https://bioaf.co/docs/installation/gcp-setup/"
+            echo ""
+            exit 1
+            ;;
+    esac
+
+    # Every later step runs python3 on the host; check it before the install log, docker-group recovery
+    # (sudo usermod, re-exec) or installation.
+    host_python_require || exit 1
+
+    export BIOAF_VERBOSE="${BIOAF_VERBOSE:-0}"
+    export BIOAF_INSTALL_LOG="${HOME}/.bioaf/install.log"
+    if declare -F io_init >/dev/null 2>&1; then
+        io_init
+    fi
+
+    # If Docker is installed but the socket is inaccessible, try to auto-recover.
+    # Two cases:
+    #   1. User is in the docker group but the current shell session predates
+    #      that change -- re-exec under `sg docker` to activate it inline.
+    #   2. User is not in the docker group at all (e.g. fresh GCE VM where the
+    #      startup script could not add them because /home was empty at boot) --
+    #      add them via sudo, then re-exec under `sg docker`.
+    if command -v docker &>/dev/null && ! docker info &>/dev/null; then
+        # Re-exec with the FULL original arg list so flags survive the hop.
+        # ${arr[@]+"${arr[@]}"} expands to nothing on an empty array without
+        # tripping `set -u` (the common `./bioaf setup` no-args case).
+        local reexec_cmd
+        reexec_cmd="$(build_setup_reexec_cmd "$0" ${_setup_args[@]+"${_setup_args[@]}"})"
+
+        if id -nG 2>/dev/null | grep -qw docker || grep -q "docker.*$(whoami)\|$(whoami).*docker" /etc/group 2>/dev/null; then
+            yellow "Activating docker group for this session..."
+            exec sg docker -c "$reexec_cmd"
+        elif getent group docker &>/dev/null && sudo -n true 2>/dev/null; then
+            yellow "Adding $(whoami) to the docker group..."
+            sudo usermod -aG docker "$(whoami)"
+            exec sg docker -c "$reexec_cmd"
+        fi
+    fi
+
+    section "bioAF First-Run Setup"
+
+    # Auto-run install.sh if it hasn't been run yet
+    if [ ! -f "$ENV_FILE" ] || [ ! -f "$SCRIPT_DIR/docker/certs/tls.crt" ]; then
+        step "Run first-time installer (generate .env, TLS certs)" -- \
+            "$SCRIPT_DIR/install.sh" --non-interactive --quiet
+    else
+        # .env and certs exist -- just ensure they're current (idempotent)
+        step "Refresh .env" -- \
+            "$SCRIPT_DIR/install.sh" generate-env --non-interactive
+        step "Refresh TLS certs" -- \
+            "$SCRIPT_DIR/install.sh" generate-certs
+    fi
+
+    # --local-build pre-applies the prefill install-gcp.sh already dropped on this host; an explicit --prefill
+    # always wins. Resolved now so its cloud identity reaches docker/.env before the backend first starts.
+    if [ "$local_build" = true ] && [ -z "$prefill_path" ]; then
+        prefill_path="$(setup_prefill_path "" "$local_build")"
+        [ -n "$prefill_path" ] && green "Using prefill found on this host: $prefill_path"
+    fi
+    if [ -n "$prefill_path" ]; then
+        step "Stage cloud identity from the prefill" -- stage_setup_cloud_identity "$prefill_path"
+    fi
+
+    # Remove stale database volume if it exists. The volume holds the
+    # old password from a previous install, which won't match the newly
+    # generated credentials.
+    local vol_name
+    vol_name=$($DC config --format json 2>/dev/null | python3 -c "
+import sys, json
+cfg = json.load(sys.stdin)
+for v in cfg.get('volumes', {}).values():
+    print(v.get('name', ''))
+    break
+" 2>/dev/null || echo "")
+
+    if [ -n "$vol_name" ] && docker volume inspect "$vol_name" > /dev/null 2>&1; then
+        maybe_step "Remove stale database volume ($vol_name) to avoid password mismatch" -- \
+            $DC down -v
+    fi
+
+    # Cloud Logging (GCE only, idempotent). Critical for production
+    # observability -- abort the install if it fails rather than letting
+    # the user end up with a running stack that ships no logs.
+    step "Configure Cloud Logging (GCE only, idempotent)" -- ensure_cloud_logging
+
+    # If a specific version was requested, checkout that tag
+    if [ -n "$setup_version" ]; then
+        step "Fetch tags from origin" -- git -C "$SCRIPT_DIR" fetch --tags --force
+        if ! git -C "$SCRIPT_DIR" rev-parse "v${setup_version}" >/dev/null 2>&1; then
+            fail_line "Version ${setup_version} not found."
+            io_finish
+            exit 1
+        fi
+        step "Checkout v${setup_version}" -- git -C "$SCRIPT_DIR" checkout "v${setup_version}"
+    fi
+
+    # Update agent (idempotent). Required for the in-app self-update
+    # feature to work; without it, backend-triggered updates are a no-op.
+    # After any checkout, so the unit and agent code installed are the ones
+    # that will run (this script's own functions render the checked-out template).
+    step "Configure update agent (idempotent)" -- ensure_update_agent
+    # Automatic security updates (bioAF-managed unless the host has its own settings) and host status for
+    # Settings > Host Maintenance (dec-sec step 00). Serving does not depend on it.
+    # A warning only: bioAF shows what is missing under Settings > Host Maintenance.
+    maybe_step "Configure automatic security updates and host status (idempotent)" -- ensure_host_maintenance
+
+    # One deployment operation at a time, from here until setup exits (installer/deployments.sh).
+    deploy_begin setup "${setup_version:+v$setup_version}" || exit $?
+
+    # Resolve and pull pre-built images (falls back to building from source).
+    # --local-build short-circuits the registry lookup entirely.
+    if [ "$local_build" = true ]; then
+        export BIOAF_IMAGE_TAG="v$(get_current_version)"
+        step "Build images from local source (--local-build)" -- dc_build
+    else
+        step "Resolve and pull bioAF images" -- resolve_and_pull_images "$setup_version"
+    fi
+    # Pin whichever tag we ended up with so future start/restart commands
+    # always use this exact version, independent of the worktree.
+    pin_image_tag "${BIOAF_IMAGE_TAG:-v$(get_current_version)}"
+    deploy_mark_candidate setup "$BIOAF_IMAGE_TAG" || yellow "WARNING: The deployment record (host-state/deployments.json) could not be updated."
+    ensure_backups_dir
+    ensure_host_dirs
+    ensure_update_gate_dir
+    step "Start services (docker compose up -d)" -- $DC up -d
+
+    # Wait for DB
+    step "Wait for database to accept connections" -- wait_for_db
+
+    # Run migrations
+    # backend-init's bootstrap already ran the shared upgrade lifecycle; this confirms it through the same
+    # bounded owner (a no-op when done) and fails setup if it did not complete.
+    step "Run database migrations" -- schema_upgrade_op
+    deploy_finish "$BIOAF_IMAGE_TAG"
+
+    # Apply prefill values to platform_config if --prefill was supplied.
+    # The file is YAML with flat key/value pairs, e.g.:
+    #   gcp_project_id: my-project
+    #   gcp_region: us-central1
+    #   gcp_bootstrap_sa_email: bioaf-bootstrap@my-project.iam.gserviceaccount.com
+    # Each pair is upserted into the existing platform_config table; existing
+    # rows are overwritten so re-running setup with a fresh prefill always wins.
+    #
+    # --local-build pre-applies the prefill install-gcp.sh already dropped on
+    # this host, so `./bioaf setup --local-build` fills platform_config without
+    # an explicit --prefill (resolved above, before the first startup). An
+    # explicit --prefill always wins.
+
+    if [ -n "$prefill_path" ]; then
+        step "Copy prefill into backend container" -- \
+            $DC cp "$prefill_path" backend:/tmp/bioaf-prefill.yaml
+        step "Apply prefill values to platform_config" -- \
+            $DC exec -T backend python -c "
+import asyncio, yaml
+from sqlalchemy import text
+from app.database import async_session_factory
+
+async def _apply():
+    with open('/tmp/bioaf-prefill.yaml') as f:
+        data = yaml.safe_load(f) or {}
+    if not isinstance(data, dict):
+        raise SystemExit('prefill YAML must be a flat mapping of key: value')
+    async with async_session_factory() as session:
+        for k, v in data.items():
+            if v is None:
+                continue
+            await session.execute(
+                text(
+                    'INSERT INTO platform_config (key, value) VALUES (:k, :v) '
+                    \"ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()\"
+                ).bindparams(k=str(k), v=str(v))
+            )
+        await session.commit()
+    print(f'Applied {sum(1 for v in data.values() if v is not None)} prefill rows.')
+
+asyncio.run(_apply())
+"
+    fi
+
+    # Generate setup code via the Python service. We need its stdout, so
+    # use $() directly rather than step.
+    local setup_response
+    setup_response=$($DC exec -T backend python -c "
+import asyncio, json
+from app.services.setup_code_service import generate_setup_code_for_cli
+result = asyncio.run(generate_setup_code_for_cli())
+print(json.dumps(result))
+" 2>>"$BIOAF_INSTALL_LOG" || echo '')
+    if [ -z "$setup_response" ]; then
+        fail_line "Failed to generate a setup code (see $BIOAF_INSTALL_LOG)."
+        io_finish
+        exit 1
+    fi
+
+    local already_setup
+    already_setup=$(echo "$setup_response" | python3 -c "import sys, json; print(json.load(sys.stdin).get('already_setup', False))")
+
+    if [ "$already_setup" = "True" ]; then
+        local access_url
+        access_url=$(get_access_url)
+        echo ""
+        green "bioAF is already set up."
+        echo "Log in at: $access_url"
+        if declare -F io_finish >/dev/null 2>&1; then io_finish; fi
+        return 0
+    fi
+
+    local setup_code
+    setup_code=$(echo "$setup_response" | python3 -c "import sys, json; print(json.load(sys.stdin).get('code', ''))")
+
+    local access_url
+    access_url=$(get_access_url)
+
+    echo ""
+    bold "=================================================="
+    bold "  bioAF Setup Code"
+    bold "=================================================="
+    echo ""
+    echo "  Your one-time setup code is:"
+    echo ""
+    green "    $setup_code"
+    echo ""
+    echo "  Open the setup wizard in your browser:"
+    echo ""
+    green "    ${access_url}/setup"
+    echo ""
+    echo "  Enter the code above to begin platform setup."
+    echo "  The code expires in 1 hour."
+    echo ""
+    bold "=================================================="
+    echo ""
+    echo "Management commands:"
+    echo "  ./bioaf status     Show service status"
+    echo "  ./bioaf logs       Tail logs (use -n N for more lines)"
+    echo "  ./bioaf stop       Stop all services"
+    echo "  ./bioaf help       Show all commands"
+    if declare -F io_finish >/dev/null 2>&1; then io_finish; fi
+}
+
+lifecycle_lock() {
+    # lifecycle_lock <verb>: start, stop and restart take the deployment lock (installer/deployments.sh), so they never
+    # run inside an update, build, setup or keyring operation. Held until this shell exits; a nested call (restart's
+    # stop and start) reuses it.
+    [ "${_BIOAF_DEPLOY_LOCK_HELD:-}" = 1 ] && return 0
+    local status=0
+    deploy_lock || status=$?
+    if [ "$status" = "$DEPLOY_BUSY" ]; then
+        red "Another bioAF update, build, setup or key recovery is running; nothing was $1. Try again when it finishes."
+        return 1
+    fi
+    if [ "$status" != 0 ]; then
+        red "The deployment lock (host-state/deployment.lock) could not be taken; nothing was $1."
+        return 1
+    fi
+    _BIOAF_DEPLOY_LOCK_HELD=1
+}
+
+key_recovery_marker() { echo "$(deploy_state_dir)/key-recovery-in-progress"; }
+
+refuse_during_key_recovery() {
+    # A keyring recovery that stopped part way leaves the backend and gateway stopped on purpose: starting them could
+    # serve with a published key, or with the installed release's projection of a half-recovered ring.
+    [ -e "$(key_recovery_marker)" ] || return 0
+    red "ERROR: A keyring recovery has not finished, so the services were not started."
+    red "Run ./bioaf recover-encryption-keys to finish it (it resumes where it stopped)."
+    return 1
+}
+
+host_maintenance_state() {
+    # The host maintenance journal (dec-sec step 00): none | completed | active <id> <phase> | damaged.
+    # No journal needs no python3, so commands keep their own interpreter checks and messages.
+    if [ ! -e "$SCRIPT_DIR/host-state/os-upgrade.json" ] && [ ! -L "$SCRIPT_DIR/host-state/os-upgrade.json" ]; then
+        echo none
+        return 0
+    fi
+    [ -n "$HOST_IO_PY" ] || { echo damaged; return 0; }
+    python3 -I -c "$HOST_IO_PY" maintenance-state "$SCRIPT_DIR" 2>/dev/null || echo damaged
+}
+
+refuse_during_host_maintenance() {
+    # refuse_during_host_maintenance <verb>: while a maintenance operation owns the host, nothing else
+    # starts, updates or rebuilds bioAF. The operation itself passes its ID in BIOAF_MAINTENANCE_OPERATION.
+    local state operation phase
+    read -r state operation phase <<< "$(host_maintenance_state)"
+    case "$state" in
+        none | completed) return 0 ;;
+        active)
+            [ -n "${BIOAF_MAINTENANCE_OPERATION:-}" ] && [ "$BIOAF_MAINTENANCE_OPERATION" = "$operation" ] && return 0
+            red "Host maintenance is in progress (${phase//_/ }), so nothing was $1."
+            ;;
+        *) red "Host maintenance records on this server could not be read, so nothing was $1." ;;
+    esac
+    red "Follow the maintenance in bioAF's maintenance portal or Settings > Host Maintenance; it restarts bioAF when it finishes."
+    return 1
+}
+
+cmd_start() {
+    host_python_require || exit 1
+    lifecycle_lock started || exit 1
+    refuse_during_key_recovery || exit 1
+    refuse_during_host_maintenance started || exit 1
+    if [ -e "$(release_unknown_marker)" ]; then
+        # An interrupted update resumed a backend whose release could not be read; starting with the
+        # pinned release could replace it, and any older work node keys it holds, without the update gate.
+        red "ERROR: After an interrupted update bioAF could not tell which release to keep, so nothing was started."
+        red "Contact support. They remove $(release_unknown_marker) once the release is confirmed."
+        exit 1
+    fi
+    bold "=== Starting Services ==="
+    # Use whatever version is pinned in docker/.env. Never derive the image
+    # tag from the worktree -- a `git pull` followed by `bioaf restart` must
+    # not silently switch versions. Bootstrap the pin from the running
+    # container (or disk, as a last resort) for legacy installs.
+    ensure_pinned_image_tag
+    ensure_backups_dir
+    ensure_update_gate_dir
+
+    # The agent must parse the backend's JSON lines before they are collected (GCE only).
+    if ! ensure_cloud_logging; then
+        red "ERROR: Could not configure Cloud Logging collection; services were not started."
+        exit 1
+    fi
+
+    # Host maintenance (dec-sec step 00): update policy where bioAF owns it and a fresh host status. Never
+    # waits on APT, never prompts, and a problem only warns: serving does not depend on it.
+    ensure_host_maintenance --best-effort || true
+
+    # The update agent is not needed to serve, so a problem with it is reported and start continues.
+    if ! ensure_update_agent; then
+        yellow "WARNING: The update agent could not be configured; in-app updates will not run until this is fixed."
+    fi
+
+    # A backend frozen by an update that was killed mid-gate resumes (this start holds the lock, so no update runs).
+    $DC unpause backend >/dev/null 2>&1 || true
+
+    for svc in db backend notebook-gateway frontend nginx; do
+        echo "Starting $svc..."
+        $DC up -d "$svc"
+
+        if [ "$svc" = "db" ]; then
+            wait_for_db
+            # The keyring is read afresh and projected before the backend and gateway start.
+            if ! prepare_backend_init; then
+                red "ERROR: backend-init could not prepare the keyring, settings or mounts (above); the backend was not started."
+                exit 1
+            fi
+        fi
+
+        # Give backend time to bind before starting frontend
+        if [ "$svc" = "backend" ]; then
+            echo "Waiting for backend to initialize..."
+            sleep 3
+        fi
+    done
+
+    # A build's images become the current generation once they run. This start holds the deployment lock, so no
+    # update, build or setup is recording its own generation.
+    local pinned
+    pinned="$(grep '^BIOAF_IMAGE_TAG=' "$ENV_FILE" 2>/dev/null | tail -n 1 | cut -d= -f2-)" || pinned=""
+    ( deploy_finish "${pinned:-unpinned}" ) || true
+    # No update holds the lock, so a Work Node launch gate marker left by an interrupted one is stale.
+    ( reopen_work_node_launches ) || true
+
+    # Fresh fixed SSH recovery diagnostics for the backend's preflight (plan 03B); never blocks start.
+    # Fd 9 (the deployment lock) is closed so the background refresh never holds it.
+    ( cmd_ssh_recovery_diagnostics >/dev/null 2>&1 9>&- & )
+
+    echo ""
+    green "All services started."
+    cmd_status
+}
+
+stop_lock() {
+    # The deployment lock for stop, which must also work on a host whose python3 is missing or unsupported (the
+    # escape hatch). Another process can hold the lock through a supported interpreter this shell does not see, so
+    # stop always takes it: through deploy_lock when this shell's python3 is usable, otherwise as the same flock(2)
+    # lock on the same file with flock(1) or perl. Refuses when no tool can take it.
+    [ "${_BIOAF_DEPLOY_LOCK_HELD:-}" = 1 ] && return 0
+    if declare -F host_python_check >/dev/null && host_python_check >/dev/null 2>&1; then
+        lifecycle_lock stopped
+        return
+    fi
+    local dir status=0
+    dir="$(deploy_state_dir)"
+    { [ -d "$dir" ] || mkdir -m 700 "$dir"; } && exec 9>>"$dir/deployment.lock" || {
+        red "The deployment lock (host-state/deployment.lock) could not be opened; nothing was stopped."
+        return 1
+    }
+    if command -v flock >/dev/null 2>&1; then
+        flock -n 9 || status=$DEPLOY_BUSY
+    elif command -v perl >/dev/null 2>&1; then
+        perl -e 'use Fcntl ":flock"; open(my $f, ">&=", 9) or exit 1; exit(flock($f, LOCK_EX | LOCK_NB) ? 0 : 75)' \
+            || status=$?
+    else
+        red "Without a usable python3, flock or perl the deployment lock cannot be checked; nothing was stopped."
+        return 1
+    fi
+    if [ "$status" = "$DEPLOY_BUSY" ]; then
+        red "Another bioAF update, build, setup or key recovery is running; nothing was stopped. Try again when it finishes."
+        return 1
+    fi
+    if [ "$status" != 0 ]; then
+        red "The deployment lock (host-state/deployment.lock) could not be taken; nothing was stopped."
+        return 1
+    fi
+    _BIOAF_DEPLOY_LOCK_HELD=1
+}
+
+cmd_stop() {
+    stop_lock || exit 1
+    bold "=== Stopping Services ==="
+
+    for svc in nginx frontend notebook-gateway backend db; do
+        echo "Stopping $svc..."
+        $DC stop "$svc"
+    done
+
+    echo ""
+    green "All services stopped."
+}
+
+cmd_restart() {
+    host_python_require || exit 1
+    lifecycle_lock restarted || exit 1
+    refuse_during_key_recovery || exit 1
+    refuse_during_host_maintenance restarted || exit 1
+    cmd_stop
+    echo ""
+    cmd_start
+}
+
+cmd_status() {
+    bold "=== Service Status ==="
+    echo ""
+
+    for svc in db backend notebook-gateway frontend nginx; do
+        local state
+        state=$($DC ps --format "{{.State}}" "$svc" 2>/dev/null || echo "not created")
+        case "$state" in
+            running) green "  $svc: running" ;;
+            exited)  red   "  $svc: exited" ;;
+            *)       yellow "  $svc: $state" ;;
+        esac
+    done
+
+    echo ""
+}
+
+cmd_logs() {
+    local tail_lines=100
+    local service=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            -n)
+                tail_lines="${2:-100}"
+                shift 2
+                ;;
+            *)
+                service="$1"
+                shift
+                ;;
+        esac
+    done
+    if [ -n "$service" ]; then
+        $DC logs -f --tail="$tail_lines" "$service"
+    else
+        $DC logs -f --tail="$tail_lines"
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# backend-init (plan 05C): the bounded root maintenance phase (backend/app/maintenance.py), with fixed
+# operations only: bootstrap, prepare, schema-upgrade, schema-downgrade <revision>. Every mutating schema
+# change goes through it in a fresh one-off container; the serving backend runs as 65532 and never migrates.
+# A checkout whose Compose file has no backend-init (an older release, after a rollback) keeps that
+# release's own lifecycle in the backend container.
+# ---------------------------------------------------------------------------
+
+has_backend_init() {
+    $DC config --services 2>/dev/null | grep -qx backend-init
+}
+
+ensure_host_dirs() {
+    # Created as this user before Compose would create a missing bind source as root: the shared handoffs
+    # backend-init gives named ACLs, the TLS report, the recovery backups and the keyring lock/marker directory.
+    mkdir -p "$SCRIPT_DIR/update-requests" || return 1
+    [ -d "$SCRIPT_DIR/update-status" ] || mkdir -m 755 "$SCRIPT_DIR/update-status" || return 1
+    [ -d "$SCRIPT_DIR/tls-upload" ] || mkdir -m 700 "$SCRIPT_DIR/tls-upload" || return 1
+    [ -d "$SCRIPT_DIR/tls-report" ] || mkdir -m 755 "$SCRIPT_DIR/tls-report" || return 1
+    # Beside the env file, where docker-compose.yml mounts it (docker/.bioaf-keyring).
+    local keyring_state
+    keyring_state="$(dirname "$ENV_FILE")/.bioaf-keyring"
+    [ -d "$keyring_state" ] || mkdir -m 700 "$keyring_state" || return 1
+    ensure_backups_dir
+}
+
+maintenance_op() {
+    # maintenance_op <operation> [revision]: one fixed backend-init operation. The database must be up.
+    $DC run --rm --no-deps -T backend-init "$@"
+}
+
+prepare_backend_init() {
+    # Fresh preparation (keyring projection, settings, mounts) before services start or one-off checks run:
+    # a previously completed backend-init container is not proof that the current keyring is projected.
+    has_backend_init || return 0
+    ensure_host_dirs || return 1
+    maintenance_op prepare
+}
+
+schema_upgrade_op() {
+    # The mutating schema upgrade (lock, verified recovery backup, migrate, validate, record).
+    if has_backend_init; then
+        maintenance_op schema-upgrade
+    else
+        $DC exec -T backend python -m app.schema_upgrade run
+    fi
+}
+
+cmd_prepare_backend_init() {
+    # prepare-backend-init [tag]: install.sh's update hook (every updater runs it after checking out the target)
+    # projects the keyring with the target's backend-init before the updater's one-off backend checks run.
+    host_python_require || return 1
+    has_backend_init || return 0
+    if [ -n "${1:-}" ]; then
+        export BIOAF_IMAGE_TAG="$1"
+    fi
+    ensure_host_dirs || return 1
+    $DC up -d db >/dev/null 2>&1 || return 1
+    wait_for_db
+    maintenance_op prepare
+}
+
+check_backend_settings() {
+    # Validate the backend's settings in a one-off container (backend/app/cli/check_settings.py), so
+    # the check works while the backend service is stopped or restarting on bad settings. --no-deps
+    # starts nothing else; the command starts with python, so the entrypoint runs neither its server
+    # preflight nor the database upgrade. Uses the env file's tag unless the caller scopes
+    # BIOAF_IMAGE_TAG to this call. Returns 0 valid, 78 rejected, anything else: could not check
+    # (Docker failed, or an image older than the checker).
+    if has_backend_init; then
+        # The one-off backend reads the projected keyring, so prepare it first (backend-init checks the same
+        # settings through it; 78 still means rejected, anything else could not check).
+        local prepare_status=0
+        maintenance_op prepare || prepare_status=$?
+        [ "$prepare_status" -eq 0 ] || return "$prepare_status"
+    fi
+    $DC run --rm --no-deps -T backend python -m app.cli.check_settings
+}
+
+cmd_migrate() {
+    # The backend's shared upgrade lifecycle (backend/app/schema_upgrade.py): lock, verified recovery
+    # backup in backups/, migrate, validate, record. Safe to repeat; a no-op once done. A backend
+    # serving maintenance responses restarts into normal service once this succeeds.
+    bold "=== Running Database Migrations ==="
+    local check_status=0
+    check_backend_settings || check_status=$?
+    if [ "$check_status" -ne 0 ]; then
+        if [ "$check_status" -eq 78 ]; then
+            red "The backend's settings were rejected (see above, e.g. BIOAF_COMPUTE_MODE). Nothing was migrated."
+            echo "  Correct docker/.env, recreate the backend so it receives the new value, then run ./bioaf migrate again:"
+        else
+            red "The backend's settings could not be checked (Docker failed, or this image predates the check). Nothing was migrated."
+            echo "  For an older release, use that release's ./bioaf. Otherwise fix Docker, then recreate the backend and retry:"
+        fi
+        echo "  docker compose -f docker/docker-compose.yml --env-file docker/.env up -d backend"
+        return 1
+    fi
+    wait_for_db
+    if ! schema_upgrade_op; then
+        red "Database upgrade failed. Details: update-status/schema-upgrade.json"
+        echo "  Fix the cause shown there, then run ./bioaf migrate again."
+        return 1
+    fi
+    green "Migrations complete."
+}
+
+ensure_backups_dir() {
+    # backups/ holds full-database dumps: private to the operator who runs ./bioaf (0700), with
+    # earlier bioAF backups tightened to 0600. Creating it here, before any container starts, keeps
+    # Docker from creating the bind-mount source as root; the backend then gives its dumps to the
+    # directory's owner, so the operator can restore them without root.
+    local dir="${1:-$SCRIPT_DIR/backups}"
+    mkdir -p "$dir" && chmod 700 "$dir" || return 1
+    find "$dir" -maxdepth 1 -type f -name 'bioaf_*' -exec chmod 600 {} + 2>/dev/null || true
+}
+
+backup_database() {
+    # Write a gzipped plain-SQL dump to "$1" with the database container's own pg_dump (the bundled
+    # server's version) and keep it only if pg_dump succeeded and the archive is non-empty and intact.
+    # The dump is created 0600 (umask 077), never readable by other accounts even while partial.
+    local target="$1"
+    local partial="${target}.partial"
+    ensure_backups_dir "$(dirname "$target")" || return 1
+    if ! { (umask 077; $DC exec -T db pg_dump -U bioaf bioaf | gzip > "$partial"); }; then
+        rm -f "$partial"
+        return 1
+    fi
+    if ! gzip -t "$partial" 2>/dev/null || [ "$(gzip -dc "$partial" | head -c 1 | wc -c)" -eq 0 ]; then
+        rm -f "$partial"
+        return 1
+    fi
+    mv "$partial" "$target"
+}
+
+db_upgrade_settled() {
+    # True when the running backend image says its own database upgrade completed.
+    local out
+    out=$($DC exec -T backend python -m app.schema_upgrade status 2>/dev/null) || return 1
+    printf '%s' "$out" | grep -q '"settled": true'
+}
+
+wait_for_backend_ready() {
+    # Poll the backend's readiness probe from inside its container (503 while in maintenance).
+    local timeout="${BIOAF_READY_TIMEOUT_SECONDS:-300}" waited=0
+    while [ "$waited" -lt "$timeout" ]; do
+        if $DC exec -T backend python -c "import sys, urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health/ready', timeout=5); sys.exit(0)" >/dev/null 2>&1; then
+            return 0
+        fi
+        sleep 5
+        waited=$((waited + 5))
+    done
+    return 1
+}
+
+cmd_migrate_down() {
+    local target="${1:-}"
+    if [ -z "$target" ]; then
+        red "Usage: ./bioaf migrate-down <revision>"
+        echo "  Downgrades the database to the specified alembic revision."
+        echo "  Example: ./bioaf migrate-down 052"
+        return 1
+    fi
+    bold "=== Downgrading Database to Revision $target ==="
+    wait_for_db
+    if ! has_backend_init; then
+        $DC exec -T backend alembic -c alembic/alembic.ini downgrade "$target"
+        green "Downgrade to $target complete."
+        return 0
+    fi
+    # Writers stop first, and stay stopped: restarting this release's backend would run its bootstrap and
+    # upgrade straight back to head. Start the release that matches the target revision instead.
+    echo "Stopping the backend and notebook gateway..."
+    $DC stop backend notebook-gateway >/dev/null 2>&1 || true
+    if ! maintenance_op schema-downgrade "$target"; then
+        red "Downgrade to $target failed. Details: update-status/schema-upgrade.json"
+        echo "  The backend and gateway are stopped. Fix the cause and retry, or run ./bioaf migrate to return to this release's schema."
+        return 1
+    fi
+    green "Downgrade to $target complete. The backend and gateway are stopped."
+    echo "  Switch to the release that matches revision $target (./bioaf update <version>) before starting services."
+}
+
+cmd_backup() {
+    bold "=== Database Backup ==="
+    local timestamp
+    timestamp=$(date +%Y%m%d_%H%M%S)
+    local backup_file="$SCRIPT_DIR/backups/bioaf_${timestamp}.sql.gz"
+    if ! backup_database "$backup_file"; then
+        red "ERROR: Database backup failed; no backup was written."
+        return 1
+    fi
+    green "Backup saved to: $backup_file"
+}
+
+get_current_version() {
+    # Read version from backend/pyproject.toml (single source of truth on disk).
+    # Use this for image-tag selection during build/start, NOT for "what is currently
+    # deployed" -- a partial update can leave the worktree at a newer tag than
+    # the running container. Use get_running_version for that.
+    local version
+    version=$(python3 -c "
+import tomllib, pathlib
+data = tomllib.loads(pathlib.Path('$SCRIPT_DIR/backend/pyproject.toml').read_text())
+print(data['project']['version'])
+" 2>/dev/null) || version=""
+
+    if [ -z "$version" ]; then
+        version=$(grep '^version' "$SCRIPT_DIR/backend/pyproject.toml" 2>/dev/null \
+            | head -1 | sed 's/version = "\(.*\)"/\1/')
+    fi
+
+    echo "${version:-unknown}"
+}
+
+parse_version_from_image() {
+    # Extract the version (without leading 'v') from a docker image reference.
+    # Returns 1 if the input has no parseable version tag (no tag, "latest",
+    # or empty input).
+    #   "ghcr.io/bioaf/bioaf-backend:v0.11.5" -> "0.11.5"
+    #   "ghcr.io/bioaf/bioaf-backend:0.11.5"  -> "0.11.5"
+    #   "ghcr.io/bioaf/bioaf-backend:latest"  -> error (1)
+    #   "ghcr.io/bioaf/bioaf-backend"         -> error (1)
+    local image="${1:-}"
+    [ -z "$image" ] && return 1
+    case "$image" in
+        *:*) ;;
+        *) return 1 ;;
+    esac
+    local tag="${image##*:}"
+    [ -z "$tag" ] && return 1
+    [ "$tag" = "latest" ] && return 1
+    echo "${tag#v}"
+}
+
+get_running_version() {
+    # Returns the version of the currently running backend container, e.g. "0.11.5".
+    # Falls back to the on-disk version (get_current_version) if no container is
+    # running, the image cannot be inspected, or the image tag is unparseable
+    # (e.g. "latest"). Always prints something (never empty).
+    local cid image version
+    cid=$($DC ps -q backend 2>/dev/null | head -1)
+    if [ -n "$cid" ]; then
+        image=$(docker inspect "$cid" --format '{{.Config.Image}}' 2>/dev/null) || image=""
+        if [ -n "$image" ] && version=$(parse_version_from_image "$image"); then
+            echo "$version"
+            return 0
+        fi
+    fi
+    get_current_version
+}
+
+# Repos in the bioAF release bundle. Kept in sync with .github/workflows/release.yml
+# -- if a new image is added there, add it here so the update preflight checks it.
+RELEASE_IMAGE_REPOS=(
+    "bioaf/bioaf-backend"
+    "bioaf/bioaf-frontend"
+    "bioaf/bioaf-cellxgene"
+)
+
+verify_image_available() {
+    # Check whether <repo>:<tag> exists on ghcr.io.
+    # Exits:  0 = available, 1 = manifest missing, 2 = check itself failed (network/tooling).
+    local repo="$1"
+    local tag="$2"
+    local token status
+    token=$(curl -sf --max-time 10 \
+        "https://ghcr.io/token?service=ghcr.io&scope=repository:${repo}:pull" 2>/dev/null \
+        | python3 -c "import sys, json; print(json.load(sys.stdin).get('token', ''))" 2>/dev/null) || token=""
+    if [ -z "$token" ]; then
+        return 2
+    fi
+    status=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 \
+        -H "Authorization: Bearer $token" \
+        -H "Accept: application/vnd.oci.image.index.v1+json,application/vnd.oci.image.manifest.v1+json,application/vnd.docker.distribution.manifest.v2+json,application/vnd.docker.distribution.manifest.list.v2+json" \
+        "https://ghcr.io/v2/${repo}/manifests/${tag}" 2>/dev/null) || status=""
+    case "$status" in
+        200) return 0 ;;
+        404) return 1 ;;
+        *)   return 2 ;;
+    esac
+}
+
+verify_release_images() {
+    # Verify all release images for the given version are pullable from ghcr.io.
+    # Returns 0 if all available, 1 if one or more is missing, 2 if the check
+    # itself failed for any image (network error, etc.).
+    # Prints a human-readable error to stderr-style output on failure.
+    local version="$1"
+    local tag="v${version}"
+    local missing=()
+    local check_failed=()
+    local repo status
+    for repo in "${RELEASE_IMAGE_REPOS[@]}"; do
+        status=0
+        verify_image_available "$repo" "$tag" || status=$?
+        case "$status" in
+            0) ;;
+            1) missing+=("ghcr.io/${repo}:${tag}") ;;
+            *) check_failed+=("ghcr.io/${repo}:${tag}") ;;
+        esac
+    done
+    if [ ${#check_failed[@]} -gt 0 ]; then
+        red "ERROR: Could not verify release image availability (network or registry error):"
+        for img in "${check_failed[@]}"; do
+            echo "  - $img"
+        done
+        return 2
+    fi
+    if [ ${#missing[@]} -gt 0 ]; then
+        red "ERROR: The update cannot be run right now -- the following release images are not yet published:"
+        for img in "${missing[@]}"; do
+            echo "  - $img"
+        done
+        echo ""
+        yellow "The release publish workflow may still be in progress. Please try again in a few minutes."
+        return 1
+    fi
+    return 0
+}
+
+deploy_begin() {
+    # deploy_begin <operation> <tag>: take the install-wide deployment lock (held until this shell exits), report
+    # an operation an earlier run left unfinished, and record this one as the candidate (installer/deployments.sh).
+    # A caller that already holds the lock in this process (keyring recovery handing off to the update) keeps it:
+    # deploy_lock reopens fd 9, which would release the held lock before taking it again.
+    local status=0 earlier
+    if [ "${_BIOAF_DEPLOY_LOCK_HELD:-}" != 1 ]; then
+        deploy_lock || status=$?
+    fi
+    if [ "$status" = "$DEPLOY_BUSY" ]; then
+        red "Another bioAF update, build or setup is running. Try again when it finishes."
+        return "$DEPLOY_BUSY"
+    elif [ "$status" != 0 ]; then
+        red "ERROR: Could not take the deployment lock (host-state/deployment.lock)."
+        return "$status"
+    fi
+    # Checked again now that the lock is held: maintenance takes the same lock to begin, so this is atomic.
+    refuse_during_host_maintenance changed || return "$DEPLOY_BUSY"
+    _BIOAF_DEPLOY_LOCK_HELD=1
+    if earlier="$(deploy_interrupted)"; then
+        yellow "An earlier $earlier did not finish; this $1 replaces it."
+    fi
+    deploy_mark_candidate "$1" "$2" || yellow "WARNING: The deployment record (host-state/deployments.json) could not be updated."
+}
+
+deploy_database_bytes() {
+    # The database's size, for the backup's share of the space check; 0 when it cannot be read (the database
+    # upgrade still checks its own backup's space before writing it).
+    $DC exec -T db psql -U bioaf -d bioaf -tAc "SELECT pg_database_size(current_database())" 2>/dev/null \
+        | tr -dc '0-9' || true
+}
+
+deploy_retention_before_staging() {
+    # Remove what no generation needs, then require room for the next one. Removal problems are reported and
+    # skipped; only the space check can stop the operation.
+    deploy_sync_generation_tags || true   # first: the running images keep a tag when the build moves the version tag
+    deploy_prune_images || true
+    deploy_report_build_cache || true
+    deploy_rotate_dumps || true
+    local db
+    db="$(deploy_database_bytes)"
+    deploy_require_space "${db:-0}"
+}
+
+deploy_finish() {
+    # deploy_finish <tag>: record the images now running as the current generation. The operation already
+    # succeeded, so a failure here is reported, not fatal.
+    deploy_record_generation "$1" || yellow "WARNING: The running images could not be recorded in host-state/deployments.json."
+}
+
+pin_image_tag() {
+    # Persist BIOAF_IMAGE_TAG=<tag> in docker/.env so docker compose uses this
+    # image on every subsequent invocation -- regardless of what the worktree
+    # is on. This is the source of truth for which image is currently deployed.
+    # Only operations that intentionally change the deployed version (setup,
+    # update, build) should call this -- start/restart must NOT.
+    local tag="${1:-}"
+    if [ -z "$tag" ]; then
+        red "ERROR: pin_image_tag requires a tag argument"
+        return 1
+    fi
+
+    [ -f "$ENV_FILE" ] || touch "$ENV_FILE"
+
+    if grep -q '^BIOAF_IMAGE_TAG=' "$ENV_FILE" 2>/dev/null; then
+        local tmp
+        tmp=$(mktemp)
+        awk -v tag="$tag" '/^BIOAF_IMAGE_TAG=/ { print "BIOAF_IMAGE_TAG=" tag; next } { print }' "$ENV_FILE" > "$tmp"
+        mv "$tmp" "$ENV_FILE"
+    else
+        # Ensure trailing newline before appending so we don't merge with the prior line.
+        if [ -s "$ENV_FILE" ] && [ "$(tail -c 1 "$ENV_FILE" | wc -l)" -eq 0 ]; then
+            echo "" >> "$ENV_FILE"
+        fi
+        echo "BIOAF_IMAGE_TAG=$tag" >> "$ENV_FILE"
+    fi
+    # Also export so the current process (e.g. an immediately-following $DC up
+    # call within the same script) sees the new value without re-reading the file.
+    export BIOAF_IMAGE_TAG="$tag"
+}
+
+ensure_pinned_image_tag() {
+    # If docker/.env already pins BIOAF_IMAGE_TAG, do nothing -- that pin is
+    # the authoritative deployed version. Otherwise (legacy install upgrading
+    # to a script that uses pinning), bootstrap from the running container so
+    # we don't accidentally switch versions on the next start. Falls back to
+    # the on-disk version only if no container exists (fresh install).
+    if [ -f "$ENV_FILE" ] && grep -q '^BIOAF_IMAGE_TAG=' "$ENV_FILE" 2>/dev/null; then
+        return 0
+    fi
+    local version
+    version=$(get_running_version)
+    pin_image_tag "v${version}"
+}
+
+resolve_and_pull_images() {
+    # Resolve a version with available pre-built images and pull them.
+    # Falls back to building from source if no images are found.
+    #
+    # Usage:
+    #   resolve_and_pull_images              # auto-detect from latest release
+    #   resolve_and_pull_images "2026.11.21" # try a specific release
+    local explicit_version="${1:-}"
+
+    if [ -n "$explicit_version" ]; then
+        export BIOAF_IMAGE_TAG="v${explicit_version}"
+        bold "Pulling images for v${explicit_version}..."
+        if $DC_PULL backend frontend 2>/dev/null; then
+            green "Images pulled (v${explicit_version})."
+            return 0
+        fi
+        yellow "Pre-built images not available for v${explicit_version}, building from source..."
+        dc_build
+        return 0
+    fi
+
+    # No explicit version: try recent releases in order, then build
+    local releases
+    releases=$(curl -sf --max-time 10 \
+        -H "Accept: application/vnd.github+json" \
+        "https://api.github.com/repos/bioAF/bioAF/releases?per_page=5" 2>/dev/null) || {
+        yellow "Could not reach GitHub to check for images, building from source..."
+        dc_build
+        return 0
+    }
+
+    local versions
+    versions=$(echo "$releases" | python3 -c "
+import sys, json
+for r in json.load(sys.stdin):
+    tag = r.get('tag_name', '')
+    if tag.startswith('v'):
+        print(tag)
+" 2>/dev/null)
+
+    if [ -z "$versions" ]; then
+        yellow "No releases found, building from source..."
+        dc_build
+        return 0
+    fi
+
+    for tag in $versions; do
+        export BIOAF_IMAGE_TAG="$tag"
+        bold "Trying images for ${tag}..."
+        if $DC_PULL backend frontend 2>/dev/null; then
+            green "Images pulled (${tag})."
+            return 0
+        fi
+    done
+
+    yellow "No pre-built images available, building from source..."
+    dc_build
+}
+
+get_latest_github_version() {
+    # Query GitHub Releases API for the latest release tag
+    local response
+    response=$(curl -sf --max-time 10 \
+        -H "Accept: application/vnd.github+json" \
+        "https://api.github.com/repos/bioAF/bioAF/releases/latest" 2>/dev/null) || {
+        red "ERROR: Could not reach GitHub to check for the latest version."
+        echo "Provide a specific version instead: ./bioaf update <version>"
+        exit 1
+    }
+
+    local tag
+    tag=$(echo "$response" | python3 -c "import sys, json; print(json.load(sys.stdin).get('tag_name', ''))" 2>/dev/null)
+
+    if [ -z "$tag" ]; then
+        red "ERROR: Could not determine the latest version from GitHub."
+        exit 1
+    fi
+
+    # Strip leading 'v' if present
+    echo "${tag#v}"
+}
+
+write_update_status() {
+    # write_update_status <status> <step> [error]; uses _update_from/_update_to. Published through the
+    # host I/O program shared with the update agent (scripts/update_host_io.py): JSON-encoded, staged
+    # privately and renamed into update-status/ at 0644, never written through a link there.
+    local status="$1" step="$2" error="${3:-}" stamp_key="started_at"
+    [ "$status" = "in_progress" ] || stamp_key="completed_at"
+    local -a fields=(status "$status" from_version "$_update_from" to_version "$_update_to" step "$step")
+    [ -n "$error" ] && fields+=(error "$error")
+    # The operation and its completion evidence (ADR-075), for the backend's metrics reconciliation.
+    [ -n "${_update_operation:-}" ] && fields+=(operation_id "$_update_operation" operation_started_at "$_update_operation_started_at")
+    [ -n "${_update_operation_completed_at:-}" ] && fields+=(operation_completed_at "$_update_operation_completed_at")
+    fields+=("$stamp_key" "$(date -u +%Y-%m-%dT%H:%M:%SZ)")
+    if [ -z "$HOST_IO_PY" ]; then
+        red "Could not record the update status: scripts/update_host_io.py was not loaded."
+        return 1
+    fi
+    python3 -I -c "$HOST_IO_PY" write-status "$SCRIPT_DIR" "${fields[@]}"
+}
+
+record_upgrade_metric() {
+    # Ask the backend to reserve this completed update's installation metrics report (ADR-075). It reserves one
+    # only if the admin opted in before the update started, and sends nothing itself. A failure never changes the
+    # update's outcome: the backend also reconciles from update-status/current.json.
+    [ -n "${_update_operation:-}" ] && [ -n "${_update_operation_completed_at:-}" ] || return 0
+    $DC exec -T backend python -m app.cli.record_upgrade_metric \
+        --operation-id "$_update_operation" --from-version "${_update_from:-unknown}" --to-version "$_update_to" \
+        --started-at "$_update_operation_started_at" --completed-at "$_update_operation_completed_at" >/dev/null 2>&1 \
+        || yellow "Note: the backend did not record this upgrade for installation metrics; it will retry from the update status."
+}
+
+record_infrastructure_notice() {
+    # Ask the backend to record whether this release's infrastructure definitions are waiting to be
+    # applied (they are applied only from the app, after an admin confirms). It runs no Terraform and
+    # does not depend on installation metrics. A failure never changes the update's outcome: the
+    # backend reconciles the same notice at startup.
+    $DC exec -T backend python -m app.cli.record_infrastructure_notice --to-version "$_update_to" >/dev/null 2>&1 \
+        || yellow "Note: the backend did not record whether infrastructure changes are waiting; it will retry at startup."
+}
+
+update_failed() {
+    # update_failed <step> <message>: record the failure where the UI and agent read it, then stop.
+    write_update_status failed "$1" "$2" || red "The failure could not be recorded in update-status/current.json."
+    red "ERROR: $2"
+    exit 1
+}
+
+update_settings_preflight() {
+    # update_settings_preflight <target>: check the target's settings in a one-off container, under a
+    # tag scoped to this call (never the env file, the caller's shell, or the running services).
+    # Persisted messages are fixed text: the checker's own output stays in the terminal.
+    local target="$1" check_status=0
+    write_update_status in_progress settings_preflight
+    echo ""
+    bold "Checking backend configuration..."
+    BIOAF_IMAGE_TAG="v${target}" check_backend_settings || check_status=$?
+    case "$check_status" in
+        0) green "Backend configuration is valid." ;;
+        78) update_failed settings_preflight "The v${target} backend rejected its configuration (for example BIOAF_COMPUTE_MODE in docker/.env). The running services were not changed. Correct the configuration, then run ./bioaf update ${target} again. If it refused a published encryption key, run ./bioaf recover-encryption-keys first (no data is lost)." ;;
+        *) update_failed settings_preflight "The v${target} backend configuration could not be checked (Docker failed, or the image predates the check). The running services were not changed. Fix the cause, then run ./bioaf update ${target} again." ;;
+    esac
+}
+
+# ---------------------------------------------------------------------------
+# Work Node first-update gate (plan 03A). Work Nodes launched before durable credentials keep their
+# backend sync key only in the running backend's memory, so that backend is not replaced while such
+# a node may still exist. The check runs from the target image (backend/app/cli/
+# check_work_node_readiness.py, schema-tolerant, authenticated provider inventory). New launch POSTs
+# are refused at nginx while the update gate marker exists, so no launch can slip in between the
+# final check and the restart. Nodes are never stopped to pass the check.
+# ---------------------------------------------------------------------------
+UPDATE_GATE_DIR="$SCRIPT_DIR/update-gate"
+OLDER_NODES_MESSAGE="Some older work nodes are still running. Finish saving your work and stop them when convenient, then retry the update. bioAF will leave them running."
+READINESS_UNAVAILABLE_MESSAGE="bioAF could not check whether this update is safe. Your current installation is still running. Try again shortly."
+
+launch_gate_marker() { echo "$SCRIPT_DIR/update-gate/work-node-launch.closed"; }
+
+ensure_update_gate_dir() {
+    # The nginx bind mount's source; created here so Docker never creates it owned by root.
+    mkdir -p "$SCRIPT_DIR/update-gate"
+}
+
+reopen_work_node_launches() {
+    rm -f "$(launch_gate_marker)"
+}
+
+_update_backend_frozen=0
+
+release_update_gate() {
+    # EXIT trap of an update that closed launches: the old backend resumes unless this update stopped it
+    # for the restart, and launches reopen.
+    if [ "$_update_backend_frozen" = 1 ]; then
+        $DC unpause backend >/dev/null 2>&1 || true
+        _update_backend_frozen=0
+    fi
+    reopen_work_node_launches
+}
+
+stop_frozen_backend() {
+    # Stop the frozen old backend without resuming it: a launch it accepted before launches closed must
+    # not reach the provider after the final check (docker kill delivers the signal to a paused container).
+    [ "$_update_backend_frozen" = 1 ] || return 0
+    $DC kill backend || update_failed restart "The previous backend could not be stopped for the restart. It has been resumed. Try again shortly."
+    _update_backend_frozen=0
+}
+
+STALE_GATE_MESSAGE="The update stopped before it finished. bioAF is running again and nothing was changed. Retry the update."
+STALE_GATE_RESTARTED="The update stopped before it finished. bioAF has been restarted. Retry the update."
+STALE_GATE_DOWN="The update stopped before it finished and bioAF did not start again. On the bioAF server run ./bioaf start, or contact support."
+STALE_GATE_RELEASE_UNKNOWN="The update stopped before it finished. bioAF is running, but it could not tell which release to keep. Contact support before updating or restarting bioAF."
+
+release_unknown_marker() { echo "$SCRIPT_DIR/update-gate/release-unknown"; }
+
+cmd_release_stale_update_gate() {
+    # release-stale-update-gate: run by the update agent each polling round while a launch pause marker
+    # exists. An updater killed outright (SIGKILL, a lost session) cannot run its EXIT trap. Once no update,
+    # build or setup holds the deployment lock, the backend is brought back by its actual state:
+    #   paused  (frozen by the gate)          -> resumed, and the release it was running pinned again;
+    #   exited / not created (stopped by it)  -> started on the pinned release;
+    #   running (its replacement had started) -> left as it is.
+    # Launches reopen and the status says bioAF is running only once the backend reports ready. Otherwise
+    # the pause stays, the status says so plainly, and the next attempt waits (no restart every round).
+    [ -e "$(launch_gate_marker)" ] || return 0
+    # A frozen backend was resumed without knowing its release: only support resolves that.
+    if [ -e "$(release_unknown_marker)" ]; then return 0; fi
+    # An unfinished keyring recovery stopped the backend on purpose; only ./bioaf recover-encryption-keys restarts it.
+    if [ -e "$(key_recovery_marker)" ]; then return 0; fi
+    # A maintenance operation stopped the services on purpose and restarts them itself (dec-sec step 00).
+    case "$(host_maintenance_state)" in none | completed) ;; *) return 0 ;; esac
+    (
+        DEPLOY_LOCK_WAIT=0
+        deploy_lock >/dev/null 2>&1 || exit 0
+        local stamp="$SCRIPT_DIR/update-gate/stale-recovery-attempted" now last
+        now="$(date +%s)"
+        last="$(cat "$stamp" 2>/dev/null)" || last=0
+        case "$last" in ''|*[!0-9]*) last=0 ;; esac
+        [ $((now - last)) -ge "${BIOAF_STALE_GATE_RETRY_SECONDS:-300}" ] || exit 0
+
+        local versions=""
+        versions="$(python3 -I -c '
+import json, re, sys
+try:
+    d = json.load(open(sys.argv[1]))
+except Exception:
+    sys.exit(0)
+# The record written by the updater, or the generic failure the agent wrote over it (no from_version).
+if d.get("status") not in ("in_progress", "failed"):
+    sys.exit(0)
+ok = lambda v: v if isinstance(v, str) and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", v) else ""
+print(ok(d.get("from_version")) or "-", ok(d.get("to_version")) or "-")
+' "$SCRIPT_DIR/update-status/current.json" 2>/dev/null)" || versions=""
+        if [ -n "$versions" ]; then
+            _update_from="${versions%% *}"; _update_to="${versions#* }"
+            if [ "$_update_from" = "-" ]; then _update_from=""; fi
+            if [ "$_update_to" = "-" ]; then _update_to=""; fi
+        fi
+
+        local state message
+        state="$($DC ps -a --format '{{.State}}' backend 2>/dev/null | head -n 1)"
+        case "$state" in
+            paused)
+                # The old backend never stopped: the release it runs (its container's image tag, else the
+                # updater's record) is pinned again, so no later start replaces it without the gate.
+                local image keep=""
+                image="$($DC ps -a --format '{{.Image}}' backend 2>/dev/null | head -n 1)"
+                if [[ "${image##*:}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] && [[ "$image" == *:* ]]; then
+                    keep="${image##*:}"
+                elif [ -n "${_update_from:-}" ]; then
+                    keep="v${_update_from}"
+                fi
+                if [ -n "$keep" ]; then
+                    pin_image_tag "$keep" >/dev/null 2>&1
+                    _update_from="${keep#v}"
+                    message="$STALE_GATE_MESSAGE"
+                else
+                    : > "$(release_unknown_marker)"
+                    message="$STALE_GATE_RELEASE_UNKNOWN"
+                fi
+                $DC unpause backend >/dev/null 2>&1 ;;
+            running)
+                message="$STALE_GATE_RESTARTED" ;;
+            *)
+                $DC up -d backend >/dev/null 2>&1
+                message="$STALE_GATE_RESTARTED" ;;
+        esac
+
+        if wait_for_backend_ready; then
+            # Launches stay paused while the release to keep is unknown.
+            if [ ! -e "$(release_unknown_marker)" ]; then reopen_work_node_launches; fi
+            rm -f "$stamp"
+        else
+            echo "$now" > "$stamp"
+            message="$STALE_GATE_DOWN"
+        fi
+        if [ -n "$versions" ]; then
+            write_update_status failed interrupted "$message" >/dev/null 2>&1 || true
+        fi
+        exit 0
+    )
+    return 0
+}
+
+update_restart_warning() {
+    # Warning window before restart: give the UI time to show a countdown so users know the app is
+    # about to go offline briefly. Given while the backend still answers (before it is frozen).
+    # Skipped when BIOAF_SKIP_RESTART_WARN=1 (useful for tests and dev overrides).
+    local warn_seconds="${BIOAF_RESTART_WARN_SECONDS:-60}"
+    if [ "${BIOAF_SKIP_RESTART_WARN:-0}" != "1" ] && [ "$warn_seconds" -gt 0 ]; then
+        write_update_status in_progress warn
+        echo ""
+        yellow "Restarting in ${warn_seconds}s (notifying active users)..."
+        sleep "$warn_seconds"
+    fi
+}
+
+# The Work Node gate's hooks: the update records each step and fails through update_failed; keyring recovery reuses
+# the same gate with its own failure and no update status (cmd_recover_encryption_keys).
+_gate_fail=update_failed
+_gate_status=write_update_status
+_gate_warn=1
+
+check_work_node_readiness() {
+    # check_work_node_readiness <target> <step>: the target's checker in a one-off container (no server,
+    # no database upgrade), under a tag scoped to this call. 0 ready, 3 older nodes, other: unchecked.
+    "$_gate_status" in_progress "$2"
+    BIOAF_IMAGE_TAG="v$1" $DC run --rm --no-deps -T backend python -m app.cli.check_work_node_readiness
+}
+
+work_node_readiness_outcome() {
+    # work_node_readiness_outcome <status>: stop the update unless the check said ready.
+    case "$1" in
+        0) green "No older work nodes need the running backend." ;;
+        3) reopen_work_node_launches; "$_gate_fail" work_node_readiness "$OLDER_NODES_MESSAGE" ;;
+        *) reopen_work_node_launches; "$_gate_fail" work_node_readiness "$READINESS_UNAVAILABLE_MESSAGE" ;;
+    esac
+}
+
+update_work_node_gate() {
+    # update_work_node_gate <target>: check, close launch admission at the proxy, warn, freeze the old
+    # backend, let the provider settle, check again. The old backend's code predates the gate, so a
+    # launch it accepted before admission closed cannot be tracked; freezing it (docker pause keeps its
+    # memory, and older nodes' keys) means the final provider inventory sees every VM it could create.
+    # Ready: the frozen backend is later stopped, never resumed. Otherwise it resumes and the update stops.
+    local target="$1" rc=0
+    echo ""
+    bold "Checking running work nodes..."
+    check_work_node_readiness "$target" work_node_readiness || rc=$?
+    work_node_readiness_outcome "$rc"
+
+    # nginx alone is recreated with the target's config and the update-gate mount (it carries no
+    # application state); the backend holding any older keys keeps running.
+    "$_gate_status" in_progress work_node_admission
+    ensure_update_gate_dir
+    if ! $DC up -d --no-deps nginx; then
+        "$_gate_fail" work_node_admission "Work node launches could not be paused for the update. The running services were not changed. Try again shortly."
+    fi
+    printf '%s\n' "${_update_operation:-update}" > "$(launch_gate_marker)" \
+        || "$_gate_fail" work_node_admission "Work node launches could not be paused for the update. The running services were not changed. Try again shortly."
+    trap release_update_gate EXIT
+
+    [ "$_gate_warn" = 1 ] && update_restart_warning
+
+    "$_gate_status" in_progress work_node_admission
+    _update_backend_frozen=1
+    if ! $DC pause backend; then
+        "$_gate_fail" work_node_admission "Work node launches could not be paused for the update. The running services were not changed. Try again shortly."
+    fi
+    # A provider request the backend sent before it froze becomes visible in the inventory.
+    sleep "${BIOAF_LAUNCH_DRAIN_SECONDS:-30}"
+
+    rc=0
+    check_work_node_readiness "$target" work_node_recheck || rc=$?
+    work_node_readiness_outcome "$rc"
+}
+
+cmd_update() {
+    host_python_require || exit 1
+    # A maintenance operation owns the host: busy, so the update agent keeps the request for later.
+    refuse_during_host_maintenance updated || exit "$DEPLOY_BUSY"
+    local target_version="${1:-}"
+    local current_version
+    # Use the running container's image tag, NOT the on-disk pyproject.toml.
+    # A previously failed update can leave the worktree checked out at the new
+    # tag while the running containers are still on the old version, which
+    # caused this short-circuit to no-op silently before.
+    current_version=$(get_running_version)
+
+    # If no version specified, fetch the latest from GitHub
+    if [ -z "$target_version" ]; then
+        echo "Checking GitHub for the latest release..."
+        target_version=$(get_latest_github_version)
+    fi
+
+    # Strip leading 'v' if the user passed one
+    target_version="${target_version#v}"
+
+    # Releases are calendar versions, YYYY.M.N; the same three-number form still accepts older releases' pins.
+    if ! echo "$target_version" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+        red "ERROR: Invalid version format '$target_version'. Expected a release in YYYY.M.N form (e.g., 2026.11.21)."
+        exit 1
+    fi
+
+    # Running the target image is not the same as being updated: its database upgrade may have
+    # failed. Only a settled database upgrade makes this a no-op; otherwise retry just that part.
+    # An update to this target that started and never completed still needs its readiness checks: an image
+    # already at the target does not settle it.
+    local retry_only=false
+    if [ "$current_version" = "$target_version" ]; then
+        if db_upgrade_settled && ! deploy_operation_unfinished "v${target_version}"; then
+            green "Already running version $current_version. Nothing to update."
+            exit 0
+        fi
+        retry_only=true
+    fi
+
+    # One deployment operation at a time. A refusal changes nothing, including the running update's status.
+    local lock_status=0
+    deploy_begin update "v${target_version}" || lock_status=$?
+    [ "$lock_status" = 0 ] || exit "$lock_status"
+
+    # This update holds the deployment lock, so a launch gate marker or a one-time preparation record
+    # left by an interrupted or older update is stale: reopen launches and forget the record.
+    reopen_work_node_launches
+    [ -n "$HOST_IO_PY" ] && python3 -I -c "$HOST_IO_PY" clear-preparation "$SCRIPT_DIR" 2>/dev/null || true
+
+    bold "=== bioAF Update ==="
+    echo ""
+    echo "  Current version:  $current_version"
+    echo "  Target version:   $target_version"
+    if [ "$retry_only" = true ]; then
+        yellow "  Version $target_version is installed but has not finished starting and upgrading; retrying that."
+    fi
+    echo ""
+
+    # Confirmation prompt (skipped when called with --yes flag for automation)
+    local auto_confirm=false
+    if [ "${2:-}" = "--yes" ] || [ "${BIOAF_AUTO_CONFIRM:-}" = "1" ]; then
+        auto_confirm=true
+    fi
+
+    if [ "$auto_confirm" = false ]; then
+        read -rp "Proceed with update? [y/N] " confirm
+        if [ "$confirm" != "y" ] && [ "$confirm" != "Y" ]; then
+            echo "Update cancelled."
+            exit 0
+        fi
+    fi
+
+    _update_from="$current_version"
+    _update_to="$target_version"
+
+    # This update's operation (installer/deployments.sh): a retry of the same unfinished target keeps its ID,
+    # original start and source version. A record that cannot be written only means no metrics report.
+    local operation=""
+    _update_operation="" _update_operation_started_at="" _update_operation_completed_at=""
+    if operation="$(deploy_operation_start "v${target_version}" "$current_version")" && [ -n "$operation" ]; then
+        read -r _update_operation _update_operation_started_at _update_from <<< "$operation"
+        [ "$_update_from" != "-" ] || _update_from=""
+    else
+        yellow "WARNING: This update's operation could not be recorded in host-state/deployments.json."
+    fi
+
+    if [ "$retry_only" = false ]; then
+        # Pre-flight: verify all release images exist before doing anything destructive.
+        # Without this, an in-progress release-publish workflow lets us git-checkout
+        # the new tag and then fail at `docker compose pull`, leaving the worktree
+        # in an inconsistent state.
+        write_update_status in_progress verify_images
+        echo ""
+        bold "Verifying release images are published..."
+        local verify_status=0
+        verify_release_images "$target_version" || verify_status=$?
+        if [ $verify_status -ne 0 ]; then
+            if [ $verify_status -eq 1 ]; then
+                update_failed verify_images "Release images for v${target_version} are not yet published. The release publish workflow may still be in progress -- please try again in a few minutes."
+            fi
+            update_failed verify_images "Could not verify release image availability (network or registry error)."
+        fi
+        green "All release images are available."
+
+        # Retention before staging (installer/deployments.sh, owner-approved budgets): old bioAF images, the
+        # build cache, old updater dumps; then room for the new images and the pre-update backup.
+        write_update_status in_progress retention
+        deploy_retention_before_staging \
+            || update_failed disk_space "Not enough free disk space for the v${target_version} images and the pre-update backup. Free space on the host, then run ./bioaf update ${target_version} again."
+    fi
+
+    # Retrying an installed target: check its configuration before anything else. A backend restarting
+    # on a bad mode cannot answer exec, but this one-off container can.
+    if [ "$retry_only" = true ]; then
+        update_settings_preflight "$target_version"
+    fi
+
+    # Back up the database before updating. A failed backup stops the update: nothing has been
+    # changed yet, and an update without recovery material is not safe to continue (the backend
+    # also makes its own verified backup before migrating).
+    write_update_status in_progress backup
+    echo ""
+    bold "Backing up database..."
+    local timestamp
+    timestamp=$(date +%Y%m%d_%H%M%S)
+    local backup_file="$SCRIPT_DIR/backups/bioaf_pre_update_${current_version}_to_${target_version}_${timestamp}.sql.gz"
+    if ! backup_database "$backup_file"; then
+        update_failed backup "Database backup failed, so the update was stopped before changing anything. Check free disk space and that the database is running, then retry."
+    fi
+    green "Backup saved: $backup_file"
+
+    if [ "$retry_only" = false ]; then
+        # Fetch and checkout the target version
+        write_update_status in_progress checkout
+        echo ""
+        bold "Fetching version $target_version..."
+        git -C "$SCRIPT_DIR" fetch --tags --force
+        if ! git -C "$SCRIPT_DIR" rev-parse "v${target_version}" >/dev/null 2>&1; then
+            update_failed checkout "Tag v${target_version} not found in the repository."
+        fi
+        git -C "$SCRIPT_DIR" checkout "v${target_version}"
+
+        # Upgrade-path: installs that predate v0.13.0 have no BIOAF_ENCRYPTION_KEYS
+        # in docker/.env. The backend's startup validator would refuse to come up
+        # without it. Append the variable to the existing .env (leaving every
+        # other line untouched) before the container restart so the backend sees
+        # it on first boot of the new image. No-op on installs that already have
+        # the value.
+        write_update_status in_progress ensure_encryption_key
+        # This updater reconciles the Ops Agent itself (cloud_logging step below), so the install.sh
+        # hook that does it for older updaters is skipped here.
+        # BIOAF_UPDATE_GATE=caller declares this updater's Work Node safety gate (below), so the hook does not
+        # stop it for the one-time preparation an older updater gets.
+        BIOAF_UPDATE_GATE=caller BIOAF_HOST_LOG_COLLECTION=caller bash "$SCRIPT_DIR/install.sh" ensure-encryption-key || \
+            update_failed ensure_encryption_key "encryption key bootstrap failed"
+
+        # Pull pre-built images while old containers are still running,
+        # so the only downtime is the restart + migrate window. The target tag is scoped to the
+        # pull and the check: docker/.env keeps the old pin until both succeed.
+        write_update_status in_progress pull
+        echo ""
+        bold "Pulling pre-built images..."
+        local pull_services="backend frontend"
+        has_backend_init && pull_services="$pull_services backend-init"
+        # shellcheck disable=SC2086 # the service names are fixed words
+        BIOAF_IMAGE_TAG="v${target_version}" $DC_PULL $pull_services || update_failed pull "Could not pull the v${target_version} images."
+
+        update_settings_preflight "$target_version"
+
+        # The Work Node gate, before the pin: nothing below runs while older nodes may need this backend.
+        update_work_node_gate "$target_version"
+    fi
+
+    # Pin the target in docker/.env (and this process) only now that its settings passed, so this
+    # version sticks for any future start/restart and the up below uses it.
+    pin_image_tag "v${target_version}"
+
+    # (The restart warning is given inside the Work Node gate, before the old backend is frozen.)
+
+    # Bring the services to the pinned target with the current env file, on a fresh update and on a
+    # retry alike: a backend restarting on bad settings keeps its old environment until Compose
+    # recreates it. No --force-recreate: unchanged, running containers are left alone. backend-init runs
+    # the database upgrade before the new backend starts; the backend answers 503 until it has completed.
+    # The target's agent config (its parser for the backend's JSON lines) is active before the new
+    # backend starts writing them. Old services keep running while it is reconciled; a failure stops
+    # here with them unchanged. Details stay on the host (host-only/), never in the status file.
+    write_update_status in_progress cloud_logging
+    ensure_cloud_logging || update_failed cloud_logging "Cloud Logging collection could not be configured for v${target_version}, so the services were not restarted. Run ./bioaf start on the host to see why, fix it, then run ./bioaf update ${target_version} again."
+
+    write_update_status in_progress restart
+    stop_frozen_backend
+    # Created by this user before Compose would create them as root (plan 03.5A certificate uploads
+    # and the certificate report).
+    ensure_host_dirs || update_failed restart "The host directories for v${target_version} could not be created."
+    $DC up -d || update_failed restart "Could not start the v${target_version} containers."
+    wait_for_db
+
+    # The shared lifecycle again, through backend-init: after its bootstrap it finds nothing to do; after a
+    # failure it is the retry.
+    write_update_status in_progress migrate
+    echo ""
+    bold "Running database upgrade..."
+    if ! schema_upgrade_op; then
+        update_failed migrate "The database upgrade did not complete. Details: update-status/schema-upgrade.json. Fix the cause, then run ./bioaf update $target_version again."
+    fi
+
+    write_update_status in_progress ready
+    if ! wait_for_backend_ready; then
+        update_failed ready "The backend did not report ready after the database upgrade. Check ./bioaf logs backend."
+    fi
+    # The new backend is serving: Work Node launches reopen.
+    reopen_work_node_launches
+    # Fresh fixed SSH recovery diagnostics for the backend's preflight (plan 03B); never blocks the update.
+    # Fd 9 (the deployment lock) is closed so the background refresh never holds it.
+    ( cmd_ssh_recovery_diagnostics >/dev/null 2>&1 9>&- & )
+
+    local new_version
+    new_version=$(get_running_version)
+    _update_to="$new_version"
+    deploy_finish "v${target_version}"
+    if [ -n "${_update_operation:-}" ]; then
+        _update_operation_completed_at="$(deploy_operation_complete "v${target_version}")" \
+            || yellow "WARNING: This update's completion could not be recorded in host-state/deployments.json."
+    fi
+    # The target passed the strict settings preflight and serves, so a keyring recovery that handed off to this
+    # update (or whose handoff failed and was retried here) is complete.
+    rm -f "$(key_recovery_marker)"
+    write_update_status completed done
+    record_upgrade_metric
+    record_infrastructure_notice
+
+    echo ""
+    green "=================================================="
+    green "  Update complete: $current_version -> $new_version"
+    green "=================================================="
+}
+
+cmd_build() {
+    refuse_during_host_maintenance built || exit 1
+    # `build` is the local-dev counterpart to `update` -- it produces a new
+    # image at the worktree's version and pins it as the deployed tag, so the
+    # next `start`/`restart` runs that build instead of whatever was there
+    # before.
+    # The tag is pinned only after the build succeeded: a failed build leaves the deployed pin alone. The new
+    # images become the current generation when they run (start, restart).
+    local tag service="${1:-}"
+    host_python_require || return 1
+    tag="v$(get_current_version)"
+    deploy_begin build "$tag" || return $?
+    deploy_retention_before_staging || { red "ERROR: Not enough free disk space to build. Free space on the host, then build again."; return 1; }
+    if [ -n "$service" ]; then
+        bold "=== Building $service ==="
+        BIOAF_IMAGE_TAG="$tag" dc_build "$service"
+        green "$service built."
+    else
+        bold "=== Building All Services ==="
+        BIOAF_IMAGE_TAG="$tag" dc_build
+        green "All services built."
+    fi
+    pin_image_tag "$tag"
+}
+
+cmd_shell() {
+    local service="${1:-backend}"
+    bold "Opening shell in $service..."
+    $DC exec "$service" sh
+}
+
+cmd_dbshell() {
+    bold "Opening database shell..."
+    $DC exec db psql -U bioaf bioaf
+}
+
+cmd_seed() {
+    local script="${1:-}"
+    if [ -z "$script" ]; then
+        red "Usage: ./bioaf seed <script.py>"
+        echo ""
+        echo "Available seed scripts:"
+        # List .py files in scripts/ that contain 'seed' or 'generate' in the name
+        find "$SCRIPT_DIR/scripts" -maxdepth 1 -name "*.py" -type f 2>/dev/null | sort | while read -r f; do
+            echo "  $(basename "$f")"
+        done
+        exit 1
+    fi
+
+    # Resolve the script path relative to scripts/ if not absolute
+    local script_path
+    if [ -f "$SCRIPT_DIR/scripts/$script" ]; then
+        script_path="scripts/$script"
+    elif [ -f "$script" ]; then
+        script_path="$script"
+    else
+        red "Script not found: $script"
+        red "Looked in: $SCRIPT_DIR/scripts/$script"
+        exit 1
+    fi
+
+    bold "=== Running seed script: $script_path ==="
+    $DC exec -T backend python "$script_path"
+    green "Seed script complete."
+}
+
+cmd_create_admin() {
+    yellow "DEPRECATED: 'create-admin' has been replaced by the setup wizard."
+    echo "Run './bioaf setup' instead -- it generates a setup code that you"
+    echo "enter in the web UI to create your admin account securely."
+}
+
+cmd_reset_db() {
+    bold "=== Database Reset ==="
+    red "WARNING: This will destroy ALL data in the database."
+    read -rp "Type 'yes' to confirm: " confirm
+    if [ "$confirm" != "yes" ]; then
+        echo "Aborted."
+        exit 0
+    fi
+
+    echo "Stopping backend, notebook gateway and frontend..."
+    $DC stop backend notebook-gateway frontend nginx 2>/dev/null || true
+
+    # Ensure the db container is running so we can drop the database
+    local db_state
+    db_state=$($DC ps --format "{{.State}}" db 2>/dev/null || echo "not created")
+    if [ "$db_state" != "running" ]; then
+        echo "Starting database..."
+        $DC up -d db
+    fi
+    wait_for_db
+
+    # Terminate any lingering connections before dropping
+    echo "Dropping and recreating database..."
+    $DC exec -T db psql -U bioaf -d postgres -c \
+        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = 'bioaf' AND pid <> pg_backend_pid();" \
+        > /dev/null 2>&1 || true
+    $DC exec -T db dropdb -U bioaf --if-exists bioaf
+    $DC exec -T db createdb -U bioaf bioaf
+
+    ensure_backups_dir
+    if has_backend_init; then
+        # Reconstruct the schema through backend-init before anything serves the empty database.
+        echo "Running migrations..."
+        ensure_host_dirs
+        if ! maintenance_op schema-upgrade; then
+            red "The database was recreated but its schema upgrade failed. Details: update-status/schema-upgrade.json"
+            echo "  Fix the cause, then run ./bioaf migrate."
+            exit 1
+        fi
+        echo "Starting services..."
+        $DC up -d
+    else
+        echo "Starting backend..."
+        $DC up -d backend
+        wait_for_db
+
+        echo "Running migrations..."
+        $DC exec -T backend python -m app.schema_upgrade run
+    fi
+
+    green "Database reset complete. Run './bioaf setup' to generate a new setup code."
+}
+
+cmd_register_outputs() {
+    bold "=== Register Pipeline Output Files ==="
+    $DC exec -T backend python -m app.cli.register_outputs "$@"
+}
+
+cmd_reset_install_metrics_identity() {
+    bold "=== Reset the installation metrics identity (for a deliberate copy of an installation) ==="
+    $DC exec -T backend python -m app.cli.reset_install_metrics_identity "$@"
+}
+
+encryption_keys_lock() {
+    # The deployment lock (installer/deployments.sh) serializes key activation with updates, builds and setup.
+    [ "${_BIOAF_DEPLOY_LOCK_HELD:-}" = 1 ] && return 0
+    local status=0
+    deploy_lock || status=$?
+    if [ "$status" = "$DEPLOY_BUSY" ]; then
+        red "Another bioAF update, build or setup is running. Try again when it finishes."
+        return 1
+    fi
+    [ "$status" = 0 ] || return 1
+    _BIOAF_DEPLOY_LOCK_HELD=1
+    refuse_during_host_maintenance changed || return 1
+}
+
+activate_encryption_keys() {
+    # Project docker/.env's current keyring and replace every process that cached the old one. The API and the
+    # gateway load their keyring once at import, so a new projection reaches them only through recreation; the old
+    # processes stop before the new ones start, so no old cached writer outlives the activation. Work Nodes
+    # launched before durable credentials keep keys only in the running backend's memory: the readiness check
+    # refuses to replace it while one may exist (plan 03A).
+    local version readiness=0
+    wait_for_db
+    if ! has_backend_init; then
+        red "This checkout's Compose file has no backend-init; use this release's own key rotation runbook."
+        return 1
+    fi
+    ensure_host_dirs || return 1
+    maintenance_op prepare || { red "The keyring in docker/.env could not be prepared (above); nothing was changed."; return 1; }
+    version="$(get_running_version)"
+    BIOAF_IMAGE_TAG="v${version#v}" $DC run --rm --no-deps -T backend python -m app.cli.check_work_node_readiness || readiness=$?
+    case "$readiness" in
+        0) ;;
+        3) red "$OLDER_NODES_MESSAGE"; return 1 ;;
+        *) red "bioAF could not check whether older work nodes need the running backend; nothing was restarted."; return 1 ;;
+    esac
+    $DC up -d --no-deps --force-recreate backend notebook-gateway || { red "The backend and gateway could not be recreated."; return 1; }
+    wait_for_backend_ready || { red "The backend did not report ready with the new keyring. Check ./bioaf logs backend."; return 1; }
+}
+
+cmd_activate_encryption_keys() {
+    # activate-encryption-keys: after editing BIOAF_ENCRYPTION_KEYS in docker/.env (for example retiring an old
+    # reader once rotation has completed), project it and recreate the processes that hold the keyring.
+    host_python_require || exit 1
+    bold "=== Activate the keyring in docker/.env ==="
+    encryption_keys_lock || exit 1
+    activate_encryption_keys || exit 1
+    green "The backend and notebook gateway now use the keyring in docker/.env."
+}
+
+cmd_rotate_encryption_keys() {
+    # rotate-encryption-keys [--dry-run] (docs/operations/encryption-key-rotation.md): with a new primary prepended
+    # to BIOAF_ENCRYPTION_KEYS in docker/.env and every old key kept as a reader, activate the keyring, then
+    # re-encrypt every sensitive column in a fresh non-root one-off container (single transaction; a failure
+    # rolls back and is safe to retry). Readers are never retired here. --dry-run projects the keyring and
+    # reports what would be rewritten without rewriting rows or restarting anything; the running processes
+    # adopt the projection when next recreated.
+    host_python_require || exit 1
+    local dry_run=false arg
+    for arg in "$@"; do
+        case "$arg" in
+            --dry-run) dry_run=true ;;
+            *) red "Unknown option: $arg (only --dry-run is accepted)"; exit 64 ;;
+        esac
+    done
+    bold "=== Re-encrypt sensitive columns under the current primary key ==="
+    encryption_keys_lock || exit 1
+    if [ "$dry_run" = true ]; then
+        wait_for_db
+        has_backend_init && { maintenance_op prepare || exit 1; }
+        $DC run --rm --no-deps -T backend python -m app.cli.rotate_encryption_keys --dry-run
+        return
+    fi
+    activate_encryption_keys || exit 1
+    if ! $DC run --rm --no-deps -T backend python -m app.cli.rotate_encryption_keys; then
+        red "Re-encryption did not complete; nothing was committed. Keep every reader key in docker/.env and retry."
+        exit 1
+    fi
+    green "Every sensitive column is encrypted under the new primary key."
+    echo "  Verify, then retire old readers from docker/.env and run ./bioaf activate-encryption-keys."
+    echo "  Keep any retired key that recovery backups still need (docs/operations/encryption-key-rotation.md)."
+}
+
+_recovery_active=0
+
+recovery_stop_services() {
+    # Stop the backend and gateway once for this failed or interrupted recovery (the EXIT trap and an explicit
+    # failure must not both run it).
+    [ "$_recovery_active" = 1 ] || return 0
+    _recovery_active=0
+    $DC stop backend notebook-gateway >/dev/null 2>&1 \
+        || red "  The backend and gateway could not be confirmed stopped; stop them before anything else."
+    # With the backend down nothing can accept a launch; a paused gate left behind would only invite the stale-gate
+    # agent, which an unfinished recovery's marker keeps from restarting anything.
+    reopen_work_node_launches
+}
+
+recovery_gate_failed() {
+    # The Work Node gate's failure in keyring recovery: nothing has changed yet. The gate's EXIT trap resumes the
+    # frozen backend and reopens launches.
+    red "ERROR: $2"
+    echo "  Keyring recovery stopped before changing anything; the running services keep running."
+    echo "  Run ./bioaf recover-encryption-keys again once this is resolved."
+    exit 1
+}
+
+recovery_interrupted() {
+    red "Keyring recovery was interrupted."
+    recovery_stop_services
+    echo "  The backend and notebook gateway were stopped. Rerun ./bioaf recover-encryption-keys: it resumes where it"
+    echo "  stopped. Until it completes, ./bioaf start refuses."
+    exit 130
+}
+
+recovery_stopped() {
+    # A failed keyring recovery step: the backend and gateway are stopped again (never serve with a published key or a
+    # half-activated ring), the in-progress marker stays so ./bioaf start refuses, and a rerun resumes.
+    red "$1"
+    recovery_stop_services
+    echo "  The backend and notebook gateway stay stopped. Every key still needed is in docker/.env, the keyring as it"
+    echo "  was is in backups/bioaf_encryption_keyring_*.env, and the database backup taken first is in backups/."
+    echo "  Fix the cause and rerun ./bioaf recover-encryption-keys: it resumes where it stopped. Until it completes,"
+    echo "  ./bioaf start refuses. Do not regenerate secrets: data would be lost."
+    exit 1
+}
+
+# Run in both recovery images before anything changes: they must have the recovery admission, the backend-init
+# recovery-prepare operation and the rotation's unpublished-reader verification. Imports nothing that reads settings.
+RECOVERY_IMAGE_PROBE='
+import importlib.util as u, sys
+def has(module, text):
+    spec = u.find_spec(module)
+    return bool(spec and spec.origin and text in open(spec.origin).read())
+ok = (u.find_spec("app.credential_admission") is not None and has("app.maintenance", "recovery-prepare")
+      and has("app.cli.rotate_encryption_keys", "--verify-unpublished")
+      and has("app.cli.check_settings", "--signing-key") and has("app.maintenance", "recovery-project"))
+sys.exit(0 if ok else 3)
+'
+
+recovery_images_capable() {
+    # recovery_images_capable <tag>: the backend and backend-init images at <tag> (pulled if missing) can recover.
+    BIOAF_IMAGE_TAG="$1" $DC run --rm --no-deps -T backend python -c "$RECOVERY_IMAGE_PROBE" \
+        && BIOAF_IMAGE_TAG="$1" $DC run --rm --no-deps -T --entrypoint python backend-init -c "$RECOVERY_IMAGE_PROBE"
+}
+
+cmd_recover_encryption_keys() {
+    # recover-encryption-keys (docs/operations/encryption-key-rotation.md, nov_sec plan 08B.3): replace a key published
+    # with bioAF's development or test files without losing data. Offline: the backend and gateway stop first and
+    # start again only after strict admission accepts the recovered keyring.
+    #
+    # The recovery steps run in this checkout's release images (checked first: an upgrade refused for a published
+    # key leaves docker/.env pinned to the installed release, whose images predate recovery). Before anything
+    # changes: those images, the signing key and, for an older installed release, that this release's images are
+    # published; then the update's full Work Node gate before the backend stops. Under the deployment lock (held
+    # throughout, including the upgrade handoff): back up the database, back up the ring and prepend
+    # a fresh primary (every reader kept), project it for recovery, re-encrypt every sensitive value (dry run first),
+    # verify every value opens with the unpublished keys alone, only then retire the published readers and check
+    # strictly. Activation: the same release starts again; an older installed release (possibly from before
+    # backend-init) never runs again, and the update to this release, run in this process, brings the services back.
+    #
+    # host-state/key-recovery-in-progress marks an unfinished recovery: ./bioaf start refuses while it exists, and a
+    # rerun after the readers were retired resumes at activation. Every failure stops the backend and gateway again.
+    host_python_require || exit 1
+    if [ $# -gt 0 ]; then
+        red "recover-encryption-keys takes no arguments."
+        exit 64
+    fi
+    bold "=== Recover the encryption keyring from a published key ==="
+    if ! has_backend_init; then
+        red "This checkout's Compose file has no backend-init; this release cannot recover the keyring offline."
+        exit 1
+    fi
+    encryption_keys_lock || exit 1
+    local version stamp phase rtag pinned prepare_status=0
+    local keyring_program="$SCRIPT_DIR/backend/app/platform/keyring_file.py"
+
+    phase="$(python3 -I "$keyring_program" recover-status --env-file "$ENV_FILE")" \
+        || { red "The keyring in docker/.env could not be read (above); nothing was changed."; exit 1; }
+    if [ "$phase" != published ] && [ ! -e "$(key_recovery_marker)" ]; then
+        green "No key in docker/.env is a published key, so there is nothing to recover."
+        echo "  For an ordinary rotation use ./bioaf rotate-encryption-keys."
+        exit 0
+    fi
+
+    version="$(get_current_version)"
+    if ! echo "$version" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+        red "The checked-out release could not be read from backend/pyproject.toml; nothing was changed."
+        exit 1
+    fi
+    rtag="v${version}"
+    pinned="$(grep '^BIOAF_IMAGE_TAG=' "$ENV_FILE" 2>/dev/null | tail -n 1 | cut -d= -f2-)" || pinned=""
+    [ -n "$pinned" ] || pinned="$rtag"
+
+    wait_for_db
+    echo "Checking that the $rtag images can recover the keyring..."
+    if ! recovery_images_capable "$rtag"; then
+        red "The $rtag backend images cannot run keyring recovery (they predate it, or could not be pulled); nothing was changed."
+        echo "  Check out a bioAF release that includes ./bioaf recover-encryption-keys, make sure its images can be"
+        echo "  pulled, and run it again."
+        exit 1
+    fi
+    # The signing key is checked now, not after the data is rewritten: the strict activation would refuse it.
+    local signing_status=0
+    BIOAF_IMAGE_TAG="$rtag" $DC run --rm --no-deps -T backend python -m app.cli.check_settings --signing-key \
+        || signing_status=$?
+    if [ "$signing_status" = 78 ]; then
+        red "The signing key cannot be used (above); nothing was changed. Set a new SECRET_KEY in docker/.env"
+        echo "  (openssl rand -hex 32; every user is signed out), then run ./bioaf recover-encryption-keys again."
+        exit 1
+    elif [ "$signing_status" != 0 ]; then
+        red "The signing key could not be checked; nothing was changed."
+        exit 1
+    fi
+    # An older installed release is never restarted: it may predate backend-init and keyring projection. Activation
+    # is the upgrade to this release instead, so its images must be published before anything changes.
+    if [ "$pinned" != "$rtag" ]; then
+        local published=0
+        verify_release_images "$version" || published=$?
+        if [ "$published" != 0 ]; then
+            red "The $rtag release images could not be confirmed as published; nothing was changed. Try again shortly."
+            exit 1
+        fi
+    fi
+    # The Work Node checker loads settings from the projected keyring, which an older installation (valid keys in
+    # docker/.env, no projection yet) does not have. backend-init's recovery-project projects the ring as it is,
+    # published entries included, without admitting or generating anything: a read-only view of docker/.env.
+    ensure_host_dirs || { red "The host directories could not be prepared; nothing was changed."; exit 1; }
+    BIOAF_IMAGE_TAG="$rtag" maintenance_op recovery-project \
+        || { red "The keyring in docker/.env could not be projected for recovery's checks (above); nothing was changed."; exit 1; }
+
+    # A running backend may hold older Work Nodes' keys only in memory, so it is stopped only through the update's
+    # Work Node gate (with the recovery release's checker: older releases have none): check, close launches at the
+    # proxy, freeze the backend, let the provider settle, check again. A failure resumes it and changes nothing.
+    # A backend an earlier recovery already stopped has nothing left to protect.
+    local backend_up=false
+    [ -n "$($DC ps -q backend 2>/dev/null)" ] && backend_up=true
+    if [ "$backend_up" = true ]; then
+        trap 'exit 130' INT TERM HUP
+        _gate_fail=recovery_gate_failed _gate_status=: _gate_warn=0
+        update_work_node_gate "$version"
+    fi
+
+    mkdir -p "$(deploy_state_dir)" && echo "$rtag" > "$(key_recovery_marker)" \
+        || recovery_gate_failed marker "The recovery marker (host-state/) could not be written."
+    # From here an interruption (or any exit before completion) stops the backend and gateway again.
+    _recovery_active=1
+    trap recovery_interrupted INT TERM HUP
+    trap recovery_stop_services EXIT
+    echo "Stopping the backend and notebook gateway (they stay stopped until recovery completes)..."
+    if [ "$_update_backend_frozen" = 1 ]; then
+        # The frozen backend is killed, never resumed: a launch it accepted must not reach the provider.
+        $DC kill backend || recovery_stopped "The frozen backend could not be stopped."
+        _update_backend_frozen=0
+    fi
+    $DC stop backend notebook-gateway || recovery_stopped "The backend and gateway could not be stopped."
+    # Nothing can accept a launch while the backend is down, and the stale-gate agent must have no pause to undo.
+    reopen_work_node_launches
+
+    if [ "$phase" = published ]; then
+        stamp=$(date +%Y%m%d_%H%M%S)
+        backup_database "$SCRIPT_DIR/backups/bioaf_${stamp}_before_key_recovery.sql.gz" \
+            || recovery_stopped "The database backup failed; the keyring was not changed."
+        python3 -I "$keyring_program" recover-begin --env-file "$ENV_FILE" --backup-dir "$SCRIPT_DIR/backups" \
+            || recovery_stopped "The keyring could not be prepared for recovery (above)."
+        BIOAF_IMAGE_TAG="$rtag" maintenance_op recovery-prepare \
+            || recovery_stopped "The recovery keyring was not projected (above)."
+        BIOAF_IMAGE_TAG="$rtag" $DC run --rm --no-deps -T backend python -m app.cli.rotate_encryption_keys --recovery --dry-run \
+            || recovery_stopped "The dry run found values the keyring cannot open (above); nothing was rewritten."
+        BIOAF_IMAGE_TAG="$rtag" $DC run --rm --no-deps -T backend python -m app.cli.rotate_encryption_keys --recovery \
+            || recovery_stopped "Re-encryption did not complete; nothing was committed."
+        BIOAF_IMAGE_TAG="$rtag" $DC run --rm --no-deps -T backend python -m app.cli.rotate_encryption_keys --verify-unpublished \
+            || recovery_stopped "Some values still need a published reader key (above); no reader was retired."
+        python3 -I "$keyring_program" recover-retire --env-file "$ENV_FILE" \
+            || recovery_stopped "The published reader keys could not be retired (above)."
+    else
+        yellow "Resuming: the published keys were already retired; finishing activation."
+    fi
+
+    # Strict admission in the recovery release, then the installed release's own projection when it differs.
+    BIOAF_IMAGE_TAG="$rtag" maintenance_op prepare || prepare_status=$?
+    if [ "$prepare_status" != 0 ]; then
+        red "The recovered keyring is in docker/.env, but the strict settings check refused the configuration (above)."
+        if [ "$prepare_status" = 78 ]; then
+            echo "  A common cause is a published signing key: set a new SECRET_KEY in docker/.env (openssl rand -hex 32;"
+            echo "  every user is signed out), then rerun ./bioaf recover-encryption-keys."
+        fi
+        recovery_stopped "The services were not started."
+    fi
+    if [ "$pinned" != "$rtag" ]; then
+        # The keyring is clean and strictly accepted. The upgrade to this release brings the services back, in this
+        # process: it keeps the deployment lock (deploy_begin sees it held) and recovery's protection (a failed
+        # update exits through the EXIT trap, which stops the services and keeps the marker, so start refuses and a
+        # rerun resumes here). With the backend stopped and this checkout at the target, it takes the update's
+        # retry path: settings preflight, backup, pin, start, schema upgrade, readiness.
+        green "The keyring is recovered: every sensitive value is encrypted under a new key."
+        echo "  Keep backups/bioaf_encryption_keyring_*.env with the database backups taken before recovery;"
+        echo "  they can only be restored with those keys."
+        echo "  Completing the upgrade from $pinned to $rtag..."
+        _gate_fail=update_failed _gate_status=write_update_status _gate_warn=1
+        cmd_update "$version" --yes
+        _recovery_active=0
+        trap - INT TERM HUP EXIT
+        rm -f "$(key_recovery_marker)"
+        green "Recovered and upgraded to $rtag: no published key remains in use."
+        return 0
+    fi
+    $DC up -d --no-deps --force-recreate backend notebook-gateway \
+        || recovery_stopped "The backend and gateway could not be started with the recovered keyring."
+    wait_for_backend_ready \
+        || recovery_stopped "The backend did not report ready with the recovered keyring. Check ./bioaf logs backend."
+    _recovery_active=0
+    trap - INT TERM HUP EXIT
+    rm -f "$(key_recovery_marker)"
+    green "Recovered: every sensitive value is encrypted under a new key and no published key remains in use."
+    echo "  Keep backups/bioaf_encryption_keyring_*.env with the database backups taken before recovery;"
+    echo "  they can only be restored with those keys."
+}
+
+cmd_geo_association_report() {
+    # geo-association-report <report> --output <file>: save one private GEO file association advisory report
+    # (docs/deployment-guide.md). New reports live in the advisory-reports volume and are read by a fixed command
+    # in a one-off non-root backend container; reports from before that volume are still in backups/ and are read
+    # with this operator's own access. The destination is created by this user, exclusively, at 0600.
+    local name="${1:-}" output="" status=0
+    [ $# -gt 0 ] && shift
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --output) output="${2:-}"; [ $# -ge 2 ] && shift 2 || shift ;;
+            *) red "Unknown option: $1"; return 64 ;;
+        esac
+    done
+    if [ -z "$name" ] || [ -z "$output" ]; then
+        red "Usage: ./bioaf geo-association-report <bioaf_geo_association_advisory_...jsonl> --output <file>"
+        echo "  The report name is in update-status/schema-upgrade.json (geo_association_advisory.report)."
+        return 64
+    fi
+    if ! [[ "$name" =~ ^bioaf_geo_association_advisory_[0-9A-Za-z]+_[0-9]{8}T[0-9]{6}Z(_[0-9]+)?\.jsonl$ ]]; then
+        red "That is not a GEO association advisory report name."
+        return 64
+    fi
+    if ! (umask 077 && set -o noclobber && : > "$output") 2>/dev/null; then
+        red "Could not create $output (it may already exist); choose a new file."
+        return 1
+    fi
+    $DC run --rm --no-deps -T backend python -m app.cli.export_geo_association_report "$name" > "$output" || status=$?
+    if [ "$status" = 4 ] && [ -f "$SCRIPT_DIR/backups/$name" ] && [ ! -L "$SCRIPT_DIR/backups/$name" ]; then
+        status=0
+        cat "$SCRIPT_DIR/backups/$name" > "$output" || status=$?
+        [ "$status" = 0 ] && yellow "This is a historical report from backups/ (written before the advisory report volume)."
+    fi
+    if [ "$status" != 0 ]; then
+        rm -f "$output"
+        red "The report could not be exported (not found, or unreadable)."
+        return 1
+    fi
+    chmod 600 "$output"
+    green "Saved $name to $output (readable only by you)."
+}
+
+cmd_ssh_recovery_diagnostics() {
+    # ssh-recovery-diagnostics: publish fixed, read-only facts the backend's recovery preflight needs
+    # (plan 03B) to update-status/ssh-recovery-diagnostics.json. No key, configuration file or command
+    # output beyond these fields is published. Needs passwordless sudo for sshd's own checks; without
+    # it the report says the checks did not pass rather than guessing.
+    local provider=unknown instance_id="" token="" eff="" akc=""
+    local sshd_ok=false pubkey=false eic=false agent=false oslogin=false
+    if instance_id=$(curl -sf --connect-timeout 1 -m 2 -H 'Metadata-Flavor: Google' \
+        http://metadata.google.internal/computeMetadata/v1/instance/id 2>/dev/null) && [ -n "$instance_id" ]; then
+        provider=gcp
+    elif token=$(curl -sf --connect-timeout 1 -m 2 -X PUT -H 'X-aws-ec2-metadata-token-ttl-seconds: 60' \
+        http://169.254.169.254/latest/api/token 2>/dev/null) \
+        && instance_id=$(curl -sf --connect-timeout 1 -m 2 -H "X-aws-ec2-metadata-token: $token" \
+        http://169.254.169.254/latest/meta-data/instance-id 2>/dev/null) && [ -n "$instance_id" ]; then
+        provider=aws
+    else
+        instance_id=unknown
+    fi
+    sudo -n /usr/sbin/sshd -t >/dev/null 2>&1 && sshd_ok=true
+    eff="$(sudo -n /usr/sbin/sshd -T 2>/dev/null || true)"
+    grep -qx 'pubkeyauthentication yes' <<< "$eff" && pubkey=true
+    akc="$(awk '$1 == "authorizedkeyscommand" { $1 = ""; sub(/^ /, ""); print; exit }' <<< "$eff")"
+    [ "$akc" = none ] && akc=""
+    dpkg -s ec2-instance-connect >/dev/null 2>&1 && eic=true
+    [ "$(systemctl is-active google-guest-agent 2>/dev/null)" = active ] && agent=true
+    grep -q oslogin /etc/nsswitch.conf 2>/dev/null && oslogin=true
+    python3 -I -c "$HOST_IO_PY" write-diagnostics "$SCRIPT_DIR" \
+        instance_id "$instance_id" provider "$provider" sshd_ok "$sshd_ok" pubkey_auth "$pubkey" \
+        guest_agent "$agent" oslogin "$oslogin" eic_package "$eic" authorized_keys_command "${akc:0:200}"
+}
+
+cmd_import_git_known_hosts() {
+    # import-git-known-hosts <file> <source>: approve custom Git server keys (plan 03C). The file holds
+    # known_hosts lines obtained and checked independently of the connection (never ssh-keyscan output);
+    # <source> records where they came from. Replaces the previously approved set.
+    local file="${1:-}" source="${2:-}"
+    if [ -z "$file" ] || [ -z "$source" ] || [ ! -r "$file" ] || [ ! -f "$file" ]; then
+        red "Usage: ./bioaf import-git-known-hosts <known_hosts file> \"<where the keys came from>\""
+        return 2
+    fi
+    bold "=== Approve custom Git server keys ==="
+    $DC exec -T backend python -m app.cli.import_git_known_hosts /dev/stdin --source "$source" < "$file"
+}
+
+public_ipv4_from_metadata() {
+    # This VM's public IPv4 address from its cloud metadata (GCP, then AWS IMDSv2); empty if none.
+    local ip token
+    ip=$(curl -sf --connect-timeout 1 -m 2 -H 'Metadata-Flavor: Google' \
+        http://metadata.google.internal/computeMetadata/v1/instance/network-interfaces/0/access-configs/0/external-ip 2>/dev/null) \
+        && [ -n "$ip" ] && { printf '%s' "$ip"; return 0; }
+    token=$(curl -sf --connect-timeout 1 -m 2 -X PUT -H 'X-aws-ec2-metadata-token-ttl-seconds: 60' \
+        http://169.254.169.254/latest/api/token 2>/dev/null) || return 0
+    curl -sf --connect-timeout 1 -m 2 -H "X-aws-ec2-metadata-token: $token" \
+        http://169.254.169.254/latest/meta-data/public-ipv4 2>/dev/null || true
+}
+
+cmd_tls_issue_ip() {
+    # tls-issue-ip [address]: a Let's Encrypt certificate for this server's public IP address (defaults to
+    # the address in the VM's metadata). Renewed automatically by the update agent.
+    local ip="${1:-$(public_ipv4_from_metadata)}"
+    if [ -z "$ip" ]; then
+        red "This server has no public IPv4 address. Private installations use a certificate from your"
+        red "organization's own certificate authority: Settings > Networking > Upload certificate."
+        exit 1
+    fi
+    bold "Requesting a certificate for $ip..."
+    if tls_issue_ip "$ip"; then
+        green "HTTPS now uses a trusted certificate for $ip (notebooks on port 8443 too)."
+    else
+        exit 1
+    fi
+}
+
+cmd_contain_notebook_exposure() {
+    # contain-notebook-exposure [--apply]: report (and with --apply remove) public listeners of notebook
+    # sessions launched before the protected gateway (plan 03.5F). Nothing is stopped or deleted.
+    $DC exec -T backend python -m app.cli.contain_notebook_exposure "$@"
+}
+
+cmd_tls_renew() {
+    tls_renew || exit 1
+}
+
+cmd_tls_install_uploaded() {
+    tls_install_uploaded || exit 1
+    green "The uploaded certificate is installed."
+}
+
+cmd_help() {
+    bold "bioAF Management"
+    echo ""
+    echo "Usage: ./bioaf <command> [args]"
+    echo ""
+    bold "First-Run:"
+    echo "  setup [--version YYYY.M.N] [--prefill FILE] [--local-build] [--verbose]"
+    echo "                      Pull images and generate a setup code for the web wizard."
+    echo "                      --local-build builds images from the local source tree and"
+    echo "                      applies any prefill found on this host (~/.bioaf-prefill.yaml)."
+    echo "                      Verbose output goes to ~/.bioaf/install.log by default."
+    echo ""
+    bold "Service Management:"
+    echo "  start               Start all services"
+    echo "  stop                Stop all services"
+    echo "  restart             Restart all services"
+    echo "  status              Show status of all services"
+    echo "  logs [service] [-n N]  Tail logs (default 100 lines, use -n to change)"
+    echo "  build [service]     Build container images locally (development only)"
+    echo ""
+    bold "Database:"
+    echo "  migrate             Upgrade the database (backup, migrate, validate); retry after a failure"
+    echo "  migrate-down <rev>  Downgrade database to a specific revision"
+    echo "  seed <script.py>    Run a seed/data script in the backend container"
+    echo "  backup              Create a database backup"
+    echo "  reset-db            Destroy and recreate the database (with confirmation)"
+    echo ""
+    bold "Debugging:"
+    echo "  shell [service]     Open a shell in a container (default: backend)"
+    echo "  dbshell             Open a psql session to the database"
+    echo ""
+    bold "Pipeline:"
+    echo "  register-outputs [--run-id N] [--force]"
+    echo "                      Register pipeline output files from storage into the database;"
+    echo "                      new files send file.registered/file.ready webhooks (exits nonzero"
+    echo "                      if those notifications could not be persisted)"
+    echo ""
+    bold "Maintenance:"
+    echo "  update [version]    Update to a specific version (or latest if omitted)"
+    echo "  rotate-encryption-keys [--dry-run]"
+    echo "                      Re-encrypt sensitive DB columns under the primary"
+    echo "                      key in BIOAF_ENCRYPTION_KEYS (used during rotation)."
+    echo "  activate-encryption-keys"
+    echo "                      Apply docker/.env's keyring to the backend and gateway"
+    echo "                      (for example after retiring an old reader key)."
+    echo "  recover-encryption-keys"
+    echo "                      Offline: replace a published development key in the keyring"
+    echo "                      and re-encrypt the data under a new key (services stopped)."
+    echo "  geo-association-report <report> --output <file>"
+    echo "                      Save a private GEO file association advisory report."
+    echo "  contain-notebook-exposure [--apply]"
+    echo "                      List notebook sessions from before protected access that still have a"
+    echo "                      public address; --apply removes it (sessions keep running)."
+    echo "  tls-issue-ip [address]"
+    echo "                      Get a trusted Let's Encrypt certificate for this server's public IP"
+    echo "                      address (renewed automatically)."
+    echo "  import-git-known-hosts <file> \"<source>\""
+    echo "                      Approve SSH host keys for a custom Git server (checked"
+    echo "                      independently, never ssh-keyscan output)."
+    echo "  reset-install-metrics-identity --confirm"
+    echo "                      Give a deliberate copy of an installation its own"
+    echo "                      installation metrics identity (clears queued reports)."
+    echo "  help                Show this help message"
+    echo ""
+    bold "Examples:"
+    echo "  ./bioaf setup               # First-time setup (latest version)"
+    echo "  ./bioaf setup --version 2026.11.21  # Install a specific release"
+    echo "  ./bioaf build               # Build all container images"
+    echo "  ./bioaf start               # Start services"
+    echo "  ./bioaf logs backend        # Tail backend logs (last 100 lines)"
+    echo "  ./bioaf logs backend -n 500 # Tail backend logs (last 500 lines)"
+    echo "  ./bioaf migrate             # Run pending migrations"
+    echo "  ./bioaf seed <script.py>    # Run a seed/data script in the backend container"
+    echo "  ./bioaf shell backend       # Open shell in backend"
+    echo "  ./bioaf dbshell             # Open psql session"
+    echo "  ./bioaf backup              # Create database backup"
+    echo "  ./bioaf update              # Update to the latest version"
+    echo "  ./bioaf update 2026.11.21   # Update to a specific release"
+    echo ""
+}
+
+# ---------------------------------------------------------------------------
+# Dispatch
+# ---------------------------------------------------------------------------
+
+# Allow this script to be sourced by tests without triggering the dispatch.
+# When sourced, BASH_SOURCE[0] differs from $0; only run dispatch on direct exec.
+if [ "${BASH_SOURCE[0]}" != "${0}" ]; then
+    return 0
+fi
+
+command="${1:-help}"
+shift || true
+
+case "$command" in
+    setup)        cmd_setup "$@" ;;
+    create-admin) cmd_create_admin ;;
+    start)        cmd_start ;;
+    # Host step the target's install.sh runs during any release's update (plan 22); not in help.
+    ensure-cloud-logging) ensure_cloud_logging ;;
+    # Host step setup, start and the target's install.sh run during any release's update (plan 23).
+    ensure-update-agent) ensure_update_agent ;;
+    stop)     cmd_stop ;;
+    restart)  cmd_restart ;;
+    status)   cmd_status ;;
+    logs)     cmd_logs "$@" ;;
+    build)    cmd_build "$@" ;;
+    migrate)  cmd_migrate ;;
+    migrate-down) cmd_migrate_down "$@" ;;
+    seed)     cmd_seed "$@" ;;
+    backup)   cmd_backup ;;
+    shell)    cmd_shell "$@" ;;
+    dbshell)  cmd_dbshell ;;
+    update)   cmd_update "$@" ;;
+    reset-db) cmd_reset_db ;;
+    register-outputs) cmd_register_outputs "$@" ;;
+    rotate-encryption-keys) cmd_rotate_encryption_keys "$@" ;;
+    recover-encryption-keys) cmd_recover_encryption_keys "$@" ;;
+    activate-encryption-keys) cmd_activate_encryption_keys ;;
+    prepare-backend-init) cmd_prepare_backend_init "$@" ;;
+    geo-association-report) cmd_geo_association_report "$@" ;;
+    import-git-known-hosts) cmd_import_git_known_hosts "$@" ;;
+    ssh-recovery-diagnostics) cmd_ssh_recovery_diagnostics ;;
+    release-stale-update-gate) cmd_release_stale_update_gate ;;
+    tls-issue-ip) cmd_tls_issue_ip "$@" ;;
+    tls-renew) cmd_tls_renew ;;
+    contain-notebook-exposure) cmd_contain_notebook_exposure "$@" ;;
+    tls-install-uploaded) cmd_tls_install_uploaded ;;
+    reset-install-metrics-identity) cmd_reset_install_metrics_identity "$@" ;;
+    # Host OS status and maintenance steps (dec-sec step 00), run by bioAF's agents; not in help.
+    host-os) cmd_host_os "$@" ;;
+    # Host step setup, start and the target's install.sh run during any release's update (dec-sec step 00).
+    ensure-host-maintenance) ensure_host_maintenance ;;
+    # Fixed update-agent operations the backend may request (dec-sec step 00).
+    host-os-status) host_python_require && host_os_publish_status ;;
+    host-updates-by-bioaf) host_updates_by bioaf ;;
+    host-updates-by-organization) host_updates_by organization ;;
+    host-maintenance-keygen) host_maintenance_agent keygen ;;
+    host-maintenance-enroll) host_maintenance_agent enroll ;;
+    help|-h|--help) cmd_help ;;
+    *)
+        red "Unknown command: $command"
+        echo ""
+        cmd_help
+        exit 1
+        ;;
+esac

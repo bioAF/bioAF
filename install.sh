@@ -500,13 +500,32 @@ prepare_host_log_collection() {
     # Every ./bioaf update since v0.13.1 runs this release's `install.sh ensure-encryption-key`
     # after checking out the release and before restarting the services, and stops the update if
     # it fails. It is the one point where an older updater runs this release's code before the new
-    # backend starts, so it is where an older updater's update installs this release's Ops Agent
-    # parser (plan 22): the backend's JSON stdout must not become the centralized route before the
-    # agent can parse it. An updater that reconciles the agent itself sets
-    # BIOAF_HOST_LOG_COLLECTION=caller. Off GCE, and in direct delivery, ./bioaf does nothing.
-    [ "${BIOAF_HOST_LOG_COLLECTION:-}" = caller ] && return 0
+    # services start, so it is where an older updater's update installs this release's host log
+    # collection (plan 22, plan step 12). An updater that reconciles collection itself declares it in
+    # BIOAF_HOST_LOG_COLLECTION (caller-v2; see older_log_caller_in_progress for "caller").
+    # Off a verified cloud host, and in direct delivery, ./bioaf installs nothing.
+    case "${BIOAF_HOST_LOG_COLLECTION:-}" in
+        caller | caller-v2) return 0 ;;
+    esac
     [ -f "$SCRIPT_DIR/bioaf" ] || return 0
     bash "$SCRIPT_DIR/bioaf" ensure-cloud-logging
+}
+
+older_log_caller_in_progress() {
+    # True when a gate-aware updater from before plan step 12 (it declares BIOAF_HOST_LOG_COLLECTION=caller;
+    # v2026.12.36 and earlier) runs this hook on a host whose stdout delivery needs this release's managed
+    # collection. Such an updater reconciles with the code it started with and restarts with its own fixed
+    # Compose files, so it can apply neither the collector nor the services' logging override. Direct delivery
+    # and hosts without managed collection are compatible and continue.
+    [ "${BIOAF_HOST_LOG_COLLECTION:-}" = caller ] || return 1
+    [ -f "$SCRIPT_DIR/bioaf" ] || return 1
+    local mode
+    if ! mode=$(bash "$SCRIPT_DIR/bioaf" host-log-collection-mode); then
+        # Unverifiable: stop the older updater the same way, so nothing changes; the retry reports why.
+        return 0
+    fi
+    case "$mode" in gce\ * | ec2\ *) return 0 ;; esac
+    return 1
 }
 
 prepare_update_agent() {
@@ -561,12 +580,14 @@ older_updater_in_progress() {
 
 prepare_for_gated_update() {
     # Prepare only the host update agent, record the outcome, then refuse. Never returns success.
+    # $1, when given, says why this pass only prepares (default: the Work Node gate).
     local fields from target host_io="$SCRIPT_DIR/scripts/update_host_io.py"
+    local reason="${1:-This release checks running work nodes before it replaces bioAF.}"
     fields=$(python3 -I "$host_io" read-status-fields "$SCRIPT_DIR" 2>/dev/null) || fields=""
     IFS=$'\t' read -r _ _ from target <<< "$fields"
     [ "$from" = - ] && from=""
     [ "$target" = - ] && target=""
-    yellow "This release checks running work nodes before it replaces bioAF. Preparing the update helper first;"
+    yellow "$reason Preparing the update helper first;"
     yellow "nothing else is changed on this pass."
     if bash "$SCRIPT_DIR/bioaf" ensure-update-agent; then
         if [ -n "$from" ] && [ -n "$target" ]; then
@@ -791,6 +812,11 @@ case "$command" in
         # environment file changes (see prepare_for_gated_update).
         if older_updater_in_progress; then
             prepare_for_gated_update
+        fi
+        # A gate-aware updater from before host log collection gets the same one-time pass where that collection
+        # applies, also before the environment file changes; the retry runs this release's updater.
+        if older_log_caller_in_progress; then
+            prepare_for_gated_update "This release collects this host's logs with its own updater."
         fi
         ensure_encryption_key_in_env "$@" || exit 1
         # This release's updater also brings an older env file the edge token (plan 03B).

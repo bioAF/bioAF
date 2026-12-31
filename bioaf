@@ -12,12 +12,23 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 COMPOSE_FILE="${BIOAF_COMPOSE_FILE:-$SCRIPT_DIR/docker/docker-compose.yml}"
 ENV_FILE="${BIOAF_ENV_FILE:-$SCRIPT_DIR/docker/.env}"
 
-DC="docker compose -f $COMPOSE_FILE --env-file $ENV_FILE"
-
 # --progress is a global docker compose flag; must precede the build subcommand.
 # Use the fancy TTY display when stdout is a real terminal, plain text otherwise.
 [ -t 1 ] && _progress="auto" || _progress="plain"
-DC_BUILD="docker compose --progress=$_progress -f $COMPOSE_FILE --env-file $ENV_FILE build"
+
+# The one Compose file selection (plan step 12). docker-compose.yml always; on a verified cloud host with stdout
+# delivery, also that cloud's logging override (ensure_cloud_logging selects it), so every command that creates
+# containers gives them the same logging driver and labels. DC, DC_BUILD, DC_PULL and TLS_COMPOSE come from here.
+COMPOSE_LOGGING_FILE=""
+compose_commands() {
+    local files="-f $COMPOSE_FILE"
+    [ -n "$COMPOSE_LOGGING_FILE" ] && files="$files -f $COMPOSE_LOGGING_FILE"
+    DC="docker compose $files --env-file $ENV_FILE"
+    DC_BUILD="docker compose --progress=$_progress $files --env-file $ENV_FILE build"
+    DC_PULL="docker compose $files --env-file $ENV_FILE pull"
+    TLS_COMPOSE="$DC"
+}
+compose_commands
 
 # Every image build goes through dc_build. It gives the build a value of its own for BIOAF_SECURITY_REFRESH, which
 # docker-compose.yml passes to the service images as SECURITY_REFRESH; their apt/apk upgrade layers consume it, so no
@@ -30,7 +41,6 @@ security_refresh_token() {
 dc_build() {
     BIOAF_SECURITY_REFRESH="$(security_refresh_token)" $DC_BUILD "$@"
 }
-DC_PULL="docker compose -f $COMPOSE_FILE --env-file $ENV_FILE pull"
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -171,6 +181,19 @@ is_ec2() {
         >/dev/null 2>&1
 }
 
+# ---------------------------------------------------------------------------
+# Host log collection (plan step 12)
+#
+# One centralized route per source: BIOAF_LOG_DELIVERY=stdout (the default) has the host's managed collector ship
+# this installation's container output; direct has the backend ship its own records and the host installs no
+# collector. The route is read from the base Compose configuration; the host is verified by cloud_identity_host
+# (installer/cloud_identity.sh). Both managed collectors are rendered from installer/host_log_policy.py:
+#   GCE  the Google Cloud Ops Agent with docker/ops-agent-config.yaml, reading Docker's json-file logs
+#   EC2  AWS for Fluent Bit (bioaf-log-collector.service), fed by Docker's fluentd driver over a Unix socket
+# and the services get docker/docker-compose.logging-<gce|ec2>.yml (driver, labels, the installation marker).
+# Elsewhere nothing is collected or changed.
+# ---------------------------------------------------------------------------
+
 # The Ops Agent config bioAF manages, its validator, and the one config earlier releases installed
 # without a marker (v0.6.3 through v2026.11.21), recognized by its whole-file sha256.
 OPS_AGENT_CONFIG="/etc/google-cloud-ops-agent/config.yaml"
@@ -179,36 +202,60 @@ OPS_AGENT_LEGACY_SHA256="c22d2ac0a7deaedcd683f0f37fea7f9f99e518d00b9e6a521d19cfd
 OPS_AGENT_DETAIL_DIR=""      # host-only; defaults to $SCRIPT_DIR/host-only (never a backend mount)
 OPS_AGENT_ACTIVE_WAIT=10     # seconds to wait for the agent's log collector after a restart
 
-ops_agent_validate() {
-    # Generate the agent's collector config from the candidate, as the service does at start.
-    local out status=0
-    out=$(mktemp -d)
-    sudo "$OPS_AGENT_ENGINE" -service=fluentbit -in "$1" -out "$out" -logs "$out" -state "$out" || status=$?
-    sudo rm -rf "$out"
-    return "$status"
-}
+# The EC2 collector: AWS for Fluent Bit, pinned by version and digest (the EKS collector uses the same image).
+LOG_COLLECTOR_IMAGE="public.ecr.aws/aws-observability/aws-for-fluent-bit@sha256:940db66f2f06d89f11b32e45b1f7a655f0735bcd10a6ef3bdeec9a2bc3a008e7"  # 3.6.0
+LOG_COLLECTOR_DIR="/etc/bioaf-log-collector"
+LOG_COLLECTOR_UNIT="/etc/systemd/system/bioaf-log-collector.service"
+LOG_COLLECTOR_SOCKET="/run/bioaf-log-collector/forward.sock"
+LOG_COLLECTOR_ACTIVE_WAIT=30  # seconds to wait for the collector's socket after a restart
+# Another agent on EC2 that may already read container logs (the CloudWatch agent's config directory).
+CLOUDWATCH_AGENT_CONFIG_DIR="/opt/aws/amazon-cloudwatch-agent/etc"
 
-ops_agent_activate() {
-    # Restart, then require the log collector to be running on the new config.
-    local waited=0
-    sudo systemctl restart google-cloud-ops-agent || return 1
-    until sudo systemctl is-active --quiet google-cloud-ops-agent-fluent-bit; do
-        [ "$waited" -ge "$OPS_AGENT_ACTIVE_WAIT" ] && return 1
-        sleep 1; waited=$((waited + 1))
+ops_agent_validate() {
+    # Generate the agent's subagent configs from the candidate, as its services do at start (logs route to
+    # Fluent Bit or the OpenTelemetry collector depending on the processors; both must accept it).
+    local out status=0 service
+    for service in fluentbit otel; do
+        out=$(mktemp -d)
+        sudo "$OPS_AGENT_ENGINE" -service="$service" -in "$1" -out "$out" -logs "$out" -state "$out" || status=$?
+        sudo rm -rf "$out"
+        [ "$status" -eq 0 ] || return "$status"
     done
 }
 
+ops_agent_activate() {
+    # Restart, then require the agent's log collectors to be running on the new config.
+    local waited=0 unit
+    sudo systemctl restart google-cloud-ops-agent || return 1
+    for unit in google-cloud-ops-agent-fluent-bit google-cloud-ops-agent-opentelemetry-collector; do
+        until sudo systemctl is-active --quiet "$unit"; do
+            [ "$waited" -ge "$OPS_AGENT_ACTIVE_WAIT" ] && return 1
+            sleep 1; waited=$((waited + 1))
+        done
+    done
+}
+
+ops_agent_healthy() {
+    sudo systemctl is-active --quiet google-cloud-ops-agent-opentelemetry-collector \
+        && sudo systemctl is-active --quiet google-cloud-ops-agent-fluent-bit
+}
+
 effective_log_delivery() {
-    # The BIOAF_LOG_DELIVERY Compose will give the backend (selected Compose and env files and the
-    # caller's environment, resolved by Compose itself), lowercased and trimmed. Fails when Compose
-    # cannot render its configuration.
+    # The BIOAF_LOG_DELIVERY Compose will give the backend (selected Compose and env files and the caller's
+    # environment, resolved by Compose itself), normalized by the application's own rule
+    # (backend/app/log_delivery_rule.py): stdout, direct, or "invalid". Fails when Compose cannot render.
     local rendered
     rendered=$($DC config --format json 2>/dev/null) || return 1
-    printf '%s' "$rendered" | python3 -c '
-import json, sys
+    printf '%s' "$rendered" | python3 -I -c '
+import json, runpy, sys
+normalize = runpy.run_path(sys.argv[1])["normalize"]
 env = json.load(sys.stdin).get("services", {}).get("backend", {}).get("environment") or {}
-print(str(env.get("BIOAF_LOG_DELIVERY") or "stdout").strip().lower())
-'
+print(normalize(env.get("BIOAF_LOG_DELIVERY", "stdout")) or "invalid")
+' "$SCRIPT_DIR/backend/app/log_delivery_rule.py"
+}
+
+compose_project() {
+    $DC config --format json 2>/dev/null | python3 -I -c 'import json, sys; print(json.load(sys.stdin).get("name", ""))'
 }
 
 # The line an operator adds to their own agent config to declare that it reads no container logs.
@@ -235,43 +282,103 @@ ops_agent_container_collection() {
     echo unknown
 }
 
-ensure_cloud_logging() {
-    # GCE only, stdout delivery only: install the Ops Agent if missing and reconcile its config with
-    # the one this release ships, so the backend's JSON stdout is parsed before it becomes the centralized route. Safe to
-    # call on every setup, start and update. Fails (non-zero) when the config could not be brought to
-    # this release's version: a custom file, a rejected candidate, or an agent that did not come back
-    # (the previous config is then restored). Never disables collection.
-    if ! is_gce; then
-        return 0
+log_collector_container_collection() {
+    # The EC2 counterpart: overlap when bioAF's collector (its unit or config) is present, or when the CloudWatch
+    # agent's configuration reads Docker's container logs; unknown when either cannot be inspected or the
+    # collector directory holds anything bioAF did not write; none otherwise.
+    local file
+    if [ -e "$LOG_COLLECTOR_UNIT" ] || [ -e "$LOG_COLLECTOR_DIR" ]; then
+        if [ -e "$LOG_COLLECTOR_DIR" ]; then
+            for file in "$LOG_COLLECTOR_DIR"/* "$LOG_COLLECTOR_DIR"/.[!.]*; do
+                [ -e "$file" ] || continue
+                case "${file##*/}" in fluent-bit.conf | fluent-bit-host.lua | *.bioaf-previous) ;; *) echo unknown; return ;; esac
+            done
+        fi
+        echo overlap; return
     fi
-    host_python_require || return 1
+    cloudwatch_agent_container_collection
+}
 
-    # One centralized path (plan 22, D1). Direct delivery ships from the backend itself, so the host
-    # must not also collect its stdout: install and reconcile nothing, and refuse an agent that
-    # already reads container logs rather than ingest every backend record twice.
-    local delivery
-    if ! delivery=$(effective_log_delivery); then
-        red "Could not read the Compose configuration to find BIOAF_LOG_DELIVERY; the Ops Agent was not changed."
+cloudwatch_agent_container_collection() {
+    # The CloudWatch agent, when installed: overlap when its configuration reads Docker's container logs, unknown
+    # when it cannot be inspected, none otherwise. bioAF never changes or disables it.
+    if [ -e "$CLOUDWATCH_AGENT_CONFIG_DIR" ]; then
+        if ! sudo test -r "$CLOUDWATCH_AGENT_CONFIG_DIR"; then echo unknown; return; fi
+        if sudo grep -rqsE '/var/lib/docker/containers|"docker"' "$CLOUDWATCH_AGENT_CONFIG_DIR"; then echo overlap; return; fi
+    fi
+    echo none
+}
+
+# _render_with <template> <out> NAME=value...: substitute @NAME@ placeholders (values are verified tokens).
+_render_with() {
+    local template="$1" out="$2" pair
+    shift 2
+    cp "$template" "$out"
+    for pair in "$@"; do
+        sed -i.bak "s|@${pair%%=*}@|${pair#*=}|g" "$out" && rm -f "$out.bak"
+    done
+    if grep -q '@[A-Z_]*@' "$out"; then
+        red "A host log collection template kept a placeholder; nothing was changed."
         return 1
     fi
-    case "$delivery" in
-        stdout) ;;
-        direct)
-            case "$(ops_agent_container_collection)" in
-                none) return 0 ;;
-                overlap)
-                    red "BIOAF_LOG_DELIVERY=direct, but the Ops Agent on this host also collects container logs ($OPS_AGENT_CONFIG), so every backend record would be ingested twice."
-                    red "Use BIOAF_LOG_DELIVERY=stdout, or remove container collection from the agent config." ;;
-                *)
-                    red "BIOAF_LOG_DELIVERY=direct, but the Ops Agent config ($OPS_AGENT_CONFIG) is not recognized or could not be inspected, so direct delivery was not accepted."
-                    red "If that config reads no container logs, add the line '$OPS_AGENT_NO_CONTAINER_LOGS_MARKER' to it; otherwise use BIOAF_LOG_DELIVERY=stdout." ;;
-            esac
-            return 1 ;;
-        *)
-            red "BIOAF_LOG_DELIVERY must be stdout or direct; the Ops Agent was not changed."
-            return 1 ;;
-    esac
+}
 
+log_collector_validate_config() {
+    # The pinned collector parses the candidate (with the shipped Lua filter beside it) without starting.
+    local dir status=0
+    dir=$(mktemp -d)
+    cp "$1" "$dir/fluent-bit.conf"
+    cp "$LOG_COLLECTOR_STAGED_LUA" "$dir/fluent-bit-host.lua"
+    sudo docker run --rm --log-driver none -v "$dir:/etc/bioaf-log-collector:ro" "$LOG_COLLECTOR_IMAGE" \
+        /fluent-bit/bin/fluent-bit --dry-run -c /etc/bioaf-log-collector/fluent-bit.conf || status=$?
+    rm -rf "$dir"
+    return "$status"
+}
+
+log_collector_validate_lua() {
+    # Lua syntax as the collector loads it: a dry run of the shipped config with the candidate script.
+    local dir status=0
+    dir=$(mktemp -d)
+    cp "$1" "$dir/fluent-bit-host.lua"
+    cp "$LOG_COLLECTOR_STAGED_CONF" "$dir/fluent-bit.conf"
+    sudo docker run --rm --log-driver none -v "$dir:/etc/bioaf-log-collector:ro" "$LOG_COLLECTOR_IMAGE" \
+        /fluent-bit/bin/fluent-bit --dry-run -c /etc/bioaf-log-collector/fluent-bit.conf || status=$?
+    rm -rf "$dir"
+    return "$status"
+}
+
+log_collector_validate_unit() {
+    sudo systemd-analyze verify "$1" >/dev/null
+}
+
+log_collector_activate() {
+    # (Re)start the collector on the installed files, then require its socket.
+    local waited=0
+    sudo systemctl daemon-reload || return 1
+    sudo systemctl enable bioaf-log-collector.service >/dev/null 2>&1 || return 1
+    sudo systemctl restart bioaf-log-collector.service || return 1
+    until sudo test -S "$LOG_COLLECTOR_SOCKET"; do
+        [ "$waited" -ge "$LOG_COLLECTOR_ACTIVE_WAIT" ] && return 1
+        sleep 1; waited=$((waited + 1))
+    done
+}
+
+log_collector_healthy() {
+    sudo systemctl is-active --quiet bioaf-log-collector.service && sudo test -S "$LOG_COLLECTOR_SOCKET"
+}
+
+# _mf_report <what>: one line per outcome of the last managed_file_reconcile.
+_mf_report() {
+    case "$MF_OUTCOME" in
+        unchanged) ;;
+        installed|migrated) green "$1 ${MF_OUTCOME}." ;;
+        operator_managed) yellow "$1 is operator-managed; bioAF did not change it." ;;
+        *) red "$1 not updated (${MF_OUTCOME})." ;;
+    esac
+}
+
+_reconcile_gce_collection() {
+    local installation="$1" detail="$2" rendered status=0
     if [ ! -x "$OPS_AGENT_ENGINE" ] && ! command -v google_cloud_ops_agent_engine &>/dev/null; then
         local had_config=false
         sudo test -e "$OPS_AGENT_CONFIG" && had_config=true
@@ -286,19 +393,132 @@ ensure_cloud_logging() {
             sudo mv "$OPS_AGENT_CONFIG" "$OPS_AGENT_CONFIG.package-default"
         fi
     fi
-
-    local status=0
-    MF_PRIV=sudo managed_file_reconcile ops-agent-config/v2 "$SCRIPT_DIR/docker/ops-agent-config.yaml" \
-        "$OPS_AGENT_CONFIG" "$OPS_AGENT_LEGACY_SHA256" ops_agent_validate ops_agent_activate \
-        "${OPS_AGENT_DETAIL_DIR:-$SCRIPT_DIR/host-only}" || status=$?
-    case "$MF_OUTCOME" in
-        unchanged) ;;
-        installed|migrated) green "Ops Agent config ${MF_OUTCOME}: backend logs are parsed into Cloud Logging." ;;
-        operator_managed) yellow "Ops Agent config is operator-managed; bioAF did not change it." ;;
-        *) red "Ops Agent config not updated (${MF_OUTCOME})." ;;
-    esac
-    return "$status"
+    rendered=$(mktemp)
+    _render_with "$SCRIPT_DIR/docker/ops-agent-config.yaml" "$rendered" "BIOAF_LOG_INSTALLATION=$installation" || { rm -f "$rendered"; return 1; }
+    MF_PRIV=sudo managed_file_reconcile ops-agent-config/v3 "$rendered" "$OPS_AGENT_CONFIG" \
+        "$OPS_AGENT_LEGACY_SHA256" ops_agent_validate ops_agent_activate "$detail" || status=$?
+    rm -f "$rendered"
+    _mf_report "Ops Agent config"
+    [ "$status" -eq 0 ] || return "$status"
+    # A current file proves nothing about the agent: an unhealthy one is restarted once, then must be healthy.
+    if [ "$MF_OUTCOME" = unchanged ] && ! ops_agent_healthy; then
+        ops_agent_activate || { red "The Ops Agent is not running its log collectors; see: sudo systemctl status google-cloud-ops-agent"; return 1; }
+    fi
 }
+
+_reconcile_ec2_collection() {
+    local installation="$1" detail="$2" region group status=0 conf lua unit
+    # aws-<12-digit account>-<region>
+    region="${installation#aws-}"
+    region="${region#*-}"
+    group="/bioaf/${installation#aws-}/application"
+    conf=$(mktemp); lua=$(mktemp); unit=$(mktemp)
+    if ! _render_with "$SCRIPT_DIR/docker/fluent-bit-host.conf" "$conf" "AWS_REGION=$region" "LOG_GROUP=$group" \
+        || ! _render_with "$SCRIPT_DIR/docker/fluent-bit-host.lua" "$lua" "BIOAF_LOG_INSTALLATION=$installation" \
+        || ! _render_with "$SCRIPT_DIR/docker/bioaf-log-collector.service" "$unit" "LOG_COLLECTOR_IMAGE=$LOG_COLLECTOR_IMAGE" \
+        || ! sudo mkdir -p "$LOG_COLLECTOR_DIR" || ! sudo chmod 755 "$LOG_COLLECTOR_DIR"; then
+        rm -f "$conf" "$lua" "$unit"
+        return 1
+    fi
+    LOG_COLLECTOR_STAGED_CONF="$conf"; LOG_COLLECTOR_STAGED_LUA="$lua"
+    MF_PRIV=sudo managed_file_reconcile log-collector-lua/v1 "$lua" "$LOG_COLLECTOR_DIR/fluent-bit-host.lua" "" \
+        log_collector_validate_lua log_collector_activate "$detail" || status=$?
+    _mf_report "Log collector filter"
+    if [ "$status" -eq 0 ]; then
+        MF_PRIV=sudo managed_file_reconcile log-collector-config/v1 "$conf" "$LOG_COLLECTOR_DIR/fluent-bit.conf" "" \
+            log_collector_validate_config log_collector_activate "$detail" || status=$?
+        _mf_report "Log collector config"
+    fi
+    if [ "$status" -eq 0 ]; then
+        MF_PRIV=sudo managed_file_reconcile log-collector-unit/v1 "$unit" "$LOG_COLLECTOR_UNIT" "" \
+            log_collector_validate_unit log_collector_activate "$detail" || status=$?
+        _mf_report "Log collector unit"
+    fi
+    rm -f "$conf" "$lua" "$unit"
+    [ "$status" -eq 0 ] || return "$status"
+    if ! log_collector_healthy; then
+        log_collector_activate || { red "The log collector is not running; see: sudo systemctl status bioaf-log-collector"; return 1; }
+    fi
+}
+
+# Set once per process by ensure_cloud_logging: the route and host it resolved (setup, start, restart and update
+# each reconcile once, before anything is replaced).
+HOST_LOG_COLLECTION=""
+
+host_log_collection_mode() {
+    # Prints the managed collection this host needs without changing anything: "gce <installation>",
+    # "ec2 <installation>", "direct gce", "direct ec2" or "none". Fails when the host or the route cannot be verified.
+    local host delivery
+    host=$(cloud_identity_host "$ENV_FILE") || { red "This host could not be verified, so host log collection was not changed." >&2; return 1; }
+    [ "$host" = none ] && { echo none; return 0; }
+    host_python_require >&2 || return 1
+    delivery=$(effective_log_delivery) || { red "Could not read the Compose configuration to find BIOAF_LOG_DELIVERY; host log collection was not changed." >&2; return 1; }
+    case "$delivery" in
+        stdout) echo "$host" ;;
+        direct) echo "direct ${host%% *}" ;;
+        *) red "BIOAF_LOG_DELIVERY must be stdout or direct; host log collection was not changed." >&2; return 1 ;;
+    esac
+}
+
+ensure_cloud_logging() {
+    # On a verified GCE or EC2 host: in stdout delivery bring that cloud's managed collector to this release and
+    # select its Compose logging override; in direct delivery install nothing and refuse a collector that
+    # already reads container logs. Elsewhere do nothing. Fails (non-zero) when the host or the route cannot be
+    # verified, a config could not be brought to this release (a custom file, a rejected candidate, a collector
+    # that did not come back, after which the previous config is restored), or collection would overlap. Never
+    # disables another collector. Reconciles once per process.
+    [ -n "$HOST_LOG_COLLECTION" ] && return 0
+    local mode cloud installation detail="${OPS_AGENT_DETAIL_DIR:-$SCRIPT_DIR/host-only}" collection
+    mode=$(host_log_collection_mode) || return 1
+    case "$mode" in
+        none) HOST_LOG_COLLECTION=none; return 0 ;;
+        direct\ *)
+            # One centralized path (plan 22, D1): the backend ships its own records, so the host must not also
+            # collect its stdout.
+            case "$mode" in
+                "direct gce") collection=$(ops_agent_container_collection) ;;
+                *) collection=$(log_collector_container_collection) ;;
+            esac
+            case "$collection" in
+                none) HOST_LOG_COLLECTION=direct; return 0 ;;
+                overlap)
+                    red "BIOAF_LOG_DELIVERY=direct, but a collector on this host also collects container logs, so every backend record would be ingested twice."
+                    red "Use BIOAF_LOG_DELIVERY=stdout, or remove container collection from that collector (see the deployment guide)." ;;
+                *)
+                    red "BIOAF_LOG_DELIVERY=direct, but this host's collector configuration is not recognized or could not be inspected, so direct delivery was not accepted."
+                    red "If the Ops Agent config reads no container logs, add the line '$OPS_AGENT_NO_CONTAINER_LOGS_MARKER' to it; otherwise use BIOAF_LOG_DELIVERY=stdout." ;;
+            esac
+            return 1 ;;
+    esac
+    cloud="${mode%% *}"
+    installation="${mode#* }"
+    if ! [[ "$installation" =~ ^(gcp|aws)-[a-z0-9-]+$ ]]; then
+        red "The verified host installation is not valid; host log collection was not changed."
+        return 1
+    fi
+    if [ "$cloud" = ec2 ] && [ "$(cloudwatch_agent_container_collection)" != none ]; then
+        red "Another agent on this host already reads container logs, so bioAF's collector was not installed."
+        red "Remove container collection from that agent (see the deployment guide), then retry."
+        return 1
+    fi
+    # The override and the marker label, then the same route and project as the base configuration.
+    export BIOAF_LOG_INSTALLATION="$installation"
+    local base_project
+    base_project=$(compose_project) || base_project=""
+    COMPOSE_LOGGING_FILE="$SCRIPT_DIR/docker/docker-compose.logging-${cloud}.yml"
+    compose_commands
+    if [ "$(effective_log_delivery 2>/dev/null)" != stdout ] || [ "$(compose_project)" != "$base_project" ]; then
+        red "The Compose logging override changed the delivery or the project; host log collection was not changed."
+        COMPOSE_LOGGING_FILE=""; compose_commands
+        return 1
+    fi
+    case "$cloud" in
+        gce) _reconcile_gce_collection "$installation" "$detail" || return 1 ;;
+        ec2) _reconcile_ec2_collection "$installation" "$detail" || return 1 ;;
+    esac
+    HOST_LOG_COLLECTION="$mode"
+}
+
 
 # The update agent's systemd unit bioAF manages. It is rendered from docker/bioaf-update-agent.service
 # with this checkout's path and the invoking account, then reconciled by managed_file_reconcile; units
@@ -772,11 +992,6 @@ for v in cfg.get('volumes', {}).values():
             $DC down -v
     fi
 
-    # Cloud Logging (GCE only, idempotent). Critical for production
-    # observability -- abort the install if it fails rather than letting
-    # the user end up with a running stack that ships no logs.
-    step "Configure Cloud Logging (GCE only, idempotent)" -- ensure_cloud_logging
-
     # If a specific version was requested, checkout that tag
     if [ -n "$setup_version" ]; then
         step "Fetch tags from origin" -- git -C "$SCRIPT_DIR" fetch --tags --force
@@ -787,6 +1002,11 @@ for v in cfg.get('volumes', {}).values():
         fi
         step "Checkout v${setup_version}" -- git -C "$SCRIPT_DIR" checkout "v${setup_version}"
     fi
+
+    # Host log collection (idempotent), from the checked-out release's templates and before any service starts.
+    # Critical for production observability: abort the install if it fails rather than letting the user end up
+    # with a running stack that ships no logs.
+    step "Configure host log collection (idempotent)" -- ensure_cloud_logging
 
     # Update agent (idempotent). Required for the in-app self-update
     # feature to work; without it, backend-triggered updates are a no-op.
@@ -1009,9 +1229,9 @@ cmd_start() {
     ensure_backups_dir
     ensure_update_gate_dir
 
-    # The agent must parse the backend's JSON lines before they are collected (GCE only).
+    # The managed collector must admit and project the services' output before they start (GCE and EC2).
     if ! ensure_cloud_logging; then
-        red "ERROR: Could not configure Cloud Logging collection; services were not started."
+        red "ERROR: Could not configure host log collection; services were not started."
         exit 1
     fi
 
@@ -1118,6 +1338,11 @@ cmd_restart() {
     lifecycle_lock restarted || exit 1
     refuse_during_key_recovery || exit 1
     refuse_during_host_maintenance restarted || exit 1
+    # Validate and reconcile host log collection before anything stops (cmd_start reuses the result).
+    if ! ensure_cloud_logging; then
+        red "ERROR: Could not configure host log collection; nothing was stopped."
+        exit 1
+    fi
     cmd_stop
     echo ""
     cmd_start
@@ -1219,7 +1444,9 @@ cmd_prepare_backend_init() {
         export BIOAF_IMAGE_TAG="$1"
     fi
     ensure_host_dirs || return 1
-    $DC up -d db >/dev/null 2>&1 || return 1
+    # --no-recreate: a running database keeps its container (and its logging configuration) during keyring
+    # preparation; the update's own restart applies any change.
+    $DC up -d --no-recreate db >/dev/null 2>&1 || return 1
     wait_for_db
     maintenance_op prepare
 }
@@ -2082,12 +2309,19 @@ cmd_update() {
         # other line untouched) before the container restart so the backend sees
         # it on first boot of the new image. No-op on installs that already have
         # the value.
+        # Host log collection from the target's templates, before the hook, the Work Node gate or the restart
+        # replace any service (the gate recreates nginx): a rejected collector or overlap stops the update
+        # with every service, the image pin and docker/.env unchanged.
+        write_update_status in_progress cloud_logging
+        ensure_cloud_logging || update_failed cloud_logging "Host log collection could not be configured for v${target_version}, so nothing was replaced. Run ./bioaf start on the host to see why, fix it, then run ./bioaf update ${target_version} again."
+
         write_update_status in_progress ensure_encryption_key
-        # This updater reconciles the Ops Agent itself (cloud_logging step below), so the install.sh
-        # hook that does it for older updaters is skipped here.
+        # This updater reconciles host log collection itself (above), so the install.sh hook that does it for
+        # older updaters is skipped: caller-v2 declares a caller that selects the target's Compose logging
+        # override too (an older caller declared "caller" and cannot).
         # BIOAF_UPDATE_GATE=caller declares this updater's Work Node safety gate (below), so the hook does not
         # stop it for the one-time preparation an older updater gets.
-        BIOAF_UPDATE_GATE=caller BIOAF_HOST_LOG_COLLECTION=caller bash "$SCRIPT_DIR/install.sh" ensure-encryption-key || \
+        BIOAF_UPDATE_GATE=caller BIOAF_HOST_LOG_COLLECTION=caller-v2 bash "$SCRIPT_DIR/install.sh" ensure-encryption-key || \
             update_failed ensure_encryption_key "encryption key bootstrap failed"
 
         # Pull pre-built images while old containers are still running,
@@ -2117,11 +2351,12 @@ cmd_update() {
     # retry alike: a backend restarting on bad settings keeps its old environment until Compose
     # recreates it. No --force-recreate: unchanged, running containers are left alone. backend-init runs
     # the database upgrade before the new backend starts; the backend answers 503 until it has completed.
-    # The target's agent config (its parser for the backend's JSON lines) is active before the new
-    # backend starts writing them. Old services keep running while it is reconciled; a failure stops
-    # here with them unchanged. Details stay on the host (host-only/), never in the status file.
+    # The target's host log collection is active before the new services start writing (a retry, which skips
+    # the checkout, reconciles it here; a fresh update did above and this is a no-op). Old services keep
+    # running while it is reconciled; a failure stops here with them unchanged. Details stay on the host
+    # (host-only/), never in the status file.
     write_update_status in_progress cloud_logging
-    ensure_cloud_logging || update_failed cloud_logging "Cloud Logging collection could not be configured for v${target_version}, so the services were not restarted. Run ./bioaf start on the host to see why, fix it, then run ./bioaf update ${target_version} again."
+    ensure_cloud_logging || update_failed cloud_logging "Host log collection could not be configured for v${target_version}, so the services were not restarted. Run ./bioaf start on the host to see why, fix it, then run ./bioaf update ${target_version} again."
 
     write_update_status in_progress restart
     stop_frozen_backend
@@ -2852,6 +3087,7 @@ case "$command" in
     start)        cmd_start ;;
     # Host step the target's install.sh runs during any release's update (plan 22); not in help.
     ensure-cloud-logging) ensure_cloud_logging ;;
+    host-log-collection-mode) host_log_collection_mode ;;
     # Host step setup, start and the target's install.sh run during any release's update (plan 23).
     ensure-update-agent) ensure_update_agent ;;
     stop)     cmd_stop ;;

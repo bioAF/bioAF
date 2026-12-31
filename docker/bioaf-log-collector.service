@@ -1,0 +1,34 @@
+# bioAF host log collector on EC2: AWS for Fluent Bit (managed by ./bioaf; plan step 12).
+#
+# Docker's fluentd logging driver submits this installation's container output to the collector's Unix socket
+# (/run/bioaf-log-collector, reachable by the daemon and the collector only); the collector ships it to this
+# installation's CloudWatch Logs application group with the instance profile's credentials. The collector's own
+# output goes to Docker's local driver, never to itself. Bounded in memory, processes and restarts; a failure
+# loses records, it never blocks a service.
+[Unit]
+Description=bioAF host log collector (AWS for Fluent Bit)
+Requires=docker.service
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+RuntimeDirectory=bioaf-log-collector
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=restart
+StateDirectory=bioaf-log-collector
+StateDirectoryMode=0700
+ExecStartPre=-/usr/bin/docker rm -f bioaf-log-collector
+ExecStart=/usr/bin/docker run --rm --name bioaf-log-collector --log-driver local --read-only \
+    --cap-drop ALL --security-opt no-new-privileges:true --memory 256m --pids-limit 128 --tmpfs /tmp \
+    -v /run/bioaf-log-collector:/run/bioaf-log-collector \
+    -v /etc/bioaf-log-collector:/etc/bioaf-log-collector:ro \
+    -v /var/lib/bioaf-log-collector:/var/lib/bioaf-log-collector \
+    @LOG_COLLECTOR_IMAGE@ /fluent-bit/bin/fluent-bit -c /etc/bioaf-log-collector/fluent-bit.conf
+ExecStop=/usr/bin/docker stop -t 10 bioaf-log-collector
+Restart=always
+RestartSec=5
+TimeoutStopSec=20
+
+[Install]
+WantedBy=multi-user.target

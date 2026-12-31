@@ -747,8 +747,10 @@ gate_steps() { grep -E '^(readiness|pause|unpause|kill|up )' "$tmp/log" | cut -d
     tmp="$(mktemp -d)"; make_fake_dc "$tmp"; update_env "$tmp" v1.0.0
     printf 'BIOAF_IMAGE_TAG=v1.0.0\n' > "$tmp/.env"
     run env -u BIOAF_IMAGE_TAG FAKE_LOG="$tmp/log" FAKE_STATE="$tmp/state" BIOAF_SKIP_RESTART_WARN=1 BIOAF_LAUNCH_DRAIN_SECONDS=0 \
-        bash -c "source '$tmp/harness.sh'; ensure_cloud_logging() { return 1; }; cmd_update 2.0.0 --yes"
+        bash -c "source '$tmp/harness.sh'; ensure_cloud_logging() { ! grep -q '^pause' '$tmp/log'; }; cmd_update 2.0.0 --yes"
     [ "$status" -ne 0 ]
+    # Owner-approved change (plan step 12): collection is reconciled before the gate; this models the later
+    # reconciliation point (a retry's) failing after the frozen check.
     [ "$(gate_steps)" = "$(printf 'readiness\nup\npause\nreadiness\nunpause')" ]
     [ "$(cat "$tmp/state/backend")" = v1.0.0 ]
 }
@@ -1113,7 +1115,10 @@ STUB
     cat > "$tmp/cloud.sh" <<HARNESS
 source '$BIOAF_SCRIPT' >/dev/null
 export PATH='$tmp/bin':"\$PATH"
-is_gce() { return 0; }
+# Owner-approved change (plan step 12): the host is verified by cloud_identity_host, and the Compose logging
+# override is selected through compose_commands; FAKE_HOST is the verified host ("none" off the cloud).
+cloud_identity_host() { echo "\${FAKE_HOST-gce gcp-fixture-project}"; }
+compose_commands() { DC="$tmp/fake-config\${COMPOSE_LOGGING_FILE:+ -f \$COMPOSE_LOGGING_FILE}"; }
 OPS_AGENT_CONFIG='$tmp/etc/config.yaml'
 OPS_AGENT_ENGINE='$tmp/engine'
 OPS_AGENT_DETAIL_DIR='$tmp/host-only'
@@ -1131,11 +1136,17 @@ HARNESS
     tmp="$(mktemp -d)"; cloud_env "$tmp"
     run env FAKE_LOG="$tmp/log" bash -c "source '$tmp/cloud.sh'; ensure_cloud_logging" </dev/null
     [ "$status" -eq 0 ]
-    head -1 "$tmp/etc/config.yaml" | grep -q '^# bioaf-managed: ops-agent-config/v2 sha256='
-    grep -q 'field: log' "$tmp/etc/config.yaml"
-    grep -q '^engine .*-in .*config.yaml.bioaf-staged' "$tmp/log"
+    # Owner-approved change (plan step 12): schema v3 of the config, rendered for this installation, is validated
+    # for both of the agent's log subagents and both must run after the restart.
+    head -1 "$tmp/etc/config.yaml" | grep -q '^# bioaf-managed: ops-agent-config/v3 sha256='
+    grep -q 'bioaf_admit' "$tmp/etc/config.yaml"
+    grep -q '\^gcp-fixture-project\$' "$tmp/etc/config.yaml"
+    ! grep -q '@BIOAF_LOG_INSTALLATION@' "$tmp/etc/config.yaml"
+    grep -q '^engine -service=fluentbit -in .*config.yaml.bioaf-staged' "$tmp/log"
+    grep -q '^engine -service=otel -in .*config.yaml.bioaf-staged' "$tmp/log"
     grep -q '^systemctl restart google-cloud-ops-agent$' "$tmp/log"
     grep -q '^systemctl is-active --quiet google-cloud-ops-agent-fluent-bit$' "$tmp/log"
+    grep -q '^systemctl is-active --quiet google-cloud-ops-agent-opentelemetry-collector$' "$tmp/log"
 }
 
 @test "a fresh GCE host where setup installs the agent replaces the package's default config" {
@@ -1153,7 +1164,7 @@ STUB
     chmod +x "$tmp/bin/curl"
     run env FAKE_LOG="$tmp/log" bash -c "cd '$tmp' && source '$tmp/cloud.sh'; OPS_AGENT_ENGINE='$tmp/installed-engine'; ensure_cloud_logging" </dev/null
     [ "$status" -eq 0 ]
-    head -1 "$tmp/etc/config.yaml" | grep -q '^# bioaf-managed: ops-agent-config/v2 sha256='
+    head -1 "$tmp/etc/config.yaml" | grep -q '^# bioaf-managed: ops-agent-config/v3 sha256='
     grep -q 'syslog' "$tmp/etc/config.yaml.package-default"
     grep -q '^systemctl restart google-cloud-ops-agent$' "$tmp/log"
 }
@@ -1178,7 +1189,7 @@ STUB
     cp "$LEGACY_OPS_CONFIG" "$tmp/etc/config.yaml"
     run env FAKE_LOG="$tmp/log" bash -c "source '$tmp/cloud.sh'; ensure_cloud_logging" </dev/null
     [ "$status" -eq 0 ]
-    grep -q 'field: log' "$tmp/etc/config.yaml"
+    grep -q 'bioaf_admit' "$tmp/etc/config.yaml"
     [[ "$output" == *"migrated"* ]]
 }
 
@@ -1199,7 +1210,7 @@ STUB
     [ "$status" -ne 0 ]
     cmp -s "$tmp/etc/config.yaml" "$tmp/before"
     [[ "$output" != *"CUSTOM-MARKER"* ]] && [[ "$output" != *"field: log"* ]]
-    [ -f "$tmp/host-only/ops-agent-config-v2.candidate" ]
+    [ -f "$tmp/host-only/ops-agent-config-v3.candidate" ]
     ! grep -q 'systemctl restart' "$tmp/log"
 }
 
@@ -1211,7 +1222,7 @@ STUB
     cmp -s "$tmp/etc/config.yaml" "$LEGACY_OPS_CONFIG"
     ! grep -q 'systemctl restart' "$tmp/log"
     [[ "$output" != *"ENGINE-DETAIL-MARKER"* ]]
-    grep -q ENGINE-DETAIL-MARKER "$tmp/host-only/ops-agent-config-v2.log"
+    grep -q ENGINE-DETAIL-MARKER "$tmp/host-only/ops-agent-config-v3.log"
 }
 
 @test "an agent that does not come back on the parser config is restored to the previous config" {
@@ -1225,7 +1236,7 @@ STUB
 
 @test "off GCE nothing is installed or configured" {
     tmp="$(mktemp -d)"; cloud_env "$tmp"
-    run env FAKE_LOG="$tmp/log" bash -c "source '$tmp/cloud.sh'; is_gce() { return 1; }; ensure_cloud_logging" </dev/null
+    run env FAKE_LOG="$tmp/log" FAKE_HOST=none bash -c "source '$tmp/cloud.sh'; ensure_cloud_logging" </dev/null
     [ "$status" -eq 0 ]
     [ ! -e "$tmp/etc/config.yaml" ] && [ ! -s "$tmp/log" ]
 }
@@ -1234,11 +1245,12 @@ STUB
     tmp="$(mktemp -d)"; make_fake_dc "$tmp"; update_env "$tmp" v1.0.0
     printf 'BIOAF_IMAGE_TAG=v1.0.0\n' > "$tmp/.env"
     run env -u BIOAF_IMAGE_TAG FAKE_LOG="$tmp/log" FAKE_STATE="$tmp/state" BIOAF_SKIP_RESTART_WARN=1 bash -c "
-        source '$tmp/harness.sh'; ensure_cloud_logging() { echo cloud_logging >> '$tmp/log'; }; cmd_update 2.0.0 --yes"
+        source '$tmp/harness.sh'; ensure_cloud_logging() { [ -n \"\$HOST_LOG_COLLECTION\" ] && return 0; echo cloud_logging >> '$tmp/log'; HOST_LOG_COLLECTION=done; }; cmd_update 2.0.0 --yes"
     [ "$status" -eq 0 ]
-    # Owner-approved (2026-11-24, plan 03A): the nginx-only recreate that pauses Work Node launches is not
-    # the services restart, so it is left out of the ordering.
-    [ "$(grep -E '^(git .* checkout |cloud_logging|up )' "$tmp/log" | grep -v -- '--no-deps nginx' | cut -d' ' -f1)" = "$(printf 'git\ncloud_logging\nup')" ]
+    # Owner-approved change (plan step 12): collection is reconciled once, right after the checkout and before
+    # the Work Node gate recreates nginx (before 2026-12-31 it ran after the gate).
+    [ "$(grep -E '^(git .* checkout |cloud_logging|up )' "$tmp/log" | cut -d' ' -f1)" = "$(printf 'git\ncloud_logging\nup\nup')" ]
+    [ "$(grep -n '^cloud_logging' "$tmp/log" | cut -d: -f1)" -lt "$(grep -n -- '--no-deps nginx' "$tmp/log" | cut -d: -f1)" ]
 }
 
 @test "an unsettled retry reconciles the agent config before the services restart" {
@@ -1449,7 +1461,7 @@ STUB
     tmp="$(mktemp -d)"; make_fake_dc "$tmp"; old_update_env "$tmp"
     sed -i.bak "s|source '$OLD_BIOAF'|source '$BIOAF_SCRIPT'|" "$tmp/harness.sh"
     run env -u BIOAF_IMAGE_TAG FAKE_LOG="$tmp/log" FAKE_STATE="$tmp/state" BIOAF_SKIP_RESTART_WARN=1 bash -c "
-        source '$tmp/harness.sh'; ensure_cloud_logging() { echo cloud_logging >> '$tmp/log'; }; cmd_update 2.0.0 --yes"
+        source '$tmp/harness.sh'; ensure_cloud_logging() { [ -n \"\$HOST_LOG_COLLECTION\" ] && return 0; echo cloud_logging >> '$tmp/log'; HOST_LOG_COLLECTION=done; }; cmd_update 2.0.0 --yes"
     [ "$status" -eq 0 ]
     ! grep -q '^target-bioaf ensure-cloud-logging' "$tmp/log"
     [ "$(grep -c '^cloud_logging' "$tmp/log")" -eq 1 ]
@@ -2449,7 +2461,7 @@ host_checkout() {
     mkdir -p "$tmp/repo/installer" "$tmp/repo/scripts" "$tmp/repo/docker/certs" "$tmp/stubs" "$tmp/home"
     cp "$BIOAF_SCRIPT" "$tmp/repo/bioaf"
     cp "$REPO_ROOT/installer/output.sh" "$REPO_ROOT/installer/deployments.sh" "$REPO_ROOT/installer/managed_file.sh" \
-        "$REPO_ROOT/installer/host_prereqs.sh" "$tmp/repo/installer/"
+        "$REPO_ROOT/installer/host_prereqs.sh" "$REPO_ROOT/installer/cloud_identity.sh" "$tmp/repo/installer/"
     cp "$REPO_ROOT/scripts/update_host_io.py" "$REPO_ROOT/scripts/update-agent.sh" \
         "$REPO_ROOT/scripts/update-agent-activate.sh" "$tmp/repo/scripts/"
     cp "$REPO_ROOT/docker/bioaf-update-agent.service" "$tmp/repo/docker/"
@@ -2459,7 +2471,7 @@ host_checkout() {
         printf '#!/bin/sh\necho "%s $*" >> "%s/calls"\n[ "%s $1" = "docker info" ] && [ "${FAKE_DOCKER_INFO:-0}" = 1 ] && exit 1\nexit 0\n' \
             "$tool" "$tmp" "$tool" > "$tmp/stubs/$tool"
     done
-    printf '#!/bin/sh\necho "curl $*" >> "%s/calls"\n[ "${FAKE_GCE:-0}" = 1 ] && exit 0\nexit 7\n' "$tmp" > "$tmp/stubs/curl"
+    printf '#!/bin/sh\necho "curl $*" >> "%s/calls"\n[ "${FAKE_GCE:-0}" = 1 ] && { printf fixture-project; exit 0; }\nexit 7\n' "$tmp" > "$tmp/stubs/curl"
     printf '#!/bin/sh\necho Linux\n' > "$tmp/stubs/uname"
     chmod +x "$tmp/stubs/"*
 }
@@ -2892,4 +2904,240 @@ report_run() {
     report_run FAKE_REPORT_STATUS=4 REPORT_ARGS="$REPORT --output $tmp/out.jsonl"
     [ "$status" -ne 0 ]
     [ ! -e "$tmp/out.jsonl" ]
+}
+
+# ---------------------------------------------------------------------------
+# Host log collection on EC2 and one Compose selection (plan step 12). Shell-state tests: the stubs prove which
+# files are installed, what is validated, restarted or refused, and which Compose files are selected. The real
+# collector, driver and socket are proved by tests/integration/host_logging/fluent_bit_fixture.sh.
+# ---------------------------------------------------------------------------
+
+# ec2_env <tmp>: cloud_env on an EC2 host; the collector lives under <tmp>/etc, its socket under <tmp>/run.
+ec2_env() {
+    local tmp="$1"
+    cloud_env "$tmp"
+    mkdir -p "$tmp/run" "$tmp/etc/systemd"
+    # docker: the collector's dry run (FAKE_DRYRUN_STATUS); systemctl restart creates the collector's socket.
+    cat > "$tmp/bin/docker" <<'STUB'
+#!/bin/sh
+echo "docker $*" >> "$FAKE_LOG"
+case "$*" in *--dry-run*) echo "DRYRUN-DETAIL-MARKER"; exit "${FAKE_DRYRUN_STATUS:-0}" ;; esac
+exit 0
+STUB
+    cat > "$tmp/bin/systemctl" <<STUB
+#!/bin/sh
+echo "systemctl \$*" >> "\$FAKE_LOG"
+case "\$1" in
+    restart) [ "\${FAKE_RESTART_STATUS:-0}" = 0 ] || exit "\$FAKE_RESTART_STATUS"
+        [ "\${FAKE_NO_SOCKET:-0}" = 1 ] || python3 -c "import socket; s = socket.socket(socket.AF_UNIX); s.bind('$tmp/run/forward.sock')" 2>/dev/null; exit 0 ;;
+    is-active) exit "\${FAKE_ACTIVE_STATUS:-0}" ;;
+esac
+STUB
+    printf '#!/bin/sh\necho "systemd-analyze $*" >> "$FAKE_LOG"\nexit "${FAKE_UNIT_STATUS:-0}"\n' > "$tmp/bin/systemd-analyze"
+    chmod +x "$tmp/bin/docker" "$tmp/bin/systemctl" "$tmp/bin/systemd-analyze"
+    cat >> "$tmp/cloud.sh" <<HARNESS
+LOG_COLLECTOR_DIR='$tmp/etc/bioaf-log-collector'
+LOG_COLLECTOR_UNIT='$tmp/etc/systemd/bioaf-log-collector.service'
+LOG_COLLECTOR_SOCKET='$tmp/run/forward.sock'
+LOG_COLLECTOR_ACTIVE_WAIT=0
+CLOUDWATCH_AGENT_CONFIG_DIR='$tmp/opt/amazon-cloudwatch-agent/etc'
+HARNESS
+}
+
+ec2_run() {  # ec2_run <tmp> [env...]: ensure_cloud_logging on the EC2 host, then print the selected DC
+    local tmp="$1"; shift
+    run env FAKE_LOG="$tmp/log" FAKE_HOST="ec2 aws-123456789012-us-west-1" "$@" \
+        bash -c "source '$tmp/cloud.sh'; ensure_cloud_logging && echo \"DC=\$DC\" && echo \"INSTALLATION=\${BIOAF_LOG_INSTALLATION:-}\"" </dev/null
+}
+
+@test "a fresh EC2 host gets the collector's filter, config and unit validated, installed and started" {
+    tmp="$(mktemp -d)"; ec2_env "$tmp"
+    ec2_run "$tmp"
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    dir="$tmp/etc/bioaf-log-collector"
+    head -1 "$dir/fluent-bit-host.lua" | grep -q '^# bioaf-managed: log-collector-lua/v1 sha256=\|^-- \|^#'
+    grep -q 'local INSTALLATION = "aws-123456789012-us-west-1"' "$dir/fluent-bit-host.lua"
+    grep -q 'region            us-west-1' "$dir/fluent-bit.conf"
+    grep -q 'log_group_name    /bioaf/123456789012-us-west-1/application' "$dir/fluent-bit.conf"
+    grep -q 'aws-for-fluent-bit@sha256:940db66f2f06d89f11b32e45b1f7a655f0735bcd10a6ef3bdeec9a2bc3a008e7' "$tmp/etc/systemd/bioaf-log-collector.service"
+    ! grep -rq '@[A-Z_]*@' "$dir" "$tmp/etc/systemd"
+    grep -q '^docker run --rm --log-driver none .*--dry-run' "$tmp/log"
+    grep -q '^systemd-analyze verify' "$tmp/log"
+    grep -q '^systemctl restart bioaf-log-collector.service$' "$tmp/log"
+    # The services get the EC2 logging override and the verified installation marker.
+    [[ "$output" == *"DC=$tmp/fake-config -f "*"docker/docker-compose.logging-ec2.yml"* ]]
+    [[ "$output" == *"INSTALLATION=aws-123456789012-us-west-1"* ]]
+}
+
+@test "a current, healthy EC2 collector is neither rewritten nor restarted" {
+    tmp="$(mktemp -d)"; ec2_env "$tmp"
+    ec2_run "$tmp"
+    : > "$tmp/log"
+    ec2_run "$tmp"
+    [ "$status" -eq 0 ]
+    ! grep -qE '^systemctl (restart|daemon-reload)|--dry-run' "$tmp/log"
+}
+
+@test "a current but stopped EC2 collector is restarted once and must come back" {
+    tmp="$(mktemp -d)"; ec2_env "$tmp"
+    ec2_run "$tmp"
+    rm -f "$tmp/run/forward.sock"; : > "$tmp/log"
+    ec2_run "$tmp"
+    [ "$status" -eq 0 ]
+    [ "$(grep -c '^systemctl restart bioaf-log-collector.service' "$tmp/log")" -eq 1 ]
+    rm -f "$tmp/run/forward.sock"
+    ec2_run "$tmp" FAKE_NO_SOCKET=1
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"systemctl status bioaf-log-collector"* ]]
+}
+
+@test "a collector config the collector rejects is not installed and nothing is restarted" {
+    tmp="$(mktemp -d)"; ec2_env "$tmp"
+    ec2_run "$tmp" FAKE_DRYRUN_STATUS=1
+    [ "$status" -ne 0 ]
+    [ ! -e "$tmp/etc/bioaf-log-collector/fluent-bit.conf" ] && [ ! -e "$tmp/etc/systemd/bioaf-log-collector.service" ]
+    ! grep -q '^systemctl restart' "$tmp/log"
+    [[ "$output" != *"DRYRUN-DETAIL-MARKER"* ]]
+}
+
+@test "a CloudWatch agent that already reads container logs stops the collector install" {
+    tmp="$(mktemp -d)"; ec2_env "$tmp"
+    mkdir -p "$tmp/opt/amazon-cloudwatch-agent/etc"
+    printf '{"logs": {"logs_collected": {"files": {"collect_list": [{"file_path": "/var/lib/docker/containers/*/*.log"}]}}}}' \
+        > "$tmp/opt/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json"
+    ec2_run "$tmp"
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"already reads container logs"* ]]
+    [ ! -e "$tmp/etc/bioaf-log-collector" ]
+    [ -s "$tmp/opt/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json" ]
+}
+
+@test "direct delivery on EC2 installs nothing and selects no override, and refuses bioAF's own collector" {
+    tmp="$(mktemp -d)"; ec2_env "$tmp"
+    ec2_run "$tmp" FAKE_DELIVERY=direct
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"DC=$tmp/fake-config"$'\n'* ]] || [[ "$output" == *"DC=$tmp/fake-config" ]]
+    [[ "$output" != *"logging-ec2"* ]]
+    [ ! -e "$tmp/etc/bioaf-log-collector" ]
+    ec2_run "$tmp"
+    ec2_run "$tmp" FAKE_DELIVERY=direct
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"ingested twice"* ]]
+}
+
+@test "an unverified host changes nothing" {
+    tmp="$(mktemp -d)"; ec2_env "$tmp"
+    run env FAKE_LOG="$tmp/log" bash -c "source '$tmp/cloud.sh'; cloud_identity_host() { return 1; }; ensure_cloud_logging" </dev/null
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"could not be verified"* ]]
+    [ ! -e "$tmp/etc/bioaf-log-collector" ] && [ ! -e "$tmp/etc/config.yaml" ]
+}
+
+@test "a local host selects no override and installs nothing" {
+    tmp="$(mktemp -d)"; ec2_env "$tmp"
+    run env FAKE_LOG="$tmp/log" FAKE_HOST=none bash -c "source '$tmp/cloud.sh'; ensure_cloud_logging && echo \"DC=\$DC\"" </dev/null
+    [ "$status" -eq 0 ]
+    [[ "$output" == "DC=$tmp/fake-config" ]]
+    [ ! -s "$tmp/log" ]
+}
+
+@test "the GCE override is selected with the verified installation, and collection is reconciled once" {
+    tmp="$(mktemp -d)"; cloud_env "$tmp"
+    run env FAKE_LOG="$tmp/log" bash -c "source '$tmp/cloud.sh'; ensure_cloud_logging; ensure_cloud_logging; echo \"DC=\$DC\"" </dev/null
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"docker/docker-compose.logging-gce.yml"* ]]
+    [ "$(grep -c '^systemctl restart google-cloud-ops-agent$' "$tmp/log")" -eq 1 ]
+}
+
+@test "the shell and the application normalize BIOAF_LOG_DELIVERY the same way" {
+    tmp="$(mktemp -d)"; cloud_env "$tmp"
+    for raw in stdout direct " Direct " STDOUT agent "" "direct,stdout"; do
+        shell=$(env FAKE_DELIVERY="$raw" bash -c "source '$tmp/cloud.sh'; effective_log_delivery")
+        app=$(python3 -I -c 'import runpy, sys; print(runpy.run_path(sys.argv[1])["normalize"](sys.argv[2]) or "invalid")' \
+            "$REPO_ROOT/backend/app/log_delivery_rule.py" "$raw")
+        [ "$shell" = "$app" ] || { echo "'$raw': shell=$shell app=$app"; return 1; }
+    done
+}
+
+@test "restart validates host log collection before it stops anything" {
+    tmp="$(mktemp -d)"; make_fake_dc "$tmp"
+    stubs="DC='$tmp/fake-dc --env-file $tmp/.env'; SCRIPT_DIR='$tmp'; ENV_FILE='$tmp/.env'; lifecycle_lock() { :; }; refuse_during_key_recovery() { :; }; refuse_during_host_maintenance() { :; }"
+    printf 'BIOAF_IMAGE_TAG=v1.0.0\n' > "$tmp/.env"
+    run env FAKE_LOG="$tmp/log" bash -c "source '$BIOAF_SCRIPT' >/dev/null; $stubs; ensure_cloud_logging() { return 1; }; cmd_restart"
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"nothing was stopped"* ]]
+    ! grep -q '^stop ' "$tmp/log"
+}
+
+@test "keyring preparation never recreates a running database" {
+    run bash -c "grep -A12 '^cmd_prepare_backend_init()' '$BIOAF_SCRIPT'"
+    [[ "$output" == *'$DC up -d --no-recreate db'* ]]
+}
+
+@test "setup configures host log collection after checking out the requested release" {
+    run bash -c "awk '/^cmd_setup\\(\\)/,/^}/' '$BIOAF_SCRIPT'"
+    checkout=$(printf '%s\n' "$output" | grep -n 'Checkout v' | cut -d: -f1)
+    collection=$(printf '%s\n' "$output" | grep -n 'ensure_cloud_logging' | cut -d: -f1)
+    [ -n "$checkout" ] && [ -n "$collection" ] && [ "$checkout" -lt "$collection" ]
+}
+
+# The gate-aware predecessor (v2026.12.36) declares BIOAF_HOST_LOG_COLLECTION=caller. It reconciles with its own
+# code and restarts with its fixed Compose files, so where managed collection applies the target's hook gives it
+# the one-time preparation pass; the retry runs the new updater. Direct delivery and local hosts continue.
+predecessor_env() {  # predecessor_env <tmp> <mode printed by the target's host-log-collection-mode>
+    local tmp="$1" mode="$2"
+    make_fake_dc "$tmp"
+    # The predecessor runs from the checkout like a real one: its sourced helpers are this checkout's files.
+    mkdir -p "$tmp/installer"; cp "$REPO_ROOT"/installer/*.sh "$tmp/installer/"
+    cp "$BATS_TEST_DIRNAME/fixtures/bioaf.v2026.12.36" "$tmp/bioaf.predecessor"
+    old_update_env "$tmp" "$tmp/bioaf.predecessor"
+    cat > "$tmp/bioaf" <<STUB
+#!/usr/bin/env bash
+echo "target-bioaf \$*" >> "\$FAKE_LOG"
+case "\$1" in
+    host-log-collection-mode) [ -n "$mode" ] && { echo "$mode"; exit 0; }; exit 1 ;;
+    ensure-update-agent) exit "\${FAKE_AGENT_HOOK_STATUS:-0}" ;;
+esac
+exit 0
+STUB
+    chmod +x "$tmp/bioaf"
+}
+
+@test "the v2026.12.36 updater stops at the hook with the retry instruction where managed collection applies" {
+    for mode in "gce gcp-my-lab-project" "ec2 aws-123456789012-us-west-1" ""; do
+        tmp="$(mktemp -d)"; predecessor_env "$tmp" "$mode"
+        cp "$tmp/.env" "$tmp/env.before"
+        run env -u BIOAF_IMAGE_TAG FAKE_LOG="$tmp/log" FAKE_STATE="$tmp/state" BIOAF_SKIP_RESTART_WARN=1 BIOAF_LAUNCH_DRAIN_SECONDS=0 \
+            bash -c "source '$tmp/harness.sh'; cmd_update 2.0.0 --yes"
+        [ "$status" -ne 0 ] || { echo "'$mode' proceeded"; false; }
+        grep -q '^target-bioaf ensure-update-agent' "$tmp/log"
+        ! grep -qE '^(pull|up |schema_upgrade|readiness)' "$tmp/log" || { echo "'$mode' replaced services"; cat "$tmp/log"; false; }
+        cmp -s "$tmp/.env" "$tmp/env.before"
+        [ "$(cat "$tmp/state/backend")" = v1.0.0 ]
+        [[ "$output" == *"Retry the update to continue."* ]]
+        # The predecessor reports its own hook failure (ensure_encryption_key); the prepared record turns it
+        # into the retry instruction.
+        grep -q '"step": "ensure_encryption_key"' "$tmp/update-status/current.json"
+        python3 -I "$tmp/scripts/update_host_io.py" normalize-prepared-failure "$tmp"
+        grep -q 'Retry the update to continue.' "$tmp/update-status/current.json"
+    done
+}
+
+@test "the v2026.12.36 updater continues where no managed collection applies" {
+    for mode in none "direct gce" "direct ec2"; do
+        tmp="$(mktemp -d)"; predecessor_env "$tmp" "$mode"
+        run env -u BIOAF_IMAGE_TAG FAKE_LOG="$tmp/log" FAKE_STATE="$tmp/state" BIOAF_SKIP_RESTART_WARN=1 BIOAF_LAUNCH_DRAIN_SECONDS=0 \
+            bash -c "source '$tmp/harness.sh'; cmd_update 2.0.0 --yes"
+        [ "$status" -eq 0 ] || { echo "'$mode' stopped: $output"; false; }
+        ! grep -q '^target-bioaf ensure-cloud-logging' "$tmp/log"
+    done
+}
+
+@test "this release's updater declares the versioned handoff and is never stopped for it" {
+    run grep -c 'BIOAF_HOST_LOG_COLLECTION=caller-v2 bash "$SCRIPT_DIR/install.sh" ensure-encryption-key' "$BIOAF_SCRIPT"
+    [ "$output" = 1 ]
+    tmp="$(mktemp -d)"; predecessor_env "$tmp" "gce gcp-my-lab-project"
+    run env BIOAF_UPDATE_GATE=caller BIOAF_HOST_LOG_COLLECTION=caller-v2 FAKE_LOG="$tmp/log" bash "$tmp/install.sh" ensure-encryption-key
+    [ "$status" -eq 0 ]
+    ! grep -q 'host-log-collection-mode\|ensure-cloud-logging' "$tmp/log"
 }

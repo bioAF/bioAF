@@ -62,8 +62,13 @@ LOG_DELIVERY_ADVICE = (
 
 
 def parse_log_delivery(value: object) -> LogDelivery:
-    """``stdout`` or ``direct``, ignoring surrounding whitespace and case. Never echoes rejected input."""
-    normalized = value.strip().lower() if isinstance(value, str) else None
+    """``stdout`` or ``direct``, ignoring surrounding whitespace and case. Never echoes rejected input.
+
+    The rule itself is ``app.log_delivery_rule``, which ``./bioaf`` runs on the host too.
+    """
+    from app.log_delivery_rule import normalize
+
+    normalized = normalize(value)
     if normalized == "stdout":
         return "stdout"
     if normalized == "direct":
