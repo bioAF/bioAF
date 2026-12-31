@@ -10,11 +10,12 @@ JSON summary line is printed and the exit status is 0 only when every check hold
    pass that writes nothing.
 3. Attribution: a real Job controller's head pod is exported with its Job identity; a task pod is not; a head built
    by the production manifest builder contributes its own marker and a refused runner launch contributes nothing.
-4. Log files: a short-lived head, kubelet rotation under a numbered stream, a collector restart with its cursor;
-   every marker once, in order.
+4. Log files: a short-lived head; a head writing in bursts long enough that the kubelet rotates its log file on
+   the node (the rotated files are observed, not assumed); a collector restart with its cursor; a changed
+   configuration rolled out (new pods, the new identity) with delivery continuing; every marker once, in order.
 5. The collector's own rights: pod reads in the pipeline namespace only, no Secrets, no writes.
-6. The reader: the captured records, served by the loopback CloudWatch receiver after the Jobs and pods are gone,
-   give back exactly the head container's text.
+6. The reader (``kind_checks.py readback FILE``, run by kind_fixture.sh after the cluster is deleted): the captured
+   records, served by the loopback CloudWatch receiver, give back exactly the head container's text.
 """
 
 from __future__ import annotations
@@ -282,8 +283,16 @@ async def main() -> None:
     if first.state is not ClusterComponentState.AWAITING_NODES or not first.changed:
         fail("a cluster without eligible nodes did not report configured and awaiting nodes", result=first.model_dump())
 
-    summary["after_policy"] = forge("after")
-    if summary["after_policy"] != {"owner": "refused", "labels": "refused", "container": "refused", "task": "accepted"}:
+    # The API server enforces a new policy once its admission informer has it (seconds): probe until it does.
+    wanted = {"owner": "refused", "labels": "refused", "container": "refused", "task": "accepted"}
+    deadline = time.monotonic() + 60
+    while True:
+        summary["after_policy"] = forge("after")
+        if summary["after_policy"] == wanted or time.monotonic() >= deadline:
+            break
+        kubectl("delete", "pod", "-n", NS, "--all", "--wait=true")
+        time.sleep(2)
+    if summary["after_policy"] != wanted:
         fail("the admission policy did not refuse every head identity claim", outcome=summary["after_policy"])
     summary["after_policy_launch"] = launch("after")
     if summary["after_policy_launch"] != {"Job": "refused", "CronJob": "refused"}:
@@ -320,8 +329,34 @@ async def main() -> None:
     if [r["log"] for r in made] != ["production-head-marker"] or {r.get("job_uid") for r in made} != {production_uid}:
         fail("the production manifest's head was not exported once with its own Job identity", records=made[:2])
 
-    count = 3000  # about 70 KiB per pass: rotates the 64 KiB kubelet log more than once
-    run_job("head-rotate", f"i=0; while [ $i -lt {count} ]; do echo rotate-$i-padding-padding; i=$((i+1)); done")
+    # About 200 KiB in eight bursts over ~50 s: the kubelet (64 KiB, checked every 10 s) rotates the running
+    # container's log file at least once. The rotated files are watched on the node while the head runs.
+    bursts, per = 8, 750
+    count = bursts * per
+    script = (
+        f"b=0; while [ $b -lt {bursts} ]; do i=0; while [ $i -lt {per} ]; do "
+        f"echo rotate-$((b*{per}+i))-padding-padding; i=$((i+1)); done; b=$((b+1)); sleep 6; done"
+    )
+    seen_rotations: set[str] = set()
+    stop = asyncio.Event()
+
+    async def watch() -> None:
+        while not stop.is_set():
+            listing = subprocess.run(
+                ["docker", "exec", WORKER, "sh", "-c", f"ls /var/log/pods/{NS}_head-rotate-*/pipeline/ 2>/dev/null"],
+                capture_output=True,
+                text=True,
+            ).stdout.split()
+            seen_rotations.update(name for name in listing if name != "0.log")
+            await asyncio.sleep(1)
+
+    watcher = asyncio.ensure_future(watch())
+    await asyncio.to_thread(run_job, "head-rotate", script, wait=240)
+    stop.set()
+    await watcher
+    summary["rotated_files"] = sorted(seen_rotations)
+    if not seen_rotations:
+        fail("the kubelet never rotated the head's log file, so rotation was not exercised")
     settle(lambda: len(lines_of(captured(), "head-rotate")) >= count, timeout=120)
     rotated = lines_of(captured(), "head-rotate")
     if rotated != [f"rotate-{i}-padding-padding" for i in range(count)]:
@@ -336,6 +371,26 @@ async def main() -> None:
     if lines_of(after, "head-after-restart") != ["after-restart"] or len(lines_of(after, "head-rotate")) != count:
         fail("a collector restart replayed or lost lines")
     summary["rotation_lines"] = count
+
+    # A changed configuration (a new collector role) is rolled out: new pods with the new identity, still delivering.
+    def collector_pods() -> set[str]:
+        return set(kubectl("get", "pods", "-n", lc.NAMESPACE, "-o", "jsonpath={.items[*].metadata.uid}").stdout.split())
+
+    old_pods = collector_pods()
+    changed = dict(CFG, workload_log_collector_role_arn=CFG["workload_log_collector_role_arn"] + "-2")
+    rolled = await p._reconcile_workload_log_collector(changed)
+    annotation = kubectl(
+        "get", "sa", "-n", lc.NAMESPACE, lc.SERVICE_ACCOUNT, "-o", "jsonpath={.metadata.annotations.eks\\.amazonaws\\.com/role-arn}"
+    ).stdout
+    summary["config_roll"] = [rolled.state.value, rolled.changed, annotation == changed["workload_log_collector_role_arn"]]
+    if rolled.state is not ClusterComponentState.CURRENT or not rolled.changed:
+        fail("a changed configuration did not roll out", result=rolled.model_dump())
+    if annotation != changed["workload_log_collector_role_arn"] or collector_pods() & old_pods:
+        fail("the rolled collector does not run with the new identity in new pods", annotation=annotation)
+    run_job("head-after-roll", "echo after-roll")
+    settle(lambda: lines_of(captured(), "head-after-roll") == ["after-roll"])
+    if lines_of(captured(), "head-after-roll") != ["after-roll"]:
+        fail("the rolled collector did not deliver")
     if any(FORGED in json.dumps(r) for r in after):
         fail("a runner-created launch contributed records")
 
@@ -353,10 +408,8 @@ async def main() -> None:
     if rights != {"get pods (pipeline)": "yes", "get secrets (pipeline)": "no", "list pods (default)": "no", "create pods (pipeline)": "no"}:
         fail("the collector's rights are wider than its metadata reads")
 
-    # 6. The reader, after the Job, its pod and the saved copy are gone.
-    kubectl("delete", "job", "-n", NS, "head-short", "--wait=true")
-    kubectl("wait", "-n", NS, "--for=delete", "pod", "-l", "job-name=head-short", "--timeout=60s", check=False)
-    await read_back(head, head_uid)
+    # 6. The reader runs after the cluster is deleted (``readback``): save what it will be served.
+    Path(os.environ["READBACK_FILE"]).write_text(json.dumps({"records": head, "job_uid": head_uid}))
     print(json.dumps({"result": "pass", **summary}))
 
 
@@ -388,6 +441,15 @@ async def read_back(records: list[dict], job_uid: str) -> None:
         fail("the reader did not give back the head container's text", shown=shown)
 
 
+async def readback(path: str) -> None:
+    saved = json.loads(Path(path).read_text())
+    await read_back(saved["records"], saved["job_uid"])
+    print(json.dumps({"result": "pass", **summary}))
+
+
 if __name__ == "__main__":
     os.chdir(tempfile.gettempdir())
-    asyncio.run(main())
+    if sys.argv[1:2] == ["readback"]:
+        asyncio.run(readback(sys.argv[2]))
+    else:
+        asyncio.run(main())

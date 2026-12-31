@@ -49,10 +49,18 @@ fetch "https://dl.k8s.io/release/$KUBECTL_VERSION/bin/${os}/${arch}/kubectl" "$K
 name="bioaf-fixture-$$"
 work="$(mktemp -d "${TMPDIR:-/tmp}/bioaf-kind-fixture.XXXXXX")"
 export KUBECONFIG="$work/kubeconfig"
-cleanup() {
+remove_cluster() {  # fails when the cluster or its node containers survive the delete
     "$KIND" delete cluster --name "$name" >/dev/null 2>&1 || true
-    if "$KIND" get clusters 2>/dev/null | grep -qx "$name"; then echo "the fixture cluster $name was not removed" >&2; fi
+    if "$KIND" get clusters 2>/dev/null | grep -qx "$name" || [ -n "$(docker ps -aq --filter "label=io.x-k8s.kind.cluster=$name")" ]; then
+        echo "the fixture cluster $name was not removed" >&2
+        return 1
+    fi
+}
+cleanup() {
+    status=$?
+    remove_cluster || status=1
     rm -rf "$work"
+    exit "$status"
 }
 trap cleanup EXIT
 
@@ -86,8 +94,20 @@ status=0
 fixture_key="$("$PYTHON" -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())')"
 BIOAF_ENCRYPTION_KEYS="$fixture_key" BIOAF_INSTALL_METRICS_DISABLED=1 \
 BIOAF_COMPUTE_MODE=kubernetes KUBECTL="$KUBECTL" FIXTURE_CLUSTER="$name" WORKLOAD_IMAGE="$WORKLOAD_IMAGE" \
+READBACK_FILE="$work/readback.json" \
     "$PYTHON" "$HERE/kind_checks.py" > "$work/result.json" || status=$?
 cat "$work/result.json"
 if [ -n "$EVIDENCE" ]; then mkdir -p "$EVIDENCE"; cp "$work/result.json" "$EVIDENCE/kind.json"; fi
 [ "$status" -eq 0 ] || { echo "kind fixture failed" >&2; exit 1; }
+
+# The reader, once the Jobs, their pods, the collector and the whole cluster are gone. Its kubeconfig still names
+# the deleted cluster's endpoint (kind removes its own entry), as a backend's configuration would.
+cp "$KUBECONFIG" "$work/kubeconfig.deleted"
+remove_cluster || exit 1
+KUBECONFIG="$work/kubeconfig.deleted" BIOAF_ENCRYPTION_KEYS="$fixture_key" BIOAF_INSTALL_METRICS_DISABLED=1 \
+BIOAF_COMPUTE_MODE=kubernetes KUBECTL="$KUBECTL" FIXTURE_CLUSTER="$name" WORKLOAD_IMAGE="$WORKLOAD_IMAGE" \
+    "$PYTHON" "$HERE/kind_checks.py" readback "$work/readback.json" > "$work/readback-result.json" || status=$?
+cat "$work/readback-result.json"
+if [ -n "$EVIDENCE" ]; then cp "$work/readback-result.json" "$EVIDENCE/kind-readback.json"; fi
+[ "$status" -eq 0 ] || { echo "kind read-back after cluster deletion failed" >&2; exit 1; }
 echo "kind fixture passed (kind $KIND_VERSION, Kubernetes $KUBECTL_VERSION)"
