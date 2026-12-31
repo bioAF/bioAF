@@ -66,7 +66,6 @@ def adapter(mode_adapter_factory):
     provider = mode_adapter_factory(KubernetesComputeProvider, mode=ComputeMode.KUBERNETES)
     provider._pod_identity_provider = EksIrsaPodIdentityProvider()
     provider._gke.load_cluster_config = AsyncMock(return_value={})
-    from kubernetes.client.rest import ApiException
 
     # Owner-approved change (review round 1, finding 10): the shared stateful double, a fresh cluster.
     from tests.support.kube_objects import Api, KubeObjects
@@ -86,8 +85,11 @@ def _deployed_image(store) -> str:
 
 
 async def _ensure(provider, image=None):
+    from tests.test_cluster_autoscaler_ensure import _handle
+
+    # Owner-approved change (review round 2, finding 3): through the pass's bound handle only.
     await provider.ensure_cluster_autoscaler(
-        role_arn="arn:aws:iam::1:role/x", cluster_name="c", region="r", image=image
+        role_arn="arn:aws:iam::1:role/x", cluster_name="c", region="r", image=image, handle=_handle(provider)
     )
 
 

@@ -247,7 +247,9 @@ async def test_events_out_of_time_order_are_never_reordered_or_shown(eks):
 
 
 def _pages(n: int, line: str = "x") -> list[dict]:
-    return [{"events": [_event(f"{line}{i}", i + 1)], **({"nextToken": f"t{i}"} if i < n - 1 else {})} for i in range(n)]
+    return [
+        {"events": [_event(f"{line}{i}", i + 1)], **({"nextToken": f"t{i}"} if i < n - 1 else {})} for i in range(n)
+    ]
 
 
 async def test_an_entry_over_the_byte_limit_stops_the_read_on_its_first_page(eks, monkeypatch):

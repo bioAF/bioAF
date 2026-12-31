@@ -104,10 +104,34 @@ async def test_changed_collector_content_under_the_same_revision_is_restored(clu
 @pytest.mark.parametrize(
     "kind,namespace,name,path,value",
     [
-        ("ServiceAccount", lc.NAMESPACE, lc.SERVICE_ACCOUNT, ("metadata", "annotations", "eks.amazonaws.com/role-arn"), "arn:aws:iam::1:role/other"),
-        ("Role", "bioaf-pipelines", lc.NAME, ("rules",), [{"apiGroups": [""], "resources": ["pods", "secrets"], "verbs": ["*"]}]),
-        ("ClusterRole", None, "cluster-autoscaler", ("rules",), [{"apiGroups": ["*"], "resources": ["*"], "verbs": ["*"]}]),
-        ("ServiceAccount", "kube-system", "cluster-autoscaler", ("metadata", "annotations", "eks.amazonaws.com/role-arn"), "arn:aws:iam::1:role/other"),
+        (
+            "ServiceAccount",
+            lc.NAMESPACE,
+            lc.SERVICE_ACCOUNT,
+            ("metadata", "annotations", "eks.amazonaws.com/role-arn"),
+            "arn:aws:iam::1:role/other",
+        ),
+        (
+            "Role",
+            "bioaf-pipelines",
+            lc.NAME,
+            ("rules",),
+            [{"apiGroups": [""], "resources": ["pods", "secrets"], "verbs": ["*"]}],
+        ),
+        (
+            "ClusterRole",
+            None,
+            "cluster-autoscaler",
+            ("rules",),
+            [{"apiGroups": ["*"], "resources": ["*"], "verbs": ["*"]}],
+        ),
+        (
+            "ServiceAccount",
+            "kube-system",
+            "cluster-autoscaler",
+            ("metadata", "annotations", "eks.amazonaws.com/role-arn"),
+            "arn:aws:iam::1:role/other",
+        ),
     ],
     ids=["collector-identity", "collector-rbac", "autoscaler-rbac", "autoscaler-identity"],
 )
@@ -142,7 +166,10 @@ async def test_an_object_replaced_between_read_and_write_is_never_overwritten(cl
 
     cluster.on_write = concurrent
     _, collector = await _pass(cluster)
-    assert (collector.state, collector.failure) == (ClusterComponentState.FAILED, ClusterComponentFailure.TARGET_CHANGED)
+    assert (collector.state, collector.failure) == (
+        ClusterComponentState.FAILED,
+        ClusterComponentFailure.TARGET_CHANGED,
+    )
     assert cluster.get("ConfigMap", lc.NAMESPACE, lc.NAME)["data"] == {"theirs": "true"}
 
 
@@ -156,7 +183,10 @@ async def test_a_write_the_cluster_did_not_keep_fails_its_readback(cluster):
 
     cluster.on_write = webhook
     autoscaler, _ = await _pass(cluster)
-    assert (autoscaler.state, autoscaler.failure) == (ClusterComponentState.FAILED, ClusterComponentFailure.TARGET_CHANGED)
+    assert (autoscaler.state, autoscaler.failure) == (
+        ClusterComponentState.FAILED,
+        ClusterComponentFailure.TARGET_CHANGED,
+    )
 
 
 async def test_a_create_whose_reply_was_lost_converges_on_the_next_pass(cluster):

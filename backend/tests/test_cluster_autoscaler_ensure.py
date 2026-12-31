@@ -61,11 +61,25 @@ def _existing(store, labels, **bodies):
         store.put(kind, ns, body)
 
 
+def _handle(provider):
+    """Owner-approved change (review round 2, finding 3): the autoscaler is written only through a pass's bound
+    handle; there is no unbound path that reloads configuration and acquires its own clients."""
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        core=provider._get_k8s_core_client(),
+        rbac=provider._get_k8s_rbac_client(),
+        apps=provider._get_k8s_apps_client(),
+        api_client=None,
+    )
+
+
 async def _ensure(adapter):
     await adapter.ensure_cluster_autoscaler(
         role_arn=ROLE_ARN,
         cluster_name="bioaf-bioaf-8ec3ba",
         region="us-west-1",
+        handle=_handle(adapter),
     )
 
 
@@ -84,10 +98,12 @@ async def test_ensure_creates_all_objects_and_annotates_sa(adapter):
 
 
 @pytest.mark.asyncio
-async def test_ensure_reloads_cluster_config(adapter):
+async def test_ensure_never_reloads_cluster_config(adapter):
+    """Owner-approved change (review round 2, finding 3): the caller's pass read the configuration and bound the
+    handle; a reload here could point the clients at another cluster than the manifests were built for."""
     _clients(adapter)
     await _ensure(adapter)
-    adapter._gke.load_cluster_config.assert_awaited_once_with(force=True)
+    adapter._gke.load_cluster_config.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -154,6 +170,21 @@ async def test_ensure_propagates_non_conflict_errors(adapter):
 # --- Lazy self-healing install on pipeline launch ----------------------------
 
 
+def _connected(adapter, monkeypatch, instance="https://one"):
+    """Owner-approved change (review round 2, finding 3): launch repair binds the same verified target as deploy
+    and update; the connection serves ``instance`` and hands out a handle for the current configuration."""
+    from types import SimpleNamespace
+
+    current = {"instance": instance}
+
+    async def acquire(**_kw):
+        return SimpleNamespace(config=dict(adapter._cluster_config), instance=current["instance"], api_client=None)
+
+    adapter._acquire = acquire
+    monkeypatch.setattr(adapter._gke, "client_instance", lambda: current["instance"])
+    return current
+
+
 @pytest.mark.asyncio
 async def test_lazy_ensure_installs_on_aws_and_caches(adapter, monkeypatch):
     """On AWS (CA role arn present), first launch installs the CA, then caches."""
@@ -163,6 +194,7 @@ async def test_lazy_ensure_installs_on_aws_and_caches(adapter, monkeypatch):
         "aws_region": "us-west-1",
     }
     adapter.ensure_cluster_autoscaler = AsyncMock()
+    _connected(adapter, monkeypatch)
 
     # Owner-approved change (plan step 12): launch repair runs only on EKS (the resolved cluster backend).
     monkeypatch.setattr("app.adapters.compute.kubernetes._on_eks", lambda: True)
@@ -191,6 +223,7 @@ async def test_lazy_ensure_swallows_failure_and_retries_next_launch(adapter, mon
     """A failed install must not block the submit, and must retry next time."""
     adapter._cluster_config = {"cluster_autoscaler_role_arn": ROLE_ARN, "aws_region": "us-west-1"}
     adapter.ensure_cluster_autoscaler = AsyncMock(side_effect=RuntimeError("connect failed"))
+    _connected(adapter, monkeypatch)
 
     # Owner-approved change (plan step 12): launch repair runs only on EKS (the resolved cluster backend).
     monkeypatch.setattr("app.adapters.compute.kubernetes._on_eks", lambda: True)
@@ -216,9 +249,11 @@ async def test_a_repair_is_current_only_for_its_cluster_and_competing_launches_r
         await asyncio.sleep(0.05)
 
     adapter.ensure_cluster_autoscaler = AsyncMock(side_effect=slow)
+    connection = _connected(adapter, monkeypatch)
     await asyncio.gather(*(adapter._ensure_autoscaler_if_aws() for _ in range(5)))
     assert adapter.ensure_cluster_autoscaler.await_count == 1
-    # A cluster replaced under the same name (a new endpoint) is repaired again, not trusted from the cache.
+    # A cluster replaced under the same name (a new instance) is repaired again, not trusted from the cache.
     adapter._cluster_config = dict(adapter._cluster_config, gke_cluster_endpoint="https://two")
+    connection["instance"] = "https://two"
     await adapter._ensure_autoscaler_if_aws()
     assert adapter.ensure_cluster_autoscaler.await_count == 2

@@ -111,7 +111,10 @@ def test_the_decision_types_its_warnings_and_its_summary():
             _result("workload_log_collector", ClusterComponentState.AWAITING_NODES, eligible_nodes=0),
         ]
     )
-    assert [n.severity for n in decision.notes] == [cluster_components.Severity.WARNING, cluster_components.Severity.INFO]
+    assert [n.severity for n in decision.notes] == [
+        cluster_components.Severity.WARNING,
+        cluster_components.Severity.INFO,
+    ]
     assert decision.warnings == [decision.notes[0].text]
     assert decision.messages == [n.text for n in decision.notes]
     assert decision.summary == decision.notes[0].text
@@ -215,7 +218,9 @@ async def test_an_autoscaler_failure_is_a_typed_fact(adapter, error, failure):
     ],
     ids=["failed", "not_configured"],
 )
-async def test_deploy_reconciles_once_and_an_incomplete_component_leaves_the_compute_baseline_pending(session, collector):
+async def test_deploy_reconciles_once_and_an_incomplete_component_leaves_the_compute_baseline_pending(
+    session, collector
+):
     from tests.test_stack_deployment import _make_progress_event, _seed_org_and_user, _set_config
 
     from app.models.infrastructure_definition import InfrastructureDefinitionBaseline
@@ -289,7 +294,10 @@ async def test_a_confirmed_update_reconciles_after_the_outputs_are_recorded(sess
                 "workload_log_collector", ClusterComponentState.FAILED, failure=ClusterComponentFailure.UNAVAILABLE
             ),
         ],
-        "collector_not_configured": [_result(), _result("workload_log_collector", ClusterComponentState.NOT_CONFIGURED)],
+        "collector_not_configured": [
+            _result(),
+            _result("workload_log_collector", ClusterComponentState.NOT_CONFIGURED),
+        ],
         "autoscaler_failed": [_result(state=ClusterComponentState.FAILED, failure=ClusterComponentFailure.VERSION)],
     }[outcome]
     adapter = MagicMock()

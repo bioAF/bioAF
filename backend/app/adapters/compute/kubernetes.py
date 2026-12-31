@@ -315,15 +315,27 @@ def _apply_log_collector(handle, admission, manifests: dict) -> bool:
     return managed_objects.reconcile_managed(objects, owned=owned) > 0
 
 
-# The settings that name the cluster a reconcile pass writes to: the bound handle's must equal the pass's snapshot.
-_TARGET_KEYS = ("gke_cluster_endpoint", "gke_cluster_name", "aws_account_id", "aws_region")
+# The settings that name the cluster a reconcile pass writes to, and the identities and inputs its manifests carry:
+# the bound handle's configuration must equal the pass's snapshot on every one (review round 2, finding 3), so the
+# manifests built from the snapshot are the handle's cluster's own.
+_TARGET_KEYS = (
+    "gke_cluster_endpoint",
+    "gke_cluster_name",
+    "aws_account_id",
+    "aws_region",
+    "cluster_autoscaler_role_arn",
+    "cluster_autoscaler_image",
+    "workload_log_collector_role_arn",
+    "pipeline_runner_role_arn",
+)
 
 
 class _BoundTarget:
     """One reconcile pass's cluster: acquired once on first use and verified to be the configured one.
 
-    The handle's own configuration (the cluster its clients were built for) must name the same cluster as the
-    configuration the pass read; otherwise the pass writes nothing (``ManagedObjectConflict``: the target changed).
+    The handle's own configuration (the cluster its clients were built for) must name the same cluster and
+    identities as the configuration the pass read; otherwise the pass writes nothing (``ManagedObjectConflict``: the
+    target changed). Every caller (deploy, update, launch repair) binds through this.
     """
 
     def __init__(self, provider, cfg: dict) -> None:
@@ -1029,7 +1041,7 @@ class KubernetesComputeProvider(ComputeProvider):
         bound = getattr(handle, "instance", None)
         return bound is None or self._gke.client_instance() == bound
 
-    async def _reconcile_workload_log_collector(self, cfg: dict, *, target=None) -> ClusterComponentResult:
+    async def _reconcile_workload_log_collector(self, cfg: dict, *, target: _BoundTarget) -> ClusterComponentResult:
         """Bring the EKS workload log collector to this release; GKE collects container output natively.
 
         One cluster handle for every read and write. Every object is read before anything is written: one that
@@ -1065,8 +1077,9 @@ class KubernetesComputeProvider(ComputeProvider):
         try:
             # The pipeline namespace's existing owner creates it (and the runner's identity) when it is missing.
             handle = await (target or _BoundTarget(self, cfg))()
+            # The runner identity of the bound configuration, never the provider's current settings.
             await self.ensure_pipeline_namespace(
-                namespace, gcp_sa_email=self._pipeline_runner_identity(True), handle=handle
+                namespace, gcp_sa_email=_configured_value(cfg.get("pipeline_runner_role_arn")), handle=handle
             )
             admission = client.AdmissionregistrationV1Api(api_client=handle.api_client)
             changed = await asyncio.to_thread(_apply_log_collector, handle, admission, manifests)
@@ -1121,7 +1134,7 @@ class KubernetesComputeProvider(ComputeProvider):
                 return ClusterComponentState.FAILED, want, ready
             await asyncio.sleep(LOG_COLLECTOR_POLL_SECONDS)
 
-    async def _reconcile_autoscaler(self, cfg: dict, *, target=None) -> ClusterComponentResult:
+    async def _reconcile_autoscaler(self, cfg: dict, *, target: _BoundTarget) -> ClusterComponentResult:
         """The autoscaler pass, from one interpretation of the recorded configuration (deploy, update, launch)."""
         from app.adapters.compute.cluster_autoscaler import AutoscalerVersionUnknown
 
@@ -1133,7 +1146,7 @@ class KubernetesComputeProvider(ComputeProvider):
             logger.warning("No cluster_autoscaler_role_arn recorded; the Cluster Autoscaler was not installed")
             return ClusterComponentResult(component=component, state=ClusterComponentState.NOT_CONFIGURED)
         try:
-            handle = await target() if target is not None else None
+            handle = await target()
             writes = await self.ensure_cluster_autoscaler(
                 role_arn=role_arn,
                 cluster_name=_configured_value(cfg.get("gke_cluster_name")),
@@ -1167,7 +1180,7 @@ class KubernetesComputeProvider(ComputeProvider):
         cluster_name: str,
         region: str,
         image: str | None = None,
-        handle=None,
+        handle,
     ) -> int:
         """Install/refresh the in-cluster Cluster Autoscaler (EKS only).
 
@@ -1182,23 +1195,15 @@ class KubernetesComputeProvider(ComputeProvider):
         stamps. Reconciled through the one owner (``managed_objects``): read
         first, written only where the actual fields drifted, guarded against
         replacement and read back, so a second healthy pass writes nothing.
-        Returns how many objects were written. With ``handle`` (a reconcile pass
-        bound to one cluster) the pass's handle and configuration are used and
-        nothing is reloaded.
+        Returns how many objects were written. ``handle`` is the pass's one
+        verified cluster (``_BoundTarget``); nothing here reloads configuration
+        or acquires another client (review round 2, finding 3).
 
         This is never called on GCP (the deploy flow gates it on cloud_provider);
         it lives on the shared K8s provider only because it needs the cluster
         connection. ``role_arn``/``cluster_name``/``region`` come from
         platform_config (written by the compute deploy).
         """
-
-        # The cluster was (re)deployed moments ago; force a fresh read of the
-        # endpoint/CA/token from platform_config before building the client (the
-        # cached config from startup predates this cluster). invalidate_client_on
-        # _force=True drops any stale client so it rebuilds against the new cfg.
-        if handle is None:
-            await self._gke.load_cluster_config(force=True)
-            handle = await self._acquire(core=True, rbac=True, apps=True)
 
         if image is None:
             image = await self._autoscaler_image_for_cluster(getattr(handle, "api_client", None))
@@ -1328,28 +1333,36 @@ class KubernetesComputeProvider(ComputeProvider):
         if not _on_eks():
             return
         cfg = dict(self._cluster_config or {})
-        # A repair is current for one cluster (its endpoint) and one desired autoscaler (role and image), never
-        # for whatever cluster this process talks to next.
-        target = tuple(
+        # A repair is current for one verified cluster instance and one desired autoscaler (role, image, cluster,
+        # region), never for whatever cluster this process talks to next (review round 2, finding 3).
+        desired = tuple(
             _configured_value(cfg.get(k))
-            for k in (
-                "gke_cluster_endpoint",
-                "gke_cluster_name",
-                "cluster_autoscaler_role_arn",
-                "cluster_autoscaler_image",
-            )
+            for k in ("gke_cluster_name", "aws_region", "cluster_autoscaler_role_arn", "cluster_autoscaler_image")
         )
-        if self._autoscaler_ready and self._autoscaler_ready_for == target:
+
+        def current() -> bool:
+            return self._autoscaler_ready and self._autoscaler_ready_for == (self._gke.client_instance(), desired)
+
+        if current():
             return
         async with self._autoscaler_lock():
             # Competing launches repair once; a later one rechecks after the first settled.
-            if self._autoscaler_ready and self._autoscaler_ready_for == target:
+            if current():
                 return
-            result = await self._reconcile_autoscaler(cfg)
-        if result.state is ClusterComponentState.CURRENT:
-            self._autoscaler_ready = True
-            self._autoscaler_ready_for = target
-        elif result.state is ClusterComponentState.FAILED:
+            # The same bound target as deploy and update: one handle, verified to be this configuration's cluster
+            # before anything is written; no configuration reload here.
+            target = _BoundTarget(self, cfg)
+            result = await self._reconcile_autoscaler(cfg, target=target)
+            if target.handle is not None and not self._still_targets(target.handle):
+                result = ClusterComponentResult(
+                    component=result.component,
+                    state=ClusterComponentState.FAILED,
+                    failure=ClusterComponentFailure.TARGET_CHANGED,
+                )
+            if result.state is ClusterComponentState.CURRENT and target.handle is not None:
+                self._autoscaler_ready = True
+                self._autoscaler_ready_for = (getattr(target.handle, "instance", None), desired)
+        if result.state is ClusterComponentState.FAILED:
             logger.warning(
                 "Lazy cluster-autoscaler install failed (failure=%s); pipeline pods may stay Pending",
                 result.failure.value if result.failure else "unknown",

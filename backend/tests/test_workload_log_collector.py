@@ -66,7 +66,10 @@ def cluster(monkeypatch, mode_adapter_factory):
 
 
 async def _reconcile(cluster, cfg=None):
-    return await cluster.provider._reconcile_workload_log_collector(dict(cfg or CFG))
+    # Owner-approved change (review round 2, finding 3): every component pass is bound to one verified target.
+    cfg = dict(cfg or CFG)
+    target = k8s_module._BoundTarget(cluster.provider, cfg)
+    return await cluster.provider._reconcile_workload_log_collector(cfg, target=target)
 
 
 @pytest.mark.asyncio
