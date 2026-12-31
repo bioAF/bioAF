@@ -67,6 +67,32 @@ case "$*" in
     *"ssm get-parameters"*) printf '%s\n' "${FAKE_SSM-ami-0abc12345def67890}" ;;
     *"ec2 describe-images"*) printf '%s\n' "${FAKE_IMAGE-099720109477	x86_64	ubuntu/images/hvm-ssd-gp3/ubuntu-26.04-amd64-server-20261201	2026-12-01T00:00:00.000Z}" ;;
     *describe-instances*) echo None ;;
+    "logs "*)
+        # CloudWatch Logs as state under $TEST_DIR/lg: a group's tags ("installation<TAB>retention") and days.
+        lg="$TEST_DIR/lg"; mkdir -p "$lg"; name=""; days=""; tags=""; prev=""
+        for arg in "$@"; do
+            case "$prev" in
+                --log-group-name|--log-group-name-prefix) name="$arg" ;;
+                --resource-arn) name="${arg#*:log-group:}" ;;
+                --retention-in-days) days="$arg" ;;
+                --tags) tags="$arg" ;;
+            esac
+            prev="$arg"
+        done
+        base="$lg/$(printf %s "$name" | tr / _)"
+        case "$*" in
+            *describe-log-groups*)
+                [ -e "$base.tags" ] || exit 0
+                case "$*" in *retentionInDays*) cat "$base.days" ;; *) echo "$name" ;; esac ;;
+            *create-log-group*)
+                installation="$(printf '%s' "$tags" | tr ',' '\n' | sed -n 's/^bioaf:installation=//p')"
+                retention="$(printf '%s' "$tags" | tr ',' '\n' | sed -n 's/^bioaf:retention=//p')"
+                printf '%s\t%s\n' "${installation:-None}" "${retention:-None}" > "$base.tags"; echo None > "$base.days" ;;
+            *put-retention-policy*) echo "$days" > "$base.days" ;;
+            *untag-resource*) printf '%s\tNone\n' "$(cut -f1 "$base.tags")" > "$base.tags" ;;
+            *list-tags-for-resource*'[tags.'*) cat "$base.tags" ;;
+            *list-tags-for-resource*) cut -f2 "$base.tags" ;;
+        esac ;;
 esac
 exit 0
 STUB
