@@ -66,6 +66,7 @@ class EksRetainedLogs(RetainedLogSource):
         from app.platform.aws_installation import log_group_name
 
         provider, credentials = context
+        assert scope.job_uid, "scope() never builds an EKS scope without a recorded Job UID"
         group = log_group_name(_configured(config.get("aws_account_id")), scope.location, "workload")
         client = provider.client("logs", scope.location, session=credentials.session)
         prefix = f"{scope.cluster}.{scope.namespace}.{scope.job_name}-"

@@ -134,6 +134,12 @@ def sink(request, monkeypatch):
     backend.close()
 
 
+def _attach_sink(handler, *, backend: str, limits: DirectSinkLimits | None = None):
+    cleanup = attach_cloud_logging(handler, backend=backend, limits=limits)
+    assert cleanup is not None
+    return cleanup
+
+
 def _log(message: str, level=logging.WARNING) -> None:
     get_app_logger("app.services.delivery").log(level, "%s", message)
 
@@ -152,7 +158,7 @@ def _diagnostics(capsys) -> list[str]:
 
 
 def test_a_record_arrives_once_sanitized(sink):
-    cleanup = attach_cloud_logging(sink.handler(), backend=sink.name)
+    cleanup = _attach_sink(sink.handler(), backend=sink.name)
     _log(f"marker-once {SMTP}")
     log_sinks.drain()
     found = [m for m in sink.messages() if "marker-once" in m]
@@ -161,7 +167,7 @@ def test_a_record_arrives_once_sanitized(sink):
 
 
 def test_request_logging_never_waits_on_a_stalled_sink(sink):
-    cleanup = attach_cloud_logging(sink.handler(), backend=sink.name)
+    cleanup = _attach_sink(sink.handler(), backend=sink.name)
     sink.stall()
     started = time.monotonic()
     for index in range(200):
@@ -177,7 +183,7 @@ def test_request_logging_never_waits_on_a_stalled_sink(sink):
 def test_a_full_buffer_drops_whole_records_and_says_so(sink, capsys):
     configure_logging(debug=False)  # stdout to capsys's stream
     limits = DirectSinkLimits(max_queued_records=3, report_interval_seconds=0.0)
-    cleanup = attach_cloud_logging(sink.handler(), backend=sink.name, limits=limits)
+    cleanup = _attach_sink(sink.handler(), backend=sink.name, limits=limits)
     sink.stall()
     for index in range(20):
         _log(f"saturate-{index} {SMTP}")
@@ -195,7 +201,7 @@ def test_a_full_buffer_drops_whole_records_and_says_so(sink, capsys):
 
 def test_the_queued_bytes_are_bounded(sink, capsys):
     limits = DirectSinkLimits(max_queued_bytes=4096, report_interval_seconds=0.0)
-    cleanup = attach_cloud_logging(sink.handler(), backend=sink.name, limits=limits)
+    cleanup = _attach_sink(sink.handler(), backend=sink.name, limits=limits)
     sink.stall()
     for index in range(40):
         _log(f"bytes-{index} " + "x" * 400)
@@ -211,7 +217,7 @@ def test_the_queued_bytes_are_bounded(sink, capsys):
 def test_an_oversized_record_is_dropped_whole_and_kept_on_stdout(sink, capsys):
     configure_logging(debug=False)  # stdout to capsys's stream
     limits = DirectSinkLimits(max_record_bytes=1024, report_interval_seconds=0.0)
-    cleanup = attach_cloud_logging(sink.handler(), backend=sink.name, limits=limits)
+    cleanup = _attach_sink(sink.handler(), backend=sink.name, limits=limits)
     _log("oversize-" + "y" * 5000)
     _log("after-oversize")
     log_sinks.drain()
@@ -225,7 +231,7 @@ def test_an_oversized_record_is_dropped_whole_and_kept_on_stdout(sink, capsys):
 
 def test_a_failing_sink_is_reported_with_its_category_then_its_recovery_once(sink, capsys):
     limits = DirectSinkLimits(report_interval_seconds=0.0)
-    cleanup = attach_cloud_logging(sink.handler(), backend=sink.name, limits=limits)
+    cleanup = _attach_sink(sink.handler(), backend=sink.name, limits=limits)
     sink.fail(True)
     _log(f"while-failing {SMTP}")
     log_sinks.drain()
@@ -256,7 +262,7 @@ def test_an_sdk_warning_from_the_sending_thread_is_not_sent_again(sink, capsys):
         return original(record)
 
     handler.emit = emit_with_warning
-    cleanup = attach_cloud_logging(handler, backend=sink.name)
+    cleanup = _attach_sink(handler, backend=sink.name)
     _log("reentry-marker")
     log_sinks.drain()
     time.sleep(0.2)
@@ -268,7 +274,7 @@ def test_an_sdk_warning_from_the_sending_thread_is_not_sent_again(sink, capsys):
 
 
 def test_a_late_cleanup_never_detaches_its_replacement(sink):
-    cleanup_first = attach_cloud_logging(sink.handler(), backend=sink.name)
+    cleanup_first = _attach_sink(sink.handler(), backend=sink.name)
     sink.stall()
     _log("in-flight")
     stopped = threading.Event()
@@ -279,7 +285,7 @@ def test_a_late_cleanup_never_detaches_its_replacement(sink):
 
     threading.Thread(target=stop_first, daemon=True).start()
     _wait_for(lambda: "direct" not in logging_config._owned)
-    cleanup_second = attach_cloud_logging(sink.handler(), backend=sink.name)
+    cleanup_second = _attach_sink(sink.handler(), backend=sink.name)
     sink.release()
     assert stopped.wait(10)
     _log("to-the-replacement")
@@ -293,9 +299,7 @@ def test_the_aws_handler_counts_events_cloudwatch_rejected(monkeypatch, capsys):
     backend = _Aws(monkeypatch)
     try:
         backend.receiver.script("PutLogEvents", body={"rejectedLogEventsInfo": {"tooOldLogEventEndIndex": 1}})
-        cleanup = attach_cloud_logging(
-            backend.handler(), backend="aws", limits=DirectSinkLimits(report_interval_seconds=0.0)
-        )
+        cleanup = _attach_sink(backend.handler(), backend="aws", limits=DirectSinkLimits(report_interval_seconds=0.0))
         _log("rejected-marker")
         log_sinks.drain()
         assert any("rejected=1" in m for m in _diagnostics(capsys))
@@ -307,7 +311,7 @@ def test_the_aws_handler_counts_events_cloudwatch_rejected(monkeypatch, capsys):
 def test_the_aws_handler_creates_its_stream_once_and_again_after_removal(monkeypatch):
     backend = _Aws(monkeypatch)
     try:
-        cleanup = attach_cloud_logging(backend.handler(), backend="aws")
+        cleanup = _attach_sink(backend.handler(), backend="aws")
         _log("first")
         _log("second")
         log_sinks.drain()
