@@ -1030,3 +1030,86 @@ def test_both_work_node_adapters_implement_the_declared_launch_evidence_contract
         ).replace("'", "")
 
     assert shape(implemented) == shape(declared)
+
+
+# --- step 12: the shared logging decision owners ----------------------------------------------
+#
+# The same rule for direct log delivery, in-cluster component reconciliation and the System Logs read: shared
+# code decides on typed facts the BAL supplies, never on a provider name. Whole modules that are only decision
+# owners are listed by path; in mixed modules the named functions (and the shared helpers they own) are scanned.
+
+_LOGGING_DECISION_MODULES = (
+    "app/logging_config.py",
+    "app/services/cluster_components.py",
+    "app/adapters/compute/retained_logs.py",
+    "app/adapters/observability/base.py",
+)
+_LOGGING_DECISION_FUNCTIONS: dict[str, tuple[str, ...]] = {
+    "app/startup.py": ("cloud_logging", "_close_log_sink"),
+    "app/services/infra_update_service.py": ("run_update_check",),
+    "app/services/pipeline_monitor_service.py": ("logs_for_run", "_get_custom_run_logs", "_safe_pod_logs"),
+    "app/api/pipeline_runs.py": ("get_run_logs", "get_process_logs"),
+    "app/adapters/compute/kubernetes.py": (
+        "_k8s_get_job_logs",
+        "_cloud_logging",
+        "_read_cloud_logging",
+        "_retained_log_source",
+        "reconcile_cluster_components",
+        "_ensure_autoscaler_if_aws",
+    ),
+}
+
+
+def _function_sources(source: str, names: tuple[str, ...]) -> dict[str, str]:
+    import ast
+
+    tree = ast.parse(source)
+    found: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in names:
+            found[node.name] = ast.get_source_segment(source, node) or ""
+    return found
+
+
+def test_every_named_logging_owner_exists():
+    root = __import__("pathlib").Path(__file__).resolve().parents[1]
+    for rel in _LOGGING_DECISION_MODULES:
+        assert (root / rel).is_file(), rel
+    for rel, names in _LOGGING_DECISION_FUNCTIONS.items():
+        found = _function_sources((root / rel).read_text(), names)
+        assert set(found) == set(names), f"{rel}: missing {set(names) - set(found)}"
+
+
+def test_the_function_scan_catches_a_provider_branch_in_a_named_owner():
+    """The detector control: a provider comparison inside a scanned function is found, one outside it is not."""
+    import textwrap
+
+    source = textwrap.dedent(
+        '''
+        def owner(cloud):
+            """Decides."""
+            if cloud == "aws":
+                return 1
+
+        def elsewhere(cloud):
+            return cloud == "gcp"
+        '''
+    )
+    sources = _function_sources(source, ("owner",))
+    assert _provider_names_in(textwrap.dedent(sources["owner"])) == [3]
+    assert set(sources) == {"owner"}
+
+
+def test_no_shared_logging_owner_names_a_provider():
+    import textwrap
+
+    root = __import__("pathlib").Path(__file__).resolve().parents[1]
+    found: dict[str, list[int]] = {}
+    for rel in _LOGGING_DECISION_MODULES:
+        if lines := _provider_names_in((root / rel).read_text()):
+            found[rel] = lines
+    for rel, names in _LOGGING_DECISION_FUNCTIONS.items():
+        for name, segment in _function_sources((root / rel).read_text(), names).items():
+            if lines := _provider_names_in(textwrap.dedent(segment)):
+                found[f"{rel}:{name}"] = lines
+    assert not found, f"a shared logging owner names a provider (move the mechanics behind the BAL): {found}"
