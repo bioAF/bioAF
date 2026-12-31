@@ -131,7 +131,15 @@ case "$*" in
         case "$*" in
             *"logs describe-log-groups"*)
                 [ -e "$base.tags" ] || exit 0
-                case "$*" in *retentionInDays*) cat "$base.days" ;; *) echo "$name" ;; esac ;;
+                case "$*" in
+                    *retentionInDays*)
+                        cat "$base.days"
+                        # FAKE_RETENTION_AFTER_READ: another writer sets this retention right after the read (once).
+                        if [ -n "${FAKE_RETENTION_AFTER_READ:-}" ] && [ ! -e "$base.raced" ]; then
+                            echo "$FAKE_RETENTION_AFTER_READ" > "$base.days"; : > "$base.raced"
+                        fi ;;
+                    *) echo "$name" ;;
+                esac ;;
             *"logs create-log-group"*)
                 [ "${FAKE_CREATE_GROUP_FAIL:-0}" = 1 ] && { echo "AccessDeniedException" >&2; exit 254; }
                 if [ "${FAKE_CREATE_RACE:-0}" = 1 ]; then
@@ -453,6 +461,31 @@ tags_of() { cat "$TEST_DIR/lg/$1.tags"; }
     [ "$(days_of application)" = 90 ]
     [ -z "$(calls 'logs put-retention-policy')" ]
     [ "$(tags_of application)" = "$(printf '123456789012-us-west-1\tNone')" ]
+}
+
+@test "the documented limit: a retention another writer sets between the read and the put is replaced" {
+    # Review round 2, finding 12 (the owner's recommended disposition, pending acceptance): CloudWatch Logs has no
+    # conditional retention write, so while bioaf:retention=pending the installer is the only supported retention
+    # writer. This is the interleaving that contract excludes, simulated: the installer reads no retention, another
+    # writer sets 90 days, the installer's put sets 30. The readback sees 30, so the pass cannot tell; the 90 is lost.
+    answers n
+    FAKE_RETENTION_AFTER_READ=90 run bash "$REPO/install-aws.sh" </dev/null
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [ "$(days_of application)" = 30 ] && [ "$(days_of workload)" = 30 ]
+    [ "$(tags_of application)" = "$(printf '123456789012-us-west-1\tNone')" ]
+    [ "$(calls 'logs put-retention-policy' | grep -c .)" -eq 2 ]
+}
+
+@test "after initialization the installer never manages retention again" {
+    answers n
+    run bash "$REPO/install-aws.sh" </dev/null
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    echo 7 > "$TEST_DIR/lg/application.days"; echo None > "$TEST_DIR/lg/workload.days"
+    : > "$CALL_LOG"; answers y
+    FAKE_EXISTING=1 run bash "$REPO/install-aws.sh" --reconcile-permissions </dev/null
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [ "$(days_of application)" = 7 ] && [ "$(days_of workload)" = None ]
+    [ -z "$(calls 'logs put-retention-policy')" ] && [ -z "$(calls 'logs untag-resource')" ]
 }
 
 @test "a group whose completion could not be recorded fails the install and stays pending for the retry" {

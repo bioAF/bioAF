@@ -41,11 +41,19 @@ permissions.
   only; no quota increase. Until reconciled, the quota check reports `unverified`. See
   [Cluster configuration](cluster-configuration.md#the-quota-check-before-applying).
 - **Centralized logs (this release).** The installer creates two CloudWatch Logs groups for the installation,
-  tagged `bioaf:installation=<account>-<region>`, with a 30-day retention when it creates them. Until that
-  retention is set and read back, the group also carries `bioaf:retention=pending`, so a rerun after an
-  interrupted or failed install finishes the setup; a retention already set by then (by you, or by another run) is
-  kept, and the tag is removed once the setup is complete. A group without the pending tag keeps the retention you
-  set, and a same-named group without this installation's tag is never adopted and stops the installer:
+  tagged `bioaf:installation=<account>-<region>`, with a 30-day retention when it creates them. The retention
+  contract:
+  - While a group carries `bioaf:retention=pending` (from its creation until its retention is set and read back),
+    the installer is that group's only retention writer. A rerun after an interrupted or failed install resumes
+    the setup; a retention already observed then (set by you, or by another run) is kept. The installer verifies the
+    ownership tag, the effective retention and the pending tag's removal.
+  - Once the pending tag is gone the installer never changes that group's retention again, whatever it is.
+  - CloudWatch Logs offers no conditional retention write and no retention at creation, so the pending tag is an
+    ownership convention, not a lock. Changing a group's retention while its setup is still pending is unsupported:
+    a value set between the installer's read and its write is replaced by the 30-day default (the readback cannot
+    tell). Change retention once the installer has finished.
+
+  A same-named group without this installation's tag is never adopted and stops the installer:
   - `/bioaf/<account>-<region>/application`: the app VM's host collector and, in direct delivery, the backend.
     `bioaf-app` may create streams in it and put events (`logs:CreateLogStream`, `logs:PutLogEvents`), nothing else.
   - `/bioaf/<account>-<region>/workload`: the EKS head-container collector, which System Logs reads after a
