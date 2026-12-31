@@ -998,12 +998,12 @@ class KubernetesComputeProvider(ComputeProvider):
         cfg = dict(self._cluster_config or {})
         # One bound target for the whole pass: one handle, acquired once when the first component needs it and
         # verified to be the configured cluster, serves both components.
-        bind = _BoundTarget(self, cfg)
+        target = _BoundTarget(self, cfg)
         results = [
-            await self._reconcile_autoscaler(cfg, bind=bind),
-            await self._reconcile_workload_log_collector(cfg, bind=bind),
+            await self._reconcile_autoscaler(cfg, target=target),
+            await self._reconcile_workload_log_collector(cfg, target=target),
         ]
-        if bind.handle is not None and not self._still_targets(bind.handle):
+        if target.handle is not None and not self._still_targets(target.handle):
             return [
                 ClusterComponentResult(
                     component=r.component,
@@ -1022,7 +1022,7 @@ class KubernetesComputeProvider(ComputeProvider):
         bound = getattr(handle, "instance", None)
         return bound is None or self._gke.client_instance() == bound
 
-    async def _reconcile_workload_log_collector(self, cfg: dict, *, bind=None) -> ClusterComponentResult:
+    async def _reconcile_workload_log_collector(self, cfg: dict, *, target=None) -> ClusterComponentResult:
         """Bring the EKS workload log collector to this release; GKE collects container output natively.
 
         One cluster handle for every read and write. Every object is read before anything is written: one that
@@ -1057,7 +1057,7 @@ class KubernetesComputeProvider(ComputeProvider):
         desired = manifests["daemon_set"]["metadata"]["annotations"][lc.REVISION_ANNOTATION]
         try:
             # The pipeline namespace's existing owner creates it (and the runner's identity) when it is missing.
-            handle = await (bind or _BoundTarget(self, cfg))()
+            handle = await (target or _BoundTarget(self, cfg))()
             await self.ensure_pipeline_namespace(
                 namespace, gcp_sa_email=self._pipeline_runner_identity(True), handle=handle
             )
@@ -1114,7 +1114,7 @@ class KubernetesComputeProvider(ComputeProvider):
                 return ClusterComponentState.FAILED, want, ready
             await asyncio.sleep(LOG_COLLECTOR_POLL_SECONDS)
 
-    async def _reconcile_autoscaler(self, cfg: dict, *, bind=None) -> ClusterComponentResult:
+    async def _reconcile_autoscaler(self, cfg: dict, *, target=None) -> ClusterComponentResult:
         """The autoscaler pass, from one interpretation of the recorded configuration (deploy, update, launch)."""
         from app.adapters.compute.cluster_autoscaler import AutoscalerVersionUnknown
 
@@ -1126,7 +1126,7 @@ class KubernetesComputeProvider(ComputeProvider):
             logger.warning("No cluster_autoscaler_role_arn recorded; the Cluster Autoscaler was not installed")
             return ClusterComponentResult(component=component, state=ClusterComponentState.NOT_CONFIGURED)
         try:
-            handle = await bind() if bind is not None else None
+            handle = await target() if target is not None else None
             writes = await self.ensure_cluster_autoscaler(
                 role_arn=role_arn,
                 cluster_name=_configured_value(cfg.get("gke_cluster_name")),
