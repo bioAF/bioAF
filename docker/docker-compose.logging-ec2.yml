@@ -6,7 +6,7 @@ x-bioaf-logging: &bioaf-logging
   options:
       fluentd-address: "unix:///run/bioaf-log-collector/forward.sock"
       fluentd-async: "true"
-      fluentd-buffer-limit: "1048576"
+      fluentd-buffer-limit: "1024"
       fluentd-max-retries: "5"
       mode: "non-blocking"
       max-buffer-size: "4m"

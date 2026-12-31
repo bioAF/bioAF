@@ -78,4 +78,30 @@ sleep 4
 docker stop -t 10 bioaf-log-collector >/dev/null
 cp "$CAPTURE/records.jsonl" /work/after.jsonl 2>/dev/null || : > /work/after.jsonl
 docker logs bioaf-log-collector > /work/collector.log 2>&1 || true
+
+# A prolonged outage through saturation and recovery (review round 1, finding 12): one service writes 100 lines,
+# the collector stops, the service writes 20,000 lines (past both of Docker's buffers), the collector comes back,
+# and the service writes 100 more. What reached the collector and what Docker's local cache (docker logs) kept are
+# counted per phase by fluent_bit_check.py.
+docker rm -f bioaf-log-collector >/dev/null
+rm -f "$CAPTURE/records.jsonl"
+collector
+set --
+for kv in $(cat /work/flood/labels); do set -- "$@" --label "$kv"; done
+start=$(date +%s)
+# shellcheck disable=SC2086
+docker run -d --name bioaf-flood --log-driver fluentd $OPTS "$@" -v /work/flood:/flood:ro "$IMAGE_BUSYBOX" \
+    sh -c 'cat /flood/pre; sleep 6; cat /flood/down; sleep 14; cat /flood/post' >/dev/null
+sleep 3
+docker stop -t 10 bioaf-log-collector >/dev/null
+sleep 11
+docker rm -f bioaf-log-collector >/dev/null
+collector
+docker wait bioaf-flood >/dev/null
+echo "$(( $(date +%s) - start ))" > /work/flood-seconds
+sleep 6
+docker stop -t 10 bioaf-log-collector >/dev/null
+cp "$CAPTURE/records.jsonl" /work/flood.jsonl 2>/dev/null || : > /work/flood.jsonl
+docker logs bioaf-flood > /work/flood-local.txt 2>&1 || true
+docker rm -f bioaf-flood >/dev/null
 echo "fixture run complete"

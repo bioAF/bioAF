@@ -171,3 +171,14 @@ def test_the_regression_cases_fail_on_the_previous_policy():
     exec(compile(old, "old_policy", "exec"), namespace)
     leaked = namespace["project"]("backend", "stdout", _BASE + ', "unapproved": "synthetic-marker"}')
     assert leaked.get("unapproved") == "synthetic-marker"
+
+
+def test_both_docker_buffers_fit_the_host_budget_together():
+    """Review round 1, finding 12: the 4 MB ring buffer is separate from the fluentd driver's event buffer, which
+    counts events (Docker's default 1,048,576, unbounded in bytes in practice). Both are per container."""
+    rendered = policy.render_compose(policy.DRIVERS["ec2"])
+    assert f'fluentd-buffer-limit: "{policy.FLUENTD_BUFFER_EVENTS}"' in rendered
+    assert f'max-buffer-size: "{policy.RING_BUFFER}"' in rendered
+    per_container = policy.RING_BUFFER_BYTES + policy.FLUENTD_BUFFER_EVENTS * policy.DOCKER_LINE_BYTES
+    assert len(policy.SERVICES) * per_container <= policy.HOST_LOG_MEMORY_BUDGET
+    assert policy.FLUENTD_BUFFER_EVENTS < 1_048_576

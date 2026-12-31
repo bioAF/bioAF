@@ -387,8 +387,18 @@ must come back with its socket. The installer creates the log group (see the AWS
 never creates groups or changes retention.
 
 The driver is asynchronous and non-blocking: a stopped collector never delays a service's start, stop or a
-request. While the collector is down, lines beyond Docker's per-container buffer (4 MiB) are lost from the
-centralized copy; `./bioaf logs` still has them.
+request. Docker holds a service's output for the collector in two separate per-container buffers, both in memory
+and sized together for the host (at most about 120 MiB across the six services): the non-blocking delivery buffer
+(4 MB) and the fluentd driver's event buffer (1,024 lines). While the collector is down, lines past them are
+dropped from the centralized copy, never replayed; once it is back, what the event buffer held is delivered and
+new lines arrive as usual. Measured in the EC2 fixture (AWS for Fluent Bit 3.6.0, Docker in Docker): a service
+wrote 100 lines, then 20,000 during an outage of about 11 seconds, then 100 after recovery. The centralized copy
+received all 100 before, 1,023 of the 20,000 and all 100 after (18,977 lost); the service never waited.
+
+The local copy (`./bioaf logs`, Docker's dual-logging cache: 5 files of 20 MB per container) kept all 20,200
+lines in that run, but it is not a guarantee: Docker documents that the cache is not written when a remote logging
+driver has a network issue, and that its ring buffer can drop lines under slow writes. Treat neither copy as
+complete across a collector outage.
 
 ### Checking the effective path
 
@@ -456,10 +466,14 @@ Delivery is best effort and never blocks a request.
 
 ### Rollback
 
-Rolling the application back to an earlier release also runs that release's `./bioaf`, which reinstalls its own,
-broader agent config on GCE (an intact managed file of any version counts as its own). To keep the narrow v3
-collection under an earlier release, add the line `# bioaf-managed: operator` to
-`/etc/google-cloud-ops-agent/config.yaml` before rolling back. On EC2 an earlier release does not know the
+Rolling the application back to an earlier release also runs that release's `./bioaf`. On GCE this release seals
+its agent config (its marker line ends in `sealed`), so an earlier release does not take it for its own and never
+replaces it with its broader collection: that release's `./bioaf start` or update stops before starting the
+services and leaves the file unchanged. To run the earlier release with this release's narrow v3 collection, add
+the line `# bioaf-managed: operator` to `/etc/google-cloud-ops-agent/config.yaml` and start again. If this
+release's own agent restart fails, bioAF never restarts a predecessor that collects all container output: it
+installs a fallback that collects nothing from containers, keeps the old file aside as
+`config.yaml.bioaf-unsafe`, and reports the failure. On EC2 an earlier release does not know the
 collector: it keeps running and receives nothing once the services are recreated without the fluentd driver;
 remove it with `sudo systemctl disable --now bioaf-log-collector`. Log groups, their history and retention are
 never removed by a rollback. If a rollback's `./bioaf start` stops on the agent config, run it in a terminal to

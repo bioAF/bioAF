@@ -16,6 +16,9 @@ import corpus  # noqa: E402
 
 WHILE_DOWN = "corpus-while-collector-down"
 AFTER = "corpus-after-restart"
+# The prolonged outage (review round 1, finding 12): one service writes before, during and after a collector
+# outage, enough during it to saturate both of Docker's buffers. Each line is a formatter-shaped record.
+FLOOD = {"pre": 100, "down": 20_000, "post": 100}
 
 
 def _row(labels: dict, stream: str, line: str) -> str:
@@ -31,6 +34,31 @@ def prepare(work: Path, installation: str) -> None:
     backend = next(c for c in corpus.cases(installation) if c["name"] == "app-record")["labels"]
     (work / "while-down.tsv").write_text(_row(backend, "stdout", corpus._app("INFO", WHILE_DOWN)))
     (work / "after-restart.tsv").write_text(_row(backend, "stdout", corpus._app("WARNING", AFTER)))
+    flood = work / "flood"
+    flood.mkdir(exist_ok=True)
+    (flood / "labels").write_text(" ".join(f"{k}={v}" for k, v in backend.items()) + "\n")
+    for phase, count in FLOOD.items():
+        (flood / phase).write_text("".join(corpus._app("INFO", f"flood-{phase}-{i}") + "\n" for i in range(count)))
+
+
+def _flood(work: Path) -> dict:
+    """Lines of each phase that reached the collector (remote) and Docker's local cache (``docker logs``)."""
+    remote = [r.get("message", "") for r in _records(work / "flood.jsonl")]
+    local_path = work / "flood-local.txt"
+    local = local_path.read_text().splitlines() if local_path.exists() else []
+    counts = {}
+    for phase, count in FLOOD.items():
+        marker = f"flood-{phase}-"
+        got_remote = {m for m in remote if m.startswith(marker)}
+        got_local = sum(1 for line in local if f'"{marker}' in line)
+        counts[phase] = {
+            "written": count,
+            "remote": len(got_remote),
+            "remote_lost": count - len(got_remote),
+            "local": got_local,
+            "local_lost": count - got_local,
+        }
+    return counts
 
 
 def _records(path: Path) -> list[dict]:
@@ -59,6 +87,14 @@ def check(work: Path, installation: str) -> int:
     seconds = int((work / "while-down-seconds").read_text().strip() or 0)
     if seconds > 30:
         problems["blocked_seconds"] = seconds
+    flood = _flood(work)
+    flood_seconds = int((work / "flood-seconds").read_text().strip() or 0)
+    # Before the outage and after recovery every line arrives once; the service never waits on the collector.
+    for phase in ("pre", "post"):
+        if flood[phase]["remote_lost"]:
+            problems[f"flood_{phase}"] = flood[phase]
+    if flood_seconds > 60:
+        problems["flood_blocked_seconds"] = flood_seconds
     if problems:
         print(json.dumps({"result": "fail", **problems}))
         return 1
@@ -71,6 +107,9 @@ def check(work: Path, installation: str) -> int:
                 "cases": len(want),
                 "after_restart": len(after),
                 "while_down_seconds": seconds,
+                # Measured, not asserted: what a saturating outage lost remotely and from `docker logs`.
+                "outage": flood,
+                "outage_seconds": flood_seconds,
             }
         )
     )

@@ -20,3 +20,9 @@
   request targets, Uvicorn tracebacks and database errors, stay in the local container logs (`./bioaf logs`).
 - The direct sink no longer waits on the network while logging and reports dropped records on stderr with a
   count and reason. A failed credential load no longer falls back to the VM's default identity.
+- A host collector outage never delays a service; lines past Docker's two bounded buffers are dropped from the
+  centralized copy and the local `./bioaf logs` copy is not guaranteed either (see the deployment guide's measured
+  outage). A rollback to an earlier release on GCE stops at its `./bioaf start` instead of reinstalling that
+  release's broader agent config; add `# bioaf-managed: operator` to the config to keep this release's collection.
+- A deploy or infrastructure check whose workload log collector is not ready or not configured now ends as failed
+  with the reason; the cluster stays deployed and the next **Check for Infrastructure Updates** retries it.

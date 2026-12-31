@@ -41,6 +41,15 @@ LABEL_PROJECT = "com.docker.compose.project"
 LABEL_SERVICE = "com.docker.compose.service"
 LABEL_ONEOFF = "com.docker.compose.oneoff"
 LOG_LABELS = (LABEL_INSTALLATION, LABEL_PROJECT, LABEL_SERVICE, LABEL_ONEOFF)
+# Docker's two in-memory buffers on EC2, both per container (sized together against HOST_LOG_MEMORY_BUDGET): the
+# non-blocking delivery ring buffer in bytes (go-units: "4m" is 4,000,000 bytes) and the fluentd driver's buffer
+# in events, each at most one Docker log line (Docker splits longer output at 16 KiB). Past either, new lines are
+# dropped, never blocking a service.
+RING_BUFFER = "4m"
+RING_BUFFER_BYTES = 4_000_000
+FLUENTD_BUFFER_EVENTS = 1024
+DOCKER_LINE_BYTES = 16 * 1024
+HOST_LOG_MEMORY_BUDGET = 128 * 1024 * 1024
 # The Docker logging driver each host's Compose override selects; ./bioaf checks running containers against it.
 DRIVERS = {"gce": "json-file", "ec2": "fluentd"}
 
@@ -709,10 +718,10 @@ def render_compose(driver: str) -> str:
         options = [
             '      fluentd-address: "unix:///run/bioaf-log-collector/forward.sock"',
             '      fluentd-async: "true"',
-            '      fluentd-buffer-limit: "1048576"',
+            f'      fluentd-buffer-limit: "{FLUENTD_BUFFER_EVENTS}"',
             '      fluentd-max-retries: "5"',
             '      mode: "non-blocking"',
-            '      max-buffer-size: "4m"',
+            f'      max-buffer-size: "{RING_BUFFER}"',
             '      tag: "bioaf.host"',
             f'      labels: "{",".join(LOG_LABELS)}"',
         ]
