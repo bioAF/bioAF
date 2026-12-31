@@ -856,12 +856,13 @@
    "route": "none"
   },
   "test_cluster_components.py": {
-   "category": "single_connection",
+   "category": "real_commit",
    "evidence": [
     "fixture:db_engine",
-    "fixture:session"
+    "fixture:session",
+    "async_session_factory"
    ],
-   "route": "rollback_candidate"
+   "route": "committed_reset_candidate"
   },
   "test_cluster_config_api.py": {
    "category": "real_commit",

@@ -206,6 +206,9 @@ def test_the_plan_parser_records_output_changes():
     assert parsed["output_changes"] == ["old_output", "work_node_subnets"]
 
 
+COLLECTOR_ROLE = "arn:aws:iam::123456789012:role/bioaf/bioaf-x-workload-log-collector"
+
+
 def _outputs_only(*names: str) -> dict:
     return {**_plan([]), "output_changes": list(names)}
 
@@ -309,6 +312,7 @@ async def test_a_failed_output_apply_fails_the_update_instead_of_reporting_up_to
         "absent_key_retry",
         "missing_once",
         "unchanged_on_replan",
+        "collector_role_missing",
     ],
 )
 async def test_an_update_advances_the_baseline_only_once_the_new_outputs_are_recorded(
@@ -365,7 +369,10 @@ async def test_an_update_advances_the_baseline_only_once_the_new_outputs_are_rec
             return {"work_node_subnets": {"value": None}}
         if case == "absent_value":
             return {"work_node_subnets": {}}
-        return {"work_node_subnets": {"value": published}}
+        if case == "collector_role_missing":
+            return {"work_node_subnets": {"value": published}}
+        # This release's module always gives the workload log collector's role too (plan step 12).
+        return {"work_node_subnets": {"value": published}, "workload_log_collector_role_arn": {"value": COLLECTOR_ROLE}}
 
     async def run_plan(s, uid, module_name, targets=None, **_kw):
         assert module_name == "compute"
@@ -418,5 +425,9 @@ async def test_an_update_advances_the_baseline_only_once_the_new_outputs_are_rec
     else:
         assert op.status != "succeeded"
         assert "compute" in pending + destructive
-        assert subnets != published
+        if case == "collector_role_missing":
+            # The subnets are recorded, but a required output (the collector's role) is not: still unfinished.
+            assert op.error_category == "outputs_unrecorded"
+        else:
+            assert subnets != published
         assert "up to date" not in (op.message or "")

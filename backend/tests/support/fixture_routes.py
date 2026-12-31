@@ -60,6 +60,9 @@ def _trial(filename: str) -> str | None:
 # single_connection but its recovery path opens its own sessions, so it takes committed reset.
 MIGRATED_RESET_PILOT: frozenset[str] = frozenset(
     {
+        # Plan step 12: real lifespan steps and committed update operations, like their neighbours below.
+        "test_cluster_components.py",
+        "test_log_sink_startup.py",
         "test_access_logs.py",
         "test_activity_feed.py",
         "test_adapter_neutral_helpers.py",
