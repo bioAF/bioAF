@@ -717,6 +717,25 @@ async def run_update_check(handle, user_id: int):
                 applied=applied_count,
                 destructive=destructive,
             )
+    # The deployed cluster's in-cluster components converge on every confirmed check, also when Terraform had
+    # nothing to change, and only once the compute outputs they read are recorded. A required component that is
+    # not ready leaves the update unfinished (and the compute baseline pending) so the next check retries it.
+    component_notes: list[str] = []
+    if any(planned["module"] == "compute" for planned in result["modules"]):
+        from app.services import cluster_components
+
+        await handle.step("components", "Reconciling cluster components", "running")
+        components = await cluster_components.reconcile()
+        component_notes = [m for m in components.messages if m.startswith("Warning:")]
+        if not components.complete:
+            await handle.step("components", state="failed")
+            return failed(
+                " ".join(component_notes) or "Cluster components are not ready. Check for updates again.",
+                "components_incomplete",
+                applied=applied_count,
+                destructive=destructive,
+            )
+        await handle.step("components", state="done")
     # Every planned module is now reconciled: its additive changes applied, and any remaining
     # delete/replace changes recorded as pending rather than marked current.
     async with async_session_factory() as s:  # type: ignore[misc]
@@ -730,7 +749,8 @@ async def run_update_check(handle, user_id: int):
             )
         await definitions.refresh_notice(s)
         await s.commit()
-    return succeeded(check_summary(applied_count, destructive), applied=applied_count, destructive=destructive)
+    summary = " ".join([check_summary(applied_count, destructive), *component_notes])
+    return succeeded(summary, applied=applied_count, destructive=destructive)
 
 
 def launch_update_check(user_id: int, *, operation_id: int) -> None:

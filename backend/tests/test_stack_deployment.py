@@ -510,7 +510,14 @@ async def test_deploy_stack_installs_cluster_autoscaler_on_aws(session):
             else {},
         )
 
+    from app.adapters.models import ClusterComponentResult, ClusterComponentState
+
+    # Owner-approved change (plan step 12): the deploy calls the adapter's one component reconciliation, which
+    # reads the recorded role, cluster and region itself (tests/test_cluster_components.py).
     mock_adapter = AsyncMock()
+    mock_adapter.reconcile_cluster_components.return_value = [
+        ClusterComponentResult(component="cluster_autoscaler", state=ClusterComponentState.CURRENT, changed=True)
+    ]
     with (
         patch("app.services.stack_deployment._run_module", side_effect=mock_run_module),
         patch("app.adapters.registry.get_compute_adapter", return_value=mock_adapter),
@@ -518,11 +525,8 @@ async def test_deploy_stack_installs_cluster_autoscaler_on_aws(session):
         events = [e async for e in deploy_stack(session, "kubernetes", user_id=user_id)]
 
     assert await _get_config(session, "cluster_autoscaler_role_arn") == ca_arn
-    mock_adapter.ensure_cluster_autoscaler.assert_awaited_once()
-    call = mock_adapter.ensure_cluster_autoscaler.await_args
-    assert call.kwargs["role_arn"] == ca_arn
-    assert call.kwargs["cluster_name"] == "bioaf-bioaf-x"
-    assert call.kwargs["region"] == "us-west-1"
+    mock_adapter.reconcile_cluster_components.assert_awaited_once()
+    mock_adapter.ensure_cluster_autoscaler.assert_not_called()
     assert any("autoscaler installed" in (e.message or "") for e in events)
 
 

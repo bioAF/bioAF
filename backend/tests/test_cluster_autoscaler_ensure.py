@@ -143,7 +143,7 @@ async def test_ensure_propagates_non_conflict_errors(adapter):
 
 
 @pytest.mark.asyncio
-async def test_lazy_ensure_installs_on_aws_and_caches(adapter):
+async def test_lazy_ensure_installs_on_aws_and_caches(adapter, monkeypatch):
     """On AWS (CA role arn present), first launch installs the CA, then caches."""
     adapter._cluster_config = {
         "cluster_autoscaler_role_arn": ROLE_ARN,
@@ -152,6 +152,8 @@ async def test_lazy_ensure_installs_on_aws_and_caches(adapter):
     }
     adapter.ensure_cluster_autoscaler = AsyncMock()
 
+    # Owner-approved change (plan step 12): launch repair runs only on EKS (the resolved cluster backend).
+    monkeypatch.setattr("app.adapters.compute.kubernetes._on_eks", lambda: True)
     await adapter._ensure_autoscaler_if_aws()
     await adapter._ensure_autoscaler_if_aws()  # cached: should not call again
 
@@ -173,11 +175,13 @@ async def test_lazy_ensure_noop_on_gcp(adapter):
 
 
 @pytest.mark.asyncio
-async def test_lazy_ensure_swallows_failure_and_retries_next_launch(adapter):
+async def test_lazy_ensure_swallows_failure_and_retries_next_launch(adapter, monkeypatch):
     """A failed install must not block the submit, and must retry next time."""
     adapter._cluster_config = {"cluster_autoscaler_role_arn": ROLE_ARN, "aws_region": "us-west-1"}
     adapter.ensure_cluster_autoscaler = AsyncMock(side_effect=RuntimeError("connect failed"))
 
+    # Owner-approved change (plan step 12): launch repair runs only on EKS (the resolved cluster backend).
+    monkeypatch.setattr("app.adapters.compute.kubernetes._on_eks", lambda: True)
     await adapter._ensure_autoscaler_if_aws()  # must not raise
 
     assert adapter._autoscaler_ready is False  # not cached -> retried next launch

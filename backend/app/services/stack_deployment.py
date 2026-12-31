@@ -831,37 +831,21 @@ async def deploy_stack(
         )
         return
 
-    # AWS post-compute: install the in-cluster Cluster Autoscaler. EKS managed
-    # node groups do NOT pod-autoscale natively (GKE's control plane does), so
-    # without this a launched pipeline/notebook pod that targets a scaled-to-zero
-    # pool sits Pending forever and nothing scales a node up. Best-effort: the
-    # cluster IS deployed at this point, so a CA hiccup must not roll it back --
-    # surface a clear warning and leave it retryable (the install is idempotent).
-    # GCP autoscales node pools natively, so this is skipped there entirely.
-    if cloud_provider == "aws":
-        yield TerraformProgressEvent(
-            event_type="progress",
-            message="Installing cluster autoscaler...",
-        )
-        try:
-            ca_status = await _ensure_aws_cluster_autoscaler(session)
-            await session.flush()
-            yield TerraformProgressEvent(
-                event_type="progress",
-                message=f"Cluster autoscaler {ca_status}.",
-            )
-        except Exception as exc:
-            logger.exception("Cluster autoscaler install failed")
-            yield TerraformProgressEvent(
-                event_type="progress",
-                message=(
-                    f"Warning: cluster autoscaler install failed ({exc}). The cluster is "
-                    "deployed, but pipelines and notebooks cannot scale nodes until it is "
-                    "installed; re-running the compute deploy will retry it (idempotent)."
-                ),
-            )
+    # Post-compute: reconcile the in-cluster components (EKS: the Cluster Autoscaler, which managed node groups need
+    # to scale from zero; GKE provides it natively). The adapter reads the configuration from its own session, so
+    # the recorded outputs are committed first. One shared rule (cluster_components) decides what a failure means:
+    # the deployed cluster always stays.
+    from app.services import cluster_components
 
-    await definitions.record_reconciled(session, captured, "compute", operation_id=current_operation_id())
+    await session.commit()
+    components = await cluster_components.reconcile()
+    for message in components.messages:
+        yield TerraformProgressEvent(event_type="progress", message=message)
+
+    if components.complete:
+        await definitions.record_reconciled(session, captured, "compute", operation_id=current_operation_id())
+    # An incomplete required component leaves the compute baseline pending: Check for Infrastructure Updates
+    # retries it on the deployed cluster (never a teardown or redeploy).
     await definitions.refresh_notice(session)
     yield TerraformProgressEvent(
         event_type="stack_complete",
@@ -885,39 +869,6 @@ async def _restore_compute_location(
                 await _set_config(session, "gcp_zone", original_zone)
         except Exception:
             logger.exception("Could not restore the default compute location")
-
-
-async def _ensure_aws_cluster_autoscaler(session: AsyncSession) -> str:
-    """Install/refresh the EKS in-cluster Cluster Autoscaler from platform_config.
-
-    Reads the CA's IRSA role ARN (terraform output, captured at compute apply),
-    the cluster name, and the region, then delegates the actual kube-system apply
-    to the compute adapter (which owns the cluster connection + the k8s SDK).
-    Returns a short status word for the progress message. Raises on a real apply
-    failure so the caller can surface it; returns ``skipped`` when the role ARN is
-    absent (e.g. a cluster deployed before this feature -- nothing to install).
-    """
-    from app.adapters.registry import get_compute_adapter
-    from app.platform.platform_config_service import PlatformConfigService
-
-    cfg = await PlatformConfigService.get_many(
-        session,
-        ["cluster_autoscaler_role_arn", "gke_cluster_name", "aws_region", "cluster_autoscaler_image"],
-    )
-    role_arn = cfg.get("cluster_autoscaler_role_arn")
-    if not role_arn or role_arn == "null":
-        logger.warning("No cluster_autoscaler_role_arn in platform_config; skipping CA install")
-        return "skipped (no role ARN output)"
-
-    region = cfg.get("aws_region")
-    image = cfg.get("cluster_autoscaler_image")
-    await get_compute_adapter().ensure_cluster_autoscaler(
-        role_arn=role_arn,
-        cluster_name=(cfg.get("gke_cluster_name") or ""),
-        region=(region if region and region != "null" else ""),
-        image=(image if image and image != "null" else None),
-    )
-    return "installed"
 
 
 async def teardown_stack(

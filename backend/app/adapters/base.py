@@ -24,6 +24,7 @@ if TYPE_CHECKING:
 from app.adapters.job_specs import JobSpec
 from app.adapters.task_cleanup import TaskCleanupOutcome, TaskCleanupResult
 from app.adapters.models import (
+    ClusterComponentResult,
     ConditionalStorageUnsupported,
     CurrentObject,
     ContainerObservation,
@@ -98,6 +99,16 @@ class ComputeProvider(ABC):
         that load config return it as a dict; ``force`` re-reads past any cache.
         """
         return None
+
+    async def reconcile_cluster_components(self) -> list["ClusterComponentResult"]:
+        """Bring the installation's in-cluster components to this release and report what was observed.
+
+        Called once by a deploy and by a confirmed infrastructure update, after the compute outputs are recorded,
+        never by a launch, preview or sync. Reads the recorded cluster configuration itself. Returns one typed
+        result per component this backend manages (none by default: a backend whose platform provides everything
+        natively). Shared code decides from the results whether the operation is complete.
+        """
+        return []
 
     async def get_regional_quotas(
         self, region: str | None = None, pool: str | None = None, *, resolve_pool_disk_type: bool = False

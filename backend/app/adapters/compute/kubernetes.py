@@ -70,6 +70,9 @@ from app.adapters.kubernetes.service_account import (
     ensure_service_account_annotations,
 )
 from app.adapters.models import (
+    ClusterComponentFailure,
+    ClusterComponentResult,
+    ClusterComponentState,
     ConnectionDescription,
     ConnectionTarget,
     ClusterDetail,
@@ -174,6 +177,12 @@ def _ended_containers(pod) -> list[str]:
         for cs in (getattr(getattr(pod, "status", None), "container_statuses", None) or [])
         if getattr(getattr(cs, "state", None), "terminated", None)
     ]
+
+
+def _configured_value(value: object) -> str:
+    """A recorded configuration value as a string ("" for absent, blank or the stored "null")."""
+    text = value.strip() if isinstance(value, str) else ""
+    return "" if text == "null" else text
 
 
 def _retained_log_source_for(cluster_backend: str) -> RetainedLogSource | None:
@@ -819,6 +828,48 @@ class KubernetesComputeProvider(ComputeProvider):
         """Get a Kubernetes AppsV1Api client. Tests mock this method."""
         return self._gke.apps_v1()
 
+    async def reconcile_cluster_components(self) -> list[ClusterComponentResult]:
+        """Reconcile this cluster's bioAF-managed components from freshly read cluster configuration.
+
+        The deploy and confirmed-update owner (``app.services.cluster_components``) decides what the results mean.
+        GKE autoscales natively, so its autoscaler is reported as native. On EKS the autoscaler is reconciled when
+        the compute module recorded its role.
+        """
+        await self._gke.load_cluster_config(force=True)
+        cfg = dict(self._cluster_config or {})
+        return [await self._reconcile_autoscaler(cfg)]
+
+    async def _reconcile_autoscaler(self, cfg: dict) -> ClusterComponentResult:
+        """The autoscaler pass, from one interpretation of the recorded configuration (deploy, update, launch)."""
+        from app.adapters.compute.cluster_autoscaler import AutoscalerVersionUnknown
+
+        component = "cluster_autoscaler"
+        if not _on_eks():
+            return ClusterComponentResult(component=component, state=ClusterComponentState.NATIVE)
+        role_arn = _configured_value(cfg.get("cluster_autoscaler_role_arn"))
+        if not role_arn:
+            logger.warning("No cluster_autoscaler_role_arn recorded; the Cluster Autoscaler was not installed")
+            return ClusterComponentResult(component=component, state=ClusterComponentState.NOT_CONFIGURED)
+        try:
+            await self.ensure_cluster_autoscaler(
+                role_arn=role_arn,
+                cluster_name=_configured_value(cfg.get("gke_cluster_name")),
+                region=_configured_value(cfg.get("aws_region")),
+                image=_configured_value(cfg.get("cluster_autoscaler_image")) or None,
+            )
+        except AutoscalerVersionUnknown:
+            failure = ClusterComponentFailure.VERSION
+        except ApiException as exc:
+            failure = (
+                ClusterComponentFailure.DENIED if exc.status in (401, 403) else ClusterComponentFailure.UNAVAILABLE
+            )
+        except Exception as exc:
+            logger.warning("Cluster Autoscaler reconcile failed (error_type=%s)", type(exc).__name__)
+            failure = ClusterComponentFailure.UNAVAILABLE
+        else:
+            return ClusterComponentResult(component=component, state=ClusterComponentState.CURRENT, changed=True)
+        return ClusterComponentResult(component=component, state=ClusterComponentState.FAILED, failure=failure)
+
     async def ensure_cluster_autoscaler(
         self,
         *,
@@ -976,25 +1027,16 @@ class KubernetesComputeProvider(ComputeProvider):
         it does today), so it is logged, not raised; a retry happens on the next
         launch since the ready flag is only set on success.
         """
-        if self._autoscaler_ready:
+        if self._autoscaler_ready or not _on_eks():
             return
-        cfg = self._cluster_config or {}
-        role_arn = cfg.get("cluster_autoscaler_role_arn")
-        if not role_arn or role_arn == "null":
-            return  # GCP / not an autoscaler-capable install: nothing to do.
-
-        region = cfg.get("aws_region")
-        image = cfg.get("cluster_autoscaler_image")
-        try:
-            await self.ensure_cluster_autoscaler(
-                role_arn=role_arn,
-                cluster_name=(cfg.get("gke_cluster_name") or ""),
-                region=(region if region and region != "null" else ""),
-                image=(image if image and image != "null" else None),
-            )
+        result = await self._reconcile_autoscaler(dict(self._cluster_config or {}))
+        if result.state is ClusterComponentState.CURRENT:
             self._autoscaler_ready = True
-        except Exception:
-            logger.exception("Lazy cluster-autoscaler install failed; pipeline pods may stay Pending")
+        elif result.state is ClusterComponentState.FAILED:
+            logger.warning(
+                "Lazy cluster-autoscaler install failed (failure=%s); pipeline pods may stay Pending",
+                result.failure.value if result.failure else "unknown",
+            )
 
     _namespace_ready = False
 

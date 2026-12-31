@@ -1157,3 +1157,44 @@ class LogSinkUnavailable(Exception):
         super().__init__(f"Direct log sink unavailable ({category.value}).")
         self.category = category
         self.exception_type = exception_type
+
+
+# --- in-cluster components (plan step 12) -----------------------------------------------------
+
+
+class ClusterComponentState(str, Enum):
+    """What a reconciliation observed for one in-cluster component."""
+
+    CURRENT = "current"  # the desired revision is applied and observed ready where it must run
+    AWAITING_NODES = "awaiting_nodes"  # applied and current, but no eligible node exists yet: delivery unobserved
+    NATIVE = "native"  # the cluster platform provides it; bioAF installs nothing
+    NOT_CONFIGURED = "not_configured"  # its prerequisite output is not recorded (a cluster predating the component)
+    FAILED = "failed"
+
+
+class ClusterComponentFailure(str, Enum):
+    """Why a component could not be reconciled. Safe to show; carries no provider text."""
+
+    VERSION = "version"  # the cluster version could not be read or has no pinned release
+    OWNERSHIP = "ownership"  # an object of the same name exists that bioAF does not own
+    OVERLAP = "overlap"  # another collector already collects the same output
+    DENIED = "denied"
+    UNAVAILABLE = "unavailable"  # the cluster could not be reached or answered with an error
+    NOT_READY = "not_ready"  # applied, but eligible nodes did not become ready before the deadline
+    TARGET_CHANGED = "target_changed"  # the cluster instance changed during the operation
+
+
+class ClusterComponentResult(BaseModel):
+    """Typed facts about one in-cluster component after a reconciliation pass."""
+
+    model_config = {"frozen": True}
+
+    component: Literal["cluster_autoscaler", "workload_log_collector"]
+    state: ClusterComponentState
+    failure: ClusterComponentFailure | None = None
+    desired_revision: str | None = None
+    observed_revision: str | None = None
+    eligible_nodes: int | None = None
+    ready_nodes: int | None = None
+    # Whether anything was written in this pass (a second healthy pass writes nothing).
+    changed: bool = False

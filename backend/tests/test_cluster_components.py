@@ -1,0 +1,264 @@
+"""One reconciliation of in-cluster components after compute changes, and one rule for what it means.
+
+Deploy and a confirmed infrastructure update call the compute adapter's ``reconcile_cluster_components`` once,
+after the compute outputs are recorded; ``app.services.cluster_components.decide`` alone turns its typed results
+into completion, warnings or a retryable incomplete operation. A launch repairs only the autoscaler, through the
+same configuration interpretation.
+"""
+
+from __future__ import annotations
+
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+from kubernetes.client.rest import ApiException
+
+from app.adapters.compute.kubernetes import KubernetesComputeProvider
+from app.adapters.models import ClusterComponentFailure, ClusterComponentResult, ClusterComponentState
+from app.services import cluster_components
+from app.settings_contract import ComputeMode
+
+ROLE_ARN = "arn:aws:iam::043671579834:role/bioaf-x-cluster-autoscaler"
+
+
+def _result(component="cluster_autoscaler", state=ClusterComponentState.CURRENT, **kwargs):
+    return ClusterComponentResult(component=component, state=state, **kwargs)
+
+
+# --- the shared rule --------------------------------------------------------------------------
+
+
+def test_a_current_autoscaler_completes_with_a_progress_message():
+    decision = cluster_components.decide([_result(changed=True)])
+    assert decision.complete
+    assert decision.messages == ["Cluster autoscaler installed."]
+
+
+def test_a_failed_autoscaler_is_a_warning_and_the_operation_still_completes():
+    decision = cluster_components.decide(
+        [_result(state=ClusterComponentState.FAILED, failure=ClusterComponentFailure.VERSION)]
+    )
+    assert decision.complete
+    [warning] = decision.messages
+    assert warning.startswith("Warning: cluster autoscaler install failed")
+    assert "Kubernetes version" in warning
+
+
+def test_a_failed_required_collector_leaves_the_operation_incomplete():
+    decision = cluster_components.decide(
+        [
+            _result(changed=True),
+            _result("workload_log_collector", ClusterComponentState.FAILED, failure=ClusterComponentFailure.NOT_READY),
+        ]
+    )
+    assert not decision.complete
+    assert decision.incomplete == ["workload_log_collector"]
+    assert any("Check for Infrastructure Updates" in m for m in decision.messages)
+
+
+def test_both_failures_stay_visible():
+    decision = cluster_components.decide(
+        [
+            _result(state=ClusterComponentState.FAILED, failure=ClusterComponentFailure.UNAVAILABLE),
+            _result("workload_log_collector", ClusterComponentState.FAILED, failure=ClusterComponentFailure.DENIED),
+        ]
+    )
+    assert not decision.complete
+    assert len([m for m in decision.messages if m.startswith("Warning:")]) == 2
+
+
+def test_a_collector_with_no_eligible_node_is_complete_with_delivery_unobserved():
+    decision = cluster_components.decide(
+        [_result("workload_log_collector", ClusterComponentState.AWAITING_NODES, eligible_nodes=0)]
+    )
+    assert decision.complete
+    assert decision.messages == ["Workload log collector configured; it starts on the first eligible node."]
+
+
+@pytest.mark.parametrize("state", [ClusterComponentState.NATIVE, ClusterComponentState.NOT_CONFIGURED])
+def test_native_and_unconfigured_components_say_nothing(state):
+    assert cluster_components.decide([_result(state=state)]) == cluster_components.ComponentDecision(True, [], [])
+
+
+def test_failure_text_never_carries_provider_detail():
+    decision = cluster_components.decide(
+        [_result(state=ClusterComponentState.FAILED, failure=failure) for failure in ClusterComponentFailure]
+    )
+    assert all("Exception" not in m and "Traceback" not in m for m in decision.messages)
+
+
+# --- the adapter: one interpretation of the recorded configuration ----------------------------
+
+
+@pytest.fixture
+def adapter(mode_adapter_factory):
+    provider = mode_adapter_factory(KubernetesComputeProvider, mode=ComputeMode.KUBERNETES)
+    provider._gke.load_cluster_config = AsyncMock(return_value={})
+    return provider
+
+
+@pytest.mark.asyncio
+async def test_on_gke_the_autoscaler_is_native_and_nothing_is_installed(adapter):
+    adapter.ensure_cluster_autoscaler = AsyncMock()
+    with patch("app.adapters.compute.kubernetes._on_eks", return_value=False):
+        results = await adapter.reconcile_cluster_components()
+    assert [(r.component, r.state) for r in results] == [("cluster_autoscaler", ClusterComponentState.NATIVE)]
+    adapter.ensure_cluster_autoscaler.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_on_eks_the_autoscaler_is_reconciled_from_freshly_read_configuration(adapter):
+    adapter.ensure_cluster_autoscaler = AsyncMock()
+
+    async def fresh(force=False):
+        assert force, "the reconcile reads the configuration the deploy just recorded"
+        adapter._cluster_config = {
+            "cluster_autoscaler_role_arn": ROLE_ARN,
+            "gke_cluster_name": "bioaf-x",
+            "aws_region": "us-west-1",
+            "cluster_autoscaler_image": "null",
+        }
+        return adapter._cluster_config
+
+    adapter._gke.load_cluster_config = fresh
+    with patch("app.adapters.compute.kubernetes._on_eks", return_value=True):
+        [result] = await adapter.reconcile_cluster_components()
+    assert result.state is ClusterComponentState.CURRENT
+    assert adapter.ensure_cluster_autoscaler.await_args.kwargs == {
+        "role_arn": ROLE_ARN,
+        "cluster_name": "bioaf-x",
+        "region": "us-west-1",
+        "image": None,
+    }
+
+
+@pytest.mark.asyncio
+async def test_on_eks_without_a_recorded_role_nothing_is_installed(adapter):
+    adapter.ensure_cluster_autoscaler = AsyncMock()
+    with patch("app.adapters.compute.kubernetes._on_eks", return_value=True):
+        [result] = await adapter.reconcile_cluster_components()
+    assert result.state is ClusterComponentState.NOT_CONFIGURED
+    adapter.ensure_cluster_autoscaler.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "failure"),
+    [
+        (ApiException(status=403), ClusterComponentFailure.DENIED),
+        (ApiException(status=500), ClusterComponentFailure.UNAVAILABLE),
+        (ConnectionError("detail-marker"), ClusterComponentFailure.UNAVAILABLE),
+    ],
+)
+async def test_an_autoscaler_failure_is_a_typed_fact(adapter, error, failure):
+    adapter._cluster_config = {"cluster_autoscaler_role_arn": ROLE_ARN}
+    adapter._gke.load_cluster_config = AsyncMock(return_value=adapter._cluster_config)
+    adapter.ensure_cluster_autoscaler = AsyncMock(side_effect=error)
+    with patch("app.adapters.compute.kubernetes._on_eks", return_value=True):
+        [result] = await adapter.reconcile_cluster_components()
+    assert (result.state, result.failure) == (ClusterComponentState.FAILED, failure)
+
+
+# --- the two callers --------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_deploy_reconciles_once_and_an_incomplete_component_leaves_the_compute_baseline_pending(session):
+    from tests.test_stack_deployment import _make_progress_event, _seed_org_and_user, _set_config
+
+    from app.models.infrastructure_definition import InfrastructureDefinitionBaseline
+    from app.services.stack_deployment import deploy_stack
+
+    _, user_id = await _seed_org_and_user(session)
+    for key, value in {
+        "cloud_provider": "aws",
+        "aws_account_id": "043671579834",
+        "aws_region": "us-west-1",
+        "terraform_initialized": "true",
+        "compute_deployed": "false",
+        "storage_deployed": "true",
+    }.items():
+        await _set_config(session, key, value)
+    await session.commit()
+
+    async def run_module(sess, uid, module_name, retryable=None):
+        yield _make_progress_event(
+            "apply_complete",
+            f"{module_name} done",
+            extra={"outputs": {"cluster_name": {"value": "bioaf-x"}}} if module_name == "compute" else {},
+        )
+
+    adapter = MagicMock()
+    adapter.reconcile_cluster_components = AsyncMock(
+        return_value=[
+            _result("workload_log_collector", ClusterComponentState.FAILED, failure=ClusterComponentFailure.NOT_READY)
+        ]
+    )
+    with (
+        patch("app.services.stack_deployment._run_module", side_effect=run_module),
+        patch("app.adapters.registry.get_compute_adapter", return_value=adapter),
+    ):
+        events = [e async for e in deploy_stack(session, "kubernetes", user_id=user_id)]
+
+    adapter.reconcile_cluster_components.assert_awaited_once()
+    assert events[-1].event_type == "stack_complete"
+    assert any("Check for Infrastructure Updates" in (e.message or "") for e in events)
+    from sqlalchemy import select
+
+    baselines = (await session.execute(select(InfrastructureDefinitionBaseline.module))).scalars().all()
+    assert "compute" not in baselines
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["current", "collector_failed", "autoscaler_failed"])
+async def test_a_confirmed_update_reconciles_after_the_outputs_are_recorded(session, admin_user, monkeypatch, outcome):
+    """Also with no Terraform change: the check converges the components once, after the outputs are recorded.
+    A required component that is not ready fails the check and leaves the compute baseline pending."""
+    from sqlalchemy import select
+
+    from app.models.infrastructure_definition import InfrastructureDefinitionBaseline
+    from app.services import infra_update_service
+    from tests.test_infra_update_api import _outputs_only, _run_check
+
+    order: list[str] = []
+    real_record = infra_update_service._record_module_outputs
+
+    async def record(s, module):
+        order.append(f"record:{module}")
+        return await real_record(s, module)
+
+    results = {
+        "current": [_result(changed=False)],
+        "collector_failed": [
+            _result(),
+            _result(
+                "workload_log_collector", ClusterComponentState.FAILED, failure=ClusterComponentFailure.UNAVAILABLE
+            ),
+        ],
+        "autoscaler_failed": [_result(state=ClusterComponentState.FAILED, failure=ClusterComponentFailure.VERSION)],
+    }[outcome]
+    adapter = MagicMock()
+
+    async def reconcile():
+        order.append("reconcile")
+        return results
+
+    adapter.reconcile_cluster_components = reconcile
+    monkeypatch.setattr(infra_update_service, "_record_module_outputs", record)
+    with patch("app.adapters.registry.get_compute_adapter", return_value=adapter):
+        op, applied, _ = await _run_check(session, admin_user, monkeypatch, [_outputs_only()])
+
+    assert applied == []
+    assert order == ["record:compute", "reconcile"]
+    session.expire_all()
+    await session.refresh(op)
+    baselines = (await session.execute(select(InfrastructureDefinitionBaseline.module))).scalars().all()
+    if outcome == "collector_failed":
+        assert op.status == "failed" and op.error_category == "components_incomplete"
+        assert "Check for Infrastructure Updates" in op.message
+        assert "compute" not in baselines
+    else:
+        assert op.status == "succeeded"
+        assert "compute" in baselines
+        if outcome == "autoscaler_failed":
+            assert "cluster autoscaler install failed" in op.message
