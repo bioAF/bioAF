@@ -54,6 +54,7 @@ from app.platform.node_capacity import (
 )
 from app.platform.work_dir_layout import work_dir_key
 from app.adapters.compute.cluster_autoscaler import build_cluster_autoscaler_manifests
+from app.adapters.compute.retained_logs import RetainedLogLimits, RetainedLogSource, read_retained
 from app.adapters.kubernetes.cluster_location import (
     DISCOVERY_TIMEOUT_SECONDS,
     LOCATION_KEY,
@@ -173,6 +174,15 @@ def _ended_containers(pod) -> list[str]:
         for cs in (getattr(getattr(pod, "status", None), "container_statuses", None) or [])
         if getattr(getattr(cs, "state", None), "terminated", None)
     ]
+
+
+def _retained_log_source_for(cluster_backend: str) -> RetainedLogSource | None:
+    """The retained-log source for a cluster backend (None where none is configured yet)."""
+    if cluster_backend == "gke":
+        from app.adapters.compute.retained_logs_gke import GkeRetainedLogs
+
+        return GkeRetainedLogs()
+    return None
 
 
 def _no_logs_message(job_id: str) -> str:
@@ -950,6 +960,8 @@ class KubernetesComputeProvider(ComputeProvider):
         return client.VersionApi(api_client=self._gke.get_api_client())
 
     _autoscaler_ready = False
+    _retained_source_backend: str | None = None
+    _retained_source: RetainedLogSource | None = None
 
     async def _ensure_autoscaler_if_aws(self) -> None:
         """Lazily install the Cluster Autoscaler on first pipeline launch (EKS).
@@ -2747,97 +2759,44 @@ class KubernetesComputeProvider(ComputeProvider):
             logger.warning("Cloud Logging for job %s did not answer in time; not used", job_id)
             return None
 
+    def _retained_log_source(self) -> RetainedLogSource | None:
+        """This installation's retained-log source, bound once from the resolved cluster backend.
+
+        Never inferred from a project ID, a direct log handler or a deployment output.
+        """
+        from app.platform.cloud_provider import backend_for
+
+        backend = backend_for("cluster_auth")
+        if self._retained_source_backend != backend:
+            self._retained_source_backend = backend
+            self._retained_source = _retained_log_source_for(backend)
+        return self._retained_source
+
     def _read_cloud_logging(
         self, job_id: str, namespace: str = "bioaf-pipelines", job_uid: str | None = None
     ) -> str | None:
-        """Read the head pod's log from GKE Cloud Logging (GKE only; blocking, run off the loop).
+        """Read the head container's retained log from the cluster's log service (blocking, run off the loop).
 
-        Selected by the resolved cluster backend, never by the presence of a project ID. The query
-        names the container, namespace and the Job's own pod label exactly (no substring match on
-        pod names), is bounded in time, entries and bytes, and returns entries oldest first. A
-        result over a bound is incomplete and is not returned. Returns None if unavailable or empty.
+        The source is the resolved cluster backend's; the shared ``read_retained`` owns the deadline, limits,
+        ordering and completeness. The query names the container, namespace and the Job's own pod label exactly,
+        is bounded in time, entries and bytes, and returns entries oldest first. A result over a bound or after
+        a failure is incomplete and is not returned. Returns None if unavailable or empty.
         """
-        if _on_eks():
+        source = self._retained_log_source()
+        if source is None:
             return None
         cfg = self._cluster_config or {}
-        project_id = cfg.get("gcp_project_id", "")
-        if not project_id or project_id == "null":
-            return None
-        # A Job label alone does not tell same-named Jobs in two clusters of one project apart: the
-        # query names this installation's cluster and location, and is skipped when either is unknown.
-        cluster = (cfg.get("gke_cluster_name") or "").strip()
-        location = (cfg.get("gke_cluster_location") or "").strip()
-        if not cluster or cluster == "null" or not location or location == "null":
-            return None
-
-        try:
-            import google.cloud.logging
-
-            try:
-                credentials = _load_gcp_credentials(cfg)
-                log_client = google.cloud.logging.Client(project=project_id, credentials=credentials)
-            except Exception:
-                log_client = google.cloud.logging.Client(project=project_id)
-
-            since = datetime.now(timezone.utc) - timedelta(days=CLOUD_LOGGING_LOOKBACK_DAYS)
-            log_filter = (
-                'resource.type="k8s_container" '
-                f'resource.labels.cluster_name="{cluster}" '
-                f'resource.labels.location="{location}" '
-                f'resource.labels.container_name="pipeline" '
-                f'resource.labels.namespace_name="{namespace}" '
-                f'labels."k8s-pod/job-name"="{job_id}" '
-                # A run with a recorded Job UID reads only its own launch's pods (the Job controller
-                # labels them with its UID); a run from before UIDs were recorded keeps the
-                # name-scoped query (owner decision, 2026-12-14).
-                + (
-                    f'(labels."k8s-pod/controller-uid"="{job_uid}" OR '
-                    f'labels."k8s-pod/batch_kubernetes_io/controller-uid"="{job_uid}") '
-                    if job_uid
-                    else ""
-                )
-                + f'timestamp>="{since.strftime("%Y-%m-%dT%H:%M:%SZ")}"'
-            )
-
-            entries = log_client.list_entries(
-                filter_=log_filter,
-                order_by="timestamp asc",
-                page_size=CLOUD_LOGGING_PAGE_SIZE,
-                max_results=CLOUD_LOGGING_MAX_ENTRIES + 1,
-            )
-            lines: list[str] = []
-            total = 0
-            deadline = time.monotonic() + CLOUD_LOGGING_DEADLINE_SECONDS
-            for count, entry in enumerate(entries, start=1):
-                if time.monotonic() >= deadline:
-                    logger.warning("Cloud Logging for job %s did not finish in time; not used", job_id)
-                    return None
-                if count > CLOUD_LOGGING_MAX_ENTRIES:
-                    logger.warning(
-                        "Cloud Logging for job %s exceeds %d entries; not used", job_id, CLOUD_LOGGING_MAX_ENTRIES
-                    )
-                    return None
-                # One entry per line, without its line ending. A blank line is an entry too (empty, or
-                # with no payload at all) and is kept, so the text matches the pod's own log.
-                payload = entry.payload
-                if isinstance(payload, dict):
-                    line = str(payload.get("message", payload))
-                elif payload is None:
-                    line = ""
-                elif isinstance(payload, str):
-                    line = payload
-                else:
-                    continue
-                total += len(line.encode("utf-8")) + 1
-                if total > CLOUD_LOGGING_MAX_BYTES:
-                    logger.warning("Cloud Logging for job %s exceeds the byte budget; not used", job_id)
-                    return None
-                lines.append(line)
-            return "".join(f"{line}\n" for line in lines) if lines else None
-
-        except Exception as exc:
-            logger.warning("Could not read Cloud Logging for job %s (error_type=%s)", job_id, type(exc).__name__)
-            return None
+        since = datetime.now(timezone.utc) - timedelta(days=CLOUD_LOGGING_LOOKBACK_DAYS)
+        read = read_retained(
+            source,
+            cfg,
+            source.scope(cfg, job_id, namespace, job_uid, since),
+            RetainedLogLimits(CLOUD_LOGGING_DEADLINE_SECONDS, CLOUD_LOGGING_MAX_ENTRIES, CLOUD_LOGGING_MAX_BYTES),
+            page_size=CLOUD_LOGGING_PAGE_SIZE,
+        )
+        if read.text is None and read.outcome not in ("empty", "unconfigured"):
+            logger.warning("Retained workload log for job %s not used (outcome=%s)", job_id, read.outcome)
+        return read.text
 
     async def _k8s_get_job_progress(
         self, job_id: str, *, expected: ObjectIdentity | None = None, launch_id: str | None = None
