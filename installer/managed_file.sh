@@ -54,12 +54,22 @@ managed_file_render() {
 # successful check, and "unreadable" otherwise (a failed privileged command, or a file that appeared meanwhile).
 # Ownership and fingerprint always come from the same observation.
 _mf_observe() {
-    if ${MF_PRIV:-} test -e "$1"; then
-        ${MF_PRIV:-} cat "$1" > "$2" 2>/dev/null || { echo unreadable; return; }
-        _mf_sha256 < "$2"
-        return
-    fi
-    if ${MF_PRIV:-} test ! -e "$1"; then echo absent; else echo unreadable; fi
+    case "$(_mf_presence "$1")" in
+        present)
+            ${MF_PRIV:-} cat "$1" > "$2" 2>/dev/null || { echo unreadable; return; }
+            _mf_sha256 < "$2" ;;
+        absent) echo absent ;;
+        *) echo unreadable ;;
+    esac
+}
+
+# _mf_presence <path>: present | absent | unknown, the one presence decision (review round 9, finding 1). Each answer
+# needs a successful privileged check of its own: a failed command (or a path that changed between the two checks)
+# is unknown, never absent. Every record, commit mark and destination check uses it.
+_mf_presence() {
+    if ${MF_PRIV:-} test -e "$1"; then echo present
+    elif ${MF_PRIV:-} test ! -e "$1"; then echo absent
+    else echo unknown; fi
 }
 
 # _mf_classify <snapshot> <identity> <rendered> <legacy_sha256s>: absent | current | operator | known | custom |
@@ -146,19 +156,32 @@ managed_files_reconcile() {
     # by the same owner as a failed activation (_mf_return_to_previous): the previous set is restored (no mix, no
     # unsafe predecessor, no file changed since), then running again and verified, or a fresh install is stopped,
     # before the record is retired (review round 5, finding 4); then this pass reconciles as usual.
-    if ${MF_PRIV:-} test -e "$marker"; then
+    # Evidence of an earlier pass decides before anything else, and only evidence that could be established (review
+    # round 9, finding 1): a record or commit mark whose presence cannot be checked stops the pass with both kept.
+    local record committed
+    record=$(_mf_presence "$marker")
+    committed=$(_mf_presence "$marker.committed")
+    if [ "$record" = unknown ] || [ "$committed" = unknown ]; then
+        MF_OUTCOME=rollback_failed
+        echo "bioAF could not check for an unfinished update of ${dests[0]} ($marker), so nothing was changed. Rerun once it is readable."
+        return 1
+    fi
+    if [ "$record" = present ]; then
         _mf_load_record || { MF_OUTCOME=rollback_failed; return 1; }
     fi
     # A pass that verified its activation but could not retire the record marked it committed: with every file still
-    # what it installed, the record is retired, never undone (review round 8, finding 6).
-    if ${MF_PRIV:-} test -e "$marker" && ${MF_PRIV:-} test -e "$marker.committed"; then
-        if _mf_is_set news >/dev/null; then
-            _mf_retire_record || { MF_OUTCOME=record_kept; return 1; }
-        else
-            ${MF_PRIV:-} rm -f "$marker.committed" || { MF_OUTCOME=rollback_failed; return 1; }
+    # what it installed, the record is retired, never undone (review round 8, finding 6). A file that cannot be read,
+    # or one changed since (for example taken over by an operator), keeps the record and its commit mark.
+    if [ "$record" = present ] && [ "$committed" = present ]; then
+        if ! _mf_is_set news >/dev/null; then
+            MF_OUTCOME=record_kept
+            echo "${dests[0]} could not be confirmed as the update bioAF verified, so its record ($marker) was kept. Rerun once it is readable, or resolve it and remove the record."
+            return 1
         fi
+        _mf_retire_record || { MF_OUTCOME=record_kept; return 1; }
+        record=absent
     fi
-    if ${MF_PRIV:-} test -e "$marker"; then
+    if [ "$record" = present ]; then
         echo "A previous update of ${dests[0]} did not finish; restoring and restarting what it replaced before continuing."
         _mf_return_to_previous || { MF_OUTCOME=rollback_failed; return 1; }
     fi
@@ -259,7 +282,7 @@ managed_files_reconcile() {
     done
     # Recorded before anything is replaced and retired only once the outcome is decided or the set is recovered: a
     # pass that ends in between leaves it, and the next pass recovers the set it describes before anything else.
-    if ! { ${MF_PRIV:-} rm -f "$marker.committed" && ${MF_PRIV:-} test ! -e "$marker.committed" && _mf_write_record; }; then
+    if ! { ${MF_PRIV:-} rm -f "$marker.committed" && [ "$(_mf_presence "$marker.committed")" = absent ] && _mf_write_record; }; then
         ${MF_PRIV:-} rm -f "${staged[@]}" 2>/dev/null || true
         MF_OUTCOME=install_failed
         echo "Could not record the update of ${dests[0]}, so nothing was changed."
@@ -299,8 +322,8 @@ _mf_identity() {
 # _mf_retire_record: the one owner of retiring the record (review round 8, finding 6), on every completion path.
 # Succeeds only when the record and its commit mark are confirmed gone; otherwise says so and fails.
 _mf_retire_record() {
-    if ${MF_PRIV:-} rm -f "$marker" && ${MF_PRIV:-} test ! -e "$marker" \
-        && ${MF_PRIV:-} rm -f "$marker.committed" && ${MF_PRIV:-} test ! -e "$marker.committed"; then
+    if ${MF_PRIV:-} rm -f "$marker" && [ "$(_mf_presence "$marker")" = absent ] \
+        && ${MF_PRIV:-} rm -f "$marker.committed" && [ "$(_mf_presence "$marker.committed")" = absent ]; then
         return 0
     fi
     echo "bioAF could not remove $marker, the record of its update of ${dests[0]}. Remove it once the files are settled."
@@ -443,9 +466,11 @@ _mf_is_set() {
 _mf_return_to_previous() {
     local i previous_exists=false restored_all=true
     _mf_recover || return 1
+    # Recovery confirmed every member through the shared observation; a member it deliberately left absent is
+    # recorded as such in ``restored`` (review round 9, finding 1), so no presence is queried again here.
     for ((i = 0; i < n; i++)); do
         [ "${states[i]}" = known ] && previous_exists=true
-        ${MF_PRIV:-} test -e "${dests[i]}" || restored_all=false
+        [ "${restored[i]}" = absent ] && restored_all=false
     done
     if [ "$previous_exists" = false ] && [ "${MF_REACTIVATE_WITHOUT_PREVIOUS:-0}" != 1 ]; then
         # Nothing to go back to: what the activation started is stopped, and that must succeed.

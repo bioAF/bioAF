@@ -313,10 +313,15 @@ host_os_policy_release() {
         state="$(MF_PRIV="sudo -n" _mf_state "$dest" "$rendered" "")"
         case "$state" in
             current | known)
-                if ! sudo -n rm -f "$dest" 2>/dev/null || [ -e "$dest" ]; then
+                if ! sudo -n rm -f "$dest" 2>/dev/null || [ "$(MF_PRIV="sudo -n" _mf_presence "$dest")" != absent ]; then
                     red "bioAF's update settings file $dest could not be removed."
                     status=1
                 fi
+                ;;
+            unreadable)
+                # Not known to be anyone's (review round 9, finding 4): the handoff stops and the owner stays as it is.
+                red "bioAF's update settings file $dest could not be inspected, so updates were not handed over."
+                status=1
                 ;;
         esac
     done < "$work/targets"

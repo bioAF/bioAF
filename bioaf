@@ -338,18 +338,27 @@ log_collector_container_collection() {
 }
 
 cloudwatch_agent_container_collection() {
-    # The CloudWatch agent, when installed: overlap when its configuration reads Docker's container logs, unknown
-    # when it cannot be inspected, none otherwise. bioAF never changes or disables it.
-    if [ -e "$CLOUDWATCH_AGENT_CONFIG_DIR" ]; then
-        if ! sudo test -r "$CLOUDWATCH_AGENT_CONFIG_DIR"; then echo unknown; return; fi
-        # Affirmative evidence only (review round 8, finding 3): a failed privileged read is unknown, never none.
-        case "$(privileged_matches '/var/lib/docker/containers|"docker"' "$CLOUDWATCH_AGENT_CONFIG_DIR")" in
-            match) echo overlap; return ;;
-            none) ;;
-            *) echo unknown; return ;;
-        esac
-    fi
-    echo none
+    # The CloudWatch agent, when installed: overlap when any effective input it reads can select Docker's container
+    # logs, unknown when that cannot be established, none otherwise. bioAF never changes or disables it. The one EC2
+    # inspection owner for both delivery modes (review round 9, finding 2): every file under the agent's
+    # configuration directory (the main file and every fragment) is read with a checked privileged read and decoded
+    # by installer/cloudwatch_inputs.py. A listing or read that fails, or a file that cannot be decoded, is unknown.
+    local work listing line file i=0 status=0 verdict
+    [ -e "$CLOUDWATCH_AGENT_CONFIG_DIR" ] || { echo none; return; }
+    if ! sudo test -r "$CLOUDWATCH_AGENT_CONFIG_DIR"; then echo unknown; return; fi
+    # grep -c reports every file it read: the listing is affirmative, and a failed sudo lists nothing.
+    listing=$(sudo grep -rc '' "$CLOUDWATCH_AGENT_CONFIG_DIR" 2>/dev/null) || status=$?
+    if [ "$status" -gt 1 ] || [ -z "$listing" ]; then echo unknown; return; fi
+    work=$( (umask 077; mktemp -d) ) || { echo unknown; return; }
+    while IFS= read -r line; do
+        file="${line%:*}"
+        # shellcheck disable=SC2024  # only the read is privileged; the copy goes to this process's private directory
+        if ! sudo cat "$file" > "$work/$i" 2>/dev/null; then rm -rf "$work"; echo unknown; return; fi
+        i=$((i + 1))
+    done <<< "$listing"
+    verdict=$(python3 "$SCRIPT_DIR/installer/cloudwatch_inputs.py" "$work" 2>/dev/null) || verdict=unknown
+    rm -rf "$work"
+    case "$verdict" in overlap | none) echo "$verdict" ;; *) echo unknown ;; esac
 }
 
 # _render_with <template> <out> NAME=value...: substitute @NAME@ placeholders (values are verified tokens).
@@ -455,6 +464,12 @@ _reconcile_gce_collection() {
     rm -f "$rendered"
     _mf_report "Ops Agent config"
     [ "$status" -eq 0 ] || return "$status"
+    # Ownership is not readiness (review round 9, finding 3): an operator-managed config is left as it is, with the
+    # agent untouched, but the agent must be running its log collectors before any service starts.
+    if [ "$MF_OUTCOME" = operator_managed ] && ! ops_agent_healthy; then
+        red "The Ops Agent, running the operator-managed $OPS_AGENT_CONFIG, is not running its log collectors, so no service was started. Fix it (sudo systemctl status google-cloud-ops-agent), then rerun."
+        return 1
+    fi
     # A current file proves nothing about the agent: an unhealthy one is restarted once, then must be healthy.
     if [ "$MF_OUTCOME" = unchanged ] && ! ops_agent_healthy; then
         ops_agent_activate || { red "The Ops Agent is not running its log collectors; see: sudo systemctl status google-cloud-ops-agent"; return 1; }
@@ -493,6 +508,12 @@ _reconcile_ec2_collection() {
     _mf_report "Log collector"
     rm -f "$conf" "$lua" "$unit"
     [ "$status" -eq 0 ] || return "$status"
+    # Ownership is not readiness (review round 9, finding 3): an operator-managed set is left as it is, with the
+    # service untouched, but the collector must be running and listening on its socket before any service starts.
+    if [ "$MF_OUTCOME" = operator_managed ] && ! log_collector_healthy; then
+        red "The host log collector, running operator-managed files, is not running or not listening on $LOG_COLLECTOR_SOCKET, so no service was started. Fix it (sudo systemctl status bioaf-log-collector), then rerun."
+        return 1
+    fi
     # A current set proves nothing about the service: an unhealthy collector is restarted once and must come back.
     if [ "$MF_OUTCOME" = unchanged ] && ! log_collector_healthy; then
         if ! log_collector_activate || ! log_collector_verify; then
@@ -624,26 +645,47 @@ compose_up() {
         red "Host log collection could not be resolved (above), so no container was started or recreated." >&2
         return 1
     fi
+    # --no-recreate keeps existing containers (and their logging configuration) but can still create a missing one
+    # (review round 9, finding 5): the containers that already exist are listed first, and only they are exempt.
+    local preserved="" arg
+    for arg in "$@"; do
+        [ "$arg" = --no-recreate ] || continue
+        preserved=$(_logged_containers "$@") || return 1
+        preserved=" $(printf '%s' "$preserved" | tr '\n' ' ') "  # one id per word; never empty
+    done
     $DC up "$@" || return
-    verify_container_logging "$@"
+    verify_container_logging "$preserved" "$@"
+}
+
+_logged_containers() {
+    # _logged_containers <up arguments>: the ids of the running containers of the services named (all when none is
+    # named). Fails, saying so, when they cannot be listed.
+    local arg
+    local -a services=()
+    for arg in "$@"; do
+        case "$arg" in -*) ;; *) services+=("$arg") ;; esac
+    done
+    $DC ps -q "${services[@]}" || { red "The running containers could not be listed to check their log delivery."; return 1; }
 }
 
 verify_container_logging() {
-    # verify_container_logging <up arguments>: on a managed route, every running container of the services named
-    # (all when none is named) uses the policy's logging driver, this installation's label and the admitted
-    # project. --no-recreate starts what is missing and leaves existing containers alone: nothing to check.
+    # verify_container_logging <preserved ids> <up arguments>: on a managed route, every running container of the
+    # services named (all when none is named) uses the policy's logging driver, this installation's label and the
+    # admitted project, except the ones listed as preserved (those --no-recreate kept as they were; empty when
+    # nothing is preserved). A container created by this start is always checked.
+    local preserved="$1"
+    shift
     case "$HOST_LOG_COLLECTION" in gce\ * | ec2\ *) ;; *) return 0 ;; esac
-    local cloud="${HOST_LOG_COLLECTION%% *}" installation="${HOST_LOG_COLLECTION#* }" arg
-    local -a services=()
-    for arg in "$@"; do
-        case "$arg" in
-            --no-recreate) return 0 ;;
-            -*) ;;
-            *) services+=("$arg") ;;
-        esac
-    done
+    local cloud="${HOST_LOG_COLLECTION%% *}" installation="${HOST_LOG_COLLECTION#* }" id
     local ids inspected bad
-    ids=$($DC ps -q "${services[@]}") || { red "The running containers could not be listed to check their log delivery."; return 1; }
+    ids=$(_logged_containers "$@") || return 1
+    if [ -n "$preserved" ]; then
+        local kept=""
+        for id in $ids; do
+            [[ "$preserved" == *" $id "* ]] || kept="$kept $id"
+        done
+        ids="${kept# }"
+    fi
     # Nothing running for the services named (a one-off that already exited) is a genuine empty selection.
     [ -n "$ids" ] || return 0
     # Every listed container must be inspected and match the policy's driver, options and labels (review round 2,

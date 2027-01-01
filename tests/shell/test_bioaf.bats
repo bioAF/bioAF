@@ -3073,6 +3073,119 @@ ec2_run() {  # ec2_run <tmp> [env...]: ensure_cloud_logging on the EC2 host, the
     [[ "$output" == *"ingested twice"* ]]
 }
 
+# Review round 9, finding 2: overlap is decided from the CloudWatch agent's effective inputs, fragments included:
+# decoded JSON values (escaped slashes) and wildcard paths, through the one EC2 inspection for both delivery modes.
+@test "a CloudWatch fragment selecting container logs through escapes or wildcards is overlap in both modes" {
+    for rule in unrelated literal glob escaped; do
+        tmp="$(mktemp -d)"; ec2_env "$tmp"
+        etc="$tmp/opt/amazon-cloudwatch-agent/etc"
+        mkdir -p "$etc/amazon-cloudwatch-agent.d"
+        printf '{"logs": {}}\n' > "$etc/amazon-cloudwatch-agent.json"
+        case "$rule" in
+            unrelated) path='/var/log/mail/*.log' ;;
+            literal) path='/var/lib/docker/containers/*/*.log' ;;
+            glob) path='/var/lib/docker/*/*/*.log' ;;
+            escaped) path='\/var\/lib\/docker\/containers\/*\/*.log' ;;
+        esac
+        printf '{"logs": {"logs_collected": {"files": {"collect_list": [{"file_path": "%s"}]}}}}\n' "$path" \
+            > "$etc/amazon-cloudwatch-agent.d/file_extra.json"
+        run bash -c "source '$tmp/cloud.sh'; cloudwatch_agent_container_collection" </dev/null
+        expected=overlap; [ "$rule" = unrelated ] && expected=none
+        [ "$output" = "$expected" ] || { echo "$rule: $output"; false; }
+        ec2_run "$tmp" FAKE_DELIVERY=direct
+        if [ "$rule" = unrelated ]; then [ "$status" -eq 0 ] || { echo "$rule direct: $output"; false; }
+        else [ "$status" -ne 0 ] || { echo "$rule direct: $output"; false; }; fi
+        ec2_run "$tmp"
+        if [ "$rule" = unrelated ]; then [ "$status" -eq 0 ] || { echo "$rule stdout: $output"; false; }
+        else [ "$status" -ne 0 ] && [ ! -e "$tmp/etc/bioaf-log-collector/fluent-bit.conf" ] || { echo "$rule stdout: $output"; false; }; fi
+    done
+}
+
+# Review round 9, finding 3: ownership is not readiness. An operator-managed collector file is never changed and its
+# service never touched, but no container starts until the collector is positively running.
+@test "an operator-managed Ops Agent config must have a running agent before any container starts" {
+    for active in 3 0; do
+        tmp="$(mktemp -d)"; cloud_env "$tmp"
+        printf '# bioaf-managed: operator\nlogging:\n  receivers: {}\n' > "$tmp/etc/config.yaml"
+        cp "$tmp/etc/config.yaml" "$tmp/before"
+        run env FAKE_LOG="$tmp/log" FAKE_ACTIVE_STATUS="$active" bash -c "source '$tmp/cloud.sh'; compose_up -d backend" </dev/null
+        cmp -s "$tmp/before" "$tmp/etc/config.yaml"
+        ! grep -q '^systemctl restart' "$tmp/log" || { cat "$tmp/log"; false; }
+        if [ "$active" = 3 ]; then
+            [ "$status" -ne 0 ] && ! grep -q '^up ' "$tmp/log" || { echo "$output"; cat "$tmp/log"; false; }
+            [[ "$output" == *"not running its log collectors"* ]] || { echo "$output"; false; }
+        else
+            [ "$status" -eq 0 ] && grep -q '^up ' "$tmp/log" || { echo "$output"; cat "$tmp/log"; false; }
+        fi
+    done
+}
+
+@test "an operator-managed EC2 collector must be running and listening before any container starts" {
+    tmp="$(mktemp -d)"; ec2_env "$tmp"
+    ec2_run "$tmp"
+    [ "$status" -eq 0 ] || { echo "$output"; false; }
+    printf '# bioaf-managed: operator\n' >> "$tmp/etc/bioaf-log-collector/fluent-bit.conf"
+    cp "$tmp/etc/bioaf-log-collector/fluent-bit.conf" "$tmp/before"
+    for healthy in false true; do
+        if [ "$healthy" = false ]; then rm -f "$tmp/run/forward.sock"
+        else python3 -c "import socket; s = socket.socket(socket.AF_UNIX); s.bind('$tmp/run/forward.sock')"; fi
+        : > "$tmp/log"
+        run env FAKE_LOG="$tmp/log" FAKE_HOST="ec2 aws-123456789012-us-west-1" bash -c "source '$tmp/cloud.sh'; compose_up -d backend" </dev/null
+        cmp -s "$tmp/before" "$tmp/etc/bioaf-log-collector/fluent-bit.conf"
+        ! grep -qE '^systemctl (restart|enable|disable|daemon-reload)' "$tmp/log" || { cat "$tmp/log"; false; }
+        if [ "$healthy" = false ]; then
+            [ "$status" -ne 0 ] && ! grep -q '^up ' "$tmp/log" || { echo "$output"; cat "$tmp/log"; false; }
+            [[ "$output" == *"not running or not listening"* ]] || { echo "$output"; false; }
+        else
+            [ "$status" -eq 0 ] && grep -q '^up ' "$tmp/log" || { echo "$output"; cat "$tmp/log"; false; }
+        fi
+    done
+}
+
+# Review round 9, finding 5: --no-recreate keeps an existing database as it is, but a database it creates is checked
+# by the shared verifier before keyring preparation continues, on both clouds.
+@test "keyring preparation checks a database it creates, and leaves an existing one as it is" {
+    for host in gce ec2; do
+        for mode in normal-new prepare-existing prepare-new; do
+            tmp="$(mktemp -d)"
+            cat > "$tmp/script.sh" <<'SCRIPT'
+source "$1" >/dev/null
+host="$2"; mode="$3"
+if [ "$mode" = prepare-existing ]; then echo preserved > db; fi
+host_python_require() { return 0; }
+has_backend_init() { return 0; }
+ensure_host_dirs() { return 0; }
+wait_for_db() { echo waited >> calls; }
+maintenance_op() { echo prepared >> calls; }
+fake_compose() {
+    echo "$*" >> calls
+    case "$1" in
+        ps) if [ -e db ]; then cat db; fi ;;
+        up) if [ ! -e db ]; then echo created > db; fi ;;
+        *) return 1 ;;
+    esac
+}
+docker() { echo "$*" >> calls; return 1; }  # the created database cannot be inspected
+ensure_cloud_logging() {
+    DC=fake_compose
+    if [ "$host" = gce ]; then HOST_LOG_COLLECTION='gce gcp-project-a'; else HOST_LOG_COLLECTION='ec2 aws-123456789012-us-west-1'; fi
+}
+rc=0
+if [ "$mode" = normal-new ]; then compose_up -d db || rc=$?; else cmd_prepare_backend_init || rc=$?; fi
+echo "result $rc"
+SCRIPT
+            run bash -c 'cd "$1" && bash script.sh "$2" "$3" "$4"' _ "$tmp" "$BIOAF_SCRIPT" "$host" "$mode"
+            if [ "$mode" = prepare-existing ]; then
+                [ "$(cat "$tmp/db")" = preserved ] && grep -qx prepared "$tmp/calls" || { echo "$host $mode: $output"; cat "$tmp/calls"; false; }
+                grep -qx 'up -d --no-recreate db' "$tmp/calls" && ! grep -q '^inspect' "$tmp/calls"
+            else
+                grep -qx 'inspect created' "$tmp/calls" && [[ "$output" != *"result 0"* ]] || { echo "$host $mode: $output"; cat "$tmp/calls"; false; }
+                ! grep -qx prepared "$tmp/calls"
+            fi
+        done
+    done
+}
+
 @test "an unverified host changes nothing" {
     tmp="$(mktemp -d)"; ec2_env "$tmp"
     run env FAKE_LOG="$tmp/log" bash -c "source '$tmp/cloud.sh'; cloud_identity_host() { return 1; }; ensure_cloud_logging" </dev/null

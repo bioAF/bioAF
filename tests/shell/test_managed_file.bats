@@ -564,6 +564,91 @@ run_set() {
     [ ! -e "$DEST.bioaf-activating" ] && [ ! -e "$DEST.bioaf-activating.committed" ]
 }
 
+# Review round 9, finding 1: recovery acts only on state it could establish (_mf_presence, _mf_observe). Each script
+# runs in its own directory with conf as the managed file; every attempted activation is asserted.
+run_script() {  # run_script <script>: bash <script> <helper>, in $T/work
+    mkdir -p "$T/work"
+    run bash -c 'cd "$1" && bash "$2" "$3"' _ "$T/work" "$1" "$HELPER"
+}
+
+@test "an unfinished update whose record cannot be checked stops, and the next pass recovers it" {
+    cat > "$T/script.sh" <<'SCRIPT'
+source "$1"
+echo old > old; echo new > new
+managed_file_render conf/v1 old > conf
+echo old > running
+validate() { return 0; }
+activate() { exit 76; }
+( managed_file_reconcile conf/v1 new conf "" validate activate detail ) || [ "$?" = 76 ] || exit 12
+[ -e conf.bioaf-activating ] || exit 13
+privileged() { if [ -e blocked ] && [ "$*" = "test -e conf.bioaf-activating" ]; then return 1; fi; command "$@"; }
+activate() { tail -1 "$1" > running; echo "start $(tail -1 "$1")" >> starts; }
+touch blocked
+rc=0; MF_PRIV=privileged managed_file_reconcile conf/v1 new conf "" validate activate detail || rc=$?
+echo "blocked $rc $MF_OUTCOME $(test -e conf.bioaf-activating && echo kept)"
+rm blocked
+rc=0; MF_PRIV=privileged managed_file_reconcile conf/v1 new conf "" validate activate detail || rc=$?
+echo "retry $rc $MF_OUTCOME $(cat running) $(test -e conf.bioaf-activating && echo kept)"
+SCRIPT
+    run_script "$T/script.sh"
+    [[ "$output" == *"blocked 1 rollback_failed kept"* ]] || { echo "$output"; false; }
+    [[ "$output" == *"retry 0 migrated new"* ]] || { echo "$output"; false; }
+    # Nothing started while the record could not be checked; the retry restarted the old file, then the new one.
+    [ "$(cat "$T/work/starts")" = "$(printf 'start old\nstart new')" ] || { cat "$T/work/starts"; false; }
+}
+
+@test "a committed record whose file cannot be read is kept with its mark, and a later pass retires it" {
+    cat > "$T/script.sh" <<'SCRIPT'
+source "$1"
+echo old > old; echo new > new
+managed_file_render conf/v1 old > conf
+pass=1
+privileged() {
+    if [ "$pass" = 1 ] && [ "$*" = "rm -f conf.bioaf-activating" ]; then return 1; fi
+    if [ "$pass" = 2 ] && [ "$*" = "cat conf" ]; then return 1; fi
+    command "$@"
+}
+validate() { return 0; }
+activate() { tail -1 "$1" >> starts; }
+apply() { rc=0; MF_PRIV=privileged managed_file_reconcile conf/v1 new conf "" validate activate detail || rc=$?; echo "pass$pass $rc $MF_OUTCOME"; }
+apply
+pass=2; apply
+[ -e conf.bioaf-activating ] && [ -e conf.bioaf-activating.committed ] && echo "evidence kept"
+pass=3; apply
+SCRIPT
+    run_script "$T/script.sh"
+    [[ "$output" == *"pass1 1 record_kept"* && "$output" == *"pass2 1 record_kept"* ]] || { echo "$output"; false; }
+    [[ "$output" == *"evidence kept"* && "$output" == *"pass3 0 unchanged"* ]] || { echo "$output"; false; }
+    [ "$(cat "$T/work/starts")" = new ] || { cat "$T/work/starts"; false; }
+    [ ! -e "$T/work/conf.bioaf-activating" ] && [ ! -e "$T/work/conf.bioaf-activating.committed" ]
+}
+
+@test "a restored file whose presence cannot be confirmed is never started unvalidated" {
+    cat > "$T/script.sh" <<'SCRIPT'
+source "$1"
+echo old > old; echo new > new
+managed_file_render conf/v1 old > conf
+privileged() {
+    if [ -e failed ] && [ "$*" = "rm -f conf.bioaf-staged" ]; then touch recovered; fi
+    if [ -e recovered ] && [ ! -e released ] && [ "$*" = "test -e conf" ]; then return 1; fi
+    command "$@"
+}
+# The validator rejects the old file: starting it would need validation to be skipped.
+validate() { ! grep -qx old "$1"; }
+activate() { tail -1 "$1" >> starts; if grep -qx new "$1" && [ ! -e released ]; then touch failed; return 1; fi; }
+rc=0; MF_PRIV=privileged managed_file_reconcile conf/v1 new conf "" validate activate detail || rc=$?
+echo "first $rc $MF_OUTCOME $(test -e conf.bioaf-activating && echo kept)"
+touch released
+rc=0; MF_PRIV=privileged managed_file_reconcile conf/v1 new conf "" validate activate detail || rc=$?
+echo "retry $rc $MF_OUTCOME"
+SCRIPT
+    run_script "$T/script.sh"
+    [[ "$output" == *"first 1 rollback_failed kept"* ]] || { echo "$output"; false; }
+    # Only the new file was ever started in the first pass; the old one, which validation rejects, never was.
+    [ "$(head -1 "$T/work/starts")" = new ] && ! grep -qx old "$T/work/starts" || { cat "$T/work/starts"; false; }
+    [[ "$output" == *"retry 1 "* ]] || { echo "$output"; false; }
+}
+
 @test "a sealed file is not recognized as their own by releases before step 12" {
     run bash -c "source '$HELPER'; MF_SEALED=1 managed_file_render test-config/v3 '$T/template.yaml'"
     printf '%s\n' "$output" > "$DEST"

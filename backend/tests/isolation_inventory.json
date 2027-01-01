@@ -835,6 +835,11 @@
    "evidence": [],
    "route": "none"
   },
+  "test_cloudwatch_inputs.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
   "test_cluster_auth_provider.py": {
    "category": "no_database",
    "evidence": [],

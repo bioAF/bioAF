@@ -225,3 +225,19 @@ PY
     [ -f "$(uu_file)" ]
     grep -q '"owner": "bioaf"' "$CHECKOUT/update-status/host-os.json"
 }
+
+# Review round 9, finding 4: a policy file whose ownership cannot be established (its privileged read fails) stops
+# the handoff; bioAF stays the owner and its file stays in place. The readable control hands over.
+@test "a bioAF policy file that cannot be inspected keeps bioAF as the owner and reports the failure" {
+    bioaf policy-reconcile
+    [ -f "$(uu_file)" ]
+    stub sudo 'if [ "$1" = -n ]; then shift; fi; if [ "$1" = cat ] && [ "$2" = "$FAKE_DENY" ]; then exit 1; fi; "$@"'
+    run env PATH="$STUBS:/usr/bin:/bin" FAKE_DENY="$(uu_file)" bash "$CHECKOUT/bioaf" host-updates-by-organization
+    [ "$status" -ne 0 ] || { echo "$output"; false; }
+    [[ "$output" == *"could not be inspected"* ]] || { echo "$output"; false; }
+    [ "$(owner)" = bioaf ]
+    [ -f "$(uu_file)" ]
+    grep -q '"owner": "bioaf"' "$CHECKOUT/update-status/host-os.json"
+    run env PATH="$STUBS:/usr/bin:/bin" bash "$CHECKOUT/bioaf" host-updates-by-organization
+    [ "$status" -eq 0 ] && [ "$(owner)" = organization ] && [ ! -e "$(uu_file)" ]
+}
