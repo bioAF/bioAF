@@ -277,6 +277,10 @@ def _job_probe_client(handle, user: str):
     from app.adapters.kubernetes.connection import private_client
 
     probe = private_client(_bound_api(handle, lambda api_client: api_client))
+    # Only the probe's own impersonation: any the shared client carries (its groups included) would make the probe
+    # a launcher, whose Job the policy admits.
+    for name in [h for h in probe.default_headers if h.lower().startswith("impersonate-")]:
+        del probe.default_headers[name]
     probe.set_default_header("Impersonate-User", user)
     return client.BatchV1Api(api_client=probe)
 

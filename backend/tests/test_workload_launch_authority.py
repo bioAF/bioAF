@@ -301,3 +301,22 @@ def test_the_enforcement_probe_is_bounded_and_always_closes_its_client(monkeypat
     with pytest.raises(RuntimeError):
         k8s_module._policy_enforced(SimpleNamespace(core=core), "bioaf-pipelines")
     assert closed == [True, True]
+
+
+def test_the_job_probe_keeps_the_authorization_and_replaces_any_inherited_impersonation():
+    from kubernetes import client
+
+    shared = client.ApiClient(client.Configuration(host="https://fixture.invalid"))
+    shared.set_default_header("authorization", "Bearer fixture")
+    shared.set_default_header("Impersonate-User", "backend")
+    shared.set_default_header("Impersonate-Group", lc.LAUNCHER_GROUP)
+    jobs = k8s_module._job_probe_client(SimpleNamespace(api_client=shared), "runner")
+    try:
+        headers = jobs.api_client.default_headers
+        assert headers["authorization"] == "Bearer fixture"
+        assert headers["Impersonate-User"] == "runner"
+        assert not [h for h in headers if h.lower() == "impersonate-group"]
+        assert shared.default_headers["Impersonate-Group"] == lc.LAUNCHER_GROUP  # the shared client is unchanged
+    finally:
+        jobs.api_client.close()
+        shared.close()
