@@ -323,3 +323,53 @@ async def test_an_unchanged_gke_cluster_launches_through_the_real_connection_lif
     monkeypatch.setattr(k8s_client.CoreV1Api, "create_namespaced_secret", lambda *a, **kw: None)
     result = await provider._k8s_submit_job(_spec())
     assert result["status"] == "queued" and jobs == [stored["gke_cluster_endpoint"]]
+
+
+# --- Review round 7, finding 1: no launch effect without a verified cluster instance ----------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", ["gke", "eks"])
+@pytest.mark.parametrize("initial", ["unknown-client", "missing-ca", "verified"])
+async def test_a_launch_without_a_verified_instance_never_reaches_another_cluster(
+    launch, monkeypatch, backend, initial
+):
+    """The connection's cached client is for cluster A, with no recognizable identity (an unknown fingerprint or no
+    CA) or a verified one; the connection then moves to cluster B during the launch. Through the real connection
+    acquisition, nothing is written to B and no Job reaches A unless A was verified and is still the target."""
+    from app.adapters.cluster_auth.aws import EksClusterAuthProvider
+    from app.adapters.cluster_auth.gcp import GkeClusterAuthProvider
+
+    provider = launch.provider
+    monkeypatch.setattr(k8s_module, "_on_eks", lambda: backend == "eks")
+    monkeypatch.delattr(provider._gke, "acquire")
+    monkeypatch.delattr(provider._gke, "client_instance")
+    provider._gke._cluster_auth_provider = GkeClusterAuthProvider() if backend == "gke" else EksClusterAuthProvider()
+    if initial == "missing-ca":
+        launch.a.cfg.pop("gke_cluster_ca_cert")
+    if backend == "gke":
+        launch.a.cfg.pop("pipeline_runner_role_arn", None)
+        launch.a.cfg.update(gcp_project_id="project-a", gcp_credential_source="vm_default")
+    for target in (launch.a, launch.b):
+        target.api_client.facade = target.api
+        target.api.read_namespaced_secret = MagicMock(side_effect=k8s_client.ApiException(status=404))
+        target.api.create_namespaced_secret = MagicMock()
+
+    def connect(target, unknown=False):
+        provider._cluster_config = dict(target.cfg)
+        provider._gke._entry = target.api_client, (("", "") if unknown else provider._gke._cluster_fingerprint())
+
+    connect(launch.a, unknown=initial == "unknown-client")
+    provider._get_k8s_core_client = provider._get_k8s_batch_client = lambda: provider._gke.get_api_client().facade
+
+    async def moved(**_kwargs):
+        connect(launch.b)
+
+    provider._ensure_autoscaler_if_aws = moved
+    with pytest.raises((ClusterTargetMismatch, PipelineRunnerIdentityError)):
+        await provider._k8s_submit_job(replace(_spec(), ssh_private_key="synthetic"))
+    assert launch.b.api.create_namespaced_secret.call_count == 0
+    assert [w for w in launch.a.store.writes() if w[1] == "Job"] == []
+    if initial != "verified":
+        # Refused before any launch effect: no Secret on A either.
+        assert launch.a.api.create_namespaced_secret.call_count == 0

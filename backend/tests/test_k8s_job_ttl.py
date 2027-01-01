@@ -12,11 +12,14 @@ import pytest
 
 from app.settings_contract import ComputeMode
 from app.adapters.compute.kubernetes import KubernetesComputeProvider
+from tests.support.bound_cluster import verified_connection
 
 
 @pytest.fixture
 def adapter(mode_adapter_factory):
     provider = mode_adapter_factory(KubernetesComputeProvider, mode=ComputeMode.KUBERNETES)
+    # Owner-approved change (review round 7, finding 1): a launch needs a verified cluster instance.
+    verified_connection(provider)
     provider._namespace_ready = True
     return provider
 

@@ -15,6 +15,7 @@ import pytest
 from app.settings_contract import ComputeMode
 from app.adapters.cluster_auth import gcp as cluster_auth_gcp
 from app.adapters.compute import kubernetes as compute_k8s
+from tests.support.bound_cluster import verified_connection
 
 
 def _vm_default_cfg() -> dict:
@@ -126,6 +127,8 @@ async def test_k8s_submit_job_reloads_cluster_config_before_sync_helpers(mode_ad
     provider = mode_adapter_factory(compute_k8s.KubernetesComputeProvider, mode=ComputeMode.KUBERNETES)
     provider._cluster_config = None
     provider._namespace_ready = True
+    # Owner-approved change (review round 7, finding 1): a launch needs a verified cluster instance.
+    verified_connection(provider)
 
     fresh = AsyncMock(return_value=None)
 

@@ -15,12 +15,15 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.settings_contract import ComputeMode
 from app.adapters.compute.kubernetes import KubernetesComputeProvider
 from app.models.pipeline_run import PipelineRun
+from tests.support.bound_cluster import verified_connection
 
 
 @pytest.mark.asyncio
 async def test_a_rejected_job_leaves_its_ssh_key_secret_behind(mode_adapter_factory):
     """The per-run SSH key Secret is created before the Job; a Job the API rejects does not remove it."""
     provider = mode_adapter_factory(KubernetesComputeProvider, mode=ComputeMode.KUBERNETES)
+    # Owner-approved change (review round 7, finding 1): a launch needs a verified cluster instance.
+    verified_connection(provider)
     provider._namespace_ready = True
     batch, core = MagicMock(), MagicMock()
     batch.create_namespaced_job.side_effect = RuntimeError("admission webhook denied the request")

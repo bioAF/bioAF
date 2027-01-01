@@ -30,3 +30,33 @@ def bind(provider, handle, cfg: Mapping[str, Any]):
     handle.config = frozen_config(dict(cfg))
     gke.client_instance = lambda: handle.instance
     return handle
+
+
+def verified_connection(provider, cfg: Mapping[str, Any] | None = None):
+    """The adapter's connection as a deployed installation has it (review round 7, finding 1): the stored settings
+    name the cluster by its endpoint and CA, and the cached client was built for exactly that cluster, so the real
+    ``GkeConnection.acquire`` reports a verified instance. Clients still come from the adapter's getters (which tests
+    patch). A settings reload keeps naming the same cluster and keeps the client. Returns the instance."""
+    from kubernetes import client
+
+    gke = provider._gke
+    settings = with_identity({**(provider._cluster_config or {}), **(cfg or {})})
+    provider._cluster_config = dict(settings)
+    fingerprint = gke._cluster_fingerprint(settings)
+    gke._entry = (client.ApiClient(client.Configuration(host=ENDPOINT)), fingerprint)
+
+    async def load_cluster_config(force: bool = False) -> dict:
+        # The stored settings: what the test put there, still naming the same cluster.
+        gke._cluster_config = with_identity(gke._cluster_config or {})
+        return gke._cluster_config
+
+    gke.load_cluster_config = load_cluster_config
+    acquire = gke.acquire
+
+    async def acquire_on_the_recorded_cluster(*args, **kwargs):
+        # A test that assigns settings later still has them name the recorded cluster.
+        gke._cluster_config = with_identity(gke._cluster_config or {})
+        return await acquire(*args, **kwargs)
+
+    gke.acquire = acquire_on_the_recorded_cluster
+    return GkeConnection.instance_of(*fingerprint)

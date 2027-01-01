@@ -32,6 +32,7 @@ from app.schemas.custom_pipeline import (
 )
 from app.services.custom_pipeline_service import CustomPipelineService
 from app.settings_contract import ComputeMode
+from tests.support.bound_cluster import verified_connection
 from tests.test_pipeline_runner_identity import (
     AWS_CONFIG,
     GCP_CONFIG,
@@ -134,6 +135,8 @@ async def test_the_same_launch_reaches_each_cluster_with_its_own_mechanics(
     storage = mode_adapter_factory(spec.storage, org_slug="t", mode=ComputeMode.KUBERNETES)
     storage._bucket_config = {"results_bucket_name": "bioaf-results-test", "raw_bucket_name": "bioaf-raw-test"}
     compute = mode_adapter_factory(KubernetesComputeProvider, mode=ComputeMode.KUBERNETES)
+    # Owner-approved change (review round 7, finding 1): a launch needs a verified cluster instance.
+    verified_connection(compute)
     compute._pod_identity_provider = spec.identity()
     compute._namespace_ready, compute._autoscaler_ready = False, True
     compute._cluster_config = dict(spec.config)

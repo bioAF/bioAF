@@ -11,6 +11,7 @@ gke_cluster_ca_cert) and a GCP access token from credential_injector
 
 import asyncio
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 import logging
 import os
 import shlex
@@ -503,6 +504,22 @@ def _collector_objects(handle, admission, manifests: dict):
         ),
     ]
     return objects
+
+
+_UNBOUND = object()  # a diagnostic read that bound no settings of its own
+
+
+@dataclass(frozen=True)
+class _RawBinding:
+    """One diagnostic operation's RAW destination: the storage adapter, the bucket and the cluster instance whose
+    settings named it (review round 7, finding 2). Every key the operation reads or writes resolves through it."""
+
+    storage: Any
+    bucket: str
+    instance: str | None
+
+    def uri(self, key: str) -> str:
+        return self.storage.build_uri(self.bucket, key)
 
 
 # The settings that name the cluster a reconcile pass writes to, and the identities and inputs its manifests carry:
@@ -1007,34 +1024,32 @@ class KubernetesComputeProvider(ComputeProvider):
             return KUBECTL_SETUP_GUIDE
 
     async def _acquire(
-        self, *, core: bool = False, batch: bool = False, rbac: bool = False, apps: bool = False, api: bool = False
-    ):
-        """This operation's clients from the shared connection (``GkeConnection.acquire``), all built from one
-        cached client, so an operation never mixes clients for two clusters across a refresh."""
-        return await self._gke.acquire(
-            None,
-            refresh=False,
-            core=self._get_k8s_core_client if core else None,
-            batch=self._get_k8s_batch_client if batch else None,
-            rbac=self._get_k8s_rbac_client if rbac else None,
-            apps=self._get_k8s_apps_client if apps else None,
-            api=self._gke.get_api_client if api else None,
-        )
-
-    async def _acquire_on(
         self,
-        handle,
         *,
+        on=None,
         core: bool = False,
         batch: bool = False,
         rbac: bool = False,
         apps: bool = False,
         api: bool = False,
     ):
-        """More clients for an operation bound to ``handle``: acquired against its cluster instance, so a client of
-        any other cluster is refused (``ClusterTargetMismatch``), and carrying the same configuration."""
+        """The one way this adapter gets clients (``GkeConnection.acquire``), all built from one cached client, so an
+        operation never mixes clients for two clusters across a refresh.
+
+        ``on``: the handle of the operation these clients serve. They are then acquired on its cluster instance, and
+        a connection now on another instance is refused (``ClusterTargetMismatch``). An operation whose handle has no
+        verified instance gets no further clients at all (review round 7, finding 1): an unknown target is never a
+        wildcard that any later client satisfies.
+        """
+        from app.adapters.kubernetes.connection import ClusterTargetMismatch
+
+        expected = None
+        if on is not None:
+            expected = getattr(on, "instance", None)
+            if not expected:
+                raise ClusterTargetMismatch("the operation's cluster instance is not verified; no client is acquired")
         return await self._gke.acquire(
-            getattr(handle, "instance", None),
+            expected,
             refresh=False,
             core=self._get_k8s_core_client if core else None,
             batch=self._get_k8s_batch_client if batch else None,
@@ -1273,19 +1288,20 @@ class KubernetesComputeProvider(ComputeProvider):
         """Whether the connection still reaches the cluster the operation's handle was bound to (review round 6,
         finding 1).
 
-        Reacquired on the bound instance through the connection (``GkeConnection.acquire``), which rebuilds a client
-        cache a settings refresh cleared: an empty cache alone is not a change of cluster, only a client of another
-        instance (or none buildable) is."""
+        Reacquired on the bound instance (``_acquire(on=...)``), which rebuilds a client cache a settings refresh
+        cleared: an empty cache alone is not a change of cluster, only a client of another instance (or none
+        buildable) is. A handle without a verified instance never still targets anything (review round 7, finding 1).
+        """
         from app.adapters.kubernetes.connection import ClusterTargetMismatch
 
         bound = getattr(handle, "instance", None)
-        if bound is None:
-            return True
+        if not bound:
+            return False
         cached = self._gke.client_instance()
         if cached is not None:
             return cached == bound
         try:
-            await self._gke.acquire(bound, refresh=False)
+            await self._acquire(on=handle)
         except ClusterTargetMismatch:
             return False
         return True
@@ -1624,7 +1640,7 @@ class KubernetesComputeProvider(ComputeProvider):
             # The same bound target as deploy and update: one handle, verified to be this configuration's cluster
             # before anything is written; no configuration reload here.
             # Within a launch, the autoscaler's clients are acquired on the launch's cluster instance.
-            given = await self._acquire_on(launch, **_COMPONENT_CLIENTS) if launch is not None else None
+            given = await self._acquire(on=launch, **_COMPONENT_CLIENTS) if launch is not None else None
             target = _BoundTarget(self, cfg, handle=given)
             result = await self._reconcile_autoscaler(cfg, target=target)
             if target.handle is not None and not await self._still_targets(target.handle):
@@ -1659,9 +1675,7 @@ class KubernetesComputeProvider(ComputeProvider):
 
         if handle is None:
             # ``on``: an operation's handle (a launch); the clients are acquired on its cluster instance.
-            handle = await (
-                self._acquire_on(on, core=True, rbac=True) if on is not None else self._acquire(core=True, rbac=True)
-            )
+            handle = await self._acquire(on=on, core=True, rbac=True)
         core_v1, rbac_v1 = handle.core, handle.rbac
 
         # Check if namespace already exists
@@ -2786,6 +2800,14 @@ class KubernetesComputeProvider(ComputeProvider):
         # namespace, the autoscaler repair, the launch authority and the Job itself all use this handle and its own
         # configuration, never clients or settings resolved again after a refresh.
         handle = await self._acquire(batch=True, api=on_eks)
+        if not getattr(handle, "instance", None):
+            # Positive identity before any launch effect (review round 7, finding 1): the namespace, the runner
+            # binding, the autoscaler repair, credentials, Secrets and the Job all need a verified cluster instance
+            # (an endpoint and CA the connection recognizes), as managed writes do.
+            raise PipelineRunnerIdentityError(
+                "The pipeline cluster could not be identified (its endpoint and CA are not recorded), so nothing was "
+                "prepared or submitted. Check the compute deployment, then retry."
+            )
         cfg = dict(getattr(handle, "config", None) or self._cluster_config or {})
         runner_role_arn = cfg.get("pipeline_runner_role_arn", "")
         pipeline_runner_identity = self._pipeline_runner_identity(on_eks, cfg)
@@ -2794,7 +2816,7 @@ class KubernetesComputeProvider(ComputeProvider):
         if on_eks:
             # Checked on every launch, cached namespace or not: the binding the pod gets is the one
             # on the service account when the Job is created.
-            runner = await self._acquire_on(handle, core=True)
+            runner = await self._acquire(on=handle, core=True)
             await k8s_call(self._require_runner_binding, namespace, pipeline_runner_identity, runner.core)
 
         # On EKS, make sure the Cluster Autoscaler is running before the head pod
@@ -2814,7 +2836,7 @@ class KubernetesComputeProvider(ComputeProvider):
             has_gcs_secret = False
             if credential_source == "service_account_key" and sa_key:
                 # Refused when the connection left the launch's cluster (review round 3, finding 2).
-                staging = await self._acquire_on(handle, core=True)
+                staging = await self._acquire(on=handle, core=True)
                 has_gcs_secret = await k8s_call(
                     self._ensure_gcs_secret, namespace, credential_source, sa_key, staging.core
                 )
@@ -2851,7 +2873,7 @@ class KubernetesComputeProvider(ComputeProvider):
         # Custom pipeline: SSH key secret for its init steps (e.g., git clone).
         # Created before the Job; a Job the API then rejects leaves it behind.
         if isinstance(spec, CustomCommandJobSpec) and spec.ssh_private_key:
-            staging = await self._acquire_on(handle, core=True)  # refused when the connection left the launch's cluster
+            staging = await self._acquire(on=handle, core=True)  # refused when the connection left the launch's cluster
             await k8s_call(self._ensure_ssh_key_secret, namespace, spec.run_id, spec.ssh_private_key, staging.core)
 
         # The stage container runs the storage backend's CLI image (CopyStager seam);
@@ -3193,16 +3215,30 @@ class KubernetesComputeProvider(ComputeProvider):
     # ``run_diagnostics_layout`` and are read and written through the selected storage adapter,
     # so GKE and EKS share one path and no Google client is built on EKS.
 
-    def _raw_bucket(self) -> str | None:
-        return raw_bucket_from_config(self._cluster_config or {})
-
-    def _raw_uri(self, key: str) -> str | None:
-        bucket = self._raw_bucket()
-        if bucket is None:
-            return None
+    def _raw_binding(self, settings: Mapping[str, Any]) -> _RawBinding | None:
+        """The RAW destination ``settings`` name, bound once for one diagnostic operation (review round 7, finding 2):
+        the storage adapter, the bucket and the cluster instance the same settings name. None without a RAW bucket."""
         from app.adapters.registry import get_storage_adapter
 
-        return get_storage_adapter().build_uri(bucket, key)
+        bucket = raw_bucket_from_config(dict(settings))
+        if bucket is None:
+            return None
+        instance = self._gke.instance_of(*self._gke._cluster_fingerprint(dict(settings)))
+        return _RawBinding(storage=get_storage_adapter(), bucket=bucket, instance=instance)
+
+    async def _bind_raw(self) -> _RawBinding | None:
+        """This operation's RAW binding from freshly read settings; None when they cannot be read or name no bucket."""
+        from app.adapters.kubernetes.connection import frozen_config
+
+        if not await self._fresh_settings():
+            return None
+        return self._raw_binding(frozen_config(self._cluster_config))
+
+    async def _raw_still_bound(self, raw: _RawBinding) -> bool:
+        """Whether the stored settings, read again, still name ``raw``'s bucket and cluster: checked right before a
+        write, so a capture never lands in a bucket another cluster's settings name (review round 7, finding 2)."""
+        now = await self._bind_raw()
+        return now is not None and (now.bucket, now.instance) == (raw.bucket, raw.instance)
 
     async def _fresh_settings(self) -> bool:
         """Reload the cluster settings (the one RAW source). False when they cannot be read."""
@@ -3216,21 +3252,17 @@ class KubernetesComputeProvider(ComputeProvider):
     async def _read_retained(
         self, key_for, job_id: str, *, strict: bool = False, launch_id: str | None = None
     ) -> RetainedText:
-        # The same freshly loaded setting the launch and the capture use (one RAW source).
-        if not await self._fresh_settings():
+        # One RAW binding for the read (review round 7, finding 2), from freshly loaded settings.
+        raw = await self._bind_raw()
+        if raw is None:
             return RetainedText(RetainedOutcome.UNAVAILABLE)
         try:
-            uri = self._raw_uri(key_for(job_id, launch_id))
+            uri = raw.uri(key_for(job_id, launch_id))
         except ValueError:
             return RetainedText(RetainedOutcome.UNAVAILABLE)
-        if uri is None:
-            return RetainedText(RetainedOutcome.UNAVAILABLE)
-        from app.adapters.registry import get_storage_adapter
         from app.adapters.storage import retained_text
 
-        return await read_retained_text(
-            get_storage_adapter(), uri, max_bytes=retained_text.DIAGNOSTIC_MAX_BYTES, strict=strict
-        )
+        return await read_retained_text(raw.storage, uri, max_bytes=retained_text.DIAGNOSTIC_MAX_BYTES, strict=strict)
 
     async def _head_pod(
         self, job_id: str, namespace: str, run_id: int | None, job_uid: str | None = None, *, handle=None
@@ -3318,8 +3350,12 @@ class KubernetesComputeProvider(ComputeProvider):
 
         head = None
         config: Mapping[str, Any] | None = None
-        if await self._fresh_settings():
+        raw: _RawBinding | None = None
+        bound = await self._fresh_settings()
+        if bound:
             settings = frozen_config(self._cluster_config)
+            # The saved copy is read from the RAW destination this same snapshot names (review round 7, finding 2).
+            raw = self._raw_binding(settings)
             instance = self._gke.instance_of(*self._gke._cluster_fingerprint(settings))
             config = settings
             try:
@@ -3360,7 +3396,11 @@ class KubernetesComputeProvider(ComputeProvider):
             if cloud_logs:
                 return cloud_logs
 
-        saved = await self._read_saved_log(job_id, run_id, job_uid, launch_id)
+        saved = (
+            await self._read_saved_log(job_id, run_id, job_uid, launch_id, raw=raw)
+            if bound
+            else await self._read_saved_log(job_id, run_id, job_uid, launch_id)
+        )
         if saved is not None:
             return saved
 
@@ -3385,19 +3425,29 @@ class KubernetesComputeProvider(ComputeProvider):
         object there is preserved and the save reports False.
         """
         namespace = namespace or "bioaf-pipelines"
-        # The destination comes from the settings as they are now: refreshed first, and resolved
-        # again right before the write, so a changed RAW setting is never written to the old bucket
-        # (follow-up review finding 4). Settings that cannot be read write nothing.
-        if not await self._fresh_settings():
-            return False
+        # One binding for the whole capture (review round 7, finding 2): the settings are read once, and the RAW
+        # destination (storage, bucket) and the cluster they name are bound together. The head pod is looked up only
+        # on a client of that cluster. Right before the write the settings are read again and must still name the
+        # same bucket and cluster; otherwise (or when they cannot be read) nothing is written.
         try:
             pipeline_log_key(job_id, launch_id)
         except ValueError:
             return False
-        if self._raw_bucket() is None:
+        raw = await self._bind_raw()
+        if raw is None:
             return False
         try:
-            head = await self._head_pod(job_id, namespace, run_id, job_uid)
+            handle = await self._acquire(core=True, batch=run_id is not None)
+        except Exception as exc:
+            logger.warning(
+                "No cluster client for job %s (error_type=%s); its log is not saved", job_id, type(exc).__name__
+            )
+            return False
+        if getattr(handle, "instance", None) != raw.instance:
+            logger.warning("The cluster client for job %s reaches another cluster; its log is not saved", job_id)
+            return False
+        try:
+            head = await self._head_pod(job_id, namespace, run_id, job_uid, handle=handle)
         except _JobIdentityMismatch:
             logger.warning("Job %s does not belong to run %s; its log is not saved", job_id, run_id)
             return False
@@ -3406,13 +3456,7 @@ class KubernetesComputeProvider(ComputeProvider):
         logs = await self._read_head_log(head[0], head[1], namespace)
         if not logs:
             return False
-        if not await self._fresh_settings():
-            return False
-        uri = self._raw_uri(pipeline_log_key(job_id, launch_id))
-        if uri is None:
-            return False
-
-        from app.adapters.registry import get_storage_adapter
+        uri = raw.uri(pipeline_log_key(job_id, launch_id))
 
         # The saved log records the launch it came from, so a later run that reuses the run id and
         # Job name can never be shown it (review finding 1).
@@ -3421,24 +3465,23 @@ class KubernetesComputeProvider(ComputeProvider):
         if metadata is not None:
             # The report and trace Nextflow wrote for this launch (it wrote them before the pod
             # ended), so later reads serve exactly those versions or refuse (follow-up finding 1).
-            metadata.update(await self._artifact_versions(job_id, launch_id))
-        outcome = await save_retained_text(get_storage_adapter(), uri, logs.encode("utf-8"), metadata=metadata)
+            metadata.update(await self._artifact_versions(raw, job_id, launch_id))
+        if not await self._raw_still_bound(raw):
+            logger.warning("The RAW settings for job %s changed during its capture; its log is not saved", job_id)
+            return False
+        outcome = await save_retained_text(raw.storage, uri, logs.encode("utf-8"), metadata=metadata)
         logger.info("Pipeline log capture for job %s: %s", job_id, outcome.value)
         return outcome.retained
 
-    async def _artifact_versions(self, job_id: str, launch_id: str | None = None) -> dict[str, str]:
-        """``bioaf-{report,trace}-version`` / ``-size`` for the objects now at this Job's keys;
-        ``absent`` when there is none. An object that cannot be checked records nothing for it."""
-        from app.adapters.registry import get_storage_adapter
-
-        storage = get_storage_adapter()
+    async def _artifact_versions(self, raw: _RawBinding, job_id: str, launch_id: str | None = None) -> dict[str, str]:
+        """``bioaf-{report,trace}-version`` / ``-size`` for the objects now at this Job's keys in the capture's own
+        RAW binding (both in one bucket); ``absent`` when there is none. An object that cannot be checked records
+        ``unchecked``."""
         recorded: dict[str, str] = {}
         for name, key_for in (("report", report_key), ("trace", trace_key)):
-            uri = self._raw_uri(key_for(job_id, launch_id))
-            if uri is None:
-                continue
+            uri = raw.uri(key_for(job_id, launch_id))
             try:
-                identity = await storage.object_identity(uri)
+                identity = await raw.storage.object_identity(uri)
             except StorageObjectNotFound:
                 recorded[f"bioaf-{name}-version"] = "absent"
                 continue
@@ -3453,25 +3496,31 @@ class KubernetesComputeProvider(ComputeProvider):
         return recorded
 
     async def _read_saved_log(
-        self, job_id: str, run_id: int | None, job_uid: str | None, launch_id: str | None = None
+        self,
+        job_id: str,
+        run_id: int | None,
+        job_uid: str | None,
+        launch_id: str | None = None,
+        *,
+        raw: _RawBinding | None | object = _UNBOUND,
     ) -> str | None:
         """The saved head pod log when it is readable and belongs to this launch, else None.
 
         A log saved by this release records its launch (``bioaf-job-uid``, ``bioaf-run-id``). A run
         with a recorded Job UID reads only a log of that UID. A run launched before UIDs were
         recorded reads a log of its own run id, or a log saved before launches were recorded.
+        ``raw``: the diagnostic operation's RAW binding (review round 7, finding 2), None when its settings name no
+        RAW bucket; an operation that bound no settings passes none, and the read binds its own from a fresh read.
         """
-        if not await self._fresh_settings():
+        if raw is _UNBOUND:
+            raw = await self._bind_raw()
+        if not isinstance(raw, _RawBinding):
             return None
         try:
-            uri = self._raw_uri(pipeline_log_key(job_id, launch_id))
+            uri = raw.uri(pipeline_log_key(job_id, launch_id))
         except ValueError:
             return None
-        if uri is None:
-            return None
-        from app.adapters.registry import get_storage_adapter
-
-        saved = await read_retained_object(get_storage_adapter(), uri)
+        saved = await read_retained_object(raw.storage, uri)
         if saved.outcome is not RetainedOutcome.FOUND:
             return None
         if not saved_log_belongs(saved.metadata, run_id, job_uid):

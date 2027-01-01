@@ -142,7 +142,17 @@ class TestOutOfClusterAuth:
         mock_job.metadata.name = "bioaf-pipeline-99"
         mock_batch.create_namespaced_job.return_value = mock_job
 
-        with patch.object(adapter_k8s_mode, "_get_k8s_batch_client", return_value=mock_batch):
+        # Owner-approved change (review round 7, finding 1): the launch's cluster is the one platform_config records
+        # (its endpoint and CA), reached through an out-of-cluster client built from those settings.
+        adapter_k8s_mode._cluster_config = dict(platform_config)
+        with (
+            patch("app.adapters.kubernetes.connection.config.load_incluster_config", side_effect=Exception("outside")),
+            patch(
+                "app.adapters.kubernetes.connection.GkeConnection.build_out_of_cluster_client", return_value=MagicMock()
+            ),
+            patch.object(adapter_k8s_mode, "_read_gcp_credentials", AsyncMock(return_value=("vm_default", ""))),
+            patch.object(adapter_k8s_mode, "_get_k8s_batch_client", return_value=mock_batch),
+        ):
             result = await adapter_k8s_mode._k8s_submit_job(
                 {
                     "run_id": 99,

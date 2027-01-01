@@ -24,6 +24,7 @@ from app.adapters.compute.kubernetes import KubernetesComputeProvider
 from app.adapters.storage.gcs import GcsStorageProvider
 from app.adapters.storage.s3 import S3StorageProvider
 from app.settings_contract import ComputeMode
+from tests.support.bound_cluster import verified_connection
 
 GOLDENS = Path(__file__).parent / "fixtures" / "k8s_manifests"
 FROZEN_LAUNCH_UUID = uuid.UUID("0123456789abcdef0123456789abcdef")
@@ -186,6 +187,8 @@ async def submit(build, name: str, spec: dict, config: dict, creds: tuple[str, s
     provider._namespace_ready = True
     provider._autoscaler_ready = True
     provider._cluster_config = dict(config)
+    # Owner-approved change (review round 7, finding 1): a launch needs a verified cluster instance.
+    verified_connection(provider)
 
     batch, core = MagicMock(), MagicMock()
     core.read_namespaced_secret.side_effect = ApiException(status=404)

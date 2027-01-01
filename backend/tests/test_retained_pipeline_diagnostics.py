@@ -765,3 +765,88 @@ async def test_a_run_from_before_launch_ids_keeps_the_run_id_selector(cloud, mod
     result = await adapter.get_task_scheduling(RUN_ID, "bioaf-pipelines")
     assert result["unschedulable"] == 1
     assert tasks.selectors == [f"bioaf.io/run-id={RUN_ID}"]
+
+
+# --- Review round 7, finding 2: one RAW binding per diagnostic operation ---------------------------------------
+
+
+@pytest.mark.parametrize("operation", ["capture", "versions", "legacy_read"])
+@pytest.mark.parametrize("swap", [False, True], ids=["stable", "changed-settings"])
+async def test_a_raw_destination_never_follows_another_clusters_settings(cloud, mode_adapter_factory, operation, swap):
+    """Through both storage adapters: the stored settings move from cluster A to cluster B while a capture reads its
+    log or checks its artifacts, or while a legacy run's log is looked up. Nothing is written to or read from B's
+    bucket; with stable settings the capture and the read use A's bucket as before."""
+    from unittest.mock import AsyncMock
+
+    from app.adapters.compute import kubernetes as k8s
+    from app.adapters.kubernetes.connection import ClusterHandle
+
+    provider = mode_adapter_factory(KubernetesComputeProvider, mode=ComputeMode.KUBERNETES)
+    api = _Cluster(logs=b"cluster-A")
+    a, b = [
+        {
+            "gke_cluster_name": name,
+            "gke_cluster_endpoint": f"https://{name}.invalid",
+            "gke_cluster_ca_cert": f"ca-{name}",
+            "raw_bucket_name": f"bioaf-raw-{name}",
+        }
+        for name in ("a", "b")
+    ]
+    current = [a]
+
+    async def refresh():
+        provider._cluster_config = dict(current[0])
+
+    provider._ensure_cluster_config_fresh = refresh
+    provider._acquire = AsyncMock(
+        return_value=ClusterHandle(
+            instance=provider._gke.instance_of(a["gke_cluster_endpoint"], a["gke_cluster_ca_cert"]),
+            config=dict(a),
+            core=api.core,
+            batch=api.batch,
+        )
+    )
+    provider._retained_log_source = lambda: None  # the optional cloud log source is off
+    launch_id = None if operation == "legacy_read" else "a" * 32
+    key = k8s.pipeline_log_key(JOB, launch_id)
+    if operation == "legacy_read":
+
+        def removed(**_kwargs):
+            if swap:
+                current[0] = b
+            raise ApiException(status=404)
+
+        api.batch.read_namespaced_job.side_effect = removed
+        cloud.fake.put(a["raw_bucket_name"], key, b"cluster-A")
+        cloud.fake.put(b["raw_bucket_name"], key, b"cluster-B")
+        shown = await provider.get_job_logs(JOB, run_id=RUN_ID)
+        assert api.batch.read_namespaced_job.called
+        assert shown == "cluster-A"
+        return
+    probes = []
+    identity = cloud.storage.object_identity
+
+    async def probe(uri):
+        probes.append(uri)
+        if operation == "versions" and swap and uri.endswith("/report.html"):
+            current[0] = b
+            await refresh()  # another operation refreshes the shared settings while this check is in flight
+        return await identity(uri)
+
+    cloud.storage.object_identity = probe
+
+    def read_log(**kwargs):
+        if swap and operation == "capture":
+            current[0] = b
+        return api._read_log(**kwargs)
+
+    api.core.read_namespaced_pod_log.side_effect = read_log
+    saved = await provider.persist_job_logs(JOB, run_id=RUN_ID, job_uid=JOB_UID, launch_id=launch_id)
+    assert api.log_reads
+    assert (b["raw_bucket_name"], key) not in cloud.fake.objects
+    assert not any(b["raw_bucket_name"] in uri for uri in probes), probes
+    if swap:
+        assert saved is False and (a["raw_bucket_name"], key) not in cloud.fake.objects
+    else:
+        assert saved is True and cloud.fake.objects[(a["raw_bucket_name"], key)].data == b"cluster-A"
+        assert [uri.rsplit("/", 1)[-1] for uri in probes] == ["report.html", "trace.tsv"]

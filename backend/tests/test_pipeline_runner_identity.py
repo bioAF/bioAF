@@ -25,6 +25,7 @@ from app.adapters.pod_identity.gcp import GkePodIdentityProvider
 from app.adapters.storage.gcs import GcsStorageProvider
 from app.adapters.storage.s3 import S3StorageProvider
 from app.settings_contract import ComputeMode
+from tests.support.bound_cluster import verified_connection
 
 ROLE = "arn:aws:iam::123456789012:role/bioaf-pipeline-runner"
 OTHER_ROLE = "arn:aws:iam::123456789012:role/bioaf-somebody-else"
@@ -163,6 +164,8 @@ async def _submit(
     provider._namespace_ready = namespace_ready
     provider._autoscaler_ready = True
     provider._cluster_config = dict(config)
+    # Owner-approved change (review round 7, finding 1): a launch needs a verified cluster instance.
+    verified_connection(provider)
     storage = build(S3StorageProvider if cloud == "eks" else GcsStorageProvider, mode=ComputeMode.KUBERNETES)
     credentials = AsyncMock(return_value=creds)
 
