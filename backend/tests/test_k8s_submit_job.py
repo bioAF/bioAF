@@ -171,7 +171,10 @@ class TestSubmitJobUniqueJobName:
             "sample_sheet": "sample,fastq_1\nS1,gs://bucket/R1.fastq.gz\n",
         }
 
-        async def _fake_read_creds() -> tuple[str, str]:
+        # Owner-approved change (review round 6, finding 5): the credential read is bound to the launch's cluster
+        # handle (key_secret.staging_config); the double requires it.
+        async def _fake_read_creds(handle) -> tuple[str, str]:
+            assert handle is not None
             return "service_account_key", "{}"
 
         async def _fake_refresh() -> None:

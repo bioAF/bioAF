@@ -1117,6 +1117,61 @@ def test_no_shared_logging_owner_names_a_provider():
     assert not found, f"a shared logging owner names a provider (move the mechanics behind the BAL): {found}"
 
 
+@pytest.mark.asyncio
+async def test_live_and_retained_reads_share_one_immutable_settings_snapshot(monkeypatch):
+    """Review round 6, finding 5: a diagnostic read loads the settings once, before any client, and the retained
+    fallback reads that snapshot (read-only) even when the loaded settings are replaced during the live lookup."""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from app.adapters.compute import kubernetes as k8s
+    from tests.support.bound_cluster import bind, with_identity
+
+    provider = k8s.KubernetesComputeProvider()
+    provider._cluster_config = with_identity(
+        {"gcp_project_id": "project-a", "gke_cluster_name": "a", "gke_cluster_location": "us-west1-a"}
+    )
+    loads = []
+
+    async def fresh():
+        loads.append(dict(provider._cluster_config))
+        return True
+
+    async def head(*_args, **_kwargs):
+        # A reload during the live lookup replaces the loaded settings with another project.
+        provider._cluster_config = dict(provider._cluster_config, gcp_project_id="project-b")
+        return None
+
+    monkeypatch.setattr("app.platform.cloud_provider.backend_for", lambda seam: "gke")
+    monkeypatch.setattr(provider, "_fresh_settings", fresh)
+    monkeypatch.setattr(
+        provider, "_acquire", AsyncMock(return_value=bind(provider, SimpleNamespace(), provider._cluster_config))
+    )
+    monkeypatch.setattr(provider, "_head_pod", head)
+    monkeypatch.setattr(provider, "_read_saved_log", AsyncMock(return_value="saved"))
+    bindings = []
+    bind_retained = provider._bind_retained
+
+    def spy(launch, config):
+        bindings.append(bind_retained(launch, config))
+        return bindings[-1]
+
+    monkeypatch.setattr(provider, "_bind_retained", spy)
+    source = provider._retained_log_source()
+    destinations = []
+
+    def entries(config, scope, *args, **kwargs):
+        destinations.append(scope.destination)
+        return iter(())
+
+    monkeypatch.setattr(source, "prepare", AsyncMock(return_value=None))
+    monkeypatch.setattr(source, "entries", entries)
+    assert await provider._k8s_get_job_logs("head", run_id=5, job_uid="job-uid") == "saved"
+    assert len(loads) == 1 and destinations == ["project-a"]
+    with pytest.raises(TypeError):
+        bindings[0].config["gcp_project_id"] = "project-c"
+
+
 def test_a_retained_read_binds_its_source_configuration_and_scope_in_one_place():
     """Review round 2, finding 2: only ``_bind_retained`` reads the installation's configuration or selects the
     source; acquisition and the worker use the binding, and the sources take their destination from the scope."""
@@ -1127,7 +1182,9 @@ def test_a_retained_read_binds_its_source_configuration_and_scope_in_one_place()
         assert "_cluster_config" not in readers[name], name
         assert "_retained_log_source" not in readers[name], name
         assert "scope(" not in readers[name], name
-    assert "_cluster_config" in readers["_bind_retained"] and "scope(" in readers["_bind_retained"]
+    # Owner-approved change (review round 6, finding 5): ``_bind_retained`` no longer looks the configuration up; it
+    # binds the diagnostic operation's one snapshot (proved by behavior in the test below), and selects the scope.
+    assert "scope(" in readers["_bind_retained"]
     for rel in ("app/adapters/compute/retained_logs_eks.py", "app/adapters/compute/retained_logs_gke.py"):
         entries = _function_sources((root / rel).read_text(), ("entries",))["entries"]
         assert "scope.destination" in entries, rel

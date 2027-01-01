@@ -34,7 +34,7 @@ from app.exceptions import (
     ConnectionUnavailableError,
 )
 from app.platform.shell_args import shell_join
-from app.adapters.compute.head_pod import HEAD_CONTAINER, controlling_job
+from app.adapters.compute.head_pod import HEAD_CONTAINER, is_head_of
 
 logger = logging.getLogger("bioaf.adapters.kubernetes.exec_access")
 
@@ -317,9 +317,9 @@ def _not_started(what: str) -> ConnectionUnavailableError:
     return _unavailable(f"{what} has not started running in the cluster yet.", "container_starting")
 
 
-def _owned_by(pod, uid: str) -> bool:
-    """Whether the Job ``uid`` is the pod's one controlling Job (the head pod rule, ``head_pod.controlling_job``)."""
-    return (controlling_job(pod.metadata.owner_references or []) or ("", ""))[1] == uid
+def _owned_by(pod, job_name: str, uid: str) -> bool:
+    """Whether the pod is the head pod of the Job ``job_name``/``uid`` (the one head pod rule, ``head_pod.is_head_of``)."""
+    return is_head_of(pod.metadata, job_name, uid)
 
 
 class _Deadline:
@@ -347,7 +347,7 @@ def _resolve_pipeline_head(core, batch, target: ConnectionTarget, namespace: str
     pods = core.list_namespaced_pod(
         namespace=namespace, label_selector=f"job-name={target.provider_ref}", _request_timeout=deadline.remaining()
     ).items
-    owned = [p for p in pods if _owned_by(p, meta.uid) and not p.metadata.deletion_timestamp]
+    owned = [p for p in pods if _owned_by(p, target.provider_ref, meta.uid) and not p.metadata.deletion_timestamp]
     eligible = [p for p in owned if _container_running(p, PIPELINE_CONTAINER)]
     if not eligible:
         if any(_container_starting(p, PIPELINE_CONTAINER) for p in owned):

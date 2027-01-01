@@ -143,8 +143,12 @@ async def test_a_read_cancelled_during_its_first_request_requests_no_further_pag
         patch("app.platform.cloud_provider.backend_for", return_value="gke"),
     ):
         task = asyncio.ensure_future(provider._k8s_get_job_logs(JOB, run_id=9, job_uid=UID))
-        while simulated.fetched == 0:
+        # Bounded (owner-approved, review round 6, finding 5): a request that never starts fails, never hangs.
+        for _ in range(500):
+            if simulated.fetched or task.done():
+                break
             await asyncio.sleep(0.01)
+        assert simulated.fetched == 1, "the retained read never started its first request"
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task

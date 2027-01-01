@@ -197,10 +197,16 @@ async def _logs_with_head(receiver, pod_uid: str, *, saved: str = DISTINCT) -> s
     """The head pod still exists (its UID observed) but its own log cannot be read, so the retained read runs."""
     from types import SimpleNamespace
 
+    from tests.support.bound_cluster import bind, with_identity
+
     provider = KubernetesComputeProvider()
-    provider._cluster_config = dict(CFG)
+    provider._cluster_config = with_identity(CFG)
     pod = SimpleNamespace(metadata=SimpleNamespace(uid=pod_uid, name=POD), status=None)
+    # Owner-approved change (review round 6, finding 5): the live lookup has a cluster client bound to the
+    # configured cluster (without one no head pod is observed, and the read is not constrained by its UID).
+    handle = bind(provider, SimpleNamespace(), provider._cluster_config)
     with (
+        patch.object(provider, "_acquire", AsyncMock(return_value=handle)),
         patch.object(provider, "_head_pod", AsyncMock(return_value=(object(), pod, UID))),
         patch.object(provider, "_read_head_log", AsyncMock(return_value=None)),
         patch.object(provider, "_read_saved_log", AsyncMock(return_value=saved)),

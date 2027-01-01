@@ -20,7 +20,10 @@ def adapter(mode_adapter_factory, monkeypatch):
     sa_key = '{"type": "service_account", "project_id": "test"}'
     provider._cluster_config = {"gcp_service_account_key": sa_key}
 
-    async def _fake_read_creds() -> tuple[str, str]:
+    # Owner-approved change (review round 6, finding 5): the credential read is bound to the launch's cluster
+    # handle (key_secret.staging_config); the double requires it.
+    async def _fake_read_creds(handle) -> tuple[str, str]:
+        assert handle is not None
         return "service_account_key", sa_key
 
     monkeypatch.setattr(provider, "_read_gcp_credentials", _fake_read_creds)

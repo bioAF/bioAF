@@ -10,12 +10,13 @@ gke_cluster_ca_cert) and a GCP access token from credential_injector
 """
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 import logging
 import os
 import shlex
 import threading
 from types import MappingProxyType, SimpleNamespace
+from typing import Any
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -166,16 +167,16 @@ def _select_head_pod(pods, job_uid: str | None, job_id: str):
     """The one head pod a diagnostic may attribute to the Job, or None.
 
     With the verified Job UID, only pods that Job controls count, by the one head pod rule
-    (``head_pod.controlling_job``: a single controlling Job with a nonempty name and UID); two candidate pods are
+    (``head_pod.is_head_of``: that Job, by name and UID, is the single controller, and the pod has a name and UID); two
+    candidate pods are
     ambiguous and neither is used (shared by the live log read, the capture and status polling).
     """
-    from app.adapters.compute.head_pod import controlling_job
+    from app.adapters.compute.head_pod import is_head_of
 
     candidates = list(pods)
     if job_uid is not None:
-        candidates = [
-            p for p in candidates if (controlling_job(p.metadata.owner_references or []) or ("", ""))[1] == job_uid
-        ]
+        # The complete expected identity (review round 5, finding 6): the Job's name and UID, and the pod's own.
+        candidates = [p for p in candidates if is_head_of(p.metadata, job_id, job_uid)]
     if len(candidates) > 1:
         logger.warning("More than one pod claims job %s; none is attributed", job_id)
         return None
@@ -269,6 +270,16 @@ def _verified_binding(admission) -> str:
     return uid if isinstance(uid, str) else ""
 
 
+def _remaining(deadline: float) -> float:
+    """Seconds left before ``deadline`` (``time.monotonic()``); zero or less once it has passed."""
+    return deadline - time.monotonic()
+
+
+def _bounded_timeout(left: float) -> tuple[float, float]:
+    """A request's (connect, read) timeout within the ``left`` seconds of its operation's budget."""
+    return (min(10.0, left), min(30.0, left))
+
+
 def _job_probe_client(handle, user: str):
     """A BatchV1Api on a private client of the handle's own cluster (``private_client``: the connection's request
     policy; review round 4, finding 8), impersonating ``user`` (a non-launcher), for the Job enforcement probe. The
@@ -332,17 +343,29 @@ def _policy_enforced(handle, namespace: str) -> bool:
     jobs = _job_probe_client(handle, runner)
     deadline = time.monotonic() + LOG_COLLECTOR_ENFORCEMENT_SECONDS
     try:
-        while True:
+        # Evidence counts only within the deadline (review round 5, finding 7): no request starts once it has passed,
+        # each is bounded by what remains, and an answer that arrives after it is not accepted.
+        while (left := _remaining(deadline)) > 0:
             pod_refused = refused(
-                lambda: handle.core.create_namespaced_pod(namespace, probe, dry_run="All", _request_timeout=(10, 30))
+                lambda: handle.core.create_namespaced_pod(
+                    namespace, probe, dry_run="All", _request_timeout=_bounded_timeout(left)
+                )
             )
-            if pod_refused and refused(
-                lambda: jobs.create_namespaced_job(namespace, job, dry_run="All", _request_timeout=(10, 30))
-            ):
-                return True
-            if time.monotonic() >= deadline:
+            if _remaining(deadline) <= 0:
                 return False
-            time.sleep(LOG_COLLECTOR_POLL_SECONDS)
+            if pod_refused:
+                left = _remaining(deadline)
+                job_refused = refused(
+                    lambda: jobs.create_namespaced_job(
+                        namespace, job, dry_run="All", _request_timeout=_bounded_timeout(left)
+                    )
+                )
+                if _remaining(deadline) <= 0:
+                    return False
+                if job_refused:
+                    return True
+            time.sleep(min(LOG_COLLECTOR_POLL_SECONDS, max(0.0, _remaining(deadline))))
+        return False
     finally:
         close = getattr(getattr(jobs, "api_client", None), "close", None)
         if callable(close):
@@ -522,9 +545,16 @@ class _BoundTarget:
             handle = self._given or await self._provider._acquire(**_COMPONENT_CLIENTS)
             gke = self._provider._gke
             bound = getattr(handle, "config", None) or {}
-            if getattr(handle, "instance", None) != gke.instance_of(*gke._cluster_fingerprint(self._cfg)) or (
-                bound
-                and any(
+            instance = getattr(handle, "instance", None)
+            # Positive evidence only (review round 5, finding 3): a handle with no instance, a configuration naming no
+            # instance, or a handle without its own configuration is never taken for the configured cluster. bioAF's
+            # backend reaches a cluster from outside it, so a connection without an endpoint and CA is not supported
+            # for managed writes.
+            if (
+                not instance
+                or not bound
+                or instance != gke.instance_of(*gke._cluster_fingerprint(self._cfg))
+                or any(
                     _configured_value(bound.get(key)) != _configured_value(self._cfg.get(key)) for key in _TARGET_KEYS
                 )
             ):
@@ -1225,7 +1255,7 @@ class KubernetesComputeProvider(ComputeProvider):
             await self._reconcile_autoscaler(cfg, target=target),
             await self._reconcile_workload_log_collector(cfg, target=target),
         ]
-        if target.handle is not None and not self._still_targets(target.handle):
+        if target.handle is not None and not await self._still_targets(target.handle):
             return [
                 ClusterComponentResult(
                     component=r.component,
@@ -1239,10 +1269,26 @@ class KubernetesComputeProvider(ComputeProvider):
             ]
         return results
 
-    def _still_targets(self, handle) -> bool:
-        """Whether the connection still targets the cluster the pass's handle was bound to."""
+    async def _still_targets(self, handle) -> bool:
+        """Whether the connection still reaches the cluster the operation's handle was bound to (review round 6,
+        finding 1).
+
+        Reacquired on the bound instance through the connection (``GkeConnection.acquire``), which rebuilds a client
+        cache a settings refresh cleared: an empty cache alone is not a change of cluster, only a client of another
+        instance (or none buildable) is."""
+        from app.adapters.kubernetes.connection import ClusterTargetMismatch
+
         bound = getattr(handle, "instance", None)
-        return bound is None or self._gke.client_instance() == bound
+        if bound is None:
+            return True
+        cached = self._gke.client_instance()
+        if cached is not None:
+            return cached == bound
+        try:
+            await self._gke.acquire(bound, refresh=False)
+        except ClusterTargetMismatch:
+            return False
+        return True
 
     async def _reconcile_workload_log_collector(self, cfg: dict, *, target: _BoundTarget) -> ClusterComponentResult:
         """Bring the EKS workload log collector to this release; GKE collects container output natively.
@@ -1332,8 +1378,16 @@ class KubernetesComputeProvider(ComputeProvider):
         from app.adapters.compute import log_collector as lc
 
         deadline = time.monotonic() + LOG_COLLECTOR_ROLLOUT_SECONDS
-        while True:
-            ds = await k8s_call(handle.apps.read_namespaced_daemon_set, name=lc.NAME, namespace=lc.NAMESPACE)
+        want = ready = 0
+        # Readiness counts only within the deadline (review round 5, finding 7): each read is bounded by what remains
+        # and a read that answers after it is not accepted; the incomplete state is kept for the next pass.
+        while (left := _remaining(deadline)) > 0:
+            ds = await k8s_call(
+                handle.apps.read_namespaced_daemon_set,
+                name=lc.NAME,
+                namespace=lc.NAMESPACE,
+                _request_timeout=_bounded_timeout(left),
+            )
             status = ds.status
             want = int(getattr(status, "desired_number_scheduled", 0) or 0)
             updated = int(getattr(status, "updated_number_scheduled", 0) or 0)
@@ -1341,13 +1395,14 @@ class KubernetesComputeProvider(ComputeProvider):
             observed = int(getattr(status, "observed_generation", 0) or 0)
             generation = int(getattr(ds.metadata, "generation", 0) or 0)
             current = (ds.metadata.annotations or {}).get(lc.REVISION_ANNOTATION) == desired and observed >= generation
+            if _remaining(deadline) <= 0:
+                break
             if current and want == 0:
                 return ClusterComponentState.AWAITING_NODES, 0, 0
             if current and updated == want and ready == want:
                 return ClusterComponentState.CURRENT, want, ready
-            if time.monotonic() >= deadline:
-                return ClusterComponentState.FAILED, want, ready
-            await asyncio.sleep(LOG_COLLECTOR_POLL_SECONDS)
+            await asyncio.sleep(min(LOG_COLLECTOR_POLL_SECONDS, max(0.0, _remaining(deadline))))
+        return ClusterComponentState.FAILED, want, ready
 
     async def _reconcile_autoscaler(self, cfg: dict, *, target: _BoundTarget) -> ClusterComponentResult:
         """The autoscaler pass, from one interpretation of the recorded configuration (deploy, update, launch)."""
@@ -1572,7 +1627,7 @@ class KubernetesComputeProvider(ComputeProvider):
             given = await self._acquire_on(launch, **_COMPONENT_CLIENTS) if launch is not None else None
             target = _BoundTarget(self, cfg, handle=given)
             result = await self._reconcile_autoscaler(cfg, target=target)
-            if target.handle is not None and not self._still_targets(target.handle):
+            if target.handle is not None and not await self._still_targets(target.handle):
                 result = ClusterComponentResult(
                     component=result.component,
                     state=ClusterComponentState.FAILED,
@@ -2610,22 +2665,20 @@ class KubernetesComputeProvider(ComputeProvider):
 
         return "\n".join(lines)
 
-    async def _read_gcp_credentials(self) -> tuple[str, str]:
-        """Read gcp_credential_source and gcp_service_account_key fresh from platform_config.
+    async def _read_gcp_credentials(self, handle) -> tuple[str, str]:
+        """The launch's GCP credential source and key, for its verified cluster only (review round 5, finding 1).
 
-        Cluster endpoint/CA can be cached in _cluster_config because they rarely
-        change, but credentials need a per-launch read so that keys saved or
-        rotated through the Settings UI take effect without a backend restart.
+        The key-staging owner (``key_secret.staging_config``) re-reads the stored settings for ``handle``'s cluster
+        instance (``GkeConnection.current_config``), so a key saved or rotated for that cluster takes effect at once,
+        and settings that now name another cluster (or no verifiable one) are refused with ``ClusterTargetMismatch``
+        before anything is staged or submitted. A cluster backend that never uses the key reads none.
         """
-        from app.platform.platform_config_service import PlatformConfigService
+        from app.adapters.kubernetes.key_secret import staging_config
 
-        if not self._session_factory:
+        cfg = await staging_config(self._gke, handle, uses_key=self._gke.uses_credential("gcp_service_account_key"))
+        if cfg is None:
             return "vm_default", ""
-
-        async with self._session_factory() as session:
-            rows = await PlatformConfigService.get_many(session, ["gcp_credential_source", "gcp_service_account_key"])
-
-        return rows.get("gcp_credential_source") or "vm_default", rows.get("gcp_service_account_key", "")
+        return cfg.get("gcp_credential_source") or "vm_default", cfg.get("gcp_service_account_key") or ""
 
     def _ensure_gcs_secret(self, namespace: str, credential_source: str, sa_key: str, core_client) -> bool:
         """Create a K8s Secret with the GCP SA key for GCS access.
@@ -2757,7 +2810,7 @@ class KubernetesComputeProvider(ComputeProvider):
             # Ensure GCS credentials secret exists for bucket access. Read the
             # SA key fresh from platform_config so a key saved or rotated through
             # the Settings UI takes effect without a backend restart.
-            credential_source, sa_key = await self._read_gcp_credentials()
+            credential_source, sa_key = await self._read_gcp_credentials(handle)
             has_gcs_secret = False
             if credential_source == "service_account_key" and sa_key:
                 # Refused when the connection left the launch's cluster (review round 3, finding 2).
@@ -2815,8 +2868,9 @@ class KubernetesComputeProvider(ComputeProvider):
             ),
         )
 
-        if not self._still_targets(handle):
-            # The connection moved to another cluster after this launch read its evidence: nothing is written.
+        if not await self._still_targets(handle):
+            # The connection moved to another cluster after this launch read its evidence: nothing is written. A
+            # refresh that only cleared the client cache is rebuilt on the launch's instance, not refused.
             raise PipelineRunnerIdentityError(
                 "The cluster connection changed while the Job was being prepared, so it was not submitted. Retry."
             )
@@ -3178,7 +3232,9 @@ class KubernetesComputeProvider(ComputeProvider):
             get_storage_adapter(), uri, max_bytes=retained_text.DIAGNOSTIC_MAX_BYTES, strict=strict
         )
 
-    async def _head_pod(self, job_id: str, namespace: str, run_id: int | None, job_uid: str | None = None):
+    async def _head_pod(
+        self, job_id: str, namespace: str, run_id: int | None, job_uid: str | None = None, *, handle=None
+    ):
         """The run's head pod and the core client to read it with, or None.
 
         With ``run_id`` the Job must carry that run's label and the pod must be owned by that Job's
@@ -3189,9 +3245,10 @@ class KubernetesComputeProvider(ComputeProvider):
         can still answer.
         """
         try:
-            await self._ensure_cluster_config_fresh()
-            # One handle for the Job check and the pod listing (review round 4, finding 4): never two clusters.
-            handle = await self._acquire(core=True, batch=run_id is not None)
+            if handle is None:
+                await self._ensure_cluster_config_fresh()
+                # One handle for the Job check and the pod listing (review round 4, finding 4): never two clusters.
+                handle = await self._acquire(core=True, batch=run_id is not None)
             core_client, batch_client = handle.core, handle.batch
             uid = None
             if run_id is not None:
@@ -3250,28 +3307,58 @@ class KubernetesComputeProvider(ComputeProvider):
         belongs to another run stops the search.
         """
         namespace = namespace or "bioaf-pipelines"
-        try:
-            head = await self._head_pod(job_id, namespace, run_id, job_uid)
-        except _JobIdentityMismatch:
-            logger.warning("Job %s does not belong to run %s; no log source is read", job_id, run_id)
-            return _no_logs_message(job_id)
+        # One binding for the whole diagnostic operation (review round 5, finding 2; round 6, finding 4): the settings
+        # are refreshed once and bound as one immutable snapshot before any client is acquired. The retained fallback
+        # reads that snapshot's destination, so it stays available when no cluster client can be built. A client that
+        # is built must reach the snapshot's cluster instance; one that reaches another (or an acquisition that cannot
+        # settle on one) is conflicting evidence, and neither the cluster nor the retained log service is asked.
+        # Settings that cannot be read are not verified either: only the saved log (with its own authorization) can
+        # answer.
+        from app.adapters.kubernetes.connection import ClusterTargetMismatch, frozen_config
+
+        head = None
+        config: Mapping[str, Any] | None = None
+        if await self._fresh_settings():
+            settings = frozen_config(self._cluster_config)
+            instance = self._gke.instance_of(*self._gke._cluster_fingerprint(settings))
+            config = settings
+            try:
+                handle = await self._acquire(core=True, batch=run_id is not None)
+            except ClusterTargetMismatch:
+                logger.warning(
+                    "The cluster client for job %s changed while it was acquired; no log source is read", job_id
+                )
+                handle, config = None, None
+            except Exception as exc:
+                logger.warning("No cluster client for job %s (error_type=%s)", job_id, type(exc).__name__)
+                handle = None
+            if handle is not None and getattr(handle, "instance", None) != instance:
+                logger.warning("The cluster client for job %s reaches another cluster; no log source is read", job_id)
+                handle, config = None, None
+            if handle is not None:
+                try:
+                    head = await self._head_pod(job_id, namespace, run_id, job_uid, handle=handle)
+                except _JobIdentityMismatch:
+                    logger.warning("Job %s does not belong to run %s; no log source is read", job_id, run_id)
+                    return _no_logs_message(job_id)
 
         if head is not None:
             logs = await self._read_head_log(head[0], head[1], namespace)
             if logs is not None:
                 return logs
 
-        launch = RecordedLaunch(
-            job_name=job_id,
-            namespace=namespace,
-            run_id=run_id,
-            job_uid=job_uid,
-            launch_id=launch_id,
-            pod_uid=getattr(getattr(head[1], "metadata", None), "uid", None) if head is not None else None,
-        )
-        cloud_logs = await self._cloud_logging(launch)
-        if cloud_logs:
-            return cloud_logs
+        if config:
+            launch = RecordedLaunch(
+                job_name=job_id,
+                namespace=namespace,
+                run_id=run_id,
+                job_uid=job_uid,
+                launch_id=launch_id,
+                pod_uid=getattr(getattr(head[1], "metadata", None), "uid", None) if head is not None else None,
+            )
+            cloud_logs = await self._cloud_logging(launch, config)
+            if cloud_logs:
+                return cloud_logs
 
         saved = await self._read_saved_log(job_id, run_id, job_uid, launch_id)
         if saved is not None:
@@ -3397,7 +3484,7 @@ class KubernetesComputeProvider(ComputeProvider):
         report = await self._read_retained(report_key, job_id, launch_id=launch_id)
         return report.text if report.usable and report.text is not None else ""
 
-    async def _cloud_logging(self, launch: RecordedLaunch) -> str | None:
+    async def _cloud_logging(self, launch: RecordedLaunch, config: Mapping[str, Any]) -> str | None:
         """The retained read, bounded as a whole by one absolute deadline: past it the run page falls back.
 
         Credentials are acquired first (bounded, single-flight in the credential BAL) within the same deadline the
@@ -3410,7 +3497,7 @@ class KubernetesComputeProvider(ComputeProvider):
         job_id = launch.job_name
         # Review round 2, finding 2: the source, configuration and scope are bound once, before credentials, and
         # carried unchanged to every page. A launch with no eligible scope acquires nothing.
-        binding = self._bind_retained(launch)
+        binding = self._bind_retained(launch, config)
         if binding is None:
             return None
         if not _RETAINED_READS.acquire(blocking=False):
@@ -3459,14 +3546,15 @@ class KubernetesComputeProvider(ComputeProvider):
             self._retained_source = _retained_log_source_for(backend)
         return self._retained_source
 
-    def _bind_retained(self, launch: RecordedLaunch) -> RetainedBinding | None:
-        """The one binding of a retained read: this installation's source, an immutable copy of the configuration
-        and the scope it gives the recorded launch (its destination included). None when no source or scope applies.
+    def _bind_retained(self, launch: RecordedLaunch, config: Mapping[str, Any]) -> RetainedBinding | None:
+        """The one binding of a retained read: this installation's source, an immutable copy of ``config`` (the
+        diagnostic operation's own, bound once with its cluster) and the scope it gives the recorded launch (its
+        destination included). None when no source or scope applies.
         """
         source = self._retained_log_source()
         if source is None:
             return None
-        config = MappingProxyType(dict(self._cluster_config or {}))
+        config = MappingProxyType(dict(config or {}))
         since = datetime.now(timezone.utc) - timedelta(days=CLOUD_LOGGING_LOOKBACK_DAYS)
         scope = source.scope(config, launch, since)
         if scope is None:
@@ -3501,7 +3589,9 @@ class KubernetesComputeProvider(ComputeProvider):
 
     def _read_cloud_logging(self, job_id: str, namespace: str = "bioaf-pipelines", job_uid: str | None = None):
         """Bind and read a retained log without acquired credentials (a source whose ``prepare`` acquires nothing)."""
-        binding = self._bind_retained(RecordedLaunch(job_name=job_id, namespace=namespace, job_uid=job_uid))
+        binding = self._bind_retained(
+            RecordedLaunch(job_name=job_id, namespace=namespace, job_uid=job_uid), self._cluster_config or {}
+        )
         return self._read_bound(binding) if binding is not None else None
 
     async def _k8s_get_job_progress(

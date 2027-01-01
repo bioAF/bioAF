@@ -181,7 +181,10 @@ class TestSubmitJobBuildsPipelineRunnerEmail:
         }
         adapter._namespace_ready = False
 
-        async def _fake_read_creds() -> tuple[str, str]:
+        # Owner-approved change (review round 6, finding 5): the credential read is bound to the launch's cluster
+        # handle (key_secret.staging_config); the double requires it.
+        async def _fake_read_creds(handle) -> tuple[str, str]:
+            assert handle is not None
             return "service_account_key", sa_key
 
         async def _fake_refresh() -> None:

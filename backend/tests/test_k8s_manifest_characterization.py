@@ -194,7 +194,10 @@ async def submit(build, name: str, spec: dict, config: dict, creds: tuple[str, s
     async def fresh():
         return None
 
-    async def credentials():
+    # Owner-approved change (review round 6, finding 5): the credential read is bound to the launch's cluster
+    # handle (key_secret.staging_config); the double requires it.
+    async def credentials(handle):
+        assert handle is not None
         return creds
 
     with (

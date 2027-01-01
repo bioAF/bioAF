@@ -134,7 +134,8 @@ async def test_eks_cancellation_during_the_read_is_not_swallowed(eks, monkeypatc
 
     with patch.object(EksRetainedLogs, "prepare", prepare):
         task = asyncio.ensure_future(_logs(CFG))
-        await started.wait()
+        # Bounded (owner-approved, review round 6, finding 5): a read that never starts fails, never hangs.
+        await asyncio.wait_for(started.wait(), 5)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
@@ -180,3 +181,62 @@ async def test_gke_two_head_pods_of_one_job_are_ambiguous(monkeypatch, across_pa
     with gcl.cloud_logging(pages):
         shown, _ = await _logs(cfg)
     assert shown == SAVED
+
+
+# --- Review round 6, finding 4: retained access does not depend on the Kubernetes client ------------------------
+
+
+def _client(provider, cfg, state):
+    """The diagnostic's cluster client: unavailable, bound to the configured cluster (its Job is gone), or on
+    another cluster than the settings name."""
+    from types import SimpleNamespace
+
+    from tests.support.bound_cluster import bind
+
+    if state == "unavailable":
+        return AsyncMock(side_effect=RuntimeError("client unavailable"))
+    other = {**cfg, "gke_cluster_endpoint": "https://another.invalid"} if state == "other-cluster" else cfg
+    return AsyncMock(return_value=bind(provider, SimpleNamespace(), other))
+
+
+async def _logs_with_client(cfg, state):
+    from tests.support.bound_cluster import with_identity
+
+    provider = KubernetesComputeProvider()
+    cfg = with_identity(cfg)
+    provider._cluster_config = dict(cfg)
+    with patch.object(provider, "_acquire", _client(provider, cfg, state)):
+        return await _logs(cfg, provider=provider)
+
+
+@pytest.mark.parametrize("state", ["unavailable", "bound", "other-cluster"])
+async def test_eks_the_retained_read_survives_a_kube_client_outage(eks, state):
+    eks.filter_pages = [{"events": [_event("mine", 1)]}]
+    shown, _ = await _logs_with_client(CFG, state)
+    if state == "other-cluster":
+        # A client on another cluster is conflicting evidence: no provider request, only the saved copy.
+        assert shown == SAVED and _filter_calls(eks) == []
+    else:
+        assert shown == "mine\n"
+        assert [c["logGroupName"] for c in _filter_calls(eks)] == [GROUP]
+
+
+@pytest.mark.parametrize("state", ["unavailable", "bound", "other-cluster"])
+async def test_gke_the_retained_read_survives_a_kube_client_outage(monkeypatch, state):
+    cfg = {
+        "gcp_project_id": gcl.PROJECT,
+        "gke_cluster_name": gcl.CLUSTER,
+        "gke_cluster_location": gcl.LOCATION,
+    }
+    monkeypatch.setattr("app.platform.cloud_provider.backend_for", lambda seam: "gke")
+    monkeypatch.setattr("app.adapters.compute.kubernetes._on_eks", lambda: False)
+    with (
+        gcl.cloud_logging([[gcl.log_entry("mine", job=JOB, uid=UID)]]) as simulated,
+        patch.object(GkeRetainedLogs, "prepare", AsyncMock(return_value=None)),
+    ):
+        shown, _ = await _logs_with_client(cfg, state)
+    if state == "other-cluster":
+        assert shown == SAVED and simulated.fetched == 0
+    else:
+        assert shown == "mine\n"
+        assert [body["resourceNames"] for body in simulated.bodies] == [[f"projects/{gcl.PROJECT}"]]

@@ -129,7 +129,10 @@ async def test_k8s_submit_job_reloads_cluster_config_before_sync_helpers(mode_ad
 
     fresh = AsyncMock(return_value=None)
 
-    async def _fake_read_creds():
+    # Owner-approved change (review round 6, finding 5): the credential read is bound to the launch's cluster
+    # handle (key_secret.staging_config); the double requires it.
+    async def _fake_read_creds(handle):
+        assert handle is not None
         return ("vm_default", "")
 
     with (

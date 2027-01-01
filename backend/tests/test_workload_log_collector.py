@@ -22,16 +22,20 @@ from app.adapters.compute.kubernetes import KubernetesComputeProvider
 from app.adapters.models import ClusterComponentFailure, ClusterComponentState
 from app.adapters.pod_identity.aws import EksIrsaPodIdentityProvider
 from app.settings_contract import ComputeMode
+from tests.support.bound_cluster import bind, with_identity
 from tests.support.kube_objects import Api, KubeObjects
 
 ROLE = "arn:aws:iam::123456789012:role/bioaf/bioaf-x-workload-log-collector"
-CFG = {
-    "workload_log_collector_role_arn": ROLE,
-    "pipeline_runner_role_arn": "arn:aws:iam::123456789012:role/bioaf/bioaf-x-runner-pipeline",
-    "aws_account_id": "123456789012",
-    "aws_region": "us-west-1",
-    "gke_cluster_name": "bioaf-x",
-}
+# Owner-approved change (review round 6, finding 5): the cluster is named by a verifiable endpoint and CA.
+CFG = with_identity(
+    {
+        "workload_log_collector_role_arn": ROLE,
+        "pipeline_runner_role_arn": "arn:aws:iam::123456789012:role/bioaf/bioaf-x-runner-pipeline",
+        "aws_account_id": "123456789012",
+        "aws_region": "us-west-1",
+        "gke_cluster_name": "bioaf-x",
+    }
+)
 
 
 def _foreign(name: str, labels: dict) -> SimpleNamespace:
@@ -52,6 +56,7 @@ def cluster(monkeypatch, mode_adapter_factory):
     provider.ensure_pipeline_namespace = AsyncMock()
     handle = SimpleNamespace(core=core, rbac=rbac, apps=apps, api_client=object())
     provider._acquire = AsyncMock(return_value=handle)
+    state.handle = bind(provider, handle, CFG)
     monkeypatch.setattr(k8s_module.client, "AdmissionregistrationV1Api", lambda api_client=None: admission)
     # Owner-approved change (review round 2, finding 8): the reconcile reads its own identity first.
     monkeypatch.setattr(k8s_module.client, "AuthenticationV1Api", lambda api_client=None: admission)
@@ -72,6 +77,9 @@ def cluster(monkeypatch, mode_adapter_factory):
 async def _reconcile(cluster, cfg=None):
     # Owner-approved change (review round 2, finding 3): every component pass is bound to one verified target.
     cfg = dict(cfg or CFG)
+    # Owner-approved change (review round 6, finding 5): the handle is acquired on the pass's configuration, as the
+    # connection acquires it after a settings read (a realistic handle, not an unbound one).
+    bind(cluster.provider, cluster.handle, cfg)
     target = k8s_module._BoundTarget(cluster.provider, cfg)
     return await cluster.provider._reconcile_workload_log_collector(cfg, target=target)
 

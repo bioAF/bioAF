@@ -274,3 +274,52 @@ async def test_the_launch_repair_reads_the_version_through_the_launch_client(lau
     launch.a.store.calls.clear()
     assert (await p._k8s_submit_job(replace(_spec(), run_id=6)))["status"] == "queued"
     assert not [w for w in launch.a.store.writes() if w[1] != "Job"]  # the repair is current: nothing else written
+
+
+# --- Review round 6, finding 1: the normal GKE launch, through the real connection cache ------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key_mode", [False, True], ids=["vm-default", "service-account-key"])
+async def test_an_unchanged_gke_cluster_launches_through_the_real_connection_lifecycle(monkeypatch, key_mode):
+    """The credential read refreshes the settings, which clears the connection's cached client. An empty cache is
+    not a change of cluster: the final check rebuilds it on the launch's instance and the Job is submitted, in the
+    default credential mode as in key mode. Only the database, token and SDK calls are doubles."""
+    from app.adapters.cluster_auth.gcp import GkeClusterAuthProvider
+    from app.platform.platform_config_service import PlatformConfigService
+
+    provider = KubernetesComputeProvider(session_factory=MagicMock(), mode=ComputeMode.KUBERNETES)
+    provider._gke._cluster_auth_provider = GkeClusterAuthProvider()
+    provider._namespace_ready = True
+    monkeypatch.setattr(k8s_module, "_on_eks", lambda: False)
+    stored = dict(
+        gke_cluster_endpoint="https://fixture.invalid",
+        gke_cluster_ca_cert="ca-a",
+        gke_cluster_name="head",
+        gcp_project_id="project-a",
+        gcp_credential_source="service_account_key" if key_mode else "vm_default",
+        gcp_service_account_key="synthetic" if key_mode else "",
+    )
+    jobs = []
+
+    async def rows(session, keys):
+        return {k: v for k, v in stored.items() if k in keys}
+
+    def build():
+        return k8s_client.ApiClient(k8s_client.Configuration(host=stored["gke_cluster_endpoint"]))
+
+    def create(api, **_kwargs):
+        jobs.append(api.api_client.configuration.host)
+        return SimpleNamespace(metadata=SimpleNamespace(uid="job-uid"))
+
+    def missing(*_args, **_kwargs):
+        raise k8s_client.ApiException(status=404)
+
+    monkeypatch.setattr(PlatformConfigService, "get_many", rows)
+    monkeypatch.setattr("kubernetes.config.load_incluster_config", MagicMock(side_effect=RuntimeError("outside")))
+    monkeypatch.setattr(provider._gke, "build_out_of_cluster_client", build)
+    monkeypatch.setattr(k8s_client.BatchV1Api, "create_namespaced_job", create)
+    monkeypatch.setattr(k8s_client.CoreV1Api, "read_namespaced_secret", missing)
+    monkeypatch.setattr(k8s_client.CoreV1Api, "create_namespaced_secret", lambda *a, **kw: None)
+    result = await provider._k8s_submit_job(_spec())
+    assert result["status"] == "queued" and jobs == [stored["gke_cluster_endpoint"]]

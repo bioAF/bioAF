@@ -34,3 +34,13 @@ def controlling_job(owner_references: Any) -> tuple[str, str] | None:
     if not isinstance(name, str) or not name or not isinstance(uid, str) or not uid:
         return None
     return name, uid
+
+
+def is_head_of(metadata: Any, job_name: str, job_uid: str) -> bool:
+    """Whether a pod (its metadata) is the head pod of the Job ``job_name`` with UID ``job_uid``: its one controlling
+    Job is exactly that Job (name and UID both), and the pod has a nonempty name and UID of its own. The comparison
+    every caller that knows the expected Job uses: the live selector, the capture, status and terminal access."""
+    name, uid = _field(metadata, "name"), _field(metadata, "uid")
+    if not isinstance(name, str) or not name or not isinstance(uid, str) or not uid:
+        return False
+    return controlling_job(_field(metadata, "owner_references")) == (job_name, job_uid)

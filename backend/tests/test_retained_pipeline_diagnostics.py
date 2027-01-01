@@ -99,7 +99,9 @@ def _pod(name: str, *, owner_uid: str | None = JOB_UID):
     terminated = SimpleNamespace(exit_code=1, reason="Error", message="")
     status = SimpleNamespace(name="pipeline", state=SimpleNamespace(terminated=terminated, waiting=None))
     return SimpleNamespace(
-        metadata=SimpleNamespace(name=name, owner_references=owners, deletion_timestamp=None),
+        # Owner-approved change (review round 6, finding 5): the pod carries its own UID, as the API writes it; the
+        # head pod rule (head_pod.is_head_of) requires the pod's name and UID.
+        metadata=SimpleNamespace(name=name, uid=f"uid-{name}", owner_references=owners, deletion_timestamp=None),
         status=SimpleNamespace(phase="Failed", container_statuses=[status], init_container_statuses=[]),
     )
 

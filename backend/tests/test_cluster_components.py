@@ -18,6 +18,7 @@ from app.adapters.compute.kubernetes import KubernetesComputeProvider
 from app.adapters.models import ClusterComponentFailure, ClusterComponentResult, ClusterComponentState
 from app.services import cluster_components
 from app.settings_contract import ComputeMode
+from tests.support.bound_cluster import bind, with_identity
 
 ROLE_ARN = "arn:aws:iam::043671579834:role/bioaf-x-cluster-autoscaler"
 
@@ -158,14 +159,21 @@ async def test_on_eks_the_autoscaler_is_reconciled_from_freshly_read_configurati
 
     async def fresh(force=False):
         assert force, "the reconcile reads the configuration the deploy just recorded"
-        adapter._cluster_config = {
-            "cluster_autoscaler_role_arn": ROLE_ARN,
-            "gke_cluster_name": "bioaf-x",
-            "aws_region": "us-west-1",
-            "cluster_autoscaler_image": "null",
-        }
+        # Owner-approved change (review round 6, finding 5): the recorded cluster is named by its endpoint and CA,
+        # and the pass's handle is acquired on it (missing evidence never authorizes a write).
+        adapter._cluster_config = with_identity(
+            {
+                "cluster_autoscaler_role_arn": ROLE_ARN,
+                "gke_cluster_name": "bioaf-x",
+                "aws_region": "us-west-1",
+                "cluster_autoscaler_image": "null",
+            }
+        )
+        bind(adapter, handle, adapter._cluster_config)
         return adapter._cluster_config
 
+    handle = SimpleNamespace()
+    adapter._acquire = AsyncMock(return_value=handle)
     adapter._gke.load_cluster_config = fresh
     with patch("app.adapters.compute.kubernetes._on_eks", return_value=True):
         result = _component(await adapter.reconcile_cluster_components(), "cluster_autoscaler")
@@ -198,7 +206,10 @@ async def test_on_eks_without_a_recorded_role_nothing_is_installed(adapter):
     ],
 )
 async def test_an_autoscaler_failure_is_a_typed_fact(adapter, error, failure):
-    adapter._cluster_config = {"cluster_autoscaler_role_arn": ROLE_ARN}
+    # Owner-approved change (review round 6, finding 5): a verifiable cluster and a handle acquired on it, so the
+    # failure reported is the autoscaler's own, not missing target evidence.
+    adapter._cluster_config = with_identity({"cluster_autoscaler_role_arn": ROLE_ARN})
+    adapter._acquire = AsyncMock(return_value=bind(adapter, SimpleNamespace(), adapter._cluster_config))
     adapter._gke.load_cluster_config = AsyncMock(return_value=adapter._cluster_config)
     adapter.ensure_cluster_autoscaler = AsyncMock(side_effect=error)
     with patch("app.adapters.compute.kubernetes._on_eks", return_value=True):

@@ -193,5 +193,20 @@ def test_the_live_selector_attributes_only_a_single_controlling_job(owners, attr
 
     from app.adapters.compute.kubernetes import _select_head_pod
 
-    pod = SimpleNamespace(metadata=SimpleNamespace(owner_references=owners))
+    # Owner-approved change (review round 6, finding 5): the pod carries its own name and UID, as the API writes it.
+    pod = SimpleNamespace(metadata=SimpleNamespace(name="head-x7k2p", uid="pod-uid", owner_references=owners))
     assert (_select_head_pod([pod], "job-uid", "head") is pod) is attributed
+
+
+# Review round 5, finding 6: a pod is a head only with its own complete identity (name and UID).
+@pytest.mark.parametrize("missing", ["name", "uid"])
+def test_the_live_selector_refuses_a_pod_without_its_own_name_or_uid(missing):
+    from types import SimpleNamespace
+
+    from app.adapters.compute.kubernetes import _select_head_pod
+
+    owners = [{"kind": "Job", "controller": True, "name": "head", "uid": "job-uid"}]
+    metadata = dict(name="head-x7k2p", uid="pod-uid", owner_references=owners)
+    metadata[missing] = ""
+    pod = SimpleNamespace(metadata=SimpleNamespace(**metadata))
+    assert _select_head_pod([pod], "job-uid", "head") is None

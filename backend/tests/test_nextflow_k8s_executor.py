@@ -24,7 +24,10 @@ def adapter(mode_adapter_factory, monkeypatch):
         "raw_bucket_name": "bioaf-raw-test-abc123",
     }
 
-    async def _fake_read_creds() -> tuple[str, str]:
+    # Owner-approved change (review round 6, finding 5): the credential read is bound to the launch's cluster
+    # handle (key_secret.staging_config); the double requires it.
+    async def _fake_read_creds(handle) -> tuple[str, str]:
+        assert handle is not None
         return "service_account_key", sa_key
 
     monkeypatch.setattr(provider, "_read_gcp_credentials", _fake_read_creds)

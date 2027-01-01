@@ -177,6 +177,12 @@ def _connected(adapter, monkeypatch):
     names, by its own identity of an endpoint and CA, as the real connection does."""
     from types import SimpleNamespace
 
+    from tests.support.bound_cluster import with_identity
+
+    # Owner-approved change (review round 6, finding 5): the configuration names a verifiable cluster (endpoint and
+    # CA); missing evidence never authorizes a write.
+    adapter._cluster_config = with_identity(adapter._cluster_config or {})
+
     def instance():
         return adapter._gke.instance_of(*adapter._gke._cluster_fingerprint(dict(adapter._cluster_config or {})))
 

@@ -62,6 +62,9 @@ def head_pod(
     return V1Pod(
         metadata=V1ObjectMeta(
             name=name or f"{job}-x7k2p",
+            # Owner-approved change (review round 6, finding 5): the pod's own UID, as the API writes it; the head pod
+            # rule (head_pod.is_head_of) requires the pod's name and UID.
+            uid=f"uid-{name or f'{job}-x7k2p'}",
             namespace=namespace,
             labels={"job-name": job},
             # Owner-approved change (review round 4, finding 7): the Job is the pod's controller, as the API writes it.
