@@ -163,7 +163,10 @@ case "$*" in
                 esac ;;
             *"logs untag-resource"*)
                 [ "${FAKE_UNTAG_FAIL:-0}" = 1 ] && { echo "ThrottlingException" >&2; exit 254; }
-                printf '%s\tNone\n' "$(cut -f1 "$base.tags")" > "$base.tags.new" && mv "$base.tags.new" "$base.tags" ;;
+                owner="$(cut -f1 "$base.tags")"
+                # FAKE_UNTAG_REOWNS: another installation's tag replaces this one's by the readback (review round 4, finding 9).
+                [ -n "${FAKE_UNTAG_REOWNS:-}" ] && owner="$FAKE_UNTAG_REOWNS"
+                printf '%s\tNone\n' "$owner" > "$base.tags.new" && mv "$base.tags.new" "$base.tags" ;;
         esac ;;
 esac
 exit 0
@@ -494,6 +497,16 @@ tags_of() { cat "$TEST_DIR/lg/$1.tags"; }
     [ "$status" -ne 0 ]
     [ "$(days_of application)" = 30 ]
     [ "$(tags_of application)" = "$(printf '123456789012-us-west-1\tpending')" ]
+    [ -z "$(calls 'iam attach-role-policy --role-name bioaf-app')" ]
+}
+
+# Review round 4, finding 9: the readback after completion is the same ownership check as the first read, so a
+# group whose owner changed by then fails the install instead of being used.
+@test "a group whose ownership changed by the completion readback fails the install" {
+    answers n
+    FAKE_UNTAG_REOWNS=999999999999-us-west-1 run bash "$REPO/install-aws.sh" </dev/null
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"not this installation's"* ]] || { echo "$output"; false; }
     [ -z "$(calls 'iam attach-role-policy --role-name bioaf-app')" ]
 }
 

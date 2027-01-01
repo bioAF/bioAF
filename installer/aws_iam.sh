@@ -424,7 +424,7 @@ AWS_IAM_LOG_RETENTION_DAYS=30
 #     a retention already set (an operator, a concurrent pass) is kept, and the tag is then removed and read back.
 #     A group without the tag is never given a retention, and a failed create is never taken for this pass's.
 aws_iam_ensure_log_group() {
-    local a="$1" r="$2" kind="$3" id name arn found tags tag state retention
+    local a="$1" r="$2" kind="$3" id name arn found state retention
     id="$(aws_iam_installation_id "$a" "$r")"
     name="$(aws_iam_log_group "$a" "$r" "$kind")" || return 1
     arn="arn:aws:logs:${r}:${a}:log-group:${name}"
@@ -437,17 +437,7 @@ aws_iam_ensure_log_group() {
             --tags "bioaf:installation=${id},bioaf:retention=pending" \
             || echo "  Could not confirm the log group ${name} was created; checking whether it exists." >&2
     fi
-    if ! tags="$(aws logs list-tags-for-resource --region "$r" --resource-arn "$arn" \
-        --query '[tags."bioaf:installation", tags."bioaf:retention"]' --output text 2>/dev/null)"; then
-        echo "  The log group ${name} could not be created or read, so nothing else was changed." >&2
-        return 1
-    fi
-    tag="$(printf '%s' "$tags" | cut -f1)"
-    state="$(printf '%s' "$tags" | cut -f2)"
-    if [ "$tag" != "$id" ]; then
-        echo "  The log group ${name} exists but is not this installation's (bioaf:installation=${tag:-none}), so it was not used and nothing else was changed." >&2
-        return 1
-    fi
+    state="$(_aws_iam_log_group_setup "$r" "$arn" "$name" "$id")" || return 1
     [ "$state" = pending ] || return 0
     retention="$(_aws_iam_log_retention "$r" "$name")" || return 1
     if [ "$retention" = None ]; then
@@ -462,12 +452,36 @@ aws_iam_ensure_log_group() {
     fi
     aws logs untag-resource --region "$r" --resource-arn "$arn" --tag-keys bioaf:retention \
         || { echo "  The log group ${name} has its retention, but its setup could not be marked complete; retry the installer." >&2; return 1; }
-    state="$(aws logs list-tags-for-resource --region "$r" --resource-arn "$arn" \
-        --query 'tags."bioaf:retention"' --output text 2>/dev/null)" || state=unread
-    if [ "$state" != None ] && [ -n "$state" ]; then
+    # The readback is the same ownership and setup check as the first read (review round 4, finding 9): the group must
+    # still be this installation's, with its setup complete.
+    state="$(_aws_iam_log_group_setup "$r" "$arn" "$name" "$id")" || return 1
+    if [ "$state" != complete ]; then
         echo "  The log group ${name} still reports its setup unfinished; retry the installer." >&2
         return 1
     fi
+}
+
+# _aws_iam_log_group_setup REGION ARN NAME ID: "pending" or "complete" for a group this installation owns
+# (bioaf:installation=ID); fails, saying why, when its tags cannot be read, it is another's or untagged, or its setup
+# tag has any other value. The one ownership check for the first read, the readback and a retry.
+_aws_iam_log_group_setup() {
+    local tags tag state
+    if ! tags="$(aws logs list-tags-for-resource --region "$1" --resource-arn "$2" \
+        --query '[tags."bioaf:installation", tags."bioaf:retention"]' --output text 2>/dev/null)"; then
+        echo "  The log group ${3} could not be created or read, so nothing else was changed." >&2
+        return 1
+    fi
+    tag="$(printf '%s' "$tags" | cut -f1)"
+    state="$(printf '%s' "$tags" | cut -f2)"
+    if [ "$tag" != "$4" ]; then
+        echo "  The log group ${3} exists but is not this installation's (bioaf:installation=${tag:-none}), so it was not used and nothing else was changed." >&2
+        return 1
+    fi
+    case "$state" in
+        pending) echo pending ;;
+        None) echo complete ;;
+        *) echo "  The log group ${3} reports an unknown setup state (bioaf:retention=${state:-empty}), so nothing else was changed." >&2; return 1 ;;
+    esac
 }
 
 # _aws_iam_log_retention REGION NAME: the group's retention in days, or None when it never expires.
