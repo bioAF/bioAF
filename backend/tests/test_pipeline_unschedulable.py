@@ -26,6 +26,7 @@ import pytest_asyncio
 
 from app.settings_contract import ComputeMode
 from app.adapters.compute.kubernetes import KubernetesComputeProvider
+from app.adapters.registry import get_storage_adapter
 from app.models.pipeline_run import PipelineRun
 from app.services.pipeline_monitor_service import (
     UNSCHEDULABLE_GRACE_SECONDS,
@@ -43,6 +44,7 @@ class TestTaskPodsCarryTheRunId:
             namespace="bioaf-pipelines",
             has_gcs_secret=True,
             gcs_work_dir="gs://bioaf-raw-test/nextflow-work",
+            storage=get_storage_adapter(),  # owner-approved (review round 4, finding 5)
             run_id=44,
         )
         assert "bioaf.io/run-id" in config
@@ -54,6 +56,7 @@ class TestTaskPodsCarryTheRunId:
             namespace="bioaf-pipelines",
             has_gcs_secret=True,
             gcs_work_dir="gs://bioaf-raw-test/nextflow-work",
+            storage=get_storage_adapter(),  # owner-approved (review round 4, finding 5)
             run_id=44,
         )
         pod_lines = [ln for ln in config.splitlines() if "bioaf.io/run-id" in ln]
@@ -66,6 +69,7 @@ class TestTaskPodsCarryTheRunId:
             namespace="bioaf-pipelines",
             has_gcs_secret=True,
             gcs_work_dir="gs://bioaf-raw-test/nextflow-work",
+            storage=get_storage_adapter(),  # owner-approved (review round 4, finding 5)
         )
         assert "bioaf.io/run-id" not in config
 

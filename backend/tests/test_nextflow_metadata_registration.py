@@ -153,7 +153,7 @@ async def test_launch_and_registration_name_the_same_objects(session, run, cloud
         sample_sheet="sample\n",
         experiment_id=run.experiment_id,
     )
-    command = compute._resolve_nextflow_launch(spec, JOB, False, False, adapter).command[2]
+    command = compute._resolve_nextflow_launch(spec, JOB, False, False, adapter, cfg=compute._cluster_config).command[2]
 
     fake.put(RAW, report_key(JOB), b"<html></html>")
     fake.put(RAW, trace_key(JOB), b"task_id\tstatus\n")

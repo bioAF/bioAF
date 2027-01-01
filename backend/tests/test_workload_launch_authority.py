@@ -249,3 +249,55 @@ async def test_a_policy_not_enforced_for_jobs_is_not_trusted(cluster, monkeypatc
     assert result.failure is ClusterComponentFailure.LAUNCH_AUTHORITY
     assert ("create", "DaemonSet", lc.NAME) not in cluster.writes()
     assert {kind for verb, kind, _ in cluster.calls if verb == "dry-run"} == {"Pod", "Job"}
+
+
+# Review round 4, finding 8: the Job enforcement probe's impersonating client is a private client built by the
+# connection (private_client): the same request policy as every other request (one attempt, retries=False, at the
+# installed SDK's pool), its impersonation never on the shared client, and it is closed however the probe ends.
+@pytest.mark.parametrize("probe", [False, True], ids=["shared-client", "job-probe"])
+def test_the_job_probe_uses_the_connections_request_policy(monkeypatch, probe):
+    from kubernetes import client
+    from urllib3 import PoolManager
+
+    from app.adapters.kubernetes.connection import bound_requests
+
+    calls = []
+
+    def record(pool, method, url, **kwargs):
+        calls.append((method, kwargs.get("retries", "default")))
+        raise RuntimeError("intercepted")
+
+    monkeypatch.setattr(PoolManager, "request", record)
+    api = bound_requests(client.ApiClient(client.Configuration(host="https://fixture.invalid")))
+    jobs = k8s_module._job_probe_client(SimpleNamespace(api_client=api), "fixture") if probe else client.BatchV1Api(api)
+    try:
+        with pytest.raises(RuntimeError, match="intercepted"):
+            jobs.create_namespaced_job("bioaf-pipelines", {}, dry_run="All", _request_timeout=(10, 30))
+    finally:
+        if probe:
+            jobs.api_client.close()
+        api.close()
+    assert calls == [("POST", False)]
+    assert "Impersonate-User" not in api.default_headers
+
+
+def test_the_enforcement_probe_is_bounded_and_always_closes_its_client(monkeypatch):
+    closed = []
+
+    class Jobs:
+        api_client = SimpleNamespace(close=lambda: closed.append(True))
+
+        def create_namespaced_job(self, *args, **kwargs):
+            return None  # accepted: enforcement is not (yet) in effect
+
+    core = MagicMock()
+    core.create_namespaced_pod.side_effect = ApiException(status=403, reason=lc.POLICY_NAME)
+    monkeypatch.setattr(k8s_module, "_job_probe_client", lambda handle, user: Jobs())
+    monkeypatch.setattr(k8s_module, "LOG_COLLECTOR_ENFORCEMENT_SECONDS", 0.05)
+    monkeypatch.setattr(k8s_module, "LOG_COLLECTOR_POLL_SECONDS", 0.01)
+    assert k8s_module._policy_enforced(SimpleNamespace(core=core), "bioaf-pipelines") is False
+    assert closed == [True]
+    core.create_namespaced_pod.side_effect = RuntimeError("transport")
+    with pytest.raises(RuntimeError):
+        k8s_module._policy_enforced(SimpleNamespace(core=core), "bioaf-pipelines")
+    assert closed == [True, True]

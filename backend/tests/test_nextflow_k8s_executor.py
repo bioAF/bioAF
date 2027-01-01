@@ -11,6 +11,7 @@ import pytest
 
 from app.settings_contract import ComputeMode
 from app.adapters.compute.kubernetes import KubernetesComputeProvider
+from app.adapters.registry import get_storage_adapter
 
 
 @pytest.fixture
@@ -186,6 +187,7 @@ class TestK8sExecutor:
             namespace="bioaf-pipelines",
             has_gcs_secret=True,
             gcs_work_dir="gs://bioaf-raw-test-abc123/nextflow-work",
+            storage=get_storage_adapter(),  # owner-approved (review round 4, finding 5)
         )
         assert "workDir = 'gs://bioaf-raw-test-abc123/nextflow-work'" in config
 
@@ -195,6 +197,7 @@ class TestK8sExecutor:
             namespace="bioaf-pipelines",
             has_gcs_secret=True,
             gcs_work_dir="gs://bioaf-raw-test-abc123/nextflow-work",
+            storage=get_storage_adapter(),  # owner-approved (review round 4, finding 5)
         )
         assert "wave.enabled = true" in config
         assert "fusion.enabled = true" in config
@@ -210,6 +213,7 @@ class TestK8sExecutor:
             namespace="bioaf-pipelines",
             has_gcs_secret=True,
             gcs_work_dir="gs://bioaf-raw-test-abc123/nextflow-work",
+            storage=get_storage_adapter(),  # owner-approved (review round 4, finding 5)
         )
         # The annotation must appear inside the k8s.pod directive list.
         assert "cluster-autoscaler.kubernetes.io/safe-to-evict" in config
@@ -242,6 +246,7 @@ class TestK8sExecutor:
             namespace="bioaf-pipelines",
             has_gcs_secret=True,
             gcs_work_dir="gs://bioaf-raw-test-abc123/nextflow-work",
+            storage=get_storage_adapter(),  # owner-approved (review round 4, finding 5)
         )
         # Must scope the override to the MULTIQC process so it does not affect
         # other tasks.
@@ -263,6 +268,7 @@ class TestK8sExecutor:
             namespace="bioaf-pipelines",
             has_gcs_secret=True,
             gcs_work_dir="gs://bioaf-raw-test-abc123/nextflow-work",
+            storage=get_storage_adapter(),  # owner-approved (review round 4, finding 5)
         )
         multiqc_line = next(line for line in config.splitlines() if "withName: 'MULTIQC'" in line)
         # The override must still inject --export...

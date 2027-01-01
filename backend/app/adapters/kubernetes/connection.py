@@ -138,12 +138,19 @@ def _isolated_exec_target(connect):
     shared = getattr(api, "api_client", None)
     if api is None or not isinstance(shared, client.ApiClient):
         return connect, None
+    own = private_client(shared)
+    return getattr(type(api)(api_client=own), connect.__name__), own
+
+
+def private_client(shared: client.ApiClient) -> client.ApiClient:
+    """A private API client for the same cluster as ``shared``: its configuration (host, CA verification), default
+    headers (authorization) and cookie, with the connection's request policy (``bound_requests``: one bounded
+    attempt). The caller owns and closes it; a header it adds (an impersonation) never reaches the shared client."""
     own = client.ApiClient(configuration=shared.configuration)
     for name, value in shared.default_headers.items():
         own.set_default_header(name, value)
     own.cookie = shared.cookie
-    bound_requests(own)
-    return getattr(type(api)(api_client=own), connect.__name__), own
+    return bound_requests(own)
 
 
 def service_get(api_client: client.ApiClient, namespace: str, name: str, timeout: float = 10.0):

@@ -3,6 +3,7 @@ ngi-igenomes bucket (signed IRSA reads are scoped to bioaf-*). GCP is unchanged.
 """
 
 from app.adapters.compute.kubernetes import KubernetesComputeProvider
+from app.adapters.registry import get_storage_adapter
 
 
 def _job():
@@ -43,6 +44,7 @@ def test_config_ignores_igenomes_base_on_aws():
         namespace="bioaf-pipelines",
         has_gcs_secret=False,
         gcs_work_dir="s3://bioaf-raw-x/nextflow-work",
+        storage=get_storage_adapter(),  # owner-approved (review round 4, finding 5)
         ignore_igenomes_base=True,
     )
     assert "validation.ignoreParams = ['igenomes_base']" in config
@@ -53,5 +55,6 @@ def test_config_does_not_ignore_igenomes_base_on_gcp():
         namespace="bioaf-pipelines",
         has_gcs_secret=True,
         gcs_work_dir="gs://bioaf-raw-x/nextflow-work",
+        storage=get_storage_adapter(),  # owner-approved (review round 4, finding 5)
     )
     assert "ignoreParams" not in config

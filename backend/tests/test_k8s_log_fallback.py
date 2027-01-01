@@ -116,3 +116,56 @@ class TestLogFallback:
         assert isinstance(logs, str)
         assert logs == "process.executor = 'k8s'\nNextflow output\n"
         assert not logs.startswith("b'") and not logs.startswith('b"')
+
+
+# Review round 4, finding 4: the live head lookup (display and capture) checks the Job and lists its pods through one
+# acquisition, so a rotation while its clients are built can never check the Job on one cluster and list pods on
+# another. The installed SDK's API classes run; only their network operations are recorded.
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refresh", [False, True], ids=["stable", "rotation-while-acquiring"])
+async def test_the_head_lookup_never_mixes_cluster_clients(mode_adapter_factory, monkeypatch, refresh):
+    from types import SimpleNamespace as Obj
+    from unittest.mock import AsyncMock
+
+    from kubernetes import client
+
+    from app.adapters.compute import kubernetes as compute
+
+    p = mode_adapter_factory(KubernetesComputeProvider, mode=ComputeMode.KUBERNETES)
+    p._ensure_cluster_config_fresh = AsyncMock()
+    calls = []
+
+    def select(name):
+        host = f"https://{name}.invalid"
+        cfg = {"gke_cluster_endpoint": host, "gke_cluster_ca_cert": "ca-" + name}
+        p._cluster_config = cfg
+        api = client.ApiClient(client.Configuration(host=host))
+        api._bioaf_config = cfg
+        p._gke._entry = api, (host, "ca-" + name)
+
+    select("a")
+    monkeypatch.setattr(p._gke, "get_api_client", lambda: p._gke._entry[0])
+    original = p._get_k8s_core_client
+
+    def core():
+        built = original()
+        if refresh and built.api_client.configuration.host == "https://a.invalid":
+            select("b")  # the connection rotates while this operation builds its clients
+        return built
+
+    def job(api, **kw):
+        calls.append(("job", api.api_client.configuration.host))
+        return Obj(metadata=Obj(labels={compute.PIPELINE_RUN_LABEL: "42"}, uid="job-uid"))
+
+    def pods(api, **kw):
+        calls.append(("list", api.api_client.configuration.host))
+        return Obj(items=[])
+
+    monkeypatch.setattr(p, "_get_k8s_core_client", core)
+    monkeypatch.setattr(client.BatchV1Api, "read_namespaced_job", job)
+    monkeypatch.setattr(client.CoreV1Api, "list_namespaced_pod", pods)
+    await p._head_pod("head", "bioaf-pipelines", 42, "job-uid")
+    if not refresh:
+        assert calls == [("job", "https://a.invalid"), ("list", "https://a.invalid")]
+    assert [kind for kind, _ in calls] == ["job", "list"]
+    assert len({host for _, host in calls}) == 1, calls

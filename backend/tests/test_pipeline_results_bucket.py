@@ -12,6 +12,7 @@ from __future__ import annotations
 import pytest
 
 from app.adapters.compute.kubernetes import KubernetesComputeProvider, _resolve_results_bucket
+from app.adapters.registry import get_storage_adapter
 
 # --- _resolve_results_bucket: explicit results_bucket_name first, then derive ----
 
@@ -47,6 +48,11 @@ def _provider(cfg):
     return p
 
 
+# Owner-approved change (review round 4, finding 5): a launch's destinations take its own configuration and storage.
+def _durable_outdir(cfg, experiment_id, run_id):
+    return KubernetesComputeProvider._durable_outdir(experiment_id, run_id, cfg=cfg, storage=get_storage_adapter())
+
+
 def test_a_stated_outdir_cannot_redirect_the_run():
     """The run's outdir is its authorized location; the renderer refuses any other (plan 17, D3)."""
     from app.adapters.job_specs import NextflowJobSpec
@@ -61,26 +67,26 @@ def test_a_stated_outdir_cannot_redirect_the_run():
         sample_sheet="",
         experiment_id=3,
     )
-    outdir = _provider({"results_bucket_name": "bioaf-results-demo"})._durable_outdir(3, 7)
+    outdir = _durable_outdir({"results_bucket_name": "bioaf-results-demo"}, 3, 7)
     with pytest.raises(ValidationError):
         KubernetesComputeProvider._build_nextflow_command(spec, outdir=outdir)
 
 
 def test_durable_outdir_from_explicit_results_bucket():
-    out = _provider({"results_bucket_name": "bioaf-results-demo"})._durable_outdir(3, 7)
+    out = _durable_outdir({"results_bucket_name": "bioaf-results-demo"}, 3, 7)
     assert out == "gs://bioaf-results-demo/experiments/3/pipeline-runs/7"
 
 
 def test_durable_outdir_derives_results_bucket_from_raw():
-    out = _provider({"raw_bucket_name": "bioaf-raw-demo"})._durable_outdir(3, 7)
+    out = _durable_outdir({"raw_bucket_name": "bioaf-raw-demo"}, 3, 7)
     assert out == "gs://bioaf-results-demo/experiments/3/pipeline-runs/7"
 
 
 def test_durable_outdir_fails_closed_when_no_results_bucket():
     with pytest.raises(RuntimeError):
-        _provider({})._durable_outdir(3, 7)
+        _durable_outdir({}, 3, 7)
 
 
 def test_durable_outdir_fails_closed_without_an_experiment():
     with pytest.raises(RuntimeError):
-        _provider({"results_bucket_name": "r"})._durable_outdir(None, 7)
+        _durable_outdir({"results_bucket_name": "r"}, None, 7)

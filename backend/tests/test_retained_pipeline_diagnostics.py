@@ -183,7 +183,9 @@ async def test_launch_names_the_exact_raw_destinations(cloud, mode_adapter_facto
         sample_sheet="sample\n",
         experiment_id=3,
     )
-    launch = adapter._resolve_nextflow_launch(spec, JOB, False, cloud.name == "aws", cloud.storage)
+    launch = adapter._resolve_nextflow_launch(
+        spec, JOB, False, cloud.name == "aws", cloud.storage, cfg=adapter._cluster_config
+    )
     command = launch.command[2]
     assert cloud.storage.build_uri(RAW, report_key(JOB)) in command
     assert cloud.storage.build_uri(RAW, trace_key(JOB)) in command
@@ -592,7 +594,9 @@ async def test_the_launch_records_a_launch_id_and_names_its_destinations_with_it
         sample_sheet="sample\n",
         experiment_id=3,
     )
-    launch = adapter._resolve_nextflow_launch(spec, JOB, False, False, cloud.storage, launch_id=LAUNCH_A)
+    launch = adapter._resolve_nextflow_launch(
+        spec, JOB, False, False, cloud.storage, cfg=adapter._cluster_config, launch_id=LAUNCH_A
+    )
     assert cloud.storage.build_uri(RAW, report_key(JOB, LAUNCH_A)) in launch.command[2]
     assert cloud.storage.build_uri(RAW, trace_key(JOB, LAUNCH_A)) in launch.command[2]
 

@@ -18,7 +18,7 @@ from app.adapters.compute import kubernetes as k8s_module
 from app.adapters.compute import log_collector as lc
 from app.adapters.compute.kubernetes import KubernetesComputeProvider, PipelineRunnerIdentityError
 from app.adapters.job_specs import CustomCommandJobSpec
-from app.adapters.kubernetes.connection import ClusterHandle, ClusterTargetMismatch
+from app.adapters.kubernetes.connection import ClusterHandle, ClusterTargetMismatch, GkeConnection
 from app.adapters.pod_identity.aws import EksIrsaPodIdentityProvider
 from app.settings_contract import ComputeMode
 from tests.support.kube_objects import Api, KubeObjects
@@ -28,15 +28,19 @@ pytestmark = pytest.mark.asyncio
 RUNNER = "arn:aws:iam::{account}:role/bioaf/bioaf-{name}-runner-pipeline"
 
 
-def _cluster(instance: str, account: str, name: str) -> SimpleNamespace:
+def _cluster(endpoint: str, account: str, name: str) -> SimpleNamespace:
     store = KubeObjects()
     cfg = {
         "aws_account_id": account,
         "aws_region": "us-west-1",
         "gke_cluster_name": name,
-        "gke_cluster_endpoint": instance,
+        "gke_cluster_endpoint": endpoint,
+        # Owner-approved change (review round 4, finding 4): the instance is the connection's identity of the
+        # endpoint and CA, as GkeConnection.acquire reports it.
+        "gke_cluster_ca_cert": f"ca-{name}",
         "pipeline_runner_role_arn": RUNNER.format(account=account, name=name),
     }
+    instance = GkeConnection.instance_of(endpoint, cfg["gke_cluster_ca_cert"])
     meta = {"labels": dict(lc.LABELS)}
     store.put(
         "ValidatingAdmissionPolicyBinding",
@@ -196,3 +200,77 @@ async def test_credentials_stay_on_the_launch_cluster(launch, monkeypatch, eks, 
         assert clients["a"].create_namespaced_secret.call_count == 1
     assert clients["b"].create_namespaced_secret.call_count == 0
     assert clients["b"].read_namespaced_secret.call_count == 0
+
+
+# Review round 4, finding 5: every Nextflow destination (report, trace, work directory, results) comes from the
+# launch's own configuration and one storage adapter. Only the buckets change in provider state after the launch
+# acquired cluster A (its connection stays valid); the Job still names A's buckets, on both clouds.
+@pytest.mark.parametrize("on_eks", [True, False], ids=["eks", "gke"])
+@pytest.mark.parametrize("changed", [False, True], ids=["stable", "refresh"])
+async def test_nextflow_destinations_come_from_the_launch_configuration(launch, monkeypatch, on_eks, changed):
+    import json
+
+    from app.adapters import registry
+    from app.adapters.job_specs import NextflowJobSpec
+
+    p = launch.provider
+    monkeypatch.setattr(k8s_module, "_on_eks", lambda: on_eks)
+    if not on_eks:
+        launch.a.cfg.pop("pipeline_runner_role_arn", None)
+        launch.a.cfg["gcp_project_id"] = "fixture"
+        p._read_gcp_credentials = AsyncMock(return_value=("adc", None))
+    launch.a.cfg.update(raw_bucket_name="bioaf-raw-a", results_bucket_name="bioaf-results-a")
+    p._cluster_config = dict(launch.a.cfg)
+    storage = MagicMock()
+    scheme = "s3" if on_eks else "gs"
+    storage.build_uri.side_effect = lambda bucket, key: f"{scheme}://{bucket}/{key}"
+    storage.nextflow_scratch_directives.side_effect = lambda work_dir: [f"workDir = '{work_dir}'"]
+    lookups = []
+    monkeypatch.setattr(registry, "get_storage_adapter", lambda: lookups.append(1) or storage)
+
+    async def update_settings(**kwargs):
+        if changed:
+            p._cluster_config = dict(launch.a.cfg, raw_bucket_name="bioaf-raw-b", results_bucket_name="bioaf-results-b")
+
+    p._ensure_autoscaler_if_aws = update_settings
+    spec = NextflowJobSpec(
+        run_id=42,
+        experiment_id=3,
+        pipeline_key="fixture",
+        pipeline_source="example/fixture",
+        pipeline_version="1",
+        parameters={},
+        sample_sheet="sample\nexample\n",
+    )
+    await p._k8s_submit_job(spec)
+    [key] = [k for k in launch.a.store.objects if k[0] == "Job"]
+    body = json.dumps(launch.a.store.get(*key))
+    assert f"{scheme}://bioaf-raw-a/" in body and f"{scheme}://bioaf-results-a/" in body
+    assert "bioaf-raw-b" not in body and "bioaf-results-b" not in body
+    assert len(lookups) == 1  # one storage adapter for the whole launch
+
+
+# Review round 4, finding 6: the launch's first-use autoscaler repair reads the cluster version through the launch's
+# own API client (acquired with the rest of its clients), so without an image override it repairs, and a second
+# launch is a no-op. The installed SDK's VersionApi runs; only its network call is replaced.
+@pytest.mark.parametrize("path", ["launch", "launch_with_image"])
+async def test_the_launch_repair_reads_the_version_through_the_launch_client(launch, monkeypatch, path):
+    p = launch.provider
+    del p._ensure_autoscaler_if_aws  # the real repair, shadowed by the fixture
+    launch.a.cfg["cluster_autoscaler_role_arn"] = "arn:aws:iam::111111111111:role/bioaf/bioaf-a-cluster-autoscaler"
+    if path == "launch_with_image":
+        launch.a.cfg["cluster_autoscaler_image"] = "fixture.invalid/ca:1.36"
+    p._cluster_config = dict(launch.a.cfg)
+    versions = []
+
+    def version(api, **kwargs):
+        versions.append(api.api_client)
+        return MagicMock(git_version="v1.36.2-eks-0000000")
+
+    monkeypatch.setattr(k8s_client.VersionApi, "get_code", version)
+    assert (await p._k8s_submit_job(_spec()))["status"] == "queued"
+    assert versions == ([] if path == "launch_with_image" else [launch.a.api_client])
+    assert any(kind == "Deployment" for _, kind, _ in launch.a.store.writes())
+    launch.a.store.calls.clear()
+    assert (await p._k8s_submit_job(replace(_spec(), run_id=6)))["status"] == "queued"
+    assert not [w for w in launch.a.store.writes() if w[1] != "Job"]  # the repair is current: nothing else written

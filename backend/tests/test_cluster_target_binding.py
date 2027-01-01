@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from app.adapters.kubernetes.connection import GkeConnection
 from app.adapters.models import ClusterComponentFailure, ClusterComponentState
 from tests.support.kube_objects import Api, KubeObjects
 from tests.test_managed_cluster_objects import CFG
@@ -24,17 +25,24 @@ B_CFG = {
     "aws_account_id": "999999999999",
     "gke_cluster_name": "bioaf-other",
     "gke_cluster_endpoint": "https://two",
+    "gke_cluster_ca_cert": "ca-two",
     "cluster_autoscaler_role_arn": "arn:aws:iam::999999999999:role/bioaf/bioaf-other-cluster-autoscaler",
     "pipeline_runner_role_arn": "arn:aws:iam::999999999999:role/bioaf/bioaf-other-runner-pipeline",
     "workload_log_collector_role_arn": "arn:aws:iam::999999999999:role/bioaf/bioaf-other-workload-log-collector",
 }
 
 
+# Owner-approved change (review round 4, finding 4): instances are the connection's identity of an endpoint and CA
+# (GkeConnection.instance_of), as a real handle carries them, rather than bare endpoint strings.
+A_INSTANCE = GkeConnection.instance_of(CFG["gke_cluster_endpoint"], CFG["gke_cluster_ca_cert"])
+B_INSTANCE = GkeConnection.instance_of(B_CFG["gke_cluster_endpoint"], B_CFG["gke_cluster_ca_cert"])
+
+
 def _cluster_b():
     store = KubeObjects()
     api = Api(store)
     store.handle = SimpleNamespace(
-        core=api, rbac=api, apps=api, api_client=object(), config=dict(B_CFG), instance="https://two"
+        core=api, rbac=api, apps=api, api_client=object(), config=dict(B_CFG), instance=B_INSTANCE
     )
     return store
 
@@ -64,15 +72,15 @@ async def test_launch_repair_never_reloads_configuration_on_its_own(cluster):
 
 
 async def test_launch_repair_caches_no_success_when_the_connection_moved_during_the_pass(cluster, monkeypatch):
-    cluster.handle.instance = "https://one"
-    monkeypatch.setattr(cluster.provider._gke, "client_instance", lambda: "https://two")
+    cluster.handle.instance = A_INSTANCE
+    monkeypatch.setattr(cluster.provider._gke, "client_instance", lambda: B_INSTANCE)
     await cluster.provider._ensure_autoscaler_if_aws()
     assert not cluster.provider._autoscaler_ready
 
 
 async def test_launch_repair_success_is_kept_per_verified_cluster_instance(cluster, monkeypatch):
-    cluster.handle.instance = "https://one"
-    current = {"instance": "https://one"}
+    cluster.handle.instance = A_INSTANCE
+    current = {"instance": A_INSTANCE}
     monkeypatch.setattr(cluster.provider._gke, "client_instance", lambda: current["instance"])
     await cluster.provider._ensure_autoscaler_if_aws()
     assert cluster.provider._autoscaler_ready
@@ -84,7 +92,7 @@ async def test_launch_repair_success_is_kept_per_verified_cluster_instance(clust
     b = _cluster_b()
     cluster.provider._cluster_config = dict(B_CFG)
     cluster.provider._acquire = lambda **_kw: _async(b.handle)
-    current["instance"] = "https://two"
+    current["instance"] = B_INSTANCE
     await cluster.provider._ensure_autoscaler_if_aws()
     assert any(verb == "create" for verb, _, _ in b.writes())
 
@@ -151,7 +159,9 @@ def sdk_provider(monkeypatch, mode_adapter_factory):
     provider = mode_adapter_factory(KubernetesComputeProvider, mode=ComputeMode.KUBERNETES)
     provider._cluster_config = dict(CFG)
     api = k8s_client.ApiClient(k8s_client.Configuration(host="https://fixture.invalid"))
-    provider._gke._entry = (api, ("", ""))
+    # Owner-approved change (review round 4, finding 4): stored with the fingerprint of the configuration it was built
+    # for, as the connection stores a built client, so the pass's instance check sees this configuration's cluster.
+    provider._gke._entry = (api, (CFG["gke_cluster_endpoint"], CFG["gke_cluster_ca_cert"]))
     monkeypatch.setattr(provider._gke, "get_api_client", lambda: api)
     calls = []
 
@@ -179,3 +189,24 @@ async def test_a_handle_without_its_api_client_is_refused_never_given_the_sdk_de
 
     with pytest.raises(ClusterTargetMismatch):
         k8s_module._bound_api(ClusterHandle(instance="x"), k8s_client.AuthenticationV1Api)
+
+
+# Review round 4, finding 4: a pass is bound by the connection's own identity of an instance (endpoint and CA). A
+# replacement that keeps the endpoint, roles and every other setting but has another CA is another cluster: the pass
+# writes nothing and reports target_changed. The same pass on the configured instance writes (the control).
+@pytest.mark.parametrize("other_ca", [False, True], ids=["same-instance", "other-ca"])
+async def test_a_handle_on_another_ca_is_another_cluster_and_nothing_is_written(cluster, monkeypatch, other_ca):
+    provider = cluster.provider
+    snapshot = dict(CFG, gke_cluster_ca_cert="ca-a")
+    bound = dict(snapshot, gke_cluster_ca_cert="ca-b" if other_ca else "ca-a")
+    provider._cluster_config = snapshot
+    cluster.handle.config = bound
+    cluster.handle.instance = GkeConnection.instance_of(bound["gke_cluster_endpoint"], bound["gke_cluster_ca_cert"])
+    autoscaler, collector = await cluster.provider.reconcile_cluster_components()
+    if other_ca:
+        assert cluster.writes() == []
+        assert autoscaler.failure is ClusterComponentFailure.TARGET_CHANGED
+        assert collector.failure is ClusterComponentFailure.TARGET_CHANGED
+        provider.ensure_pipeline_namespace.assert_not_awaited()
+    else:
+        assert cluster.writes()

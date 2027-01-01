@@ -268,9 +268,13 @@ def _verified_binding(admission) -> str:
 
 
 def _job_probe_client(handle, user: str):
-    """A BatchV1Api on the handle's own cluster configuration, impersonating ``user`` (a non-launcher), for the Job
-    enforcement probe. The backend's identity may impersonate (cluster admin); nothing is persisted (dry run)."""
-    probe = client.ApiClient(configuration=_bound_api(handle, lambda api_client: api_client).configuration)
+    """A BatchV1Api on a private client of the handle's own cluster (``private_client``: the connection's request
+    policy; review round 4, finding 8), impersonating ``user`` (a non-launcher), for the Job enforcement probe. The
+    backend's identity may impersonate (cluster admin); nothing is persisted (dry run). The caller closes
+    ``.api_client``; the impersonation never reaches the shared client."""
+    from app.adapters.kubernetes.connection import private_client
+
+    probe = private_client(_bound_api(handle, lambda api_client: api_client))
     probe.set_default_header("Impersonate-User", user)
     return client.BatchV1Api(api_client=probe)
 
@@ -321,17 +325,22 @@ def _policy_enforced(handle, namespace: str) -> bool:
     }
     jobs = _job_probe_client(handle, runner)
     deadline = time.monotonic() + LOG_COLLECTOR_ENFORCEMENT_SECONDS
-    while True:
-        pod_refused = refused(
-            lambda: handle.core.create_namespaced_pod(namespace, probe, dry_run="All", _request_timeout=(10, 30))
-        )
-        if pod_refused and refused(
-            lambda: jobs.create_namespaced_job(namespace, job, dry_run="All", _request_timeout=(10, 30))
-        ):
-            return True
-        if time.monotonic() >= deadline:
-            return False
-        time.sleep(LOG_COLLECTOR_POLL_SECONDS)
+    try:
+        while True:
+            pod_refused = refused(
+                lambda: handle.core.create_namespaced_pod(namespace, probe, dry_run="All", _request_timeout=(10, 30))
+            )
+            if pod_refused and refused(
+                lambda: jobs.create_namespaced_job(namespace, job, dry_run="All", _request_timeout=(10, 30))
+            ):
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(LOG_COLLECTOR_POLL_SECONDS)
+    finally:
+        close = getattr(getattr(jobs, "api_client", None), "close", None)
+        if callable(close):
+            close()
 
 
 class _NoLaunchAuthority(Exception):
@@ -482,12 +491,18 @@ _TARGET_KEYS = (
 )
 
 
+# Every client a cluster component pass uses, acquired together in one window: deploy and update through
+# ``_BoundTarget``, a launch's first-use repair on the launch's own instance (review round 4, finding 6).
+_COMPONENT_CLIENTS = {"core": True, "rbac": True, "apps": True, "api": True}
+
+
 class _BoundTarget:
     """One reconcile pass's cluster: acquired once on first use and verified to be the configured one.
 
-    The handle's own configuration (the cluster its clients were built for) must name the same cluster and
-    identities as the configuration the pass read; otherwise the pass writes nothing (``ManagedObjectConflict``: the
-    target changed). Every caller (deploy, update, launch repair) binds through this.
+    The handle must be on the cluster instance the pass's configuration names, by the connection's own identity of
+    an instance (its endpoint and CA, ``GkeConnection.instance_of``; review round 4, finding 4), and its own
+    configuration must name the same identities and inputs the manifests carry; otherwise the pass writes nothing
+    (``ManagedObjectConflict``: the target changed). Every caller (deploy, update, launch repair) binds through this.
     """
 
     def __init__(self, provider, cfg: dict, handle=None) -> None:
@@ -498,10 +513,14 @@ class _BoundTarget:
 
     async def __call__(self):
         if self.handle is None:
-            handle = self._given or await self._provider._acquire(core=True, rbac=True, apps=True, api=True)
+            handle = self._given or await self._provider._acquire(**_COMPONENT_CLIENTS)
+            gke = self._provider._gke
             bound = getattr(handle, "config", None) or {}
-            if bound and any(
-                _configured_value(bound.get(key)) != _configured_value(self._cfg.get(key)) for key in _TARGET_KEYS
+            if getattr(handle, "instance", None) != gke.instance_of(*gke._cluster_fingerprint(self._cfg)) or (
+                bound
+                and any(
+                    _configured_value(bound.get(key)) != _configured_value(self._cfg.get(key)) for key in _TARGET_KEYS
+                )
             ):
                 from app.adapters.compute.managed_objects import ManagedObjectConflict
 
@@ -966,15 +985,26 @@ class KubernetesComputeProvider(ComputeProvider):
             api=self._gke.get_api_client if api else None,
         )
 
-    async def _acquire_on(self, handle, *, core: bool = False, rbac: bool = False, apps: bool = False):
+    async def _acquire_on(
+        self,
+        handle,
+        *,
+        core: bool = False,
+        batch: bool = False,
+        rbac: bool = False,
+        apps: bool = False,
+        api: bool = False,
+    ):
         """More clients for an operation bound to ``handle``: acquired against its cluster instance, so a client of
         any other cluster is refused (``ClusterTargetMismatch``), and carrying the same configuration."""
         return await self._gke.acquire(
             getattr(handle, "instance", None),
             refresh=False,
             core=self._get_k8s_core_client if core else None,
+            batch=self._get_k8s_batch_client if batch else None,
             rbac=self._get_k8s_rbac_client if rbac else None,
             apps=self._get_k8s_apps_client if apps else None,
+            api=self._gke.get_api_client if api else None,
         )
 
     def _connection_clients(self):
@@ -1533,7 +1563,7 @@ class KubernetesComputeProvider(ComputeProvider):
             # The same bound target as deploy and update: one handle, verified to be this configuration's cluster
             # before anything is written; no configuration reload here.
             # Within a launch, the autoscaler's clients are acquired on the launch's cluster instance.
-            given = await self._acquire_on(launch, core=True, rbac=True, apps=True) if launch is not None else None
+            given = await self._acquire_on(launch, **_COMPONENT_CLIENTS) if launch is not None else None
             target = _BoundTarget(self, cfg, handle=given)
             result = await self._reconcile_autoscaler(cfg, target=target)
             if target.handle is not None and not self._still_targets(target.handle):
@@ -2339,8 +2369,10 @@ class KubernetesComputeProvider(ComputeProvider):
         # Log the config file before running so it appears in pod logs
         return ["/bin/sh", "-c", "cat /data/nextflow.config && " + shlex.join(args)]
 
-    def _durable_outdir(self, experiment_id: int | None, run_id: int) -> str:
-        """The run's authorized output location in the results bucket.
+    @staticmethod
+    def _durable_outdir(experiment_id: int | None, run_id: int, *, cfg, storage) -> str:
+        """The run's authorized output location in the results bucket of ``cfg`` (the launch's own configuration),
+        as ``storage`` (the launch's one storage adapter) names it (review round 4, finding 5).
 
         The same location the monitor and the registration CLI collect from (see
         ``app.platform.run_output_layout``). FAILS CLOSED when no results bucket
@@ -2348,7 +2380,7 @@ class KubernetesComputeProvider(ComputeProvider):
         that the Job's ttlSecondsAfterFinished destroys an hour later (the (!)E
         silent-loss path).
         """
-        results_bucket = _resolve_results_bucket(self._cluster_config or {})
+        results_bucket = _resolve_results_bucket(cfg or {})
         if not results_bucket:
             raise RuntimeError(
                 "Cannot launch pipeline: no results bucket is configured (set "
@@ -2362,9 +2394,7 @@ class KubernetesComputeProvider(ComputeProvider):
             raise RuntimeError(f"Cannot launch pipeline: {e}") from e
         # Backend-neutral outdir URI (gs:// on GCS, s3:// on S3) via the storage
         # seam, instead of a hardcoded gs:// literal.
-        from app.adapters.registry import get_storage_adapter
-
-        return get_storage_adapter().build_uri(results_bucket, key)
+        return storage.build_uri(results_bucket, key)
 
     @staticmethod
     def scratch_work_dir_key(run_id: int) -> str:
@@ -2397,8 +2427,12 @@ class KubernetesComputeProvider(ComputeProvider):
         run_id: int | None = None,
         pipeline_pool: PipelinePoolCapacity | None = None,
         launch_id: str | None = None,
+        storage=None,
     ) -> str:
         """Build a nextflow.config for K8s executor mode.
+
+        ``storage`` (required with ``gcs_work_dir``) is the launch's one storage adapter, which supplies the work
+        directory's directives (review round 4, finding 5).
 
         Each Nextflow process runs as its own K8s pod. The config ensures
         pods use the right service account, have GCS credentials when
@@ -2443,9 +2477,9 @@ class KubernetesComputeProvider(ComputeProvider):
         # backend supplies its Nextflow workDir directives (ScratchWorkDir seam):
         # GCS overlays the gs:// workDir with Wave+Fusion as a local filesystem.
         if gcs_work_dir:
-            from app.adapters.registry import get_storage_adapter
-
-            lines.extend(get_storage_adapter().nextflow_scratch_directives(gcs_work_dir))
+            if storage is None:
+                raise ValueError("a Nextflow work directory needs the launch's storage adapter")
+            lines.extend(storage.nextflow_scratch_directives(gcs_work_dir))
 
         # Resource limits and preemption-aware retry strategy (ADR-042).
         # Prevents retry escalation from requesting more than a single
@@ -2738,15 +2772,21 @@ class KubernetesComputeProvider(ComputeProvider):
 
         from app.adapters.registry import get_storage_adapter
 
+        # One storage adapter for every destination and image this launch names (review round 4, finding 5), looked
+        # up once, and only by a launch that names any.
+        builds = isinstance(spec, NextflowJobSpec) and builds_nextflow(spec)
+        stages = isinstance(spec, CustomCommandJobSpec) and bool(spec.stage_commands)
+        storage = get_storage_adapter() if builds or stages else None
+
         # This launch's own id (``uuid4().hex``, as environment build attempts use). The launch's
         # report, trace and saved log are keyed by it, so no other launch can ever share them, not
         # even one that reuses a run number and launch second (owner decision, 2026-12-14).
         launch_id = uuid.uuid4().hex
 
         nextflow: NextflowLaunch | None = None
-        if isinstance(spec, NextflowJobSpec) and builds_nextflow(spec):
+        if builds and isinstance(spec, NextflowJobSpec):
             nextflow = self._resolve_nextflow_launch(
-                spec, job_name, has_gcs_secret, on_aws, get_storage_adapter(), launch_id=launch_id
+                spec, job_name, has_gcs_secret, on_aws, storage, cfg=cfg, launch_id=launch_id
             )
 
         # Custom pipeline: SSH key secret for its init steps (e.g., git clone).
@@ -2757,11 +2797,7 @@ class KubernetesComputeProvider(ComputeProvider):
 
         # The stage container runs the storage backend's CLI image (CopyStager seam);
         # GCS -> google/cloud-sdk:slim.
-        staging_image = (
-            get_storage_adapter().staging_image()
-            if isinstance(spec, CustomCommandJobSpec) and spec.stage_commands
-            else ""
-        )
+        staging_image = storage.staging_image() if stages and storage is not None else ""
         job_manifest = build_job_manifest(
             spec,
             ManifestInputs(
@@ -2821,10 +2857,15 @@ class KubernetesComputeProvider(ComputeProvider):
         on_aws: bool,
         storage,
         *,
+        cfg,
         launch_id: str | None = None,
     ) -> NextflowLaunch:
-        """The command, image and executor config for a catalog Nextflow run on this cluster."""
-        nf_cfg = self._cluster_config or {}
+        """The command, image and executor config for a catalog Nextflow run on this cluster.
+
+        ``cfg`` is the launch's own configuration (its bound handle's) and ``storage`` its one storage adapter: every
+        destination (report, trace, work directory, results) comes from these, never from settings or an adapter
+        resolved again while the launch runs (review round 4, finding 5)."""
+        nf_cfg = cfg or {}
         # Missing, empty or the literal "null": no diagnostic destination, never a guessed bucket.
         raw_bucket = raw_bucket_from_config(nf_cfg)
 
@@ -2838,7 +2879,7 @@ class KubernetesComputeProvider(ComputeProvider):
         # the one the monitor collects from. It fails closed if no results bucket
         # is configured (rather than silently using a pod-local path), and the
         # renderer refuses a spec whose own outdir names anywhere else.
-        outdir = self._durable_outdir(spec.experiment_id, spec.run_id)
+        outdir = self._durable_outdir(spec.experiment_id, spec.run_id, cfg=nf_cfg, storage=storage)
 
         command = self._build_nextflow_command(
             spec,
@@ -2874,6 +2915,7 @@ class KubernetesComputeProvider(ComputeProvider):
             run_id=spec.run_id or None,
             pipeline_pool=spec.pipeline_pool,
             launch_id=launch_id,
+            storage=storage,
         )
         return NextflowLaunch(image=self.NEXTFLOW_IMAGE, command=tuple(command), config=config)
 
@@ -2996,8 +3038,9 @@ class KubernetesComputeProvider(ComputeProvider):
         returned so a run launched before UIDs were recorded can record it.
         """
         await self._ensure_cluster_config_fresh()
-        batch_client = await k8s_call(self._get_k8s_batch_client)
-        core_client = await k8s_call(self._get_k8s_core_client)
+        # One handle for the Job and its pods (review round 4, finding 4).
+        handle = await self._acquire(core=True, batch=True)
+        batch_client, core_client = handle.batch, handle.core
         namespace = namespace or "bioaf-pipelines"
 
         job = await k8s_call(batch_client.read_namespaced_job, name=job_id, namespace=namespace)
@@ -3141,10 +3184,11 @@ class KubernetesComputeProvider(ComputeProvider):
         """
         try:
             await self._ensure_cluster_config_fresh()
-            core_client = await k8s_call(self._get_k8s_core_client)
+            # One handle for the Job check and the pod listing (review round 4, finding 4): never two clusters.
+            handle = await self._acquire(core=True, batch=run_id is not None)
+            core_client, batch_client = handle.core, handle.batch
             uid = None
             if run_id is not None:
-                batch_client = await k8s_call(self._get_k8s_batch_client)
                 try:
                     job = await k8s_call(batch_client.read_namespaced_job, name=job_id, namespace=namespace)
                 except ApiException as exc:

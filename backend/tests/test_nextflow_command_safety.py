@@ -146,7 +146,8 @@ class TestTheSubmittedOutputLocation:
 
         cfg = {"raw_bucket_name": "bioaf-raw-demo"}
         storage = GcsStorageProvider(org_slug="demo")
-        launch = self._provider(cfg)._resolve_nextflow_launch(_spec({}), "job", False, False, storage)
+        # Owner-approved change (review round 4, finding 5): a launch's destinations take its own configuration and storage.
+        launch = self._provider(cfg)._resolve_nextflow_launch(_spec({}), "job", False, False, storage, cfg=cfg)
         expected = storage.build_uri(results_bucket_from_config(cfg), run_output_key(run_id=7, experiment_id=3))
         argv = _execute(list(launch.command), tmp_path)
         assert [a for a in argv if a.startswith("--outdir")] == [f"--outdir={expected}"]
@@ -157,7 +158,12 @@ class TestTheSubmittedOutputLocation:
         provider = self._provider({"results_bucket_name": "bioaf-results-demo"})
         with pytest.raises(ValidationError):
             provider._resolve_nextflow_launch(
-                _spec({"outdir": "gs://other/"}), "job", False, False, GcsStorageProvider(org_slug="demo")
+                _spec({"outdir": "gs://other/"}),
+                "job",
+                False,
+                False,
+                GcsStorageProvider(org_slug="demo"),
+                cfg=provider._cluster_config,
             )
 
 

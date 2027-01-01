@@ -9,6 +9,7 @@ older assumption that it did not is why the pool was left untainted.)
 """
 
 from app.adapters.compute.kubernetes import KubernetesComputeProvider
+from app.adapters.registry import get_storage_adapter
 
 
 def _config():
@@ -16,6 +17,7 @@ def _config():
         namespace="bioaf-pipelines",
         has_gcs_secret=True,
         gcs_work_dir="gs://bioaf-raw-x/nextflow-work",
+        storage=get_storage_adapter(),  # owner-approved (review round 4, finding 5)
     )
 
 

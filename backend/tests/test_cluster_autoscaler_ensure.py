@@ -170,19 +170,21 @@ async def test_ensure_propagates_non_conflict_errors(adapter):
 # --- Lazy self-healing install on pipeline launch ----------------------------
 
 
-def _connected(adapter, monkeypatch, instance="https://one"):
+def _connected(adapter, monkeypatch):
     """Owner-approved change (review round 2, finding 3): launch repair binds the same verified target as deploy
-    and update; the connection serves ``instance`` and hands out a handle for the current configuration."""
+    and update; the connection hands out a handle for the current configuration.
+    Owner-approved change (review round 4, finding 4): the connection serves the instance the current configuration
+    names, by its own identity of an endpoint and CA, as the real connection does."""
     from types import SimpleNamespace
 
-    current = {"instance": instance}
+    def instance():
+        return adapter._gke.instance_of(*adapter._gke._cluster_fingerprint(dict(adapter._cluster_config or {})))
 
     async def acquire(**_kw):
-        return SimpleNamespace(config=dict(adapter._cluster_config), instance=current["instance"], api_client=None)
+        return SimpleNamespace(config=dict(adapter._cluster_config), instance=instance(), api_client=None)
 
     adapter._acquire = acquire
-    monkeypatch.setattr(adapter._gke, "client_instance", lambda: current["instance"])
-    return current
+    monkeypatch.setattr(adapter._gke, "client_instance", instance)
 
 
 @pytest.mark.asyncio
@@ -242,6 +244,7 @@ async def test_a_repair_is_current_only_for_its_cluster_and_competing_launches_r
         "cluster_autoscaler_role_arn": ROLE_ARN,
         "gke_cluster_name": "bioaf-bioaf-8ec3ba",
         "gke_cluster_endpoint": "https://one",
+        "gke_cluster_ca_cert": "ca-one",
         "aws_region": "us-west-1",
     }
 
@@ -249,11 +252,36 @@ async def test_a_repair_is_current_only_for_its_cluster_and_competing_launches_r
         await asyncio.sleep(0.05)
 
     adapter.ensure_cluster_autoscaler = AsyncMock(side_effect=slow)
-    connection = _connected(adapter, monkeypatch)
+    _connected(adapter, monkeypatch)
     await asyncio.gather(*(adapter._ensure_autoscaler_if_aws() for _ in range(5)))
     assert adapter.ensure_cluster_autoscaler.await_count == 1
     # A cluster replaced under the same name (a new instance) is repaired again, not trusted from the cache.
     adapter._cluster_config = dict(adapter._cluster_config, gke_cluster_endpoint="https://two")
-    connection["instance"] = "https://two"
     await adapter._ensure_autoscaler_if_aws()
     assert adapter.ensure_cluster_autoscaler.await_count == 2
+
+
+# Review round 4, finding 6: the component pass reads the cluster version through the real version-client factory on
+# the pass's own bound API client; only the installed SDK's network call is replaced. A second pass writes nothing.
+@pytest.mark.asyncio
+async def test_the_component_pass_reads_the_version_through_its_bound_client(monkeypatch, mode_adapter_factory):
+    from kubernetes import client as k8s_client
+
+    from tests.test_managed_cluster_objects import AUTOSCALER
+    from tests.test_managed_cluster_objects import cluster as cluster_fixture
+
+    cluster = cluster_fixture.__wrapped__(monkeypatch, mode_adapter_factory)
+    del cluster.provider._get_k8s_version_client  # the real factory
+    versions = []
+
+    def version(api, **kwargs):
+        versions.append(api.api_client)
+        return MagicMock(git_version="v1.36.2-eks-0000000")
+
+    monkeypatch.setattr(k8s_client.VersionApi, "get_code", version)
+    autoscaler, _ = await cluster.provider.reconcile_cluster_components()
+    assert versions == [cluster.handle.api_client]
+    assert cluster.get(*AUTOSCALER) is not None
+    cluster.calls.clear()
+    await cluster.provider.reconcile_cluster_components()
+    assert not [w for w in cluster.writes() if w[1] == "Deployment"]

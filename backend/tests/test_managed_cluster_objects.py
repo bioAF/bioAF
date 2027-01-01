@@ -17,6 +17,7 @@ import pytest
 from app.adapters.compute import kubernetes as k8s_module
 from app.adapters.compute import log_collector as lc
 from app.adapters.compute.kubernetes import KubernetesComputeProvider
+from app.adapters.kubernetes.connection import GkeConnection
 from app.adapters.models import ClusterComponentFailure, ClusterComponentState
 from app.adapters.pod_identity.aws import EksIrsaPodIdentityProvider
 from app.settings_contract import ComputeMode
@@ -32,6 +33,9 @@ CFG = {
     "aws_region": "us-west-1",
     "gke_cluster_name": "bioaf-x",
     "gke_cluster_endpoint": "https://one",
+    # Owner-approved change (review round 4, finding 4): a pass is bound by the connection's instance identity
+    # (endpoint and CA), so the fixture's cluster has a CA and its handle names that instance.
+    "gke_cluster_ca_cert": "ca-one",
 }
 AUTOSCALER = ("Deployment", "kube-system", "cluster-autoscaler")
 
@@ -45,8 +49,17 @@ def cluster(monkeypatch, mode_adapter_factory):
     provider._cluster_config = dict(CFG)
     provider._gke.load_cluster_config = AsyncMock(return_value={})
     provider.ensure_pipeline_namespace = AsyncMock()
-    store.handle = SimpleNamespace(core=api, rbac=api, apps=api, api_client=object(), config=dict(CFG))
+    store.handle = SimpleNamespace(
+        core=api,
+        rbac=api,
+        apps=api,
+        api_client=object(),
+        config=dict(CFG),
+        instance=GkeConnection.instance_of(CFG["gke_cluster_endpoint"], CFG["gke_cluster_ca_cert"]),
+    )
     provider._acquire = AsyncMock(side_effect=lambda **_kw: store.handle)
+    # The connection serves the handle's instance (the pass rechecks it after writing).
+    monkeypatch.setattr(provider._gke, "client_instance", lambda: getattr(store.handle, "instance", None))
     for getter in ("_get_k8s_core_client", "_get_k8s_rbac_client", "_get_k8s_apps_client"):
         setattr(provider, getter, MagicMock(return_value=api))
     version = MagicMock()

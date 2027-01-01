@@ -47,7 +47,12 @@ def test_the_printed_nextflow_config_carries_no_credential_value(mode_adapter_fa
     from app.adapters.storage.gcs import GcsStorageProvider
 
     launch = adapter._resolve_nextflow_launch(
-        _spec(), "bioaf-pipeline-12-1765700000", has_gcs_secret, False, GcsStorageProvider()
+        _spec(),
+        "bioaf-pipeline-12-1765700000",
+        has_gcs_secret,
+        False,
+        GcsStorageProvider(),
+        cfg=adapter._cluster_config,
     )
     printed = launch.config + "\n" + " ".join(launch.command)
     assert MARKER_KEY not in printed

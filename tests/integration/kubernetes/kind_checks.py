@@ -45,7 +45,7 @@ from kubernetes import client, config  # noqa: E402
 from app.adapters.compute import kubernetes as kmod  # noqa: E402
 from app.adapters.compute import log_collector as lc  # noqa: E402
 from app.adapters.compute.kubernetes import KubernetesComputeProvider  # noqa: E402
-from app.adapters.kubernetes.connection import ClusterHandle  # noqa: E402
+from app.adapters.kubernetes.connection import ClusterHandle, GkeConnection  # noqa: E402
 from app.adapters.models import ClusterComponentFailure, ClusterComponentState  # noqa: E402
 from app.adapters.pod_identity.aws import EksIrsaPodIdentityProvider  # noqa: E402
 from app.settings_contract import ComputeMode  # noqa: E402
@@ -63,6 +63,10 @@ CFG = {
     "aws_account_id": "123456789012",
     "aws_region": "us-west-1",
     "gke_cluster_name": "bioaf-kind",
+    # The identity the connection binds a pass to (review round 4, finding 4): the client is reached through the
+    # kubeconfig, so these only name the instance; a pass checks its handle against them.
+    "gke_cluster_endpoint": "https://bioaf-kind.invalid",
+    "gke_cluster_ca_cert": "kind-ca",
 }
 CAPTURE = "/var/lib/bioaf-log-collector/capture.jsonl"
 summary: dict = {}
@@ -116,7 +120,7 @@ def bind(user: str | None) -> None:
     global handle, api
     api = backend_client(user)
     handle = ClusterHandle(
-        instance="kind",
+        instance=GkeConnection.instance_of(CFG["gke_cluster_endpoint"], CFG["gke_cluster_ca_cert"]),
         core=client.CoreV1Api(api),
         apps=client.AppsV1Api(api),
         rbac=client.RbacAuthorizationV1Api(api),
@@ -147,7 +151,8 @@ def provider() -> KubernetesComputeProvider:
 def connect(p) -> None:
     """Point the connection at the current backend identity's client and configuration."""
     p._cluster_config = dict(CURRENT["cfg"])
-    p._gke._entry = (handle.api_client, ("", ""))
+    cfg = CURRENT["cfg"]
+    p._gke._entry = (handle.api_client, (cfg["gke_cluster_endpoint"], cfg["gke_cluster_ca_cert"]))
     p._gke.get_api_client = lambda: handle.api_client
 
 
