@@ -169,3 +169,29 @@ async def test_the_head_lookup_never_mixes_cluster_clients(mode_adapter_factory,
         assert calls == [("job", "https://a.invalid"), ("list", "https://a.invalid")]
     assert [kind for kind, _ in calls] == ["job", "list"]
     assert len({host for _, host in calls}) == 1, calls
+
+
+# Review round 4, finding 7: the live selector applies the one head pod rule (head_pod.controlling_job).
+@pytest.mark.parametrize(
+    "owners,attributed",
+    [
+        ([{"kind": "Job", "controller": True, "name": "head", "uid": "job-uid"}], True),
+        ([{"kind": "Job", "controller": False, "name": "head", "uid": "job-uid"}], False),
+        ([{"kind": "Job", "controller": True, "name": "", "uid": "job-uid"}], False),
+        (
+            [
+                {"kind": "Job", "controller": True, "name": "head", "uid": "job-uid"},
+                {"kind": "Job", "controller": True, "name": "other", "uid": "other-uid"},
+            ],
+            False,
+        ),
+    ],
+    ids=["one-controller", "not-a-controller", "empty-name", "two-controllers"],
+)
+def test_the_live_selector_attributes_only_a_single_controlling_job(owners, attributed):
+    from types import SimpleNamespace
+
+    from app.adapters.compute.kubernetes import _select_head_pod
+
+    pod = SimpleNamespace(metadata=SimpleNamespace(owner_references=owners))
+    assert (_select_head_pod([pod], "job-uid", "head") is pod) is attributed

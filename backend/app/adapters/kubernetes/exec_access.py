@@ -34,11 +34,12 @@ from app.exceptions import (
     ConnectionUnavailableError,
 )
 from app.platform.shell_args import shell_join
+from app.adapters.compute.head_pod import HEAD_CONTAINER, controlling_job
 
 logger = logging.getLogger("bioaf.adapters.kubernetes.exec_access")
 
 SHELL = "/bin/sh"
-PIPELINE_CONTAINER = "pipeline"
+PIPELINE_CONTAINER = HEAD_CONTAINER  # the head pod's one definition (app.adapters.compute.head_pod)
 NOTEBOOK_CONTAINER = "notebook"
 RESOLUTION_DEADLINE_SECONDS = 10.0
 PIPELINE_RUN_LABEL = "bioaf.io/pipeline-run"
@@ -317,7 +318,8 @@ def _not_started(what: str) -> ConnectionUnavailableError:
 
 
 def _owned_by(pod, uid: str) -> bool:
-    return any(ref.kind == "Job" and ref.uid == uid for ref in (pod.metadata.owner_references or []))
+    """Whether the Job ``uid`` is the pod's one controlling Job (the head pod rule, ``head_pod.controlling_job``)."""
+    return (controlling_job(pod.metadata.owner_references or []) or ("", ""))[1] == uid
 
 
 class _Deadline:

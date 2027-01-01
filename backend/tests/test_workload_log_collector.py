@@ -248,3 +248,65 @@ def test_the_collector_image_and_output_settings_are_the_host_collectors():
         policy.COLLECTOR_OUTPUT["retry_limit"],
         policy.COLLECTOR_OUTPUT["workers"],
     )
+
+
+# Review round 4, finding 7: one head identity. The corpus shared with the kind fixture (the pinned collector runs it
+# there) agrees with the one rule (head_pod): only a head container's record with a nonempty pod name and UID and a
+# single controlling Job with a nonempty name and UID, in the namespace and under this binding, may be exported.
+def _identity_corpus():
+    import importlib.util
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parents[2] / "tests/integration/kubernetes/workload_identity.py"
+    spec = importlib.util.spec_from_file_location("workload_identity", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_the_identity_corpus_follows_the_one_head_pod_rule():
+    from app.adapters.compute.head_pod import HEAD_CONTAINER, controlling_job
+
+    corpus = _identity_corpus()
+    for name, (m, exported) in corpus.cases().items():
+        rule = (
+            m.get("namespace_name") == corpus.NAMESPACE
+            and m.get("container_name") == HEAD_CONTAINER
+            and (m.get("labels") or {}).get(lc.AUTHORITY_LABEL) == corpus.AUTHORITY
+            and controlling_job(m.get("ownerReferences")) is not None
+            and bool(m.get("pod_name"))
+            and bool(m.get("pod_id"))
+        )
+        assert rule is exported, name
+
+
+def test_every_head_container_reference_is_the_one_definition():
+    from pathlib import Path
+
+    from app.adapters.compute import head_pod, retained_logs
+    from app.adapters.compute.k8s_manifest import ManifestInputs, build_job_manifest
+    from app.adapters.job_specs import CustomCommandJobSpec
+    from app.adapters.kubernetes import exec_access
+
+    assert lc.HEAD_CONTAINER is head_pod.HEAD_CONTAINER
+    assert exec_access.PIPELINE_CONTAINER is head_pod.HEAD_CONTAINER
+    assert retained_logs.RetainedLogScope.__dataclass_fields__["container"].default is head_pod.HEAD_CONTAINER
+    spec = CustomCommandJobSpec(run_id=1, pipeline_name="p", container_image="busybox", command=("true",))
+    manifest = build_job_manifest(spec, ManifestInputs(job_name="j", has_gcs_secret=False, staging_image=""))
+    assert [c["name"] for c in manifest["spec"]["template"]["spec"]["containers"]] == [head_pod.HEAD_CONTAINER]
+    root = Path(__file__).resolve().parents[1] / "app"
+    literal = [
+        str(f.relative_to(root))
+        for f in root.rglob("*.py")
+        if f.name != "head_pod.py" and 'container="pipeline"' in f.read_text()
+    ]
+    assert literal == []
+
+
+@pytest.mark.skipif(
+    __import__("os").environ.get("BIOAF_PINNED_COLLECTOR") != "1",
+    reason="runs the cached, digest-pinned collector in Docker with networking disabled",
+)
+def test_the_pinned_collector_exports_only_an_unambiguous_head_identity():
+    result = _identity_corpus().check(lc.IMAGE)
+    assert result["ok"], result

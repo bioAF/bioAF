@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from app.adapters.job_specs import CustomCommandJobSpec, InitStep, JobSpec, NextflowJobSpec, VolumeMount
+from app.adapters.compute.head_pod import HEAD_CONTAINER
 
 _GCS_KEY_SECRET = "bioaf-gcs-sa-key"
 _GCS_MOUNT = {"name": "gcp-sa-key", "mountPath": "/secrets/gcp", "readOnly": True}
@@ -139,7 +140,7 @@ def build_job_manifest(spec: JobSpec, inputs: ManifestInputs) -> dict[str, Any]:
             ic["volumeMounts"].append(dict(_SSH_MOUNT))
 
     main: dict[str, Any] = {
-        "name": "pipeline",
+        "name": HEAD_CONTAINER,
         "image": image,
         "volumeMounts": [dict(_DATA_MOUNT)],
         "terminationMessagePolicy": "FallbackToLogsOnError",

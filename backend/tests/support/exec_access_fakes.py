@@ -64,7 +64,10 @@ def head_pod(
             name=name or f"{job}-x7k2p",
             namespace=namespace,
             labels={"job-name": job},
-            owner_references=[V1OwnerReference(api_version="batch/v1", kind="Job", name=job, uid=owner_uid)],
+            # Owner-approved change (review round 4, finding 7): the Job is the pod's controller, as the API writes it.
+            owner_references=[
+                V1OwnerReference(api_version="batch/v1", kind="Job", name=job, uid=owner_uid, controller=True)
+            ],
             deletion_timestamp="2026-11-16T00:00:00Z" if deleting else None,
         ),
         status=V1PodStatus(

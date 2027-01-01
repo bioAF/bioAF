@@ -65,6 +65,15 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# The export filter against the head-identity corpus (review round 4, finding 7): the pinned collector with synthetic
+# metadata, no network and stdout only, before any cluster exists.
+docker pull -q "$COLLECTOR_IMAGE" >/dev/null
+identity_status=0
+"$PYTHON" "$HERE/workload_identity.py" "$COLLECTOR_IMAGE" > "$work/identity.json" || identity_status=$?
+cat "$work/identity.json"
+if [ -n "$EVIDENCE" ]; then mkdir -p "$EVIDENCE"; cp "$work/identity.json" "$EVIDENCE/workload-identity.json"; fi
+[ "$identity_status" -eq 0 ] || { echo "the workload filter exported an incomplete or ambiguous identity" >&2; exit 1; }
+
 cat > "$work/kind.yaml" <<YAML
 kind: Cluster
 apiVersion: kind.x-k8s.io/v1alpha4

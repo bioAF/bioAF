@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
 from typing import Any
+from app.adapters.compute.head_pod import HEAD_CONTAINER
 
 
 class RetainedLogFailure(str, Enum):
@@ -71,7 +72,7 @@ class RetainedLogScope:
     job_name: str
     job_uid: str | None
     since: datetime
-    container: str = "pipeline"
+    container: str = HEAD_CONTAINER
     installation: str | None = None
     run_id: int | None = None
     launch_id: str | None = None

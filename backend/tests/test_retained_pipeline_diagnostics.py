@@ -93,7 +93,9 @@ def _seed(cloud, key: str, data: bytes) -> None:
 
 
 def _pod(name: str, *, owner_uid: str | None = JOB_UID):
-    owners = [SimpleNamespace(kind="Job", uid=owner_uid)] if owner_uid else []
+    # Owner-approved change (review round 4, finding 7): a Job's pod names its Job as its one controller, as the
+    # API server writes it; the head pod rule (head_pod.controlling_job) requires that.
+    owners = [SimpleNamespace(kind="Job", uid=owner_uid, name=JOB, controller=True)] if owner_uid else []
     terminated = SimpleNamespace(exit_code=1, reason="Error", message="")
     status = SimpleNamespace(name="pipeline", state=SimpleNamespace(terminated=terminated, waiting=None))
     return SimpleNamespace(

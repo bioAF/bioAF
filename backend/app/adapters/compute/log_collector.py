@@ -28,7 +28,9 @@ NAMESPACE = "bioaf-logging"
 SERVICE_ACCOUNT = "bioaf-log-collector"
 NAME = "bioaf-log-collector"
 COMPONENT = "workload-log-collector"
-HEAD_CONTAINER = "pipeline"
+# The head pod's identity has one definition (app.adapters.compute.head_pod); the filter below applies its rule.
+from app.adapters.compute.head_pod import HEAD_CONTAINER  # noqa: E402
+
 POLICY_NAME = "bioaf-pipeline-head-identity"
 REVISION_ANNOTATION = "bioaf.io/revision"
 LABELS = {"app.kubernetes.io/name": NAME, "bioaf.io/managed": "true", "bioaf.io/component": COMPONENT}
@@ -76,16 +78,25 @@ function bioaf_workload(tag, timestamp, record)
   if AUTHORITY == "" or type(labels) ~= "table" or labels["{AUTHORITY_LABEL}"] ~= AUTHORITY then
     return -1, timestamp, record
   end
+  -- The head pod rule (head_pod.controlling_job): exactly one controlling Job, with a nonempty name and UID, and a
+  -- pod with a nonempty name and UID. Anything incomplete or ambiguous is dropped before the output.
   local owners = k["ownerReferences"] or k["owner_references"]
-  local job, job_uid = nil, nil
+  local job, job_uid, controllers = nil, nil, 0
   if type(owners) == "table" then
     for _, owner in ipairs(owners) do
       if type(owner) == "table" and owner["kind"] == "Job" and owner["controller"] == true then
+        controllers = controllers + 1
         job, job_uid = owner["name"], owner["uid"]
       end
     end
   end
-  if type(job) ~= "string" or type(job_uid) ~= "string" then return -1, timestamp, record end
+  if controllers ~= 1 or type(job) ~= "string" or job == "" or type(job_uid) ~= "string" or job_uid == "" then
+    return -1, timestamp, record
+  end
+  local pod, pod_uid = k["pod_name"], k["pod_id"]
+  if type(pod) ~= "string" or pod == "" or type(pod_uid) ~= "string" or pod_uid == "" then
+    return -1, timestamp, record
+  end
   local text = record["log"]
   if type(text) ~= "string" then text = "" end
   return 1, timestamp, {{
@@ -94,8 +105,8 @@ function bioaf_workload(tag, timestamp, record)
     cluster = CLUSTER,
     installation = INSTALLATION,
     namespace = k["namespace_name"],
-    pod = k["pod_name"],
-    pod_uid = k["pod_id"],
+    pod = pod,
+    pod_uid = pod_uid,
     container = k["container_name"],
     job = job,
     job_uid = job_uid,

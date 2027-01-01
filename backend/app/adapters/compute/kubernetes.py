@@ -26,6 +26,7 @@ from kubernetes.client.rest import ApiException
 from app.config import compute_mode_for
 from app.settings_contract import ComputeMode, is_simulated
 from app.adapters.base import ComputeProvider
+from app.adapters.compute.head_pod import HEAD_CONTAINER
 from app.adapters.compute.k8s_manifest import ManifestInputs, NextflowLaunch, build_job_manifest, builds_nextflow
 from app.adapters.task_cleanup import TaskCleanupResult
 from app.adapters.job_specs import (
@@ -164,15 +165,16 @@ CLOUD_LOGGING_DEADLINE_SECONDS = 30.0
 def _select_head_pod(pods, job_uid: str | None, job_id: str):
     """The one head pod a diagnostic may attribute to the Job, or None.
 
-    With the verified Job UID, only pods that Job owns count; two candidate pods are ambiguous
-    and neither is used (shared by the live log read, the capture and status polling).
+    With the verified Job UID, only pods that Job controls count, by the one head pod rule
+    (``head_pod.controlling_job``: a single controlling Job with a nonempty name and UID); two candidate pods are
+    ambiguous and neither is used (shared by the live log read, the capture and status polling).
     """
+    from app.adapters.compute.head_pod import controlling_job
+
     candidates = list(pods)
     if job_uid is not None:
         candidates = [
-            p
-            for p in candidates
-            if any(r.kind == "Job" and r.uid == job_uid for r in (p.metadata.owner_references or []))
+            p for p in candidates if (controlling_job(p.metadata.owner_references or []) or ("", ""))[1] == job_uid
         ]
     if len(candidates) > 1:
         logger.warning("More than one pod claims job %s; none is attributed", job_id)
@@ -3216,7 +3218,7 @@ class KubernetesComputeProvider(ComputeProvider):
                     core_client.read_namespaced_pod_log,
                     name=pod.metadata.name,
                     namespace=namespace,
-                    container="pipeline",
+                    container=HEAD_CONTAINER,
                 )
             )
         except Exception as exc:
