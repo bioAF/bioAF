@@ -366,8 +366,15 @@ without the labels) are not exported and are never backfilled.
   (no restart), but the agent's log collectors must be running; if not, the agent is restarted once.
 - The config earlier releases installed, or an unedited managed copy of any version, is replaced: the candidate is
   validated with the agent's own config generator for both of its log subagents, installed atomically, the agent is
-  restarted, and its collectors must come back. If they do not, the previous file is restored and the agent
-  restarted on it. Collection is never disabled as a fallback.
+  restarted, and its collectors must come back. If they do not, the previous file is put back only when it is
+  confirmed safe. A previous file that collects every container's raw output (the config of earlier releases), or
+  one that could not be inspected, is never restarted: bioAF installs `docker/ops-agent-config-fallback.yaml`
+  instead and keeps the previous file as `config.yaml.bioaf-unsafe`. The fallback collects no container output, so
+  service logs stop reaching Cloud Logging until the next successful `./bioaf start` or update; the agent's syslog
+  and host metrics keep working. See [When an update of a host collector fails](#when-an-update-of-a-host-collector-fails).
+- An operator-managed config (the line `# bioaf-managed: operator`) is never changed, and the agent is never
+  restarted for it, but its log collectors must be running: otherwise the command stops before starting any
+  service.
 - Any other file (your own config, or a managed copy edited after install) is left unchanged and the command
   fails. The candidate is saved to `host-only/ops-agent-config-v3.candidate` (mode 600; never mounted into the
   backend). Merge it, or add the line `# bioaf-managed: operator` to keep managing it yourself.
@@ -477,7 +484,34 @@ installs a fallback that collects nothing from containers, keeps the old file as
 collector: it keeps running and receives nothing once the services are recreated without the fluentd driver;
 remove it with `sudo systemctl disable --now bioaf-log-collector`. Log groups, their history and retention are
 never removed by a rollback. If a rollback's `./bioaf start` stops on the agent config, run it in a terminal to
-see the cause, then merge `host-only/ops-agent-config-v2.candidate` or mark your file as operator-managed.
+see the cause, then mark the current (v3) file as operator-managed as above. Do not merge the earlier release's
+candidate (`host-only/ops-agent-config-v2.candidate`) into it: that config forwards every container's raw output,
+which this release never restores.
+
+### When an update of a host collector fails
+
+Each managed collector update (the Ops Agent config on GCE; the collector's config, filter and unit on EC2) keeps
+a record beside its file (`<file>.bioaf-activating`) from before the first file is replaced until the outcome is
+settled. A pass that was interrupted (a reboot, a killed command) is recovered by the next `./bioaf start` or
+update before anything else: the previous files are restored, restarted and checked, or a fresh EC2 install is
+stopped, and only then is the record removed. bioAF stops, changing nothing further, whenever it cannot establish
+the state it needs (a file, record or service status it cannot read), and reports it:
+
+- `activation_failed` or `rolled_back_safe`: the new files did not come up and the previous ones (or, on GCE, the
+  safe fallback) are running again. Fix the cause shown in `host-only/<identity>.log` and rerun.
+- `rollback_failed`: bioAF could not restore or confirm the previous state (for example a file changed while it
+  was updating, a backup is missing, the collector could not be confirmed stopped, or a status could not be read).
+  The record and the `.bioaf-previous` backups are kept, and the next run tries again. If it keeps failing, put the
+  files back by hand from the backups (or mark your own file operator-managed), check the service, then remove the
+  `.bioaf-activating` record and rerun.
+- `record_kept`: the update was verified, but its record could not be removed. It is marked committed
+  (`<file>.bioaf-activating.committed`), so the next run removes the record without undoing the update, as long
+  as the files are still the ones installed. If the files changed in between, the record is kept; resolve them,
+  then remove both record files.
+
+While the Ops Agent fallback is active, service logs stay in Docker's local logs on the host (`docker logs`) but
+are not sent to Cloud Logging, and lines written meanwhile are not backfilled later. Nothing already delivered is
+lost.
 
 ## Updating
 
