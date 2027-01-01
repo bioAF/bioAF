@@ -98,7 +98,8 @@ managed_file_reconcile() {
 #     MF_REACTIVATE_WITHOUT_PREVIOUS=1 (a service that runs without the file, like the Ops Agent); MF_DEACTIVATE_FN,
 #     when set, is then called with every destination to stop what the failed activation started.
 #     MF_UNSAFE_FN, when set, is called with each previous file before it is reactivated: a 0 status means that
-#     predecessor must never run again (for example an older, broader collector config). Its replacement is then
+#     predecessor must never run again (for example an older, broader collector config), 1 that it is confirmed
+#     safe, and any other status that it could not be inspected, which is handled as unsafe. Its replacement is then
 #     MF_FALLBACK_TEMPLATE rendered with the same identity (safe until the next reconcile), or, without one, the
 #     file is removed; the outcome is rolled_back_safe and the predecessor is kept at <dest>.bioaf-unsafe.
 #     Outcomes in MF_OUTCOME as for one file, plus rolled_back_safe; status 0 for unchanged, installed, migrated
@@ -297,7 +298,7 @@ _mf_load_record() {
 # what it now is goes to the caller's ``restored`` array; the record is kept (its caller retires it once the running
 # service is settled). Fails when anything could not be verified, restored or confirmed.
 _mf_recover() {
-    local i dest previous current target fallback
+    local i dest previous current target fallback verdict
     restored=()
     for ((i = 0; i < n; i++)); do
         dest="${dests[i]}"
@@ -321,7 +322,11 @@ _mf_recover() {
                 # The safety decision comes first (review round 6, finding 2): an unsafe predecessor is replaced even
                 # when this update never replaced it, because going back reactivates the set. A safe member this
                 # update never replaced is left as it was (nothing new of it was ever active).
-                if [ -n "${MF_UNSAFE_FN:-}" ] && "$MF_UNSAFE_FN" "$previous"; then
+                # MF_UNSAFE_FN: 0 unsafe, 1 confirmed safe, anything else could not be determined (review round 7,
+                # finding 3); only a confirmed safe predecessor is ever put back.
+                verdict=1
+                if [ -n "${MF_UNSAFE_FN:-}" ]; then "$MF_UNSAFE_FN" "$previous"; verdict=$?; fi
+                if [ "$verdict" -ne 1 ]; then
                     ${MF_PRIV:-} cp -p "$previous" "$dest.bioaf-unsafe" || return 1
                     if [ -n "${MF_FALLBACK_TEMPLATE:-}" ]; then
                         fallback=$(mktemp) || return 1
@@ -337,7 +342,11 @@ _mf_recover() {
                         restored[i]=absent
                     fi
                     MF_OUTCOME=rolled_back_safe
-                    echo "The previous $dest collected more than this release allows, so it was not restored (kept at $dest.bioaf-unsafe)."
+                    if [ "$verdict" -eq 0 ]; then
+                        echo "The previous $dest collected more than this release allows, so it was not restored (kept at $dest.bioaf-unsafe)."
+                    else
+                        echo "The previous $dest could not be inspected, so it was not restored (kept at $dest.bioaf-unsafe)."
+                    fi
                 elif [ "$(_mf_identity "$dest")" = "${origs[i]}" ]; then
                     :
                 else

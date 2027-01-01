@@ -477,6 +477,39 @@ run_set() {
     head -1 "$DEST" | grep -q '^# bioaf-managed: test-config/v2 sha256='
 }
 
+# Review round 7, finding 3: a predecessor that could not be inspected is never reactivated; only a confirmed safe
+# one (MF_UNSAFE_FN status 1) is put back.
+@test "a predecessor that cannot be inspected is handled as unsafe, and only a confirmed safe one is put back" {
+    printf 'collect: everything\n' > "$T/broad.yaml"
+    BROAD_SHA="$(shasum -a 256 < "$T/broad.yaml" | cut -d' ' -f1)"
+    printf 'collect: nothing\n' > "$T/fallback.yaml"
+    for verdict in 2 1; do
+        cp "$T/broad.yaml" "$DEST"; rm -f "$DEST.bioaf-unsafe" "$T/calls"
+        printf '%s\n' 1 0 > "$T/activate_plan"
+        run bash -c "
+            source '$HELPER'
+            validate() { return 0; }
+            activate() {
+                local s; s=\$(head -1 '$T/activate_plan'); sed -i.bak 1d '$T/activate_plan'
+                echo \"activate \$(tail -1 '$DEST')\" >> '$T/calls'; return \${s:-0}
+            }
+            inspect() { return $verdict; }
+            MF_PRIV='' MF_UNSAFE_FN=inspect MF_FALLBACK_TEMPLATE='$T/fallback.yaml'
+            managed_file_reconcile test-config/v2 '$T/template.yaml' '$DEST' '$BROAD_SHA' validate activate '$T/detail'
+            echo \"outcome=\$MF_OUTCOME\"
+        " </dev/null
+        if [ "$verdict" = 2 ]; then
+            [[ "$output" == *"outcome=rolled_back_safe"* && "$output" == *"could not be inspected"* ]] || { echo "$output"; false; }
+            [ "$(cat "$T/calls")" = "$(printf 'activate   version: 2\nactivate collect: nothing')" ]
+            grep -q everything "$DEST.bioaf-unsafe"
+        else
+            # The control: a confirmed safe predecessor is restored as it was.
+            [ "$(cat "$T/calls")" = "$(printf 'activate   version: 2\nactivate collect: everything')" ] || { echo "$output"; false; }
+            [ ! -e "$DEST.bioaf-unsafe" ]
+        fi
+    done
+}
+
 @test "a sealed file is not recognized as their own by releases before step 12" {
     run bash -c "source '$HELPER'; MF_SEALED=1 managed_file_render test-config/v3 '$T/template.yaml'"
     printf '%s\n' "$output" > "$DEST"

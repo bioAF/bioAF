@@ -3242,6 +3242,30 @@ STUB
     [ "$(grep -c '^systemctl restart google-cloud-ops-agent$' "$tmp/log")" -eq 2 ]
 }
 
+# Review round 7, finding 3: an inspection that fails (a read error) is not a safe verdict.
+@test "a failed v3 migration whose predecessor cannot be inspected never reactivates the wildcard" {
+    tmp="$(mktemp -d)"; cloud_env "$tmp"
+    git -C "$REPO_ROOT" show 703b76ac:docker/ops-agent-config.yaml > "$tmp/v2.yaml"
+    (source "$REPO_ROOT/installer/managed_file.sh"; managed_file_render ops-agent-config/v2 "$tmp/v2.yaml") > "$tmp/etc/config.yaml"
+    cat > "$tmp/bin/systemctl" <<STUB
+#!/bin/sh
+echo "systemctl \$*" >> "\$FAKE_LOG"
+case "\$1" in
+    restart) if grep -q bioaf_admit '$tmp/etc/config.yaml'; then touch '$tmp/failing'
+        elif grep -q '/var/lib/docker/containers' '$tmp/etc/config.yaml'; then echo wildcard >> '$tmp/restarts'; fi; exit 0 ;;
+    is-active) [ -e '$tmp/failing' ] && { rm -f '$tmp/failing'; exit 3; }; exit 0 ;;
+esac
+STUB
+    chmod +x "$tmp/bin/systemctl"
+    # Every privileged grep (the predecessor inspection) fails with a read error.
+    run env FAKE_LOG="$tmp/log" FAKE_SUDO_FAIL=grep bash -c "source '$tmp/cloud.sh'; ensure_cloud_logging" </dev/null
+    [ "$status" -ne 0 ]
+    [ ! -e "$tmp/restarts" ] || { cat "$tmp/restarts"; false; }
+    ! grep -q '/var/lib/docker/containers' "$tmp/etc/config.yaml" || { cat "$tmp/etc/config.yaml"; false; }
+    grep -q '/var/lib/docker/containers' "$tmp/etc/config.yaml.bioaf-unsafe"
+    [[ "$output" == *"could not be inspected"* ]] || { echo "$output"; false; }
+}
+
 @test "the v2026.12.36 release leaves a v3 config alone instead of reinstalling its wildcard one" {
     tmp="$(mktemp -d)"; cloud_env "$tmp"
     run env FAKE_LOG="$tmp/log" bash -c "source '$tmp/cloud.sh'; ensure_cloud_logging" </dev/null
@@ -3610,6 +3634,22 @@ STUB
     ec2_run "$tmp" FAKE_UNIT_STATUS=1
     [ "$status" -ne 0 ] && [ ! -e "$marker" ] && [ ! -S "$tmp/run/forward.sock" ] || { echo "$output"; false; }
     [ ! -e "$tmp/etc/systemd/bioaf-log-collector.service" ]
+}
+
+# Review round 7, finding 4: a service-state query that fails is not a confirmed stop.
+@test "a fresh EC2 collector whose state cannot be read after a failed stop keeps its record" {
+    tmp="$(mktemp -d)"; ec2_env "$tmp"
+    sed -i.bak "s|    restart) \[ -f|    restart) if [ -n \"\\\${KILL_AT_RESTART:-}\" ] \&\& [ ! -e '$tmp/killed' ]; then touch '$tmp/killed'; kill -9 \"\\\$KILL_AT_RESTART\"; fi; [ -f|" "$tmp/bin/systemctl"
+    sed -i.bak "s|    disable) rm -f|    disable) exit 1 ;; unused) rm -f|" "$tmp/bin/systemctl"
+    sed -i.bak "s|    is-active) \[|    is-active) [ -n \"\\\${FAKE_QUERY_FAILS:-}\" ] \&\& exit 1; [|" "$tmp/bin/systemctl"
+    run env FAKE_LOG="$tmp/log" FAKE_HOST="ec2 aws-123456789012-us-west-1" \
+        bash -c "export KILL_AT_RESTART=\$\$; source '$tmp/cloud.sh'; ensure_cloud_logging" </dev/null
+    [ "$status" -ne 0 ] && [ -e "$tmp/killed" ]
+    marker="$tmp/etc/bioaf-log-collector/fluent-bit.conf.bioaf-activating"
+    # The stop fails and the state query fails too: nothing confirms a stop, so the record is kept.
+    ec2_run "$tmp" FAKE_UNIT_STATUS=1 FAKE_QUERY_FAILS=1
+    [ "$status" -ne 0 ] && [ -e "$marker" ] || { echo "$output"; false; }
+    [[ "$output" == *"rollback_failed"* ]] || { echo "$output"; false; }
 }
 
 @test "a fresh EC2 collector already stopped when its install is rolled back is settled though disable reports an error" {

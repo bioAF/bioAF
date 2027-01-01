@@ -240,7 +240,16 @@ ops_agent_activate() {
 ops_agent_unsafe_predecessor() {
     # A config that reads Docker's container logs without this release's admission filter (a v1 or v2 bioAF config,
     # the unmarked legacy one, or any copy of them) forwards every container's raw output: never reactivated.
-    sudo grep -q '/var/lib/docker/containers' "$1" && ! sudo grep -q 'bioaf_admit' "$1"
+    # The MF_UNSAFE_FN contract (review round 7, finding 3): 0 unsafe, 1 confirmed safe, 2 could not be inspected
+    # (grep's own 0/1/2), which the shared owner treats as unsafe.
+    local status
+    sudo grep -q '/var/lib/docker/containers' "$1"; status=$?
+    [ "$status" -eq 1 ] && return 1    # reads no container logs
+    [ "$status" -eq 0 ] || return 2
+    sudo grep -q 'bioaf_admit' "$1"; status=$?
+    [ "$status" -eq 0 ] && return 1    # reads them through the admission filter
+    [ "$status" -eq 1 ] && return 0
+    return 2
 }
 
 ops_agent_healthy() {
@@ -370,10 +379,13 @@ log_collector_deactivate() {
     # A fresh install that was rolled back: nothing of the collector may keep running or restarting (review round 6,
     # finding 3). What counts is the state reached: a disable that reports an error for a collector already stopped
     # (its unit file was just removed) is fine, but a collector still running, or a reload that failed, fails the
-    # rollback, so the shared owner keeps its record and the next pass stops it again.
+    # rollback, so the shared owner keeps its record and the next pass stops it again. Stopped must be confirmed
+    # (review round 7, finding 4): is-active's 3 (inactive) or 4 (no such unit); a query that fails is not a stop.
+    local state
     sudo systemctl disable --now bioaf-log-collector.service >/dev/null 2>&1
     sudo systemctl daemon-reload >/dev/null 2>&1 || return 1
-    ! sudo systemctl is-active --quiet bioaf-log-collector.service
+    sudo systemctl is-active --quiet bioaf-log-collector.service; state=$?
+    [ "$state" -eq 3 ] || [ "$state" -eq 4 ]
 }
 
 log_collector_healthy() {
