@@ -318,10 +318,10 @@ _mf_recover() {
         case "${states[i]}" in
             absent) ${MF_PRIV:-} rm -f "$dest" || return 1 ;;
             known)
-                # A member this update never replaced is left as it was (nothing new of it was ever active).
-                if [ "$(_mf_identity "$dest")" = "${origs[i]}" ]; then
-                    :
-                elif [ -n "${MF_UNSAFE_FN:-}" ] && "$MF_UNSAFE_FN" "$previous"; then
+                # The safety decision comes first (review round 6, finding 2): an unsafe predecessor is replaced even
+                # when this update never replaced it, because going back reactivates the set. A safe member this
+                # update never replaced is left as it was (nothing new of it was ever active).
+                if [ -n "${MF_UNSAFE_FN:-}" ] && "$MF_UNSAFE_FN" "$previous"; then
                     ${MF_PRIV:-} cp -p "$previous" "$dest.bioaf-unsafe" || return 1
                     if [ -n "${MF_FALLBACK_TEMPLATE:-}" ]; then
                         fallback=$(mktemp) || return 1
@@ -338,6 +338,8 @@ _mf_recover() {
                     fi
                     MF_OUTCOME=rolled_back_safe
                     echo "The previous $dest collected more than this release allows, so it was not restored (kept at $dest.bioaf-unsafe)."
+                elif [ "$(_mf_identity "$dest")" = "${origs[i]}" ]; then
+                    :
                 else
                     ${MF_PRIV:-} cp -p "$previous" "$dest.bioaf-staged" && ${MF_PRIV:-} mv -f "$dest.bioaf-staged" "$dest" || return 1
                 fi ;;

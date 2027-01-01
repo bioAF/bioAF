@@ -408,6 +408,38 @@ run_set() {
     ! grep -q everything "$DEST"
 }
 
+# Review round 6, finding 2: a pass cut after recording its update but before its first rename leaves the unsafe
+# predecessor in place, untouched; going back reactivates the set, so the safety decision applies to it too.
+@test "a migration cut before its first rename never reactivates the unsafe predecessor" {
+    printf 'collect: everything\n' > "$T/broad.yaml"
+    cp "$T/broad.yaml" "$DEST"
+    BROAD_SHA="$(shasum -a 256 < "$T/broad.yaml" | cut -d' ' -f1)"
+    printf 'collect: nothing\n' > "$T/fallback.yaml"
+    reconcile_cut() {  # reconcile_cut [cut]: with "cut", the pass exits at its first rename
+        run bash -c "
+            source '$HELPER'
+            validate() { return 0; }
+            activate() { echo \"activate \$(tail -1 '$DEST')\" >> '$T/calls'; }
+            unsafe() { grep -q 'everything' \"\$1\"; }
+            if [ '${1:-}' = cut ]; then
+                mv() { if [ \"\$2\" = '$DEST.bioaf-staged' ]; then exit 92; fi; command mv \"\$@\"; }
+            fi
+            MF_PRIV='' MF_UNSAFE_FN=unsafe MF_FALLBACK_TEMPLATE='$T/fallback.yaml'
+            managed_file_reconcile test-config/v2 '$T/template.yaml' '$DEST' '$BROAD_SHA' validate activate '$T/detail'
+            echo \"outcome=\$MF_OUTCOME\"
+        " </dev/null
+    }
+    reconcile_cut cut
+    [ "$status" -eq 92 ] && [ -e "$DEST.bioaf-activating" ] && grep -q everything "$DEST"
+    [ ! -s "$T/calls" ]
+    reconcile_cut
+    [ "$status" -eq 0 ] || { echo "$output"; cat "$T/calls"; false; }
+    # Every attempted activation: the safe fallback first (the pass cut short is undone), then the new file.
+    [ "$(cat "$T/calls")" = "$(printf 'activate collect: nothing\nactivate   version: 2')" ] || { cat "$T/calls"; false; }
+    ! grep -q everything "$DEST" && [ ! -e "$DEST.bioaf-activating" ]
+    grep -q everything "$DEST.bioaf-unsafe"
+}
+
 @test "a failed set is retried cleanly and a healthy second pass changes nothing" {
     set_files
     run_set 0 0 1

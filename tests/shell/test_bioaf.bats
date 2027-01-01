@@ -3518,6 +3518,36 @@ STUB
     grep -q '/var/lib/docker/containers' "$tmp/etc/config.yaml.bioaf-unsafe"
 }
 
+# Review round 6, finding 2: a migration cut after its update was recorded but before its first rename; the retry
+# never restarts the Ops Agent on the wildcard config, at any point.
+@test "an Ops Agent migration cut before its first rename never restarts the wildcard config" {
+    tmp="$(mktemp -d)"; cloud_env "$tmp"
+    git -C "$REPO_ROOT" show 703b76ac:docker/ops-agent-config.yaml > "$tmp/v2.yaml"
+    (source "$REPO_ROOT/installer/managed_file.sh"; managed_file_render ops-agent-config/v2 "$tmp/v2.yaml") > "$tmp/etc/config.yaml"
+    cat > "$tmp/bin/systemctl" <<STUB
+#!/bin/sh
+echo "systemctl \$*" >> "\$FAKE_LOG"
+case "\$1" in
+    restart) if grep -q bioaf_admit '$tmp/etc/config.yaml'; then echo admitted; elif grep -q '/var/lib/docker/containers' '$tmp/etc/config.yaml'; then echo wildcard; else echo fallback; fi >> '$tmp/restarts' ;;
+esac
+exit 0
+STUB
+    cat > "$tmp/bin/mv" <<STUB
+#!/bin/sh
+case "\$2" in *.bioaf-staged) if [ -n "\${KILL_AT_MV:-}" ] && [ ! -e '$tmp/killed' ]; then touch '$tmp/killed'; kill -9 "\$KILL_AT_MV"; exit 1; fi ;; esac
+exec /bin/mv "\$@"
+STUB
+    chmod +x "$tmp/bin/systemctl" "$tmp/bin/mv"
+    run env FAKE_LOG="$tmp/log" bash -c "export KILL_AT_MV=\$\$; source '$tmp/cloud.sh'; ensure_cloud_logging" </dev/null
+    [ "$status" -ne 0 ] && [ -e "$tmp/killed" ] && [ -e "$tmp/etc/config.yaml.bioaf-activating" ]
+    [ ! -e "$tmp/restarts" ]
+    run env FAKE_LOG="$tmp/log" bash -c "source '$tmp/cloud.sh'; ensure_cloud_logging" </dev/null
+    [ "$status" -eq 0 ] || { echo "$output"; cat "$tmp/restarts"; false; }
+    # Every restart of the retry: the safe fallback (the pass cut short is undone), then the new config.
+    [ "$(cat "$tmp/restarts")" = "$(printf 'fallback\nadmitted')" ] || { cat "$tmp/restarts"; false; }
+    grep -q '/var/lib/docker/containers' "$tmp/etc/config.yaml.bioaf-unsafe"
+}
+
 # Review round 4, finding 2: a file an operator takes over after a pass was cut short is never replaced by the
 # recovery of that pass, for either collector.
 @test "an Ops Agent config taken over after an interrupted migration is left to the operator" {
@@ -3559,6 +3589,44 @@ STUB
 
 # Review round 5, finding 4: a fresh EC2 collector install cut short at its restart, whose retry is then rejected, is
 # stopped and removed before the recovery record is retired (the service is never left running the candidate).
+# Review round 6, finding 3: stopping a rolled-back fresh collector must reach stopped state; a failure keeps the
+# record (the next pass stops it again); a collector already stopped is fine.
+@test "a fresh EC2 collector that cannot be stopped keeps its record, and the next pass stops it" {
+    tmp="$(mktemp -d)"; ec2_env "$tmp"
+    sed -i.bak "s|    restart) \[ -f|    restart) if [ -n \"\\\${KILL_AT_RESTART:-}\" ] \&\& [ ! -e '$tmp/killed' ]; then touch '$tmp/killed'; kill -9 \"\\\$KILL_AT_RESTART\"; fi; [ -f|" "$tmp/bin/systemctl"
+    sed -i.bak "s|    disable) rm -f|    disable) [ \"\\\${FAKE_DISABLE_STATUS:-0}\" = 0 ] \|\| exit \"\\\$FAKE_DISABLE_STATUS\"; rm -f|" "$tmp/bin/systemctl"
+    run env FAKE_LOG="$tmp/log" FAKE_HOST="ec2 aws-123456789012-us-west-1" \
+        bash -c "export KILL_AT_RESTART=\$\$; source '$tmp/cloud.sh'; ensure_cloud_logging" </dev/null
+    [ "$status" -ne 0 ] && [ -e "$tmp/killed" ]
+    # The restart the pass died in still starts the collector (the double finishes after killing the pass).
+    for _ in $(seq 50); do [ -S "$tmp/run/forward.sock" ] && break; sleep 0.1; done
+    [ -S "$tmp/run/forward.sock" ]
+    marker="$tmp/etc/bioaf-log-collector/fluent-bit.conf.bioaf-activating"
+    # The stop fails and the collector keeps running: the rollback fails and its record is kept.
+    ec2_run "$tmp" FAKE_UNIT_STATUS=1 FAKE_DISABLE_STATUS=1
+    [ "$status" -ne 0 ] && [ -e "$marker" ] && [ -S "$tmp/run/forward.sock" ] || { echo "$output"; false; }
+    [[ "$output" == *"could not be stopped"* ]] || { echo "$output"; false; }
+    # The next pass stops it, then retires the record.
+    ec2_run "$tmp" FAKE_UNIT_STATUS=1
+    [ "$status" -ne 0 ] && [ ! -e "$marker" ] && [ ! -S "$tmp/run/forward.sock" ] || { echo "$output"; false; }
+    [ ! -e "$tmp/etc/systemd/bioaf-log-collector.service" ]
+}
+
+@test "a fresh EC2 collector already stopped when its install is rolled back is settled though disable reports an error" {
+    tmp="$(mktemp -d)"; ec2_env "$tmp"
+    sed -i.bak "s|    restart) \[ -f|    restart) if [ -n \"\\\${KILL_AT_RESTART:-}\" ] \&\& [ ! -e '$tmp/killed' ]; then touch '$tmp/killed'; kill -9 \"\\\$KILL_AT_RESTART\"; fi; [ -f|" "$tmp/bin/systemctl"
+    sed -i.bak "s|    disable) rm -f|    disable) [ \"\\\${FAKE_DISABLE_STATUS:-0}\" = 0 ] \|\| exit \"\\\$FAKE_DISABLE_STATUS\"; rm -f|" "$tmp/bin/systemctl"
+    run env FAKE_LOG="$tmp/log" FAKE_HOST="ec2 aws-123456789012-us-west-1" \
+        bash -c "export KILL_AT_RESTART=\$\$; source '$tmp/cloud.sh'; ensure_cloud_logging" </dev/null
+    [ "$status" -ne 0 ] && [ -e "$tmp/killed" ]
+    for _ in $(seq 50); do [ -S "$tmp/run/forward.sock" ] && break; sleep 0.1; done
+    rm -f "$tmp/run/forward.sock"  # the collector it started then exited on its own
+    ec2_run "$tmp" FAKE_UNIT_STATUS=1 FAKE_DISABLE_STATUS=5
+    [ "$status" -ne 0 ] || { echo "$output"; false; }
+    [ ! -e "$tmp/etc/bioaf-log-collector/fluent-bit.conf.bioaf-activating" ] || { echo "$output"; false; }
+    [[ "$output" != *"could not be stopped"* ]]
+}
+
 @test "a fresh EC2 collector cut short, then rejected on retry, is stopped and removed" {
     tmp="$(mktemp -d)"; ec2_env "$tmp"
     sed -i.bak "s|    restart) \[ -f|    restart) if [ -n \"\\\${KILL_AT_RESTART:-}\" ] \&\& [ ! -e '$tmp/killed' ]; then touch '$tmp/killed'; kill -9 \"\\\$KILL_AT_RESTART\"; fi; [ -f|" "$tmp/bin/systemctl"

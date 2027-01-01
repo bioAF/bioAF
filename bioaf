@@ -367,9 +367,13 @@ log_collector_verify() {
 }
 
 log_collector_deactivate() {
-    # A fresh install that was rolled back: nothing of the collector may keep running or restarting.
-    sudo systemctl disable --now bioaf-log-collector.service >/dev/null 2>&1 || true
-    sudo systemctl daemon-reload >/dev/null 2>&1 || true
+    # A fresh install that was rolled back: nothing of the collector may keep running or restarting (review round 6,
+    # finding 3). What counts is the state reached: a disable that reports an error for a collector already stopped
+    # (its unit file was just removed) is fine, but a collector still running, or a reload that failed, fails the
+    # rollback, so the shared owner keeps its record and the next pass stops it again.
+    sudo systemctl disable --now bioaf-log-collector.service >/dev/null 2>&1
+    sudo systemctl daemon-reload >/dev/null 2>&1 || return 1
+    ! sudo systemctl is-active --quiet bioaf-log-collector.service
 }
 
 log_collector_healthy() {
