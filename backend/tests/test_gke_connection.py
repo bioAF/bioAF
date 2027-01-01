@@ -618,3 +618,61 @@ class TestSigningInputs:
         conn = self._conn(GkeClusterAuthProvider())
         inputs = conn._signing_inputs({"gcp_service_account_key": "SECRET-KEY-MATERIAL"})
         assert "SECRET-KEY-MATERIAL" not in repr(inputs)
+
+
+# --- Review round 8, finding 1: a rebuilt client establishes its own identity ---------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", ["gke", "eks"])
+@pytest.mark.parametrize("rebuilder", ["same", "other-incluster"])
+@pytest.mark.parametrize("via", ["acquire", "async-simple", "loaded-config"])
+async def test_a_rebuilt_client_never_inherits_the_previous_clients_identity(monkeypatch, backend, rebuilder, via):
+    """A verified client for cluster A; a settings refresh clears the cache; the next build is either A again or an
+    in-cluster client for B. Through each rebuild path, an operation bound to A gets A's client or is refused: an
+    in-cluster client carries no identity of its own, so it never reports A's."""
+    from unittest.mock import AsyncMock, MagicMock
+
+    from kubernetes import client
+
+    from app.adapters.cluster_auth.aws import EksClusterAuthProvider
+    from app.adapters.cluster_auth.gcp import GkeClusterAuthProvider
+    from app.adapters.compute.kubernetes import KubernetesComputeProvider
+    from app.adapters.kubernetes.connection import ClusterTargetMismatch
+    from app.platform.platform_config_service import PlatformConfigService
+    from app.settings_contract import ComputeMode
+
+    provider = KubernetesComputeProvider(session_factory=MagicMock(), mode=ComputeMode.KUBERNETES)
+    provider._gke._cluster_auth_provider = GkeClusterAuthProvider() if backend == "gke" else EksClusterAuthProvider()
+    cfg = {"gke_cluster_endpoint": "https://a.invalid", "gke_cluster_ca_cert": "ca-a", "gke_cluster_name": "a"}
+    monkeypatch.setattr(PlatformConfigService, "get_many", AsyncMock(return_value=cfg))
+    in_cluster = MagicMock(side_effect=RuntimeError("outside"))
+    monkeypatch.setattr("app.adapters.kubernetes.connection.config.load_incluster_config", in_cluster)
+    monkeypatch.setattr(
+        provider._gke,
+        "build_out_of_cluster_client",
+        lambda: client.ApiClient(client.Configuration(host="https://a.invalid")),
+    )
+    await provider._ensure_cluster_config_fresh()
+    first = await provider._acquire(batch=True)
+    assert first.instance and first.batch.api_client.configuration.host == "https://a.invalid"
+    await provider._ensure_cluster_config_fresh()
+    assert provider._gke.client_instance() is None
+    if rebuilder == "other-incluster":
+        in_cluster.side_effect = None
+        monkeypatch.setattr(
+            client.Configuration,
+            "get_default_copy",
+            staticmethod(lambda: client.Configuration(host="https://b.invalid")),
+        )
+    if via == "async-simple":
+        await provider._gke.get_api_client_async()
+    if via == "loaded-config":
+        provider._gke.client_for_loaded_config()
+    if rebuilder == "same":
+        second = await provider._acquire(on=first, core=True)
+        assert second.instance == first.instance
+        assert second.core.api_client.configuration.host == "https://a.invalid"
+    else:
+        with pytest.raises(ClusterTargetMismatch):
+            await provider._acquire(on=first, core=True)

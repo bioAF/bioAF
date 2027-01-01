@@ -20,6 +20,7 @@ from app.config import settings
 from app.platform import cloud_provider
 from app.platform.run_diagnostics_layout import pipeline_log_key, report_key, trace_key
 from app.settings_contract import ComputeMode
+from tests.support.bound_cluster import verified_connection, with_identity
 from tests.support.fake_gcs import FakeClient, FakeGcs
 from tests.support.fake_s3 import FakeS3
 
@@ -152,6 +153,9 @@ def _adapter(mode_adapter_factory, monkeypatch, cluster: _Cluster, cfg: dict | N
     adapter._cluster_config = {"raw_bucket_name": RAW} if cfg is None else cfg
     monkeypatch.setattr(adapter, "_get_k8s_core_client", lambda: cluster.core)
     monkeypatch.setattr(adapter, "_get_k8s_batch_client", lambda: cluster.batch)
+    # Owner-approved change (review round 8, finding 2): live reads and capture need a client positively on the
+    # cluster the settings name (its endpoint and CA), as a deployed installation has.
+    verified_connection(adapter)
     return adapter
 
 
@@ -448,7 +452,8 @@ def _refreshing(adapter, monkeypatch, cfg_after=None, error=None):
     async def refresh():
         if error is not None:
             raise error
-        adapter._cluster_config = cfg_after
+        # Owner-approved change (review round 8, finding 2): refreshed settings still name the same cluster.
+        adapter._cluster_config = with_identity(cfg_after or {})
 
     monkeypatch.setattr(adapter, "_ensure_cluster_config_fresh", refresh)
 
@@ -850,3 +855,62 @@ async def test_a_raw_destination_never_follows_another_clusters_settings(cloud, 
     else:
         assert saved is True and cloud.fake.objects[(a["raw_bucket_name"], key)].data == b"cluster-A"
         assert [uri.rsplit("/", 1)[-1] for uri in probes] == ["report.html", "trace.tsv"]
+
+
+# --- Review round 8, finding 2: one positive cluster verification for live reads and capture -------------------
+
+
+@pytest.mark.parametrize("operation", ["capture", "live"])
+@pytest.mark.parametrize("target", ["verified", "different", "unknown-different"])
+async def test_live_access_and_capture_need_positive_evidence_of_the_same_cluster(
+    cloud, mode_adapter_factory, operation, target
+):
+    """Another caller refreshes the shared connection between the operation's settings snapshot and its client.
+    Only a client positively on the snapshot's cluster is read or captured from; two clusters without a CA (no
+    identity on either side) are never taken for the same one. The historical run records no Job UID."""
+    from app.adapters.compute import kubernetes as k8s
+    from kubernetes import client as k8s_client
+
+    provider = mode_adapter_factory(KubernetesComputeProvider, mode=ComputeMode.KUBERNETES)
+    a, b = [
+        {
+            "gke_cluster_name": name,
+            "gke_cluster_endpoint": f"https://{name}.invalid",
+            "gke_cluster_ca_cert": "" if target == "unknown-different" else f"ca-{name}",
+            "raw_bucket_name": f"bioaf-raw-{name}",
+        }
+        for name in ("a", "b")
+    ]
+    using = a if target == "verified" else b
+    source = _Cluster(logs=b"A" if using is a else b"B")
+    provider._get_k8s_core_client = lambda: source.core
+    provider._get_k8s_batch_client = lambda: source.batch
+    provider._retained_log_source = lambda: None
+    acquire = provider._acquire
+
+    async def settings():
+        provider._cluster_config = dict(a)
+
+    async def refreshed_then_acquired(**kwargs):
+        provider._cluster_config = dict(using)
+        provider._gke._entry = (
+            k8s_client.ApiClient(k8s_client.Configuration(host=using["gke_cluster_endpoint"])),
+            provider._gke._cluster_fingerprint(),
+        )
+        return await acquire(**kwargs)
+
+    provider._ensure_cluster_config_fresh = settings
+    provider._acquire = refreshed_then_acquired
+    if operation == "capture":
+        result = await provider.persist_job_logs(JOB, run_id=RUN_ID)
+    else:
+        result = await provider.get_job_logs(JOB, run_id=RUN_ID)
+    if using is a:
+        assert source.log_reads
+        if operation == "capture":
+            assert result is True and cloud.fake.objects[(a["raw_bucket_name"], k8s.pipeline_log_key(JOB))].data == b"A"
+        else:
+            assert result == "A"
+    else:
+        assert not source.batch.read_namespaced_job.called and not source.log_reads
+        assert not list(cloud.fake.objects) and result != "B"

@@ -226,7 +226,12 @@ async def test_nextflow_destinations_come_from_the_launch_configuration(launch, 
     storage.build_uri.side_effect = lambda bucket, key: f"{scheme}://{bucket}/{key}"
     storage.nextflow_scratch_directives.side_effect = lambda work_dir: [f"workDir = '{work_dir}'"]
     lookups = []
-    monkeypatch.setattr(registry, "get_storage_adapter", lambda: lookups.append(1) or storage)
+
+    def lookup():
+        lookups.append(1)
+        return storage
+
+    monkeypatch.setattr(registry, "get_storage_adapter", lookup)
 
     async def update_settings(**kwargs):
         if changed:

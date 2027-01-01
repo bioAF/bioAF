@@ -1168,8 +1168,11 @@ async def test_live_and_retained_reads_share_one_immutable_settings_snapshot(mon
     monkeypatch.setattr(source, "entries", entries)
     assert await provider._k8s_get_job_logs("head", run_id=5, job_uid="job-uid") == "saved"
     assert len(loads) == 1 and destinations == ["project-a"]
+    from typing import Any
+
+    config: Any = bindings[0].config  # read-only at run time; typed loosely to prove it refuses the write
     with pytest.raises(TypeError):
-        bindings[0].config["gcp_project_id"] = "project-c"
+        config["gcp_project_id"] = "project-c"
 
 
 def test_a_retained_read_binds_its_source_configuration_and_scope_in_one_place():

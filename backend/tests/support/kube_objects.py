@@ -161,7 +161,7 @@ class KubeObjects:
         if verb == "create":
             if key in self.objects:
                 raise ApiException(status=409, reason="AlreadyExists")
-            stored = copy.deepcopy(body)
+            stored: dict[str, Any] = copy.deepcopy(body)
             stored.setdefault("metadata", {})["uid"] = f"uid-{kind.lower()}-{self._version + 1}"
         else:
             if key not in self.objects:

@@ -9,12 +9,15 @@ import pytest
 
 from app.settings_contract import ComputeMode
 from app.adapters.compute.kubernetes import KubernetesComputeProvider
+from tests.support.bound_cluster import verified_connection
 
 
 @pytest.fixture
 def adapter(mode_adapter_factory):
     provider = mode_adapter_factory(KubernetesComputeProvider, mode=ComputeMode.KUBERNETES)
     provider._namespace_ready = True
+    # Owner-approved change (review round 8, finding 2): a live read needs a verified cluster instance.
+    verified_connection(provider)
     return provider
 
 

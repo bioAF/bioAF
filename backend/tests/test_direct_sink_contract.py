@@ -186,10 +186,13 @@ async def test_a_cancelled_build_closes_its_late_handler_exactly_once(provider):
         async def acquire(self, config):
             return MagicMock(session=MagicMock())
 
+        def probe_handler(client, group):
+            return Probe()
+
         patches = (
             patch("app.adapters.credentials.aws.AwsCredentialsProvider.acquire", acquire),
             patch("app.adapters.credentials.aws.AwsCredentialsProvider.client", side_effect=blocked),
-            patch("app.adapters.observability.aws.CloudWatchLogsHandler", lambda client, group: Probe()),
+            patch("app.adapters.observability.aws.CloudWatchLogsHandler", probe_handler),
         )
         build = AwsLogSinkProvider().build_handler(AWS_CONFIG)
     with patches[0], patches[1], patches[2]:

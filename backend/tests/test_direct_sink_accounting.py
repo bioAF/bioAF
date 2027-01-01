@@ -79,6 +79,7 @@ def test_a_large_label_counts_against_the_record_limit():
     """The review's probe: an 8,000-byte label passed a 512-byte cap and was charged 97 bytes."""
     handler = Recording()
     cleanup = attach_cloud_logging(handler, backend="gcp", limits=DirectSinkLimits(max_record_bytes=512))
+    assert cleanup is not None  # a handler was admitted
     logger = logging.getLogger("bioaf.accounting")
     logger.info("small", extra={"labels": {"big": "x" * 8000}})
     logger.info("kept")
@@ -92,6 +93,7 @@ def test_retained_http_metadata_counts_against_the_queue_budget():
     handler.gate.clear()
     limits = DirectSinkLimits(max_record_bytes=64 * 1024, max_queued_bytes=24 * 1024)
     cleanup = attach_cloud_logging(handler, backend="gcp", limits=limits)
+    assert cleanup is not None  # a handler was admitted
     logger = logging.getLogger("bioaf.accounting")
     for i in range(6):
         logger.info("request %d", i, extra={"http_request": {"requestUrl": "/" + "p" * 10_000}})
@@ -107,6 +109,7 @@ def test_a_snapshot_keeps_its_own_copy_of_the_retained_metadata():
     handler = Recording()
     handler.gate.clear()
     cleanup = attach_cloud_logging(handler, backend="gcp")
+    assert cleanup is not None  # a handler was admitted
     labels = {"route": "/runs"}
     logging.getLogger("bioaf.accounting").info("copied", extra={"labels": labels})
     labels["route"] = "/changed-after-logging"
@@ -122,6 +125,7 @@ def test_a_stop_while_the_queue_is_full_still_ends_the_listener_and_closes_the_h
     handler = Recording()
     baseline = len(_listener_threads())
     cleanup = attach_cloud_logging(handler, backend="gcp", limits=DirectSinkLimits(max_queued_records=1))
+    assert cleanup is not None  # a handler was admitted
     _drain(handler, 1)
     handler.gate.clear()
     logger = logging.getLogger("bioaf.accounting")
@@ -145,6 +149,7 @@ def test_records_left_at_the_drain_deadline_are_dropped_and_counted(capsys, monk
     monkeypatch.setattr(logging_config, "DIRECT_SINK_DRAIN_SECONDS", 0.2)
     handler = Recording()
     cleanup = attach_cloud_logging(handler, backend="gcp", limits=DirectSinkLimits(max_queued_records=50))
+    assert cleanup is not None  # a handler was admitted
     _drain(handler, 1)
     handler.gate.clear()
     logger = logging.getLogger("bioaf.accounting")
@@ -163,6 +168,7 @@ def test_records_left_at_the_drain_deadline_are_dropped_and_counted(capsys, monk
 def test_a_rejected_result_is_counted_from_the_declared_contract(capsys):
     handler = Recording(DeliveryResult(accepted=False, failure="rejected"))
     cleanup = attach_cloud_logging(handler, backend="aws", limits=DirectSinkLimits(report_interval_seconds=0))
+    assert cleanup is not None  # a handler was admitted
     logging.getLogger("bioaf.accounting").info("refused by the sink")
     _drain(handler, 2)
     cleanup()

@@ -509,6 +509,13 @@ def _collector_objects(handle, admission, manifests: dict):
 _UNBOUND = object()  # a diagnostic read that bound no settings of its own
 
 
+def _reaches(handle, instance: str | None) -> bool:
+    """The one cluster verification rule for live diagnostic access and capture (review round 8, finding 2): the
+    handle's cluster instance is known and is the one the operation's settings snapshot names. Missing evidence on
+    either side never matches (two unknown clusters are not the same cluster)."""
+    return bool(instance) and getattr(handle, "instance", None) == instance
+
+
 @dataclass(frozen=True)
 class _RawBinding:
     """One diagnostic operation's RAW destination: the storage adapter, the bucket and the cluster instance whose
@@ -3368,9 +3375,15 @@ class KubernetesComputeProvider(ComputeProvider):
             except Exception as exc:
                 logger.warning("No cluster client for job %s (error_type=%s)", job_id, type(exc).__name__)
                 handle = None
-            if handle is not None and getattr(handle, "instance", None) != instance:
+            reached = getattr(handle, "instance", None) if handle is not None else None
+            if instance and reached and reached != instance:
                 logger.warning("The cluster client for job %s reaches another cluster; no log source is read", job_id)
                 handle, config = None, None
+            elif handle is not None and not _reaches(handle, instance):
+                # No positive evidence that the client is on the snapshot's cluster (review round 8, finding 2): the
+                # cluster is not asked; the retained and saved copies (bound to the snapshot) still answer.
+                logger.warning("The cluster for job %s could not be verified; its live log is not read", job_id)
+                handle = None
             if handle is not None:
                 try:
                     head = await self._head_pod(job_id, namespace, run_id, job_uid, handle=handle)
@@ -3443,8 +3456,8 @@ class KubernetesComputeProvider(ComputeProvider):
                 "No cluster client for job %s (error_type=%s); its log is not saved", job_id, type(exc).__name__
             )
             return False
-        if getattr(handle, "instance", None) != raw.instance:
-            logger.warning("The cluster client for job %s reaches another cluster; its log is not saved", job_id)
+        if not _reaches(handle, raw.instance):
+            logger.warning("The cluster for job %s could not be verified as its RAW settings' own; not saved", job_id)
             return False
         try:
             head = await self._head_pod(job_id, namespace, run_id, job_uid, handle=handle)
