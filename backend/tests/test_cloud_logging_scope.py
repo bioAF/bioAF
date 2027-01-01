@@ -124,7 +124,11 @@ async def test_the_deadline_bounds_the_whole_call_including_a_slow_first_page(mo
         # Owner-approved change (review round 1, finding 7): the read carries the recorded launch.
         from app.adapters.compute.retained_logs import RecordedLaunch
 
-        result = await provider._cloud_logging(RecordedLaunch(job_name=JOB, namespace="bioaf-pipelines", job_uid=UID))
+        result = await provider._cloud_logging(
+            # Owner-approved change (review round 5, finding 2): the diagnostic passes its one bound configuration.
+            RecordedLaunch(job_name=JOB, namespace="bioaf-pipelines", job_uid=UID),
+            provider._cluster_config,
+        )
         elapsed = asyncio.get_running_loop().time() - started
     assert result is None
     assert elapsed < 0.4
@@ -178,8 +182,15 @@ async def test_every_log_source_shows_exactly_the_same_text(source):
     """The run page shows the same bytes whichever source answers (finding A, live on blackbird)."""
     from unittest.mock import AsyncMock
 
+    from types import SimpleNamespace
+
+    from tests.support.bound_cluster import bind, with_identity
+
     provider = KubernetesComputeProvider()
-    provider._cluster_config = dict(CFG)
+    provider._cluster_config = with_identity(CFG)
+    # Owner-approved change (review round 6, finding 5): the live source needs a client bound to the configured
+    # cluster; without one no head pod is read.
+    provider._acquire = AsyncMock(return_value=bind(provider, SimpleNamespace(), provider._cluster_config))
     pod = MagicMock()
     head = ("bioaf-pipeline-9-abc", pod, UID) if source == "live pod" else None
     pages = _as_entries(POD_LOG) if source == "Cloud Logging" else [[]]
@@ -266,6 +277,7 @@ async def test_a_launch_recorded_without_its_job_uid_is_never_read():
         patch("app.adapters.compute.kubernetes._on_eks", return_value=False),
     ):
         launch = RecordedLaunch(job_name=JOB, namespace="bioaf-pipelines", run_id=9, launch_id="a" * 32)
-        assert await provider._cloud_logging(launch) is None
+        # Owner-approved change (review round 5, finding 2): the diagnostic passes its one bound configuration.
+        assert await provider._cloud_logging(launch, provider._cluster_config) is None
     assert simulated.fetched == 0
     assert simulated.ctor.call_count == 0

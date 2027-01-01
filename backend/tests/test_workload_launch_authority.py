@@ -257,9 +257,11 @@ async def test_a_policy_not_enforced_for_jobs_is_not_trusted(cluster, monkeypatc
 @pytest.mark.parametrize("probe", [False, True], ids=["shared-client", "job-probe"])
 def test_the_job_probe_uses_the_connections_request_policy(monkeypatch, probe):
     from kubernetes import client
-    from urllib3 import PoolManager
+    from kubernetes.client import rest
 
     from app.adapters.kubernetes.connection import bound_requests
+
+    PoolManager = rest.urllib3.PoolManager  # the SDK's own transport (urllib3 is not a declared dependency)
 
     calls = []
 
