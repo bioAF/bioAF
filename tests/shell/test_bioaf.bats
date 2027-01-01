@@ -1085,7 +1085,9 @@ cloud_env() {
     local tmp="$1"
     mkdir -p "$tmp/bin" "$tmp/etc"
     # FAKE_SUDO_FAIL names one privileged command that fails (e.g. cat: an unreadable config).
-    printf '#!/bin/sh\n[ -n "$FAKE_SUDO_FAIL" ] && [ "$1" = "$FAKE_SUDO_FAIL" ] && exit 2\n"$@"\n' > "$tmp/bin/sudo"
+    # Owner-approved change (review round 8, finding 3): FAKE_SUDO_FAIL_STATUS is the failing status (sudo's own
+    # failures can be 1, like grep's "no match"); 2 by default.
+    printf '#!/bin/sh\n[ -n "$FAKE_SUDO_FAIL" ] && [ "$1" = "$FAKE_SUDO_FAIL" ] && exit "${FAKE_SUDO_FAIL_STATUS:-2}"\n"$@"\n' > "$tmp/bin/sudo"
     # docker info reports Docker's root directory, where container logs live.
     # docker inspect answers FAKE_INSPECT (name, log driver, installation label, project per running container).
     printf '#!/bin/sh\n[ "$1" = inspect ] && { printf "%%s\\n" "$FAKE_INSPECT"; exit 0; }\n[ "$1" = info ] || exit 1\n[ "${FAKE_DOCKER_STATUS:-0}" = 0 ] || exit "$FAKE_DOCKER_STATUS"\necho "${FAKE_DOCKER_ROOT:-/var/lib/docker}"\n' > "$tmp/bin/docker"
@@ -2971,7 +2973,9 @@ case "\$1" in
         fi
         exit 0 ;;
     disable) rm -f '$tmp/run/forward.sock'; exit 0 ;;
-    is-active) [ -S '$tmp/run/forward.sock' ] || exit 3; exit "\${FAKE_ACTIVE_STATUS:-0}" ;;
+    # Owner-approved change (review round 8, finding 5): like systemd, is-active prints the state unless --quiet.
+    is-active) if [ -S '$tmp/run/forward.sock' ]; then [ "\$2" = --quiet ] || echo active; exit "\${FAKE_ACTIVE_STATUS:-0}"; fi
+        [ "\$2" = --quiet ] || echo inactive; exit 3 ;;
 esac
 exit 0
 STUB
@@ -3244,6 +3248,8 @@ STUB
 
 # Review round 7, finding 3: an inspection that fails (a read error) is not a safe verdict.
 @test "a failed v3 migration whose predecessor cannot be inspected never reactivates the wildcard" {
+  # Review round 8, finding 3: a privileged read that fails with status 1 (as sudo itself can) as well as 2.
+  for sudo_status in 2 1; do
     tmp="$(mktemp -d)"; cloud_env "$tmp"
     git -C "$REPO_ROOT" show 703b76ac:docker/ops-agent-config.yaml > "$tmp/v2.yaml"
     (source "$REPO_ROOT/installer/managed_file.sh"; managed_file_render ops-agent-config/v2 "$tmp/v2.yaml") > "$tmp/etc/config.yaml"
@@ -3258,12 +3264,13 @@ esac
 STUB
     chmod +x "$tmp/bin/systemctl"
     # Every privileged grep (the predecessor inspection) fails with a read error.
-    run env FAKE_LOG="$tmp/log" FAKE_SUDO_FAIL=grep bash -c "source '$tmp/cloud.sh'; ensure_cloud_logging" </dev/null
+    run env FAKE_LOG="$tmp/log" FAKE_SUDO_FAIL=grep FAKE_SUDO_FAIL_STATUS="$sudo_status" bash -c "source '$tmp/cloud.sh'; ensure_cloud_logging" </dev/null
     [ "$status" -ne 0 ]
     [ ! -e "$tmp/restarts" ] || { cat "$tmp/restarts"; false; }
     ! grep -q '/var/lib/docker/containers' "$tmp/etc/config.yaml" || { cat "$tmp/etc/config.yaml"; false; }
     grep -q '/var/lib/docker/containers' "$tmp/etc/config.yaml.bioaf-unsafe"
     [[ "$output" == *"could not be inspected"* ]] || { echo "$output"; false; }
+  done
 }
 
 @test "the v2026.12.36 release leaves a v3 config alone instead of reinstalling its wildcard one" {
@@ -3413,6 +3420,21 @@ PY
     chmod 600 "$tmp/opt/amazon-cloudwatch-agent/etc/secret.json"
     [ "$status" -ne 0 ]
     [ ! -e "$tmp/etc/bioaf-log-collector/fluent-bit.conf" ]
+}
+
+# Review round 8, finding 3: a privileged read that fails with sudo's status 1 is unknown, never "no match".
+@test "a CloudWatch agent inspection whose privileged read fails is unknown, never no overlap" {
+    tmp="$(mktemp -d)"; ec2_env "$tmp"
+    mkdir -p "$tmp/opt/amazon-cloudwatch-agent/etc"
+    printf '{"logs": {}}\n' > "$tmp/opt/amazon-cloudwatch-agent/etc/agent.json"
+    run bash -c "source '$tmp/cloud.sh'; cloudwatch_agent_container_collection" </dev/null
+    [ "$output" = none ] || { echo "$output"; false; }
+    printf '{"file_path": "/var/lib/docker/containers/*/*.log"}\n' > "$tmp/opt/amazon-cloudwatch-agent/etc/agent.json"
+    for sudo_status in 1 2; do
+        run env FAKE_SUDO_FAIL=grep FAKE_SUDO_FAIL_STATUS="$sudo_status" \
+            bash -c "source '$tmp/cloud.sh'; cloudwatch_agent_container_collection" </dev/null
+        [ "$output" = unknown ] || { echo "$sudo_status: $output"; false; }
+    done
 }
 
 @test "compose_up starts nothing when the host's log route cannot be resolved" {
@@ -3641,7 +3663,7 @@ STUB
     tmp="$(mktemp -d)"; ec2_env "$tmp"
     sed -i.bak "s|    restart) \[ -f|    restart) if [ -n \"\\\${KILL_AT_RESTART:-}\" ] \&\& [ ! -e '$tmp/killed' ]; then touch '$tmp/killed'; kill -9 \"\\\$KILL_AT_RESTART\"; fi; [ -f|" "$tmp/bin/systemctl"
     sed -i.bak "s|    disable) rm -f|    disable) exit 1 ;; unused) rm -f|" "$tmp/bin/systemctl"
-    sed -i.bak "s|    is-active) \[|    is-active) [ -n \"\\\${FAKE_QUERY_FAILS:-}\" ] \&\& exit 1; [|" "$tmp/bin/systemctl"
+    sed -i.bak "s|    is-active) if|    is-active) [ -n \"\\\${FAKE_QUERY_FAILS:-}\" ] \&\& exit 1; if|" "$tmp/bin/systemctl"
     run env FAKE_LOG="$tmp/log" FAKE_HOST="ec2 aws-123456789012-us-west-1" \
         bash -c "export KILL_AT_RESTART=\$\$; source '$tmp/cloud.sh'; ensure_cloud_logging" </dev/null
     [ "$status" -ne 0 ] && [ -e "$tmp/killed" ]
@@ -3650,6 +3672,23 @@ STUB
     ec2_run "$tmp" FAKE_UNIT_STATUS=1 FAKE_QUERY_FAILS=1
     [ "$status" -ne 0 ] && [ -e "$marker" ] || { echo "$output"; false; }
     [[ "$output" == *"rollback_failed"* ]] || { echo "$output"; false; }
+}
+
+# Review round 8, finding 5: status 3 also covers transitional states; only a settled stop retires the record.
+@test "a fresh EC2 collector still activating or deactivating after a failed stop keeps its record" {
+  for state in activating deactivating; do
+    tmp="$(mktemp -d)"; ec2_env "$tmp"
+    sed -i.bak "s|    restart) \[ -f|    restart) if [ -n \"\\\${KILL_AT_RESTART:-}\" ] \&\& [ ! -e '$tmp/killed' ]; then touch '$tmp/killed'; kill -9 \"\\\$KILL_AT_RESTART\"; fi; [ -f|" "$tmp/bin/systemctl"
+    sed -i.bak "s|    disable) rm -f|    disable) exit 1 ;; unused) rm -f|" "$tmp/bin/systemctl"
+    sed -i.bak "s|    is-active) if|    is-active) [ -n \"\\\${FAKE_STATE:-}\" ] \&\& { [ \"\\\$2\" = --quiet ] \|\| echo \"\\\$FAKE_STATE\"; exit 3; }; if|" "$tmp/bin/systemctl"
+    run env FAKE_LOG="$tmp/log" FAKE_HOST="ec2 aws-123456789012-us-west-1" \
+        bash -c "export KILL_AT_RESTART=\$\$; source '$tmp/cloud.sh'; ensure_cloud_logging" </dev/null
+    [ "$status" -ne 0 ] && [ -e "$tmp/killed" ]
+    marker="$tmp/etc/bioaf-log-collector/fluent-bit.conf.bioaf-activating"
+    ec2_run "$tmp" FAKE_UNIT_STATUS=1 FAKE_STATE="$state"
+    [ "$status" -ne 0 ] && [ -e "$marker" ] || { echo "$output"; false; }
+    [[ "$output" == *"rollback_failed"* ]] || { echo "$output"; false; }
+  done
 }
 
 @test "a fresh EC2 collector already stopped when its install is rolled back is settled though disable reports an error" {

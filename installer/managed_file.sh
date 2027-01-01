@@ -49,24 +49,46 @@ managed_file_render() {
     cat "$template"
 }
 
-# _mf_state <dest> <rendered> <legacy_sha256s>: absent | current | operator | known | custom
-_mf_state() {
-    local dest="$1" rendered="$2" legacy="$3" first marked_sha body_sha whole_sha h
-    if ! ${MF_PRIV:-} test -e "$dest"; then echo absent; return; fi
-    if ${MF_PRIV:-} cmp -s "$dest" "$rendered"; then echo current; return; fi
-    if ${MF_PRIV:-} grep -qx '# bioaf-managed: operator' "$dest"; then echo operator; return; fi
-    first=$(${MF_PRIV:-} head -n 1 "$dest")
+# _mf_observe <path> <snapshot>: one privileged observation of <path> (review round 8, finding 4). Prints its sha256
+# and leaves its bytes in <snapshot> (a private local file); prints "absent" only when its absence is confirmed by a
+# successful check, and "unreadable" otherwise (a failed privileged command, or a file that appeared meanwhile).
+# Ownership and fingerprint always come from the same observation.
+_mf_observe() {
+    if ${MF_PRIV:-} test -e "$1"; then
+        ${MF_PRIV:-} cat "$1" > "$2" 2>/dev/null || { echo unreadable; return; }
+        _mf_sha256 < "$2"
+        return
+    fi
+    if ${MF_PRIV:-} test ! -e "$1"; then echo absent; else echo unreadable; fi
+}
+
+# _mf_classify <snapshot> <identity> <rendered> <legacy_sha256s>: absent | current | operator | known | custom |
+# unreadable, decided from one observation (_mf_observe), without reading the destination again.
+_mf_classify() {
+    local snap="$1" identity="$2" rendered="$3" legacy="$4" first marked_sha body_sha h
+    case "$identity" in absent | unreadable) echo "$identity"; return ;; esac
+    if cmp -s "$snap" "$rendered"; then echo current; return; fi
+    if grep -qx '# bioaf-managed: operator' "$snap"; then echo operator; return; fi
+    first=$(head -n 1 "$snap")
     if [[ "$first" =~ ^#\ bioaf-managed:\ [^[:space:]]+\ sha256=([0-9a-f]{64})(\ sealed)?$ ]]; then
         marked_sha="${BASH_REMATCH[1]}"
-        body_sha=$(${MF_PRIV:-} tail -n +2 "$dest" | _mf_sha256)
+        body_sha=$(tail -n +2 "$snap" | _mf_sha256)
         if [ "$body_sha" = "$marked_sha" ]; then echo known; return; fi
         echo custom; return
     fi
-    whole_sha=$(${MF_PRIV:-} cat "$dest" | _mf_sha256)
     for h in $legacy; do
-        if [ "$h" = "$whole_sha" ]; then echo known; return; fi
+        if [ "$h" = "$identity" ]; then echo known; return; fi
     done
     echo custom
+}
+
+# _mf_state <dest> <rendered> <legacy_sha256s>: the classification of one observation of <dest>.
+_mf_state() {
+    local snap identity
+    snap=$( (umask 077; mktemp) ) || { echo unreadable; return; }
+    identity=$(_mf_observe "$1" "$snap")
+    _mf_classify "$snap" "$identity" "$2" "$3"
+    rm -f "$snap"
 }
 
 # _mf_quiet <log> <fn> <args...>: run a callback, its output to the terminal or to the restricted log.
@@ -114,7 +136,7 @@ managed_files_reconcile() {
         ids+=("$1"); templates+=("$2"); dests+=("$3"); legacies+=("$4")
         shift 4
     done
-    local n="${#ids[@]}" i name log state any_previous=false all_current=true changed_known=false
+    local n="${#ids[@]}" i name log state snapshot any_previous=false all_current=true changed_known=false
     MF_OUTCOME=""
     ( umask 077; mkdir -p "$detail_dir" )
     log="$detail_dir/${ids[0]//\//-}.log"
@@ -126,6 +148,17 @@ managed_files_reconcile() {
     # before the record is retired (review round 5, finding 4); then this pass reconciles as usual.
     if ${MF_PRIV:-} test -e "$marker"; then
         _mf_load_record || { MF_OUTCOME=rollback_failed; return 1; }
+    fi
+    # A pass that verified its activation but could not retire the record marked it committed: with every file still
+    # what it installed, the record is retired, never undone (review round 8, finding 6).
+    if ${MF_PRIV:-} test -e "$marker" && ${MF_PRIV:-} test -e "$marker.committed"; then
+        if _mf_is_set news >/dev/null; then
+            _mf_retire_record || { MF_OUTCOME=record_kept; return 1; }
+        else
+            ${MF_PRIV:-} rm -f "$marker.committed" || { MF_OUTCOME=rollback_failed; return 1; }
+        fi
+    fi
+    if ${MF_PRIV:-} test -e "$marker"; then
         echo "A previous update of ${dests[0]} did not finish; restoring and restarting what it replaced before continuing."
         _mf_return_to_previous || { MF_OUTCOME=rollback_failed; return 1; }
     fi
@@ -137,9 +170,18 @@ managed_files_reconcile() {
             echo "Could not render ${templates[i]}, so ${dests[i]} was not changed."
             return 1
         fi
-        states[i]=$(_mf_state "${dests[i]}" "${rendered[i]}" "${legacies[i]}")
-        origs[i]=$(_mf_identity "${dests[i]}")
+        # State and fingerprint from one observation (review round 8, finding 4).
+        snapshot=$( (umask 077; mktemp) ) || { rm -f "${rendered[@]}"; MF_OUTCOME=install_failed; return 1; }
+        origs[i]=$(_mf_observe "${dests[i]}" "$snapshot")
+        states[i]=$(_mf_classify "$snapshot" "${origs[i]}" "${rendered[i]}" "${legacies[i]}")
+        rm -f "$snapshot"
         news[i]=$(_mf_sha256 < "${rendered[i]}")
+        if [ "${states[i]}" = unreadable ]; then
+            rm -f "${rendered[@]}"
+            MF_OUTCOME=install_failed
+            echo "${dests[i]} could not be inspected, so bioAF left every file as it is. Rerun once it is readable."
+            return 1
+        fi
         [ "${states[i]}" = current ] || all_current=false
     done
     if [ "$all_current" = true ]; then
@@ -217,7 +259,7 @@ managed_files_reconcile() {
     done
     # Recorded before anything is replaced and retired only once the outcome is decided or the set is recovered: a
     # pass that ends in between leaves it, and the next pass recovers the set it describes before anything else.
-    if ! _mf_write_record; then
+    if ! { ${MF_PRIV:-} rm -f "$marker.committed" && ${MF_PRIV:-} test ! -e "$marker.committed" && _mf_write_record; }; then
         ${MF_PRIV:-} rm -f "${staged[@]}" 2>/dev/null || true
         MF_OUTCOME=install_failed
         echo "Could not record the update of ${dests[0]}, so nothing was changed."
@@ -235,7 +277,7 @@ managed_files_reconcile() {
             fi
             # Nothing of this pass was activated: the files are recovered and the record retired.
             _mf_recover || { MF_OUTCOME=rollback_failed; return 1; }
-            ${MF_PRIV:-} rm -f "$marker"
+            _mf_retire_record || { MF_OUTCOME=rollback_failed; return 1; }
             MF_OUTCOME=install_failed
             return 1
         fi
@@ -244,10 +286,25 @@ managed_files_reconcile() {
     _mf_activate_set
 }
 
-# _mf_identity <path>: the sha256 of a file, or "absent" when there is none.
+# _mf_identity <path>: the sha256 of a file, "absent" when its absence is confirmed, else "unreadable" (which
+# matches no recorded identity, so every check it feeds refuses).
 _mf_identity() {
-    if ! ${MF_PRIV:-} test -e "$1"; then echo absent; return; fi
-    ${MF_PRIV:-} cat "$1" | _mf_sha256
+    local snap identity
+    snap=$( (umask 077; mktemp) ) || { echo unreadable; return; }
+    identity=$(_mf_observe "$1" "$snap")
+    rm -f "$snap"
+    echo "$identity"
+}
+
+# _mf_retire_record: the one owner of retiring the record (review round 8, finding 6), on every completion path.
+# Succeeds only when the record and its commit mark are confirmed gone; otherwise says so and fails.
+_mf_retire_record() {
+    if ${MF_PRIV:-} rm -f "$marker" && ${MF_PRIV:-} test ! -e "$marker" \
+        && ${MF_PRIV:-} rm -f "$marker.committed" && ${MF_PRIV:-} test ! -e "$marker.committed"; then
+        return 0
+    fi
+    echo "bioAF could not remove $marker, the record of its update of ${dests[0]}. Remove it once the files are settled."
+    return 1
 }
 
 # _mf_unchanged_since_classified: every destination is still what this pass classified (uses the caller's arrays).
@@ -396,8 +453,8 @@ _mf_return_to_previous() {
             echo "The files were removed, but what the failed activation started could not be stopped. Details: $log"
             return 1
         fi
-        ${MF_PRIV:-} rm -f "$marker"
-        return 0
+        _mf_retire_record
+        return
     fi
     # The restored set is validated before it is started (review round 4, finding 2), when it is a whole set.
     if [ "$restored_all" = true ] && ! _mf_quiet "$log" "$validate_fn" "${dests[@]}"; then
@@ -414,7 +471,7 @@ _mf_return_to_previous() {
         return 1
     fi
     _mf_is_set restored || return 1
-    ${MF_PRIV:-} rm -f "$marker"
+    _mf_retire_record
 }
 
 # _mf_activate_set: activate and verify the installed set of the running reconcile, and read it back (review round 5,
@@ -427,8 +484,13 @@ _mf_activate_set() {
             MF_OUTCOME=rollback_failed
             return 1
         fi
+        # Verified: marked committed before the record is retired, so a retirement that fails is reported and the
+        # next pass retires the record instead of undoing a verified activation (review round 8, finding 6).
+        if ! { ${MF_PRIV:-} touch "$marker.committed" && _mf_retire_record; }; then
+            MF_OUTCOME=record_kept
+            return 1
+        fi
         [ "$changed_known" = true ] && MF_OUTCOME=migrated || MF_OUTCOME=installed
-        ${MF_PRIV:-} rm -f "$marker"
         return 0
     fi
 

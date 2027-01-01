@@ -510,6 +510,60 @@ run_set() {
     done
 }
 
+# Review round 8, finding 4: ownership and fingerprint come from one observation; a file that cannot be observed
+# (an existence check that fails, or a file that appears between checks) is refused before any change.
+@test "a destination that cannot be observed consistently is never replaced" {
+    for phase in created denied; do
+        rm -f "$DEST" "$DEST".bioaf-* "$T/first-check" "$T/running"
+        [ "$phase" = created ] || printf '# bioaf-managed: operator\nprivate\n' > "$DEST"
+        run bash -c "
+            source '$HELPER'
+            probe() {
+                if [ \"\$*\" = \"test -e $DEST\" ] && [ ! -f '$T/first-check' ]; then
+                    touch '$T/first-check'
+                    [ '$phase' = created ] && printf '# bioaf-managed: operator\\nprivate\\n' > '$DEST'
+                    return 1
+                fi
+                command \"\$@\"
+            }
+            validate() { return 0; }
+            activate() { echo started > '$T/running'; }
+            MF_PRIV=probe managed_file_reconcile test-config/v2 '$T/template.yaml' '$DEST' '' validate activate '$T/detail'
+            echo \"rc=\$? outcome=\$MF_OUTCOME\"
+        " </dev/null
+        [[ "$output" == *"rc=1 outcome=install_failed"* ]] || { echo "$phase: $output"; false; }
+        [ "$(cat "$DEST")" = "$(printf '# bioaf-managed: operator\nprivate')" ] && [ ! -e "$T/running" ]
+    done
+}
+
+# Review round 8, finding 6: retiring the record is checked; a verified activation whose record could not be removed
+# is reported, and the next pass retires the record instead of undoing the activation.
+@test "a verified activation whose record cannot be retired is reported, and the retry does not undo it" {
+    printf 'old\n' > "$T/old"
+    bash -c "source '$HELPER'; managed_file_render test-config/v1 '$T/old'" > "$DEST"
+    reconcile() {
+        run bash -c "
+            source '$HELPER'
+            privileged() {
+                if [ '${1:-}' = fail ] && [ \"\$*\" = \"rm -f $DEST.bioaf-activating\" ]; then return 1; fi
+                command \"\$@\"
+            }
+            validate() { return 0; }
+            activate() { tail -1 \"\$1\" >> '$T/calls'; }
+            MF_PRIV=privileged managed_file_reconcile test-config/v2 '$T/template.yaml' '$DEST' '' validate activate '$T/detail'
+            echo \"rc=\$? outcome=\$MF_OUTCOME\"
+        " </dev/null
+    }
+    reconcile fail
+    [[ "$output" == *"rc=1 outcome=record_kept"* ]] || { echo "$output"; false; }
+    [[ "$output" == *"could not remove"* ]]
+    reconcile
+    [[ "$output" == *"rc=0 outcome=unchanged"* ]] || { echo "$output"; false; }
+    # One activation in all: the verified one; the retry neither restores nor restarts anything.
+    [ "$(cat "$T/calls")" = "  version: 2" ] || { cat "$T/calls"; false; }
+    [ ! -e "$DEST.bioaf-activating" ] && [ ! -e "$DEST.bioaf-activating.committed" ]
+}
+
 @test "a sealed file is not recognized as their own by releases before step 12" {
     run bash -c "source '$HELPER'; MF_SEALED=1 managed_file_render test-config/v3 '$T/template.yaml'"
     printf '%s\n' "$output" > "$DEST"
