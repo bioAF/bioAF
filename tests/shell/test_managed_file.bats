@@ -354,7 +354,8 @@ run_set() {
     run_set 0 0 0
     [ "$status" -eq 0 ] && [[ "$output" == *"outcome=migrated"* ]] || { echo "$output"; cat "$T/calls"; false; }
     # Review round 3: the unfinished pass is undone first, then the set is validated, installed and activated again.
-    [ "$(cat "$T/calls")" = "$(printf 'validate 3\nactivate conf: 3\nverify')" ]
+    # Owner-approved change (review round 5, finding 4): the interrupted pass is undone by restoring, restarting and verifying the previous set.
+    [ "$(cat "$T/calls")" = "$(printf 'validate 3\nactivate conf: 2\nverify\nvalidate 3\nactivate conf: 3\nverify')" ]
     : > "$T/calls"
     run_set 0 0
     [[ "$output" == *"outcome=unchanged"* ]] && [ ! -s "$T/calls" ]
@@ -366,11 +367,13 @@ run_set() {
     printf 'conf: 3\n' > "$T/set/conf.tpl"
     run_set 0 0 exit
     : > "$T/calls"
-    run_set 0 "1 0" 0 0
+    # Owner-approved change (review round 5, finding 4): the interrupted pass is undone by restoring, restarting and
+    # verifying the previous set.
+    run_set 0 "0 1 0" 0 0 0
     [ "$status" -ne 0 ] && [[ "$output" == *"outcome=activation_failed"* ]] || { echo "$output"; cat "$T/calls"; false; }
     [ "$(tail -1 "$T/etc/c.conf")" = "conf: 2" ]
     # Owner-approved change (review round 4, finding 2): the restored set is validated before it is started.
-    [ "$(cat "$T/calls")" = "$(printf 'validate 3\nactivate conf: 3\nverify\nvalidate 3\nactivate conf: 2\nverify')" ]
+    [ "$(cat "$T/calls")" = "$(printf 'validate 3\nactivate conf: 2\nverify\nvalidate 3\nactivate conf: 3\nverify\nvalidate 3\nactivate conf: 2\nverify')" ]
 }
 
 @test "an interrupted migration from an unsafe predecessor never leaves the predecessor running" {
@@ -398,9 +401,10 @@ run_set() {
     reconcile_broad exit
     [ "$status" -eq 137 ]
     : > "$T/calls"
-    reconcile_broad 1 0
+    # Owner-approved change (review round 5, finding 4): the interrupted pass is undone by restoring, restarting and verifying the previous set: here, the safe fallback.
+    reconcile_broad 0 1 0
     [[ "$output" == *"outcome=rolled_back_safe"* ]] || { echo "$output"; cat "$T/calls"; false; }
-    [ "$(cat "$T/calls")" = "$(printf 'activate   version: 2\nactivate collect: nothing')" ]
+    [ "$(cat "$T/calls")" = "$(printf 'activate collect: nothing\nactivate   version: 2\nactivate collect: nothing')" ]
     ! grep -q everything "$DEST"
 }
 
@@ -480,8 +484,9 @@ run_set() {
     [ "$status" -eq 0 ] || { echo "$output"; false; }
     [[ "$output" == *"outcome=activation_failed"* ]]
     [[ "$output" == *"conf=previous-conf"* && "$output" == *"policy=previous-policy"* && "$output" == *"unit=previous-unit"* ]]
-    # The only activations: the new set once, then the whole previous set; never conf without its filter and unit.
-    [[ "$output" == *"activations: desired-conf previous-conf "* ]]
+    # The only activations: the whole previous set, the new set once, then the whole previous set; never conf without
+    # its filter and unit. Owner-approved change (review round 5, finding 4): the interrupted pass is undone by restoring, restarting and verifying the previous set.
+    [[ "$output" == *"activations: previous-conf desired-conf previous-conf "* ]]
 }
 
 @test "the unfinished-update record is read without Bash 4 features (the reviewer's probe ran /bin/bash 3.2)" {
@@ -547,7 +552,7 @@ echo bioaf_admit > new
 echo safe-fallback > fallback
 MF_SEALED=1 managed_file_render ops-agent-config/v2 old > conf || exit 2
 unsafe() { grep -q /var/lib/docker/containers "$1" && ! grep -q bioaf_admit "$1"; }
-validate() { [ "$scenario" != invalid ]; }
+validate() { [ "$scenario" != invalid ] || ! grep -q bioaf_admit "$1"; }  # rejects only the candidate
 activate() { [ "$scenario" = kill ] && exit 92; grep -q safe-fallback "$1"; }
 run_it() {
     MF_PRIV="" MF_SEALED=1 MF_UNSAFE_FN=unsafe MF_FALLBACK_TEMPLATE=fallback \
@@ -629,4 +634,96 @@ run_it() {
     '
     [ "$status" -eq 0 ] && [[ "$output" == *"outcome=rollback_failed"* ]] || { echo "$output"; false; }
     [[ "$output" == *"missing or changed"* ]]
+}
+
+# ---------------------------------------------------------------------------
+# Review round 5: going back ends with the service settled (findings 4 and 5). The simulated service keeps running
+# what it loaded at its last activation, as systemd does until the next restart.
+# ---------------------------------------------------------------------------
+
+running_script='
+echo previous > old
+echo candidate > new
+managed_file_render conf/v1 old > conf || exit 2
+tail -1 conf > running
+validate() { [ "$phase" != reject ] || ! grep -q candidate "$1"; }
+activate() { tail -1 "$1" > running; echo "activate $(tail -1 "$1")" >> calls; }
+verify() { [ "$phase" = interrupt ] && exit 92; [ "$(tail -1 "$1")" = "$(cat running)" ]; }
+run_it() { MF_PRIV="" managed_files_reconcile detail validate activate verify -- conf/v2 "$1" conf ""; }
+( phase=interrupt; run_it new )
+[ "$?" -eq 92 ] && [ "$(cat running)" = candidate ] || exit 3
+phase=normal
+case "$1" in
+    rejected) phase=reject; run_it new && exit 4 ;;
+    previous-release) MF_PRIV="" managed_files_reconcile detail validate activate verify -- conf/v1 old conf "" || exit 5 ;;
+    resumed) run_it new || exit 6 ;;
+esac
+echo "outcome=$MF_OUTCOME installed=$(tail -1 conf) running=$(cat running)"
+'
+
+@test "after an activation cut short, the service runs what is installed whether the retry is rejected, older or resumed" {
+    export T
+    for path in rejected previous-release resumed; do
+        rm -rf "$T"/*; files_review "$running_script" "$path"
+        [ "$status" -eq 0 ] || { echo "$path: $output"; false; }
+        case "$path" in
+            rejected) [[ "$output" == *"outcome=invalid installed=previous running=previous"* ]] ;;
+            previous-release) [[ "$output" == *"outcome=unchanged installed=previous running=previous"* ]] ;;
+            resumed) [[ "$output" == *"outcome=migrated installed=candidate running=candidate"* ]] ;;
+        esac || { echo "$path: $output"; false; }
+        [ ! -e "$T/conf.bioaf-activating" ]
+    done
+}
+
+@test "a fresh install cut short is stopped before its record is retired, and a failed stop keeps the record" {
+    export T
+    script='
+        echo candidate > new
+        validate() { [ "$phase" != reject ]; }
+        activate() { echo candidate > running; }
+        verify() { [ "$phase" = interrupt ] && exit 92; return 1; }
+        deactivate() { [ "${STOP_FAILS:-0}" = 1 ] && return 1; echo stopped > running; }
+        run_it() { MF_PRIV="" MF_DEACTIVATE_FN=deactivate managed_files_reconcile detail validate activate verify -- conf/v1 new conf ""; }
+        ( phase=interrupt; run_it )
+        [ "$?" -eq 92 ] || exit 3
+        phase=reject
+        run_it && exit 4
+        echo "outcome=$MF_OUTCOME running=$(cat running)"
+    '
+    files_review "$script"
+    [[ "$output" == *"outcome=invalid running=stopped"* ]] || { echo "$output"; false; }
+    [ ! -e "$T/conf" ] && [ ! -e "$T/conf.bioaf-activating" ]
+    rm -rf "$T"/*
+    STOP_FAILS=1 files_review "$script"
+    [[ "$output" == *"outcome=rollback_failed running=candidate"* ]] || { echo "$output"; false; }
+    [ -e "$T/conf.bioaf-activating" ]
+}
+
+@test "a file changed during the health check is never reported installed, after an activation or a rollback" {
+    export T
+    script='
+        echo previous > old; echo candidate > new
+        managed_file_render conf/v1 old > conf || exit 2
+        validate() { return 0; }
+        activate() { return 0; }
+        verify() {
+            if [ "$1" = activation ] || { [ "$1" = rollback ] && grep -q previous conf; }; then
+                printf "# bioaf-managed: operator\nOPERATOR\n" > conf; return 0
+            fi
+            [ "$1" = rollback ] && return 1
+            return 0
+        }
+        checked() { verify "$when"; }
+        when="$1"
+        MF_PRIV="" managed_files_reconcile detail validate activate checked -- conf/v2 new conf "" && echo success
+        echo "outcome=$MF_OUTCOME"
+    '
+    for when in activation rollback none; do
+        rm -rf "$T"/*; files_review "$script" "$when"
+        case "$when" in
+            none) [[ "$output" == *success* && "$output" == *"outcome=migrated"* ]] ;;
+            *) [[ "$output" != *success* && "$output" == *"outcome=rollback_failed"* ]] && grep -q OPERATOR "$T/conf" \
+                && [ -e "$T/conf.bioaf-activating" ] ;;
+        esac || { echo "$when: $output"; false; }
+    done
 }

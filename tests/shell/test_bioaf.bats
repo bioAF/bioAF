@@ -3463,7 +3463,9 @@ STUB
     : > "$tmp/log"
     run env FAKE_LOG="$tmp/log" bash -c "source '$tmp/cloud.sh'; ensure_cloud_logging" </dev/null
     [ "$status" -eq 0 ] || { echo "$output"; cat "$tmp/log"; false; }
-    [ "$(grep -c '^systemctl restart google-cloud-ops-agent ops-agent-config/v3' "$tmp/log")" -eq 1 ]
+    # Owner-approved change (review round 5, finding 4): the cut-short pass is undone first, restarting the agent on
+    # the safe fallback (the wildcard predecessor is never restarted), then the v3 config is activated.
+    [ "$(grep -c '^systemctl restart google-cloud-ops-agent ops-agent-config/v3' "$tmp/log")" -eq 2 ]
     grep -q '^systemctl is-active --quiet google-cloud-ops-agent-fluent-bit' "$tmp/log"
     : > "$tmp/log"
     run env FAKE_LOG="$tmp/log" bash -c "source '$tmp/cloud.sh'; ensure_cloud_logging" </dev/null
@@ -3507,7 +3509,9 @@ STUB
     chmod +x "$tmp/bin/systemctl"
     run env FAKE_LOG="$tmp/log" bash -c "export KILL_AT_RESTART=\$\$; source '$tmp/cloud.sh'; ensure_cloud_logging" </dev/null
     [ "$status" -ne 0 ] && [ -e "$tmp/killed" ]
-    run env FAKE_LOG="$tmp/log" FAKE_ENGINE_STATUS=1 bash -c "source '$tmp/cloud.sh'; ensure_cloud_logging" </dev/null
+    # The engine rejects the candidate only (the safe fallback is a valid config): review round 5, finding 4.
+    printf '#!/bin/sh\nfor a in "$@"; do [ "$prev" = -in ] && f="$a"; prev="$a"; done\necho "engine $*" >> "$FAKE_LOG"\n! grep -q bioaf_admit "$f"\n' > "$tmp/engine"
+    run env FAKE_LOG="$tmp/log" bash -c "source '$tmp/cloud.sh'; ensure_cloud_logging" </dev/null
     [ "$status" -ne 0 ]
     [[ "$output" == *"invalid"* ]] || { echo "$output"; false; }
     ! grep -q '/var/lib/docker/containers' "$tmp/etc/config.yaml" || { cat "$tmp/etc/config.yaml"; false; }
@@ -3551,4 +3555,20 @@ STUB
     grep -q OPERATOR-FILTER "$tmp/etc/bioaf-log-collector/fluent-bit-host.lua"
     # Nothing of the set was removed or replaced around the operator's file.
     [ -f "$tmp/etc/bioaf-log-collector/fluent-bit.conf" ] && [ -f "$tmp/etc/systemd/bioaf-log-collector.service" ]
+}
+
+# Review round 5, finding 4: a fresh EC2 collector install cut short at its restart, whose retry is then rejected, is
+# stopped and removed before the recovery record is retired (the service is never left running the candidate).
+@test "a fresh EC2 collector cut short, then rejected on retry, is stopped and removed" {
+    tmp="$(mktemp -d)"; ec2_env "$tmp"
+    sed -i.bak "s|    restart) \[ -f|    restart) if [ -n \"\\\${KILL_AT_RESTART:-}\" ] \&\& [ ! -e '$tmp/killed' ]; then touch '$tmp/killed'; kill -9 \"\\\$KILL_AT_RESTART\"; fi; [ -f|" "$tmp/bin/systemctl"
+    run env FAKE_LOG="$tmp/log" FAKE_HOST="ec2 aws-123456789012-us-west-1" \
+        bash -c "export KILL_AT_RESTART=\$\$; source '$tmp/cloud.sh'; ensure_cloud_logging" </dev/null
+    [ "$status" -ne 0 ] && [ -e "$tmp/killed" ]
+    : > "$tmp/log"
+    ec2_run "$tmp" FAKE_UNIT_STATUS=1
+    [ "$status" -ne 0 ]
+    grep -q '^systemctl disable --now bioaf-log-collector.service' "$tmp/log" || { echo "$output"; cat "$tmp/log"; false; }
+    [ ! -e "$tmp/etc/bioaf-log-collector/fluent-bit.conf" ] && [ ! -e "$tmp/etc/systemd/bioaf-log-collector.service" ]
+    [ ! -e "$tmp/etc/bioaf-log-collector/fluent-bit.conf.bioaf-activating" ]
 }

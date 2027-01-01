@@ -107,7 +107,7 @@ managed_file_reconcile() {
 managed_files_reconcile() {
     local detail_dir="$1" validate_fn="$2" activate_fn="$3" verify_fn="$4"
     shift 4
-    local -a ids=() templates=() dests=() legacies=() states=() rendered=() origs=() news=() fallbacks=()
+    local -a ids=() templates=() dests=() legacies=() states=() rendered=() origs=() news=() fallbacks=() restored=()
     while [ "$#" -gt 0 ]; do
         [ "$1" = -- ] && shift
         ids+=("$1"); templates+=("$2"); dests+=("$3"); legacies+=("$4")
@@ -119,12 +119,14 @@ managed_files_reconcile() {
     log="$detail_dir/${ids[0]//\//-}.log"
     local marker="${dests[0]}.bioaf-activating"
     # A pass that ended between recording the set and deciding its outcome (killed while replacing files, activating
-    # or restoring) left the record. Its set is recovered first, by the same rule as any failed pass (_mf_recover):
-    # no mix of new and previous files, no unsafe predecessor and no file changed since is ever put in place.
+    # or restoring) left the record, and the service may be running anything it installed. The pass is undone first
+    # by the same owner as a failed activation (_mf_return_to_previous): the previous set is restored (no mix, no
+    # unsafe predecessor, no file changed since), then running again and verified, or a fresh install is stopped,
+    # before the record is retired (review round 5, finding 4); then this pass reconciles as usual.
     if ${MF_PRIV:-} test -e "$marker"; then
         _mf_load_record || { MF_OUTCOME=rollback_failed; return 1; }
-        echo "A previous update of ${dests[0]} did not finish; restoring the files it replaced before continuing."
-        _mf_recover || { MF_OUTCOME=rollback_failed; return 1; }
+        echo "A previous update of ${dests[0]} did not finish; restoring and restarting what it replaced before continuing."
+        _mf_return_to_previous || { MF_OUTCOME=rollback_failed; return 1; }
     fi
     for ((i = 0; i < n; i++)); do
         rendered[i]=$(mktemp) || { MF_OUTCOME=install_failed; echo "Could not render ${templates[i]}, so nothing was changed."; return 1; }
@@ -230,7 +232,9 @@ managed_files_reconcile() {
             else
                 echo "Could not install the new ${dests[i]}; restoring the files already replaced."
             fi
+            # Nothing of this pass was activated: the files are recovered and the record retired.
             _mf_recover || { MF_OUTCOME=rollback_failed; return 1; }
+            ${MF_PRIV:-} rm -f "$marker"
             MF_OUTCOME=install_failed
             return 1
         fi
@@ -289,11 +293,12 @@ _mf_load_record() {
 # the record and backups kept. An unsafe predecessor (MF_UNSAFE_FN) is never put back: its safe fallback
 # (MF_FALLBACK_TEMPLATE, rendered with the same identity) is, or the file is removed; MF_OUTCOME becomes
 # rolled_back_safe and the predecessor is kept at <dest>.bioaf-unsafe. Restores copy (backups stay until the record is
-# retired), so an interrupted recovery is recovered again by the next pass. The record is retired once every member
-# is confirmed restored. Fails when anything could not be verified, restored or confirmed.
+# retired), so an interrupted recovery is recovered again by the next pass. Every member is confirmed restored, and
+# what it now is goes to the caller's ``restored`` array; the record is kept (its caller retires it once the running
+# service is settled). Fails when anything could not be verified, restored or confirmed.
 _mf_recover() {
     local i dest previous current target fallback
-    local -a targets=()
+    restored=()
     for ((i = 0; i < n; i++)); do
         dest="${dests[i]}"
         current=$(_mf_identity "$dest")
@@ -309,7 +314,7 @@ _mf_recover() {
     for ((i = 0; i < n; i++)); do
         dest="${dests[i]}"
         previous="$dest.bioaf-previous"
-        targets[i]="${origs[i]}"
+        restored[i]="${origs[i]}"
         case "${states[i]}" in
             absent) ${MF_PRIV:-} rm -f "$dest" || return 1 ;;
             known)
@@ -325,11 +330,11 @@ _mf_recover() {
                             && ${MF_PRIV:-} mv -f "$dest.bioaf-staged" "$dest"; }; then
                             rm -f "$fallback"; return 1
                         fi
-                        targets[i]=$(_mf_sha256 < "$fallback")
+                        restored[i]=$(_mf_sha256 < "$fallback")
                         rm -f "$fallback"
                     else
                         ${MF_PRIV:-} rm -f "$dest" || return 1
-                        targets[i]=absent
+                        restored[i]=absent
                     fi
                     MF_OUTCOME=rolled_back_safe
                     echo "The previous $dest collected more than this release allows, so it was not restored (kept at $dest.bioaf-unsafe)."
@@ -340,23 +345,79 @@ _mf_recover() {
         # A current file was reinstalled byte for byte: it is already the previous version.
     done
     for ((i = 0; i < n; i++)); do
-        target="${targets[i]}"
+        target="${restored[i]}"
         if [ "$(_mf_identity "${dests[i]}")" != "$target" ]; then
             echo "Could not restore the previous ${dests[i]}; the files are as the failed update left them and $marker is kept."
             return 1
         fi
         ${MF_PRIV:-} rm -f "${dests[i]}.bioaf-staged" 2>/dev/null || true
     done
+}
+
+# _mf_is_set <array name of sha256s>: every destination still has the identity that array names for it (review round
+# 5, finding 5): what an activation installed, or what a recovery restored. Says which one changed otherwise.
+_mf_is_set() {
+    local i expected
+    for ((i = 0; i < n; i++)); do
+        eval "expected=\${$1[i]}"
+        if [ "$(_mf_identity "${dests[i]}")" != "$expected" ]; then
+            echo "${dests[i]} changed while bioAF was starting it, so bioAF left it as it is and kept $marker. Once settled, remove $marker and rerun."
+            return 1
+        fi
+    done
+}
+
+# _mf_return_to_previous: the one owner of going back (uses the caller's arrays and settings), after a failed
+# activation and for a pass that was cut short. The previous set is restored (_mf_recover); then, with no previous
+# file at all and no MF_REACTIVATE_WITHOUT_PREVIOUS, MF_DEACTIVATE_FN (when set) must stop what was started;
+# otherwise the restored set is validated (when it is whole), reactivated, verified and read back. Only then is the
+# record retired. Fails, keeping the record and backups, when any step fails.
+_mf_return_to_previous() {
+    local i previous_exists=false restored_all=true
+    _mf_recover || return 1
+    for ((i = 0; i < n; i++)); do
+        [ "${states[i]}" = known ] && previous_exists=true
+        ${MF_PRIV:-} test -e "${dests[i]}" || restored_all=false
+    done
+    if [ "$previous_exists" = false ] && [ "${MF_REACTIVATE_WITHOUT_PREVIOUS:-0}" != 1 ]; then
+        # Nothing to go back to: what the activation started is stopped, and that must succeed.
+        if [ -n "${MF_DEACTIVATE_FN:-}" ] && ! _mf_quiet "$log" "$MF_DEACTIVATE_FN" "${dests[@]}"; then
+            echo "The files were removed, but what the failed activation started could not be stopped. Details: $log"
+            return 1
+        fi
+        ${MF_PRIV:-} rm -f "$marker"
+        return 0
+    fi
+    # The restored set is validated before it is started (review round 4, finding 2), when it is a whole set.
+    if [ "$restored_all" = true ] && ! _mf_quiet "$log" "$validate_fn" "${dests[@]}"; then
+        echo "The previous file set was restored but did not pass validation, so it was not started. Details: $log"
+        return 1
+    fi
+    if ! _mf_quiet "$log" "$activate_fn" "${dests[@]}"; then
+        echo "Reactivating the previous file set failed. Details: $log"
+        return 1
+    fi
+    # The restored set must be running as well as written (review round 2, finding 5), and still be what was restored.
+    if [ "$verify_fn" != - ] && ! _mf_quiet "$log" "$verify_fn" "${dests[@]}"; then
+        echo "The previous file set was restored and reactivated but did not verify. Details: $log"
+        return 1
+    fi
+    _mf_is_set restored || return 1
     ${MF_PRIV:-} rm -f "$marker"
 }
 
-# _mf_activate_set: activate and verify the installed set of the running reconcile; on failure recover the previous
-# set (_mf_recover), validate it, reactivate it and verify that too. Uses the caller's arrays and settings.
+# _mf_activate_set: activate and verify the installed set of the running reconcile, and read it back (review round 5,
+# finding 5) before the record is retired; on failure go back to the previous set (_mf_return_to_previous). Uses the
+# caller's arrays and settings.
 _mf_activate_set() {
     if _mf_quiet "$log" "$activate_fn" "${dests[@]}" \
         && { [ "$verify_fn" = - ] || _mf_quiet "$log" "$verify_fn" "${dests[@]}"; }; then
+        if ! _mf_is_set news; then
+            MF_OUTCOME=rollback_failed
+            return 1
+        fi
         [ "$changed_known" = true ] && MF_OUTCOME=migrated || MF_OUTCOME=installed
-        ${MF_PRIV:-} rm -f "$marker" 2>/dev/null || true
+        ${MF_PRIV:-} rm -f "$marker"
         return 0
     fi
 
@@ -365,30 +426,8 @@ _mf_activate_set() {
     else
         echo "Activating the new ${ids[0]%%/*} files failed; restoring the previous ones. Details: $log"
     fi
-    _mf_recover || { MF_OUTCOME=rollback_failed; return 1; }
-    local restored_all=true
-    for ((i = 0; i < n; i++)); do ${MF_PRIV:-} test -e "${dests[i]}" || restored_all=false; done
-    if [ "$any_previous" = false ] && [ "${MF_REACTIVATE_WITHOUT_PREVIOUS:-0}" != 1 ]; then
-        MF_OUTCOME=activation_failed
-        # Nothing to go back to: MF_DEACTIVATE_FN (when set) stops whatever the failed activation started.
-        if [ -n "${MF_DEACTIVATE_FN:-}" ]; then _mf_quiet "$log" "$MF_DEACTIVATE_FN" "${dests[@]}" || true; fi
-        return 1
-    fi
-    # The restored set is validated before it is started (review round 4, finding 2), when it is a whole set.
-    if [ "$restored_all" = true ] && ! _mf_quiet "$log" "$validate_fn" "${dests[@]}"; then
+    if ! _mf_return_to_previous; then
         MF_OUTCOME=rollback_failed
-        echo "The previous file set was restored but did not pass validation, so it was not started. Details: $log"
-        return 1
-    fi
-    if ! _mf_quiet "$log" "$activate_fn" "${dests[@]}"; then
-        MF_OUTCOME=rollback_failed
-        echo "Reactivating the previous file set also failed. Details: $log"
-        return 1
-    fi
-    # The restored set must be running as well as written (review round 2, finding 5).
-    if [ "$verify_fn" != - ] && ! _mf_quiet "$log" "$verify_fn" "${dests[@]}"; then
-        MF_OUTCOME=rollback_failed
-        echo "The previous file set was restored and reactivated but did not verify. Details: $log"
         return 1
     fi
     [ "$MF_OUTCOME" = rolled_back_safe ] || MF_OUTCOME=activation_failed
