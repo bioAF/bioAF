@@ -140,7 +140,9 @@ rendered() {
     [[ "$output" == *"outcome=activation_failed"* ]]
     cmp -s "$DEST" "$T/legacy.yaml"
     [ "$(grep -c '^activate' "$T/calls")" -eq 2 ]
-    [ "$(sed -n 3p "$T/calls")" = "activate   version: 1" ]
+    # Owner-approved change (review round 4, finding 2): the restored file is validated before it is reactivated.
+    [ "$(sed -n 3p "$T/calls")" = "validate logging:" ]
+    [ "$(sed -n 4p "$T/calls")" = "activate   version: 1" ]
 }
 
 @test "a failed rollback is reported as such" {
@@ -181,7 +183,7 @@ case "$FAIL_OP:$1:$*" in
     chmod-stage:chmod:*bioaf-staged*) exit 1 ;;
     cp-backup:cp:*bioaf-previous*) exit 1 ;;
     mv-install:mv:*bioaf-staged*) exit 1 ;;
-    mv-restore:mv:*bioaf-previous*) exit 1 ;;
+    cp-restore:cp:*bioaf-previous*bioaf-staged*) exit 1 ;;
 esac
 exec "$@"
 PRIV
@@ -234,7 +236,9 @@ PRIV
 
 @test "a failed restore is reported as a failed rollback without reactivating" {
     cp "$T/legacy.yaml" "$DEST"
-    run_failing mv-restore 1 0
+    # Owner-approved change (review round 4, finding 3): a restore copies its backup (kept until the record is
+    # retired), so the failing operation is that copy rather than a move of the backup.
+    run_failing cp-restore 1 0
     [[ "$output" == *"outcome=rollback_failed rc=1"* ]]
     [ "$(grep -c '^activate' "$T/calls")" -eq 1 ]
 }
@@ -321,9 +325,11 @@ run_set() {
     [ "$status" -ne 0 ] && [[ "$output" == *"outcome=activation_failed"* ]] || { echo "$output"; cat "$T/calls"; false; }
     [ "$(tail -1 "$T/etc/c.conf")" = "conf: 2" ] && [ "$(tail -1 "$T/etc/c.service")" = "unit: 2" ]
     [ "$(grep -c '^activate' "$T/calls")" -eq 2 ]
-    [ "$(sed -n 4p "$T/calls")" = "activate conf: 2" ]
+    # Owner-approved change (review round 4, finding 2): the restored set is validated before it is started.
+    [ "$(sed -n 4p "$T/calls")" = "validate 3" ]
+    [ "$(sed -n 5p "$T/calls")" = "activate conf: 2" ]
     # Owner-approved change (review round 2, finding 5): the restored set is verified too.
-    [ "$(sed -n 5p "$T/calls")" = "verify" ]
+    [ "$(sed -n 6p "$T/calls")" = "verify" ]
 }
 
 @test "a restored set that does not verify is a failed rollback" {
@@ -333,7 +339,8 @@ run_set() {
     run_set 0 "1 1" 0 0
     [ "$status" -ne 0 ] && [[ "$output" == *"outcome=rollback_failed"* ]] || { echo "$output"; cat "$T/calls"; false; }
     [[ "$output" == *"did not verify"* ]]
-    [ "$(cat "$T/calls")" = "$(printf 'validate 3\nactivate conf: 3\nverify\nactivate conf: 2\nverify')" ]
+    # Owner-approved change (review round 4, finding 2): the restored set is validated before it is started.
+    [ "$(cat "$T/calls")" = "$(printf 'validate 3\nactivate conf: 3\nverify\nvalidate 3\nactivate conf: 2\nverify')" ]
 }
 
 @test "an activation cut short by a process exit is resumed by the next pass, and a healthy repeat does no work" {
@@ -362,7 +369,8 @@ run_set() {
     run_set 0 "1 0" 0 0
     [ "$status" -ne 0 ] && [[ "$output" == *"outcome=activation_failed"* ]] || { echo "$output"; cat "$T/calls"; false; }
     [ "$(tail -1 "$T/etc/c.conf")" = "conf: 2" ]
-    [ "$(cat "$T/calls")" = "$(printf 'validate 3\nactivate conf: 3\nverify\nactivate conf: 2\nverify')" ]
+    # Owner-approved change (review round 4, finding 2): the restored set is validated before it is started.
+    [ "$(cat "$T/calls")" = "$(printf 'validate 3\nactivate conf: 3\nverify\nvalidate 3\nactivate conf: 2\nverify')" ]
 }
 
 @test "an interrupted migration from an unsafe predecessor never leaves the predecessor running" {
@@ -478,4 +486,147 @@ run_set() {
 
 @test "the unfinished-update record is read without Bash 4 features (the reviewer's probe ran /bin/bash 3.2)" {
     ! grep -nE '\bmapfile\b|\breadarray\b' "$HELPER"
+}
+
+# ---------------------------------------------------------------------------
+# Review round 4: one recovery rule (_mf_recover) for a failed install, a failed activation and an unfinished pass.
+# ---------------------------------------------------------------------------
+
+# files_review <script> [args...]: the script runs in $T with the helper sourced ($1 is the helper).
+files_review() {
+    local script="$1"; shift
+    run bash -c 'cd "$T" || exit 9; source "$1" || exit 1; shift; '"$script" _ "$HELPER" "$@"
+}
+
+ownership_script='
+echo safe-previous > old
+echo safe-next > new
+managed_file_render conf/v1 old > conf || exit 2
+scenario="$1"
+takeover() { printf "# bioaf-managed: operator\ncustom-settings\n" > conf; }
+validate() { [ "$scenario" = before_install ] && takeover; return 0; }
+activate() {
+    tail -1 conf >> activations
+    if [ "$scenario" = rollback ] && [ "$(tail -1 conf)" = safe-next ]; then takeover; return 1; fi
+    [ "$scenario" = kill ] && exit 92
+    return 0
+}
+run_it() { MF_PRIV="" managed_file_reconcile conf/v2 new conf "" validate activate detail; }
+if [ "$scenario" = retry ]; then
+    ( scenario=kill; run_it )
+    [ "$?" -eq 92 ] || exit 3
+    takeover
+fi
+run_it || true
+echo "outcome=$MF_OUTCOME"
+echo "last=$(tail -1 conf)"
+'
+
+@test "a file taken over during validation, a failed activation or before a retry is never overwritten" {
+    export T
+    for scenario in before_install rollback retry; do
+        rm -rf "$T"/*; files_review "$ownership_script" "$scenario"
+        [ "$status" -eq 0 ] || { echo "$scenario: $output"; false; }
+        [[ "$output" == *"last=custom-settings"* ]] || { echo "$scenario: $output"; false; }
+    done
+    # A failed activation or an unfinished pass keeps its recovery evidence for the operator.
+    [ -e "$T/conf.bioaf-activating" ] && [ -e "$T/conf.bioaf-previous" ]
+    [[ "$output" == *"outcome=rollback_failed"* ]]
+}
+
+@test "the ownership control: an untouched file is migrated" {
+    export T
+    files_review "$ownership_script" control
+    [[ "$output" == *"outcome=migrated"* && "$output" == *"last=safe-next"* ]] || { echo "$output"; false; }
+    [ ! -e "$T/conf.bioaf-activating" ]
+}
+
+unsafe_retry_script='
+echo "/var/lib/docker/containers/*/*.log" > old
+echo bioaf_admit > new
+echo safe-fallback > fallback
+MF_SEALED=1 managed_file_render ops-agent-config/v2 old > conf || exit 2
+unsafe() { grep -q /var/lib/docker/containers "$1" && ! grep -q bioaf_admit "$1"; }
+validate() { [ "$scenario" != invalid ]; }
+activate() { [ "$scenario" = kill ] && exit 92; grep -q safe-fallback "$1"; }
+run_it() {
+    MF_PRIV="" MF_SEALED=1 MF_UNSAFE_FN=unsafe MF_FALLBACK_TEMPLATE=fallback \
+        managed_file_reconcile ops-agent-config/v3 new conf "" validate activate detail
+}
+scenario=failed_activation
+if [ "$1" = interrupted ]; then
+    ( scenario=kill; run_it )
+    [ "$?" -eq 92 ] || exit 3
+    grep -q bioaf_admit conf || exit 4
+    scenario=invalid
+fi
+run_it && exit 5
+echo "outcome=$MF_OUTCOME"
+'
+
+@test "an unsafe predecessor never reaches the active path, after a failed activation or a rejected retry" {
+    export T
+    for path in failed interrupted; do
+        rm -rf "$T"/*; files_review "$unsafe_retry_script" "$path"
+        [ "$status" -eq 0 ] || { echo "$path: $output"; false; }
+        ! grep -q /var/lib/docker/containers "$T/conf" || { echo "$path: $output"; false; }
+        grep -q safe-fallback "$T/conf"
+        grep -q /var/lib/docker/containers "$T/conf.bioaf-unsafe"
+    done
+    [[ "$output" == *"outcome=invalid"* ]]
+}
+
+set3_script='
+if [ ! -e conf ]; then
+    for f in conf policy unit; do
+        echo "previous-$f" > "$f-old"; echo "desired-$f" > "$f-new"
+        managed_file_render "$f/v1" "$f-old" > "$f" || exit 2
+    done
+fi
+validate() { return 0; }
+activate() { return 0; }
+run_it() {
+    MF_PRIV="" managed_files_reconcile "$PWD/detail" validate activate - \
+        -- conf/v2 conf-new conf "" -- policy/v2 policy-new policy "" -- unit/v2 unit-new unit ""
+}
+'
+
+@test "a returned file replacement error is recovered whole and the next pass retries cleanly" {
+    export T
+    files_review "$set3_script"'
+        ( mv() { [ "$2" = policy.bioaf-staged ] && return 1; command mv "$@"; }; run_it && exit 4; [ "$MF_OUTCOME" = install_failed ] ) || exit 6
+        for f in conf policy unit; do grep -q "previous-$f" "$f" || exit 7; done
+        [ ! -e conf.bioaf-activating ] || exit 8
+        run_it; echo "outcome=$MF_OUTCOME"
+        for f in conf policy unit; do grep -q "desired-$f" "$f" || exit 10; done
+    '
+    [ "$status" -eq 0 ] && [[ "$output" == *"outcome=migrated"* ]] || { echo "$output"; false; }
+}
+
+@test "a recovery that is itself interrupted is recovered again by the next pass" {
+    export T
+    files_review "$set3_script"'
+        ( mv() { [ "$2" = policy.bioaf-staged ] && exit 92; command mv "$@"; }; run_it )
+        [ "$?" -eq 92 ] || exit 3
+        # The next pass is killed while restoring conf (after the record was read, before it was retired).
+        ( mv() { [ "$1" = -f ] && [ "$2" = conf.bioaf-staged ] && [ "$3" = conf ] && grep -q previous-conf conf.bioaf-staged && exit 93; command mv "$@"; }; run_it )
+        [ "$?" -eq 93 ] || exit 4
+        [ -e conf.bioaf-activating ] && [ -e conf.bioaf-previous ] || exit 5
+        run_it; echo "outcome=$MF_OUTCOME"
+        for f in conf policy unit; do grep -q "desired-$f" "$f" || exit 10; done
+    '
+    [ "$status" -eq 0 ] && [[ "$output" == *"outcome=migrated"* ]] || { echo "$output"; false; }
+}
+
+@test "a missing or changed backup stops recovery with every file and the record left as they are" {
+    export T
+    files_review "$set3_script"'
+        ( mv() { [ "$2" = policy.bioaf-staged ] && exit 92; command mv "$@"; }; run_it )
+        echo tampered > conf.bioaf-previous
+        run_it && exit 4
+        echo "outcome=$MF_OUTCOME"
+        grep -q desired-conf conf && grep -q previous-policy policy && [ -e conf.bioaf-activating ] || exit 5
+    '
+    [ "$status" -eq 0 ] && [[ "$output" == *"outcome=rollback_failed"* ]] || { echo "$output"; false; }
+    [[ "$output" == *"missing or changed"* ]]
 }

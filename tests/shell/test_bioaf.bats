@@ -1783,6 +1783,19 @@ record_agent_code() {
     [[ "$output" == *"rollback_failed"* ]]
 }
 
+# Review round 4, finding 2: a unit an operator takes over while a failed restart is being rolled back is never
+# overwritten by the restore; the recovery record and backup are kept for them.
+@test "a unit taken over during a failed activation is not overwritten by the rollback" {
+    tmp="$(mktemp -d)"; agent_env "$tmp"
+    legacy_unit "$tmp" v0.11.5 > "$tmp/etc/bioaf-update-agent.service"
+    printf '#!/usr/bin/env bash\nprintf "# bioaf-managed: operator\\nOPERATOR-UNIT\\n" > %q\n' "$tmp/etc/bioaf-update-agent.service" > "$tmp/takeover"
+    ensure_agent FAKE_RESTART_STATUS=1 FAKE_RESTART_HOOK="$tmp/takeover"
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"rollback_failed"* ]] || { echo "$output"; false; }
+    grep -q OPERATOR-UNIT "$tmp/etc/bioaf-update-agent.service"
+    [ -e "$tmp/etc/bioaf-update-agent.service.bioaf-activating" ] && [ -e "$tmp/etc/bioaf-update-agent.service.bioaf-previous" ]
+}
+
 @test "the step's failure reaches callers that use it in a condition" {
     tmp="$(mktemp -d)"; agent_env "$tmp"
     run env FAKE_LOG="$tmp/log" FAKE_VERIFY_STATUS=1 bash -c "source '$tmp/agent.sh'
@@ -3475,4 +3488,67 @@ STUB
     ec2_run "$tmp"
     [ "$status" -eq 0 ]
     ! grep -qE '^systemctl (restart|daemon-reload)|--dry-run' "$tmp/log"
+}
+
+# Review round 4, finding 1: an Ops Agent migration from the wildcard config cut short at its restart, whose retry the
+# engine then rejects, never leaves the wildcard predecessor in the active path: recovery puts the safe fallback back.
+@test "a rejected retry after an interrupted wildcard migration leaves the safe fallback, never the wildcard" {
+    tmp="$(mktemp -d)"; cloud_env "$tmp"
+    git -C "$REPO_ROOT" show 703b76ac:docker/ops-agent-config.yaml > "$tmp/v2.yaml"
+    (source "$REPO_ROOT/installer/managed_file.sh"; managed_file_render ops-agent-config/v2 "$tmp/v2.yaml") > "$tmp/etc/config.yaml"
+    cat > "$tmp/bin/systemctl" <<STUB
+#!/bin/sh
+echo "systemctl \$*" >> "\$FAKE_LOG"
+case "\$1" in
+    restart) if [ -n "\${KILL_AT_RESTART:-}" ] && [ ! -e '$tmp/killed' ]; then touch '$tmp/killed'; kill -9 "\$KILL_AT_RESTART"; fi ;;
+esac
+exit 0
+STUB
+    chmod +x "$tmp/bin/systemctl"
+    run env FAKE_LOG="$tmp/log" bash -c "export KILL_AT_RESTART=\$\$; source '$tmp/cloud.sh'; ensure_cloud_logging" </dev/null
+    [ "$status" -ne 0 ] && [ -e "$tmp/killed" ]
+    run env FAKE_LOG="$tmp/log" FAKE_ENGINE_STATUS=1 bash -c "source '$tmp/cloud.sh'; ensure_cloud_logging" </dev/null
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"invalid"* ]] || { echo "$output"; false; }
+    ! grep -q '/var/lib/docker/containers' "$tmp/etc/config.yaml" || { cat "$tmp/etc/config.yaml"; false; }
+    grep -q '/var/lib/docker/containers' "$tmp/etc/config.yaml.bioaf-unsafe"
+}
+
+# Review round 4, finding 2: a file an operator takes over after a pass was cut short is never replaced by the
+# recovery of that pass, for either collector.
+@test "an Ops Agent config taken over after an interrupted migration is left to the operator" {
+    tmp="$(mktemp -d)"; cloud_env "$tmp"
+    cp "$LEGACY_OPS_CONFIG" "$tmp/etc/config.yaml"
+    cat > "$tmp/bin/systemctl" <<STUB
+#!/bin/sh
+echo "systemctl \$*" >> "\$FAKE_LOG"
+case "\$1" in
+    restart) if [ -n "\${KILL_AT_RESTART:-}" ] && [ ! -e '$tmp/killed' ]; then touch '$tmp/killed'; kill -9 "\$KILL_AT_RESTART"; fi ;;
+esac
+exit 0
+STUB
+    chmod +x "$tmp/bin/systemctl"
+    run env FAKE_LOG="$tmp/log" bash -c "export KILL_AT_RESTART=\$\$; source '$tmp/cloud.sh'; ensure_cloud_logging" </dev/null
+    [ "$status" -ne 0 ] && [ -e "$tmp/killed" ]
+    printf '# bioaf-managed: operator\nOPERATOR-CONFIG\n' > "$tmp/etc/config.yaml"
+    run env FAKE_LOG="$tmp/log" bash -c "source '$tmp/cloud.sh'; ensure_cloud_logging" </dev/null
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"rollback_failed"* ]] || { echo "$output"; false; }
+    grep -q OPERATOR-CONFIG "$tmp/etc/config.yaml"
+    [ -e "$tmp/etc/config.yaml.bioaf-activating" ]
+}
+
+@test "an EC2 collector file taken over after an interrupted install is left to the operator" {
+    tmp="$(mktemp -d)"; ec2_env "$tmp"
+    sed -i.bak "s|    restart) \[ -f|    restart) if [ -n \"\\\${KILL_AT_RESTART:-}\" ] \&\& [ ! -e '$tmp/killed' ]; then touch '$tmp/killed'; kill -9 \"\\\$KILL_AT_RESTART\"; fi; [ -f|" "$tmp/bin/systemctl"
+    run env FAKE_LOG="$tmp/log" FAKE_HOST="ec2 aws-123456789012-us-west-1" \
+        bash -c "export KILL_AT_RESTART=\$\$; source '$tmp/cloud.sh'; ensure_cloud_logging" </dev/null
+    [ "$status" -ne 0 ] && [ -e "$tmp/killed" ]
+    printf '# bioaf-managed: operator\nOPERATOR-FILTER\n' > "$tmp/etc/bioaf-log-collector/fluent-bit-host.lua"
+    ec2_run "$tmp"
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"rollback_failed"* ]] || { echo "$output"; false; }
+    grep -q OPERATOR-FILTER "$tmp/etc/bioaf-log-collector/fluent-bit-host.lua"
+    # Nothing of the set was removed or replaced around the operator's file.
+    [ -f "$tmp/etc/bioaf-log-collector/fluent-bit.conf" ] && [ -f "$tmp/etc/systemd/bioaf-log-collector.service" ]
 }
