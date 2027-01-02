@@ -39,11 +39,14 @@ declare -F yellow >/dev/null || yellow() { printf '%s\n' "$*" >&2; }
 
 DEPLOY_BUSY=75
 
-# The image pin (review round 16, findings 1 and 3): BIOAF_IMAGE_TAG in docker/.env is the release this host runs,
-# read and rewritten only through deploy_pin_scan, so every reader (lifecycle commands, retention, keyring recovery,
-# host maintenance) and the writer (./bioaf's _write_image_pin) see the same fact. An assignment is a line
-# "BIOAF_IMAGE_TAG=<value>" (spaces around "=" and a leading "export " allowed); its value is read as Compose reads an
-# env file: unquoted with an optional " # comment", or whole in double or single quotes.
+# The image pin (review rounds 16 and 17, findings 1, 3 and 4): BIOAF_IMAGE_TAG in docker/.env is the release this
+# host runs, read and rewritten only through deploy_pin_scan, so every reader (lifecycle commands, retention, keyring
+# recovery, host maintenance) and the writer (./bioaf's _write_image_pin) see the same fact. The file is read as
+# Compose reads an env file: a leading UTF-8 byte order mark is not part of the first line; a value in single or
+# double quotes may span lines, and those lines are part of that value, never assignments; an assignment is
+# "BIOAF_IMAGE_TAG=<value>" (spaces around "=" and a leading "export " allowed), its value unquoted with an optional
+# " # comment", or whole in quotes. An empty assignment counts: Compose then runs "latest". On a cloud host the
+# lifecycle also confirms the pin with Compose itself (lifecycle_preconditions).
 _deploy_pin_value() {
     # _deploy_pin_value <text after "=">: sets _DEPLOY_PIN_VALUE; fails for a form not read here (an unmatched quote, a
     # variable reference, an escape, a "#" inside an unquoted value) or a value that is no image tag.
@@ -58,25 +61,56 @@ _deploy_pin_value() {
     return 1
 }
 
+_deploy_opens_multiline() {
+    # _deploy_opens_multiline <value text>: prints the quote character when the value opens a quoted value that does
+    # not close on this line.
+    local v="${1#"${1%%[![:space:]]*}"}" dq_closed='^"([^"\\]|\\.)*"'
+    case "$v" in
+        \'*) [[ ${v:1} == *\'* ]] || printf "'" ;;
+        \"*) [[ $v =~ $dq_closed ]] || printf '"' ;;
+    esac
+}
+
 deploy_pin_scan() {
     # deploy_pin_scan <content> [<tag>]: read the pin in the env-file content given (held in memory, never copied
     # to a file). Sets DEPLOY_PIN_STATE: "set" (DEPLOY_PIN is the tag; repeated assignments agree), "missing" (no
-    # assignment, or only empty ones) or "ambiguous" (assignments disagree, or one cannot be read); DEPLOY_PIN_REST,
+    # assignment) or "ambiguous" (assignments disagree, an empty one among them, or one cannot be read);
+    # DEPLOY_PIN_UNSUPPORTED=1 when a quoted value never closes (nothing may then be rewritten); DEPLOY_PIN_REST,
     # every other line in order, each ending in a newline; and with <tag>, DEPLOY_PIN_WITH: the content with the
     # first assignment replaced by BIOAF_IMAGE_TAG=<tag> in place, later ones removed, appended when there is none.
-    local rest="$1" tag="${2:-}" line nl placed=false assignment='^[[:space:]]*(export[[:space:]]+)?BIOAF_IMAGE_TAG[[:space:]]*=(.*)$'
-    DEPLOY_PIN="" DEPLOY_PIN_STATE=missing DEPLOY_PIN_REST="" DEPLOY_PIN_WITH=""
+    local rest="$1" tag="${2:-}" line nl placed=false quote="" open values=0 bom=$'\xef\xbb\xbf'
+    local assignment='^[[:space:]]*(export[[:space:]]+)?BIOAF_IMAGE_TAG[[:space:]]*=(.*)$'
+    local other='^[[:space:]]*(export[[:space:]]+)?[A-Za-z_][A-Za-z0-9_.]*[[:space:]]*=(.*)$'
+    local dq_close='^([^"\\]|\\.)*"[[:space:]]*(#.*)?$'
+    DEPLOY_PIN="" DEPLOY_PIN_STATE=missing DEPLOY_PIN_REST="" DEPLOY_PIN_WITH="" DEPLOY_PIN_UNSUPPORTED=0
+    if [[ $rest == "$bom"* ]]; then
+        rest="${rest#"$bom"}"
+        DEPLOY_PIN_WITH="$bom"
+    fi
     while [ -n "$rest" ]; do
         if [[ $rest == *$'\n'* ]]; then
             line="${rest%%$'\n'*}" rest="${rest#*$'\n'}" nl=$'\n'
         else
             line="$rest" rest="" nl=""
         fi
+        if [ -n "$quote" ]; then
+            # Inside a quoted value that spans lines: part of that value.
+            if { [ "$quote" = "'" ] && [[ $line == *"'"* ]] && [[ ${line#*\'} =~ ^[[:space:]]*(#.*)?$ ]]; } \
+                || { [ "$quote" = '"' ] && [[ $line =~ $dq_close ]]; }; then
+                quote=""
+            fi
+            DEPLOY_PIN_REST+="$line"$'\n'
+            DEPLOY_PIN_WITH+="$line$nl"
+            continue
+        fi
         if [[ $line =~ $assignment ]]; then
-            if ! _deploy_pin_value "${BASH_REMATCH[2]}"; then
+            open=$(_deploy_opens_multiline "${BASH_REMATCH[2]}")
+            values=$((values + 1))
+            if [ -n "$open" ] || ! _deploy_pin_value "${BASH_REMATCH[2]}"; then
                 DEPLOY_PIN_STATE=ambiguous
-            elif [ -n "$_DEPLOY_PIN_VALUE" ] && [ "$DEPLOY_PIN_STATE" != ambiguous ]; then
-                if [ -z "$DEPLOY_PIN" ]; then
+                quote="$open"
+            elif [ "$DEPLOY_PIN_STATE" != ambiguous ]; then
+                if [ "$values" = 1 ]; then
                     DEPLOY_PIN="$_DEPLOY_PIN_VALUE" DEPLOY_PIN_STATE=set
                 elif [ "$DEPLOY_PIN" != "$_DEPLOY_PIN_VALUE" ]; then
                     DEPLOY_PIN_STATE=ambiguous
@@ -86,14 +120,24 @@ deploy_pin_scan() {
                 DEPLOY_PIN_WITH+="BIOAF_IMAGE_TAG=$tag"$'\n'
                 placed=true
             fi
-        else
-            DEPLOY_PIN_REST+="$line"$'\n'
-            DEPLOY_PIN_WITH+="$line$nl"
+            continue
         fi
+        if [[ $line =~ $other ]]; then
+            quote=$(_deploy_opens_multiline "${BASH_REMATCH[2]}")
+        fi
+        DEPLOY_PIN_REST+="$line"$'\n'
+        DEPLOY_PIN_WITH+="$line$nl"
     done
-    [ "$DEPLOY_PIN_STATE" = ambiguous ] && DEPLOY_PIN=""
+    if [ -n "$quote" ]; then
+        # shellcheck disable=SC2034  # read by ./bioaf's _write_image_pin
+        DEPLOY_PIN_UNSUPPORTED=1
+        DEPLOY_PIN_STATE=ambiguous
+    fi
+    # One empty assignment alone runs "latest", like no pin.
+    if [ "$DEPLOY_PIN_STATE" = set ] && [ -z "$DEPLOY_PIN" ]; then DEPLOY_PIN_STATE=missing; fi
+    [ "$DEPLOY_PIN_STATE" = set ] || DEPLOY_PIN=""
     if [ -n "$tag" ] && [ "$placed" = false ]; then
-        [ -z "$DEPLOY_PIN_WITH" ] || [[ $DEPLOY_PIN_WITH == *$'\n' ]] || DEPLOY_PIN_WITH+=$'\n'
+        [ -z "${DEPLOY_PIN_WITH#"$bom"}" ] || [[ $DEPLOY_PIN_WITH == *$'\n' ]] || DEPLOY_PIN_WITH+=$'\n'
         DEPLOY_PIN_WITH+="BIOAF_IMAGE_TAG=$tag"$'\n'
     fi
     return 0

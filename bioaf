@@ -307,6 +307,17 @@ print(" ".join(f if f and not any(c.isspace() for c in f) else "-" for f in fiel
 ' "$SCRIPT_DIR/backend/app/log_delivery_rule.py"
 }
 
+compose_selected_facts() {
+    # compose_selected_facts [<tag>]: compose_facts for what the installation's own files select now, with the
+    # project this operation bound (an exported COMPOSE_PROJECT_NAME) set aside, and with BIOAF_IMAGE_TAG=<tag> when
+    # given (review round 17, findings 1 and 4). Every lifecycle decision and every check before an effect reads this.
+    (
+        unset COMPOSE_PROJECT_NAME
+        if [ -n "${1:-}" ]; then export BIOAF_IMAGE_TAG="$1"; fi
+        compose_facts
+    )
+}
+
 effective_log_delivery() {
     # The BIOAF_LOG_DELIVERY Compose will give the backend (compose_facts): stdout, direct, or "invalid".
     local facts
@@ -1411,7 +1422,7 @@ cmd_setup() {
 
     if [ -n "$vol_name" ] && docker volume inspect "$vol_name" > /dev/null 2>&1; then
         maybe_step "Remove stale database volume ($vol_name) to avoid password mismatch" -- \
-            $DC down -v
+            compose_bound down -v
     fi
 
     # Update agent (idempotent). Required for the in-app self-update
@@ -1631,6 +1642,7 @@ lifecycle_preconditions() {
         return 1
     fi
     deploy_read_pin
+    _pin_agrees_with_compose || DEPLOY_PIN_STATE=ambiguous
     case "$DEPLOY_PIN_STATE" in
         set)
             lifecycle_decide "$DEPLOY_PIN" || { red "ERROR: nothing was $1."; return 1; }
@@ -1644,6 +1656,18 @@ lifecycle_preconditions() {
             red "Leave one line BIOAF_IMAGE_TAG=<release> (the value may be quoted, with an optional # comment), then retry."
             return 1 ;;
     esac
+}
+
+_pin_agrees_with_compose() {
+    # Whether Compose reads docker/.env's pin as deploy_read_pin did (review round 17, finding 4): with no inherited
+    # BIOAF_IMAGE_TAG or project, the backend image's tag is the pin, or "latest" when there is none. Checked where a
+    # route was verified (a host without one renders nothing); a configuration that cannot be rendered disagrees.
+    [ "${HOST_LOG_VERIFIED:-0}" = 1 ] && [ "$HOST_LOG_COLLECTION" != none ] || return 0
+    case "$DEPLOY_PIN_STATE" in set | missing) ;; *) return 0 ;; esac
+    local facts image
+    facts=$(unset BIOAF_IMAGE_TAG; compose_selected_facts 2>/dev/null) || return 1
+    read -r _ _ image _ <<< "$facts"
+    [ "$image" = "${DEPLOY_PIN:-latest}" ]
 }
 
 cmd_start() {
@@ -1672,7 +1696,9 @@ start_services() {
         yellow "WARNING: The update agent could not be configured; in-app updates will not run until this is fixed."
     fi
 
-    # A backend frozen by an update that was killed mid-gate resumes (this start holds the lock, so no update runs).
+    # A backend frozen by an update that was killed mid-gate resumes (this start holds the lock, so no update runs), in
+    # the installation this start verified.
+    lifecycle_still_bound || exit 1
     $DC unpause backend >/dev/null 2>&1 || true
 
     for svc in db backend notebook-gateway frontend nginx; do
@@ -1752,7 +1778,7 @@ cmd_stop() {
 
     for svc in nginx frontend notebook-gateway backend db; do
         echo "Stopping $svc..."
-        $DC stop "$svc"
+        compose_bound stop "$svc"
     done
 
     echo ""
@@ -2235,6 +2261,10 @@ _write_image_pin() {
         return 1
     fi
     current="$DEPLOY_PIN_CONTENT"
+    if [ "$DEPLOY_PIN_UNSUPPORTED" = 1 ]; then
+        red "ERROR: $ENV_FILE has a quoted value that never closes, so bioAF cannot tell its settings apart; the image pin $tag was not written. Close the quote, then retry."
+        return 1
+    fi
     deploy_pin_scan "$current" "$tag"
     proposed="$DEPLOY_PIN_WITH" rest="$DEPLOY_PIN_REST"
     deploy_pin_scan "$proposed"
@@ -2268,8 +2298,12 @@ lifecycle_decide() {
     # route, direct on a direct one). Then <tag> is exported for every later Compose command of this process, so no
     # later edit of docker/.env changes the release this operation runs. With --no-export only the decision is taken:
     # update and setup check their target before they pin it, and pin_image_tag exports only once the pin is
-    # persisted. compose_up checks the same facts again before every start (lifecycle_still_bound), and that the pin
-    # the operation read or wrote (LIFECYCLE_PIN) is still docker/.env's.
+    # persisted. The render's Compose project is then this operation's (both delivery modes; on a managed route it
+    # must be the one the collector admits): it is exported as COMPOSE_PROJECT_NAME, so every later Compose command of
+    # the operation, and the install.sh hook it runs, targets that installation whatever docker/.env says later, and a
+    # later decision that would select another project is refused (review round 17, finding 1). compose_up and the
+    # other effects check the same facts again first (lifecycle_still_bound), and that the pin the operation read or
+    # wrote (LIFECYCLE_PIN) is still docker/.env's.
     local export_tag=true
     if [ "${1:-}" = --no-export ]; then export_tag=false; shift; fi
     local tag="${1:-}" facts delivery project image
@@ -2280,7 +2314,7 @@ lifecycle_decide() {
         if [ "$export_tag" = true ]; then export BIOAF_IMAGE_TAG="$tag"; fi
         return 0
     fi
-    if ! facts=$(BIOAF_IMAGE_TAG="$tag" compose_facts 2>/dev/null); then
+    if ! facts=$(compose_selected_facts "$tag" 2>/dev/null); then
         red "The Compose configuration for $tag could not be rendered; nothing was changed." >&2
         return 1
     fi
@@ -2290,6 +2324,16 @@ lifecycle_decide() {
         return 1
     fi
     _lifecycle_matches_route "$tag" "$delivery" "$project" || return 1
+    if [ "$project" = - ]; then
+        red "With image $tag the Compose project could not be read; nothing was changed." >&2
+        return 1
+    fi
+    if [ -n "${LIFECYCLE_PROJECT:-}" ] && [ "$project" != "$LIFECYCLE_PROJECT" ]; then
+        red "With image $tag the Compose project would be '$project', but this operation verified '$LIFECYCLE_PROJECT'; nothing was changed." >&2
+        return 1
+    fi
+    LIFECYCLE_PROJECT="$project"
+    export COMPOSE_PROJECT_NAME="$project"
     if [ "$export_tag" = true ]; then export BIOAF_IMAGE_TAG="$tag"; fi
 }
 
@@ -2324,7 +2368,7 @@ lifecycle_still_bound() {
     # Nothing was bound on a host without a route (lifecycle_decide).
     [ "${HOST_LOG_VERIFIED:-0}" = 1 ] && [ "$HOST_LOG_COLLECTION" != none ] || return 0
     local facts delivery project image
-    if ! facts=$(compose_facts 2>/dev/null); then
+    if ! facts=$(compose_selected_facts 2>/dev/null); then
         red "The Compose configuration could not be read again before starting, so nothing was started." >&2
         return 1
     fi
@@ -2333,10 +2377,22 @@ lifecycle_still_bound() {
         red "The Compose configuration changed after this operation verified it: the backend would run '$image', not $BIOAF_IMAGE_TAG, so nothing was started. Retry." >&2
         return 1
     fi
+    if [ -n "${LIFECYCLE_PROJECT:-}" ] && [ "$project" != "$LIFECYCLE_PROJECT" ]; then
+        red "The Compose configuration changed after this operation verified it: it now selects project '$project', not '$LIFECYCLE_PROJECT', so nothing more was done. Check docker/.env, then retry." >&2
+        return 1
+    fi
     if ! _lifecycle_matches_route "${BIOAF_IMAGE_TAG:-the pinned image}" "$delivery" "$project"; then
         red "The Compose configuration changed after this operation verified it (above), so nothing was started. Retry." >&2
         return 1
     fi
+}
+
+compose_bound() {
+    # compose_bound <docker compose arguments>: a Compose command that stops, pauses, removes or resumes services in an
+    # operation, run only while the configuration is still the one the operation verified (lifecycle_still_bound;
+    # review round 17, finding 1). Without a decision (a standalone stop) it is the plain command.
+    lifecycle_still_bound || return 1
+    $DC "$@"
 }
 
 _refuse_unresolved_release() {
@@ -2533,7 +2589,7 @@ stop_frozen_backend() {
     # Stop the frozen old backend without resuming it: a launch it accepted before launches closed must
     # not reach the provider after the final check (docker kill delivers the signal to a paused container).
     [ "$_update_backend_frozen" = 1 ] || return 0
-    $DC kill backend || update_failed restart "The previous backend could not be stopped for the restart. It has been resumed. Try again shortly."
+    compose_bound kill backend || update_failed restart "The previous backend could not be stopped for the restart. It has been resumed. Try again shortly."
     _update_backend_frozen=0
 }
 
@@ -2592,9 +2648,29 @@ print(ok(d.get("from_version")) or "-", ok(d.get("to_version")) or "-")
             if [ "$_update_to" = "-" ]; then _update_to=""; fi
         fi
 
-        local state message unknown=false resumed=true
+        local state message unknown=false resumed=true listing facts project
         [ ! -e "$(release_unknown_marker)" ] || unknown=true
-        state="$($DC ps -a --format '{{.State}}' backend 2>/dev/null | head -n 1)" || state=""
+        # One installation for the whole recovery (review round 17, finding 1): the project docker/.env selects now,
+        # bound for every command below (unrendered, the commands keep Compose's own selection).
+        if facts=$(compose_selected_facts 2>/dev/null); then
+            read -r _ project _ <<< "$facts"
+            if [ "$project" != - ]; then
+                LIFECYCLE_PROJECT="$project"
+                export COMPOSE_PROJECT_NAME="$project"
+            fi
+        fi
+        # What the backend is (review round 17, finding 2): a failed query, or one that answers more than one state,
+        # is not an observation, and nothing is started, resumed or reopened on it.
+        if ! listing="$($DC ps -a --format '{{.State}}' backend 2>/dev/null)"; then
+            state=unobserved
+        else
+            listing="$(printf '%s\n' "$listing" | sed '/^[[:space:]]*$/d' | sort -u)"
+            case "$(printf '%s' "$listing" | grep -c .)" in
+                0) state=absent ;;
+                1) state="$listing" ;;
+                *) state=ambiguous ;;
+            esac
+        fi
         case "$state" in
             paused)
                 # The old backend never stopped: the release it runs (its container's image tag, else the
@@ -2613,10 +2689,15 @@ print(ok(d.get("from_version")) or "-", ok(d.get("to_version")) or "-")
                         # No release to keep, or its pin could not be written back (review rounds 15 and 16, finding
                         # 5): launches stay paused and the release is recorded as unknown for support.
                         unknown=true
-                        : > "$(release_unknown_marker)" 2>/dev/null || true
                     fi
                 fi
-                if $DC unpause backend >/dev/null 2>&1; then
+                # The refusal is durable before the backend resumes (review round 17, finding 3): a marker that
+                # cannot be written leaves the backend frozen (its memory and keys kept) for the next attempt, which
+                # would otherwise see a running backend whose release disagrees with the pin and reopen launches.
+                if [ "$unknown" = true ] && ! { [ -e "$(release_unknown_marker)" ] || : > "$(release_unknown_marker)"; } 2>/dev/null; then
+                    resumed=false
+                    message="$STALE_GATE_RESUME_FAILED"
+                elif $DC unpause backend >/dev/null 2>&1; then
                     if [ "$unknown" = true ]; then message="$STALE_GATE_RELEASE_UNKNOWN"; else message="$STALE_GATE_MESSAGE"; fi
                 else
                     resumed=false
@@ -2624,15 +2705,22 @@ print(ok(d.get("from_version")) or "-", ok(d.get("to_version")) or "-")
                 fi ;;
             running)
                 if [ "$unknown" = true ]; then message="$STALE_GATE_RELEASE_UNKNOWN"; else message="$STALE_GATE_RESTARTED"; fi ;;
-            *)
+            exited | created | dead | absent)
                 if [ "$unknown" = true ]; then
                     # Starting would choose a release; only support does that.
                     resumed=false
                     message="$STALE_GATE_UNKNOWN_DOWN"
-                else
-                    compose_up -d backend >/dev/null || true
+                elif compose_up -d backend >/dev/null; then
                     message="$STALE_GATE_RESTARTED"
+                else
+                    resumed=false
+                    message="$STALE_GATE_DOWN"
                 fi ;;
+            *)
+                # Not observed, or in a state that is neither stopped nor serving (restarting, removing, several
+                # containers): nothing is replaced and launches stay paused; the next attempt looks again.
+                resumed=false
+                if [ "$unknown" = true ]; then message="$STALE_GATE_UNKNOWN_DOWN"; else message="$STALE_GATE_RESUME_FAILED"; fi ;;
         esac
 
         if [ "$resumed" = true ] && wait_for_backend_ready; then
@@ -2717,7 +2805,7 @@ update_work_node_gate() {
 
     "$_gate_status" in_progress work_node_admission
     _update_backend_frozen=1
-    if ! $DC pause backend; then
+    if ! compose_bound pause backend; then
         "$_gate_fail" work_node_admission "Work node launches could not be paused for the update. The running services were not changed. Try again shortly."
     fi
     # A provider request the backend sent before it froze becomes visible in the inventory.
@@ -3065,6 +3153,7 @@ cmd_reset_db() {
     lifecycle_preconditions reset || exit 1
 
     echo "Stopping backend, notebook gateway and frontend..."
+    lifecycle_still_bound || exit 1
     $DC stop backend notebook-gateway frontend nginx 2>/dev/null || true
 
     # Ensure the db container is running so we can drop the database

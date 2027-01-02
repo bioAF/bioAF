@@ -562,40 +562,93 @@ _mf_activate_set() {
 
 managed_file_publish() {
     # managed_file_publish <dest> <expected> <new>: replace the file <dest> with the content <new>, only while it still
-    # holds exactly <expected> (review round 16, findings 1 and 6). Contents are passed and compared in memory; the one
-    # copy written is a private (0600) file beside <dest>, removed on every path, including TERM, INT and HUP, after
-    # which the signal is delivered again (to this shell too, so the caller's own traps run). Whatever a step reports,
-    # the outcome is what <dest> then holds. Sets MF_OUTCOME and returns 0 only for "published":
+    # holds exactly <expected> (review rounds 16 and 17, findings 1, 5 and 6). Contents are passed and compared in
+    # memory. The new content is staged in a private (0600) file beside <dest>; before the rename the file being
+    # replaced is kept under a second name (a hard link), so the rename's effect is known from what was displaced and
+    # what landed, not from a last look: an edit that reached the file at the rename, or a staged file changed at that
+    # moment, is put back (the displaced file returns), never lost. Every extra name is removed on every path,
+    # including TERM, INT and HUP, after which the signal is delivered again (to this shell too, so the caller's own
+    # traps run); only a displaced file that differs from <expected> and could not be put back is kept, as evidence.
+    # Sets MF_OUTCOME and returns 0 only for "published":
     #   published  <dest> holds <new> (when <new> is <expected>, nothing was written and <dest> was confirmed unchanged)
-    #   unchanged  <dest> still holds <expected>: the new content could not be staged or did not land
-    #   changed    <dest> holds something else (it changed meanwhile and was left as it is)
+    #   unchanged  <dest> holds <expected>: the new content could not be staged, did not land, or was put back
+    #   changed    <dest> changed meanwhile and was left as it is (an edit at the rename is put back in place)
     #   unknown    <dest> could not be read back
+    # bioAF's writers of docker/.env run under the deployment lock, so they never meet here. What remains is an
+    # uncoordinated writer (an operator's editor) at the instant of the rename: one that replaces <dest> by its own
+    # rename between the last look and this rename is displaced without a trace, and one that changes the new file
+    # right after it lands (or the private staged file as it lands) is reported as "changed" and left as it is,
+    # with the replaced file kept beside it.
     local dest="$1" expected="$2" new="$3" rc=0 now
     if [ "$new" != "$expected" ]; then
         (
-            tmp=""
-            _mf_publish_cleanup() { [ -z "$tmp" ] || rm -f "$tmp" 2>/dev/null; tmp=""; }
+            tmp="$dest.publish.$BASHPID" landing="$dest.landing.$BASHPID" held="$dest.held.$BASHPID" owned="" release=""
+            _mf_publish_cleanup() {
+                # The held name goes once it is <dest> itself (no rename happened), or once what it holds is known to be
+                # safe to drop (release); otherwise it may be the only copy of the displaced file, and is kept.
+                [ -z "$owned" ] || rm -f "$tmp" "$landing" 2>/dev/null
+                if [ -e "$held" ] && { [ "$held" -ef "$dest" ] || [ -n "$release" ]; }; then rm -f "$held" 2>/dev/null; fi
+                owned=""
+            }
             trap '_mf_publish_cleanup; trap - TERM; kill -TERM "$BASHPID"' TERM
             trap '_mf_publish_cleanup; trap - INT; kill -INT "$BASHPID"' INT
             trap '_mf_publish_cleanup; trap - HUP; kill -HUP "$BASHPID"' HUP
-            tmp="$dest.publish.$BASHPID"
-            if ! (umask 077; set -C; : > "$tmp") 2>/dev/null; then tmp=""; exit 3; fi
+            if ! (umask 077; set -C; : > "$tmp") 2>/dev/null; then exit 3; fi
+            owned=1
             printf '%s' "$new" > "$tmp" 2>/dev/null || { _mf_publish_cleanup; exit 3; }
-            if ! readback=$(cat "$tmp" 2>/dev/null && printf x) || [ "${readback%x}" != "$new" ]; then
+            if ! readback=$(cat "$tmp" 2>/dev/null && printf x) || [ "${readback%x}" != "$new" ] \
+                || ! ln "$tmp" "$landing" 2>/dev/null; then
                 _mf_publish_cleanup
                 exit 3
             fi
-            # The last look before the rename: a file changed since the caller read it is left as it is.
-            current=$(cat "$dest" 2>/dev/null && printf x) || { _mf_publish_cleanup; exit 4; }
+            # The file being replaced keeps a second name, and its content must still be what the caller read.
+            if ! ln "$dest" "$held" 2>/dev/null; then _mf_publish_cleanup; exit 3; fi
+            current=$(cat "$held" 2>/dev/null && printf x) || { _mf_publish_cleanup; exit 4; }
             [ "${current%x}" = "$expected" ] || { _mf_publish_cleanup; exit 5; }
-            mv -f "$tmp" "$dest" 2>/dev/null  # the outcome is read back below, whatever mv reports
+            mv -f "$tmp" "$dest" 2>/dev/null  # what happened is read below, whatever mv reports
+            if [ "$held" -ef "$dest" ]; then
+                _mf_publish_cleanup
+                exit 10  # the rename did not land
+            fi
+            displaced=$(cat "$held" 2>/dev/null && printf x) || { _mf_publish_cleanup; exit 12; }
+            displaced="${displaced%x}"
+            if [ "$dest" -ef "$landing" ]; then
+                landed=$(cat "$dest" 2>/dev/null && printf x) || { _mf_publish_cleanup; exit 12; }
+                if [ "$displaced" = "$expected" ] && [ "${landed%x}" = "$new" ]; then
+                    release=1
+                    _mf_publish_cleanup
+                    exit 0
+                fi
+                if [ "$displaced" != "$expected" ]; then
+                    # An edit reached the file as it was being replaced: the displaced file, with that edit, returns.
+                    if mv -f "$held" "$dest" 2>/dev/null; then
+                        _mf_publish_cleanup
+                        exit 11
+                    fi
+                    { _mf_publish_cleanup; exit 12; }
+                fi
+                # The file changed after the rename (or the staged file changed as it landed): whoever changed it is
+                # not undone; the file it replaced is kept beside it, so the change can be checked and reverted.
+                printf 'The file it replaced is kept as %s.\n' "$held" >&2
+                _mf_publish_cleanup
+                exit 11
+            fi
+            # Something else replaced the file after the rename: it is left as it is (the displaced file is kept unless it
+            # was only what the caller read).
+            [ "$displaced" != "$expected" ] || release=1
             _mf_publish_cleanup
-            exit 0
+            exit 11
         ) || rc=$?
         case "$rc" in
             129) kill -HUP "$BASHPID" ;;
             130) kill -INT "$BASHPID" ;;
             143) kill -TERM "$BASHPID" ;;
+        esac
+        case "$rc" in
+            0) MF_OUTCOME=published; return 0 ;;
+            10) MF_OUTCOME=unchanged; return 1 ;;
+            5 | 11) MF_OUTCOME=changed; return 1 ;;
+            4 | 12) MF_OUTCOME=unknown; return 1 ;;
         esac
     fi
     if ! now=$(cat "$dest" 2>/dev/null && printf x); then
