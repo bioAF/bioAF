@@ -501,13 +501,23 @@ the state it needs (a file, record or service status it cannot read), and report
   safe fallback) are running again. Fix the cause shown in `host-only/<identity>.log` and rerun.
 - `rollback_failed`: bioAF could not restore or confirm the previous state (for example a file changed while it
   was updating, a backup is missing, the collector could not be confirmed stopped, or a status could not be read).
-  The record and the `.bioaf-previous` backups are kept, and the next run tries again. If it keeps failing, put the
-  files back by hand from the backups (or mark your own file operator-managed), check the service, then remove the
-  `.bioaf-activating` record and rerun.
-- `record_kept`: the update was verified, but its record could not be removed. It is marked committed
-  (`<file>.bioaf-activating.committed`), so the next run removes the record without undoing the update, as long
-  as the files are still the ones installed. If the files changed in between, the record is kept; resolve them,
-  then remove both record files.
+  The record and the `.bioaf-previous` backups are kept, and the next run tries again. Fix what the message names
+  (usually a permission, a read error or a service that did not stop) and rerun; bioAF then finishes the recovery
+  itself. Do not copy a `.bioaf-previous` or `.bioaf-unsafe` file back by hand: on GCE the previous config can be
+  an earlier release's, which forwards every container's raw output (the `.bioaf-unsafe` copy is kept only as
+  evidence, and `.bioaf-previous` can hold the same content). If you must settle the host by hand, copy this
+  release's safe fallback (`docker/ops-agent-config-fallback.yaml`) to `/etc/google-cloud-ops-agent/config.yaml`
+  and add the line `# bioaf-managed: operator` to it (or use your own config with that line), restart the agent
+  and confirm it is running, then remove `config.yaml.bioaf-activating` (and `.committed`, if present) and rerun.
+  To hand the file back to bioAF later, delete it and run `./bioaf start`: bioAF installs its own config. On EC2, stop the collector
+  (`sudo systemctl disable --now bioaf-log-collector`) before removing its record.
+- `commit_failed`: the new files are active and verified, but bioAF could not mark the update complete. The next
+  run treats it as unfinished: it restores and restarts the previous version, then installs this one again (a
+  brief restart of the collector). Fix the permission problem the message names, then rerun.
+- `record_kept`: the update was verified and marked committed (`<file>.bioaf-activating.committed`), but the
+  record could not be removed. The next run removes it without undoing or restarting anything, as long as the
+  files are still the ones installed. If a file changed in between, or cannot be read, the record and its mark are
+  kept; resolve the file, then rerun.
 
 While the Ops Agent fallback is active, service logs stay in Docker's local logs on the host (`docker logs`) but
 are not sent to Cloud Logging, and lines written meanwhile are not backfilled later. Nothing already delivered is
