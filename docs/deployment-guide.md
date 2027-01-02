@@ -808,26 +808,34 @@ configuration failure.
    from the same moment: the dump in `backups/`, `docker/.env` (its
    `BIOAF_ENCRYPTION_KEYS` decrypts the stored secrets; the manifest lists
    fingerprints of the keys that were in use), and the release the dump came
-   from. Check out that release's tag, set `BIOAF_IMAGE_TAG` in `docker/.env`
-   to it, and restore into a fresh database. Verify the dump against its manifest before stopping services.
+   from. Verify the dump against its manifest before stopping services. Restore it while the current checkout is
+   still in place, so the database starts through this release's `./bioaf recreate db` (with this host's managed
+   log collection; earlier releases do not have the command, and plain `docker compose` would start it without the
+   logging override). Both releases use the same database image. Then check out the dump's release, pin its tag,
+   and start it with that release's own `./bioaf start`, which reconciles its own host log collection.
    The example uses the default `bioaf` database/user names; adapt these if your installation changed them.
-   Replace `TIMESTAMP` with the chosen dump's timestamp and check the file exists before proceeding:
+   Replace `TIMESTAMP` and `PREVIOUS` (the dump's release, for example `2026.11.20`) and check the file exists
+   before proceeding:
 
    ```bash
    DUMP="backups/bioaf_pre_upgrade_TIMESTAMP.dump"
+   DC="docker compose -f docker/docker-compose.yml --env-file docker/.env"
    if test -s "$DUMP"; then
        ./bioaf stop &&
        ./bioaf recreate db &&
-       docker compose -f docker/docker-compose.yml --env-file docker/.env exec -T db \
-           sh -c 'dropdb -U bioaf bioaf && createdb -U bioaf bioaf' &&
-       docker compose -f docker/docker-compose.yml --env-file docker/.env exec -T db \
-           pg_restore -U bioaf -d bioaf --exit-on-error --single-transaction --no-owner --no-acl < "$DUMP" &&
+       for _ in $(seq 60); do $DC exec -T db pg_isready -U bioaf -q && break; sleep 2; done &&
+       $DC exec -T db pg_isready -U bioaf -q &&
+       $DC exec -T db sh -c 'dropdb -U bioaf bioaf && createdb -U bioaf bioaf' &&
+       $DC exec -T db pg_restore -U bioaf -d bioaf --exit-on-error --single-transaction --no-owner --no-acl < "$DUMP" &&
+       git checkout "vPREVIOUS" &&
+       sed -i "s/^BIOAF_IMAGE_TAG=.*/BIOAF_IMAGE_TAG=vPREVIOUS/" docker/.env &&
        ./bioaf start
    else
        printf '%s\n' "Dump missing or empty; no services or databases were changed."
    fi
    ```
 
+   `exec` only runs commands in the database container that `./bioaf recreate db` started; it creates no container.
    A gzipped SQL backup from `./bioaf backup` or an older update restores the
    same way with `gunzip -c backups/<file>.sql.gz | ... exec -T db psql -U bioaf -d bioaf`.
    Alembic downgrades are not a substitute: they do not undo data repairs.
