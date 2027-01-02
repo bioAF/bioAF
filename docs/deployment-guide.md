@@ -817,9 +817,16 @@ configuration failure.
    release, pin its tag, and start it with that release's own `./bioaf start`, which reconciles its own host log
    collection.
 
-   Compare the `db` image of the two releases first (`git show vPREVIOUS:docker/docker-compose.yml | grep -A1
-   '^  db:'` and the same for this checkout). A dump restores into another minor version of the same PostgreSQL
-   major version: for example `v2026.11.20` uses `postgres:16-alpine` and this release a digest-pinned
+   Compare the `db` image of the two releases first. This prints it for the dump's release (`git show
+   vPREVIOUS:docker/docker-compose.yml`) and, with `cat docker/docker-compose.yml` in place of `git show ...`, for
+   this checkout:
+
+   ```bash
+   git show vPREVIOUS:docker/docker-compose.yml \
+       | awk '/^  db:/{f=1; next} f && /^  [^ ]/{exit} f && /^    image:/{print $2; exit}'
+   ```
+
+   A dump restores into another minor version of the same PostgreSQL major version: for example `v2026.11.20` uses `postgres:16-alpine` and this release a digest-pinned
    `postgres:16.16`, both PostgreSQL 16. If the major versions differ, do not restore with this checkout's
    database: check out the dump's release first and restore with its own Compose file instead.
    The example uses the default `bioaf` database/user names; adapt these if your installation changed them.
