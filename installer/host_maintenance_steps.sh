@@ -422,7 +422,9 @@ hm_step_quiesce() {
         echo "bioAF's data could not be recorded before maintenance, so maintenance did not continue."
         return "$HM_EX_REFUSED"
     fi
-    tag="$(grep '^BIOAF_IMAGE_TAG=' "$ENV_FILE" 2>/dev/null | tail -n 1 | cut -d= -f2-)"
+    # The pinned release, from the one pin reader (review round 16, finding 3).
+    deploy_read_pin
+    tag="$DEPLOY_PIN"
     [ -z "$tag" ] || _hm_journal set "$operation" pinned_tag "$tag" >/dev/null
     [ -z "$engine" ] || _hm_journal set "$operation" engine "$engine" >/dev/null
     _hm_journal set "$operation" image_store "$store" >/dev/null

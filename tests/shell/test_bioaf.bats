@@ -258,8 +258,9 @@ fake_curl() {
     rm -f "$env_file"
 }
 
-# Owner-approved change (review round 15, finding 3): the intended release has one owner, _intended_image_tag, and the
-# pin bootstrap runs through pin_image_tag in lifecycle_preconditions (ensure_pinned_image_tag is removed).
+# Owner-approved change (review rounds 15 and 16, finding 3): the installed release is read by the one pin reader,
+# deploy_read_pin (installer/deployments.sh), and the pin bootstrap runs through pin_image_tag in
+# lifecycle_preconditions (ensure_pinned_image_tag and _intended_image_tag are removed).
 @test "the intended image is the existing pin, read without touching docker" {
     local env_file
     env_file="$(mktemp)"
@@ -268,8 +269,8 @@ fake_curl() {
     # against a non-existent compose file and fail. Use a missing compose file
     # to prove the pinned release is read without touching docker.
     BIOAF_ENV_FILE="$env_file" BIOAF_COMPOSE_FILE="/nonexistent/compose.yml" \
-        run bash -c "source '$BIOAF_SCRIPT' && _intended_image_tag"
-    [ "$status" -eq 0 ] && [ "$output" = v0.5.0 ]
+        run bash -c "source '$BIOAF_SCRIPT' && deploy_read_pin && echo \"\$DEPLOY_PIN_STATE \$DEPLOY_PIN\""
+    [ "$status" -eq 0 ] && [ "$output" = "set v0.5.0" ]
     [ "$(grep -c '^BIOAF_IMAGE_TAG=' "$env_file")" -eq 1 ]
     grep -q '^BIOAF_IMAGE_TAG=v0.5.0$' "$env_file"
     rm -f "$env_file"
@@ -281,7 +282,7 @@ fake_curl() {
     : > "$env_file"
     # No backend container exists in this test environment -- get_running_version
     # will fall back to get_current_version (reads backend/pyproject.toml).
-    BIOAF_ENV_FILE="$env_file" run bash -c "source '$BIOAF_SCRIPT' && pin_image_tag \"\$(_intended_image_tag)\""
+    BIOAF_ENV_FILE="$env_file" run bash -c "source '$BIOAF_SCRIPT' && pin_image_tag \"v\$(get_running_version)\""
     [ "$status" -eq 0 ]
     grep -q '^BIOAF_IMAGE_TAG=v[0-9]' "$env_file"
     rm -f "$env_file"
@@ -416,6 +417,12 @@ case "$args" in
     # routes schema work through it. Its upgrade logs the same "schema_upgrade run" step as the serving-container
     # path, tagged [init], so call-order assertions read the same either way.
     *"config --services"*) printf '%s\n' "${FAKE_SERVICES-}"; exit 0 ;;
+    # Owner-approved change (review round 16, finding 2): the effective configuration names the backend image, so the
+    # lifecycle decision and the check before every start can read the release Compose would run.
+    *"config --format json"*)
+        printf '{"name": "docker", "services": {"backend": {"image": "ghcr.io/bioaf/bioaf-backend:%s", "environment": {"BIOAF_LOG_DELIVERY": "stdout"}}}}' \
+            "$(t=$(effective_tag); echo "${t:-latest}")"
+        exit 0 ;;
     *"backend-init prepare"*)
         echo "prepare tag=$(effective_tag)" >> "$log"; exit "${FAKE_PREPARE_STATUS:-0}" ;;
     *"backend-init schema-upgrade"*)
@@ -752,10 +759,10 @@ gate_steps() { grep -E '^(readiness|pause|unpause|kill|up )' "$tmp/log" | cut -d
     tmp="$(mktemp -d)"; make_fake_dc "$tmp"; update_env "$tmp" v1.0.0
     printf 'BIOAF_IMAGE_TAG=v1.0.0\n' > "$tmp/.env"
     run env -u BIOAF_IMAGE_TAG FAKE_LOG="$tmp/log" FAKE_STATE="$tmp/state" BIOAF_SKIP_RESTART_WARN=1 BIOAF_LAUNCH_DRAIN_SECONDS=0 \
-        bash -c "source '$tmp/harness.sh'; ensure_cloud_logging() { ! grep -q '^pause' '$tmp/log'; }; cmd_update 2.0.0 --yes"
+        bash -c "source '$tmp/harness.sh'; lifecycle_decide() { ! grep -q '^pause' '$tmp/log'; }; cmd_update 2.0.0 --yes"
     [ "$status" -ne 0 ]
-    # Owner-approved change (plan step 12): collection is reconciled before the gate; this models the later
-    # reconciliation point (a retry's) failing after the frozen check.
+    # Owner-approved change (plan step 12; review round 16, finding 2): collection is reconciled and the configuration
+    # decided once, before the gate; this models the pin's own decision failing after the frozen check.
     [ "$(gate_steps)" = "$(printf 'readiness\nup\npause\nreadiness\nunpause')" ]
     [ "$(cat "$tmp/state/backend")" = v1.0.0 ]
 }
@@ -1118,8 +1125,9 @@ STUB
 [ "${FAKE_CONFIG_STATUS:-0}" = 0 ] || exit "$FAKE_CONFIG_STATUS"
 case "$*" in
     *"config --format json"*)
-        printf '{"name": "%s", "services": {"backend": {"environment": {"BIOAF_LOG_DELIVERY": "%s"}}}}' \
-            "${FAKE_PROJECT-docker}" "${FAKE_DELIVERY-stdout}" ;;
+        # Owner-approved change (review round 16, finding 2): it also names the backend image.
+        printf '{"name": "%s", "services": {"backend": {"image": "ghcr.io/bioaf/bioaf-backend:%s", "environment": {"BIOAF_LOG_DELIVERY": "%s"}}}}' \
+            "${FAKE_PROJECT-docker}" "${FAKE_IMAGE_TAG-${BIOAF_IMAGE_TAG:-latest}}" "${FAKE_DELIVERY-stdout}" ;;
     *" ps -q"*) [ -n "${FAKE_PS_IDS-}" ] && printf '%s\n' $FAKE_PS_IDS; exit 0 ;;
     "up "*|*" up "*) echo "up $0 $*" >> "$FAKE_LOG"; exit "${FAKE_UP_STATUS:-0}" ;;
     *) exit 1 ;;
@@ -3884,8 +3892,9 @@ ensure_host_maintenance() { return 0; }
 has_backend_init() { return 0; }
 ensure_host_dirs() { return 0; }
 wait_for_db() { return 0; }
-effective_log_delivery() { echo stdout; }
-compose_project() { echo docker; }
+# Owner-approved change (review round 16, finding 2): the one Compose reading (compose_facts) answers for delivery,
+# project and the backend image's tag.
+compose_facts() { echo "stdout docker ${BIOAF_IMAGE_TAG:-v1.0.0} -"; }
 log_policy_binding() { echo 'docker driver label'; }
 cloudwatch_agent_container_collection() { echo none; }
 cloud_identity_host() {
@@ -3915,10 +3924,175 @@ FIXTURE
     done
 }
 
+# Review round 16, findings 1 and 6: the pin writer reads docker/.env once, into memory, publishes only while the file
+# still holds what it read, decides by what the file then holds, and leaves no copy of its settings behind, even when
+# interrupted. Faults are injected at the commands the writer actually runs, and each case checks that its fault fired.
+@test "the image pin writer keeps the whole environment file through failures, edits and interruption" {
+    for fault in none read edit edit-noop stage lost-reply failed-rename interrupted readonly duplicate; do
+        tmp="$(mktemp -d)"
+        pin=v1.0.0; [ "$fault" = edit-noop ] && pin=v2.0.0
+        original="$(printf 'BIOAF_IMAGE_TAG=%s\nBIOAF_ENCRYPTION_KEYS=fixture-key\nOTHER=keep\n' "$pin")"$'\n'
+        [ "$fault" = duplicate ] && original="$(printf 'BIOAF_IMAGE_TAG="v1.0.0" # old\nBIOAF_ENCRYPTION_KEYS=fixture-key\nBIOAF_IMAGE_TAG=v1.0.0\nOTHER=keep')"
+        printf '%s' "$original" > "$tmp/env"; chmod 600 "$tmp/env"
+        [ "$fault" = readonly ] && chmod 400 "$tmp/env"
+        mkdir "$tmp/temp"
+        cat > "$tmp/script.sh" <<'SCRIPT'
+
+source "$1" >/dev/null
+review_fault="$2"
+ENV_FILE="$PWD/env"
+export TMPDIR="$PWD/temp"
+unset BIOAF_IMAGE_TAG HOST_LOG_VERIFIED
+cat() {
+    if [ "$1" = "$ENV_FILE" ]; then
+        # Counted in a file: the last look before the rename runs in a subshell.
+        reads=$(( $(command cat reads 2>/dev/null || echo 0) + 1 )); echo "$reads" > reads
+        case "$review_fault:$reads" in
+            read:1) touch injected; return 2 ;;
+            # The last look before the rename (edit), or the confirmation of an unchanged pin (edit-noop).
+            edit:2) touch injected; echo OTHER_SETTING=added >> "$ENV_FILE" ;;
+            edit-noop:2) touch injected; sed 's/v2.0.0/v3.0.0/' "$ENV_FILE" > concurrent; command mv concurrent "$ENV_FILE" ;;
+        esac
+    fi
+    case "$review_fault:$1" in stage:"$ENV_FILE".publish.*) touch injected; printf 'partial'; return 0 ;; esac
+    command cat "$@"
+}
+mv() {
+    case "$review_fault" in
+        lost-reply) touch injected; command mv "$@"; return 1 ;;
+        failed-rename) touch injected; return 1 ;;
+        interrupted) touch injected; kill -TERM "$BASHPID"; return 143 ;;
+    esac
+    command mv "$@"
+}
+set +e
+( set -e; rc=0; pin_image_tag v2.0.0 || rc=$?; echo "result $rc $(printenv BIOAF_IMAGE_TAG || echo unset)" )
+echo "exit $?"
+SCRIPT
+        run bash -c 'cd "$1" && bash script.sh "$2" "$3"' _ "$tmp" "$BIOAF_SCRIPT" "$fault"
+        current="$(cat "$tmp/env"; printf x)"; current="${current%x}"
+        retained="$(grep -rl fixture-key "$tmp/temp" "$tmp" --include='env.*' 2>/dev/null; find "$tmp" "$tmp/temp" -maxdepth 1 -name 'env.publish.*' 2>/dev/null)"
+        case "$fault" in none | readonly | duplicate | edit-noop) ;; *) [ -e "$tmp/injected" ] || { echo "$fault: the fault did not fire"; false; } ;; esac
+        case "$fault" in
+            none | lost-reply | duplicate) [ "$(stat -f %Lp "$tmp/env" 2>/dev/null || stat -c %a "$tmp/env")" = 600 ] || { echo "$fault: mode"; false; } ;;
+        esac
+        case "$fault" in
+            none | lost-reply)
+                [ "$current" = "$(printf 'BIOAF_IMAGE_TAG=v2.0.0\nBIOAF_ENCRYPTION_KEYS=fixture-key\nOTHER=keep\n')"$'\n' ] \
+                    && [[ "$output" == *"result 0 v2.0.0"* ]] ;;
+            duplicate)
+                [ "$current" = "$(printf 'BIOAF_IMAGE_TAG=v2.0.0\nBIOAF_ENCRYPTION_KEYS=fixture-key\nOTHER=keep')" ] \
+                    && [[ "$output" == *"result 0 v2.0.0"* ]] ;;
+            interrupted) [ "$current" = "$original" ] && [[ "$output" == *"exit 143"* ]] ;;
+            edit) [ "$current" = "${original}OTHER_SETTING=added"$'\n' ] && [[ "$output" == *"result 1 unset"* ]] ;;
+            edit-noop) [ "$current" = "${original//v2.0.0/v3.0.0}" ] && [[ "$output" == *"result 1 unset"* ]] && [ -e "$tmp/injected" ] ;;
+            *) [ "$current" = "$original" ] && [[ "$output" == *"result 1 unset"* ]] ;;
+        esac || { echo "$fault: $output"; printf '%s' "$current"; false; }
+        [ -z "$retained" ] || { echo "$fault: a copy was left: $retained"; false; }
+        chmod 600 "$tmp/env"
+    done
+}
+
+# Review round 16, finding 3: one reading of the pin for every reader; the quoted and commented forms Compose accepts
+# read as the tag, and disagreeing, unreadable or unrecognized pins are told apart from a missing one.
+@test "the pin reader reads Compose's env forms and keeps missing, unreadable and ambiguous apart" {
+    tmp="$(mktemp -d)"
+    while IFS='|' read -r content expected; do
+        printf "$content" > "$tmp/env"
+        run bash -c "source '$BIOAF_SCRIPT' >/dev/null; ENV_FILE='$tmp/env'; deploy_read_pin; echo \"\$DEPLOY_PIN_STATE\${DEPLOY_PIN:+ \$DEPLOY_PIN}\""
+        [ "$output" = "$expected" ] || { echo "$content: $output"; false; }
+    done <<'CASES'
+BIOAF_IMAGE_TAG=v1\nK=x\n|set v1
+BIOAF_IMAGE_TAG="v1"\n|set v1
+BIOAF_IMAGE_TAG='v1' # pinned\n|set v1
+BIOAF_IMAGE_TAG=v1 # installed release\n|set v1
+export BIOAF_IMAGE_TAG = v1\n|set v1
+BIOAF_IMAGE_TAG=v1\nBIOAF_IMAGE_TAG=v1\n|set v1
+BIOAF_IMAGE_TAG=v1\nBIOAF_IMAGE_TAG=v2\n|ambiguous
+BIOAF_IMAGE_TAG="v1\n|ambiguous
+BIOAF_IMAGE_TAG=${OTHER}\n|ambiguous
+BIOAF_IMAGE_TAG=v1#x\n|ambiguous
+BIOAF_IMAGE_TAG=\n|missing
+K=x\n|missing
+CASES
+    run bash -c "source '$BIOAF_SCRIPT' >/dev/null; ENV_FILE='$tmp/absent'; deploy_read_pin; echo \"\$DEPLOY_PIN_STATE\""
+    [ "$output" = missing ]
+    printf 'BIOAF_IMAGE_TAG=v1\n' > "$tmp/env"
+    run bash -c "source '$BIOAF_SCRIPT' >/dev/null; ENV_FILE='$tmp/env'; cat() { return 2; }; deploy_read_pin; echo \"\$DEPLOY_PIN_STATE\""
+    [ "$output" = unreadable ]
+}
+
+# Review round 16, finding 5: each stale-gate recovery attempt records what actually happened. A pin that cannot be
+# written back marks the release unknown; the same frozen backend is still resumed (on this attempt or the next, never
+# replaced), launches stay paused, and no message recommends starting bioAF while the release is unknown.
+@test "stale-gate recovery records the actual outcome across two polls" {
+    for fault in healthy pin-only resume-only both pin-and-not-ready; do
+        tmp="$(mktemp -d)"
+        cat > "$tmp/script.sh" <<'SCRIPT'
+
+source "$1" >/dev/null
+SCRIPT_DIR="$PWD"
+ENV_FILE="$PWD/.env"
+review_fault="$2"
+mkdir update-status update-gate
+echo '{"status":"in_progress","from_version":"1.0.0","to_version":"2.0.0","step":"restart"}' > update-status/current.json
+echo 'BIOAF_IMAGE_TAG=v2.0.0' > "$ENV_FILE"
+touch update-gate/work-node-launch.closed
+deploy_lock() { return 0; }
+host_maintenance_state() { echo none; }
+BIOAF_STALE_GATE_RETRY_SECONDS=0
+wait_for_backend_ready() {
+    if [ "$review_fault" = pin-and-not-ready ] && [ "$poll" = first ]; then return 1; fi
+    [ -f resumed ]
+}
+write_update_status() { echo "$*" >> status; }
+mv() {
+    if [ "$poll" = first ] && [[ "$review_fault" == pin-* || "$review_fault" == both ]]; then return 1; fi
+    command mv "$@"
+}
+sim_compose() {
+    case "$*" in
+        *".State"*) if [ -f resumed ]; then echo running; else echo paused; fi ;;
+        *".Image"*) echo "ghcr.io/example/bioaf-backend:v1.0.0" ;;
+        "unpause backend")
+            echo "$poll" >> attempts
+            if [ "$poll" = first ] && [[ "$review_fault" == resume-only || "$review_fault" == both ]]; then return 1; fi
+            touch resumed ;;
+        *) echo "unexpected $*" >> attempts; return 1 ;;
+    esac
+}
+DC=sim_compose
+set +e
+for poll in first second; do
+    ( set -e; cmd_release_stale_update_gate )
+    echo "$poll result $?"
+    if [ -e status ]; then cp status "$poll"; fi
+done
+SCRIPT
+        run bash -c 'cd "$1" && bash script.sh "$2" "$3"' _ "$tmp" "$BIOAF_SCRIPT" "$fault"
+        first="$(cat "$tmp/first" 2>/dev/null)"
+        closed=no; [ -e "$tmp/update-gate/work-node-launch.closed" ] && closed=yes
+        unknown=no; [ -e "$tmp/update-gate/release-unknown" ] && unknown=yes
+        resumed=no; [ -e "$tmp/resumed" ] && resumed=yes
+        ! grep -q '^unexpected' "$tmp/attempts" || { echo "$fault: $(cat "$tmp/attempts")"; false; }
+        [ -n "$first" ] || { echo "$fault: the first attempt recorded nothing: $output"; false; }
+        case "$fault" in
+            healthy) [ "$resumed $closed $unknown" = "yes no no" ] && grep -q 'BIOAF_IMAGE_TAG=v1.0.0' "$tmp/.env" ;;
+            pin-only) [ "$resumed $closed $unknown" = "yes yes yes" ] && [[ "$first" == *"Contact support"* ]] ;;
+            both | pin-and-not-ready)
+                [ "$resumed $closed $unknown" = "yes yes yes" ] && [[ "$first" != *"running again"* && "$first" != *"./bioaf start"* ]] ;;
+            resume-only)
+                [ "$resumed $closed $unknown" = "yes no no" ] && [[ "$first" != *"running again"* ]] \
+                    && [ "$(cat "$tmp/attempts")" = "$(printf 'first\nsecond')" ] ;;
+        esac || { echo "$fault: resumed=$resumed closed=$closed unknown=$unknown first=$first"; cat "$tmp/status"; false; }
+    done
+}
+
 # Review rounds 13 to 15: every command that can stop, replace, recreate, rebuild or repin services refuses a release
 # left unknown by an interrupted update before anything changes; with no marker, build runs as before.
 @test "a release left unknown stops start, restart, reset-db and recreate before anything changes" {
-    for action in start restart reset recreate recreate-clear retry fresh-update build build-clear; do
+    # Owner-approved change (review round 16, finding 4): key activation and rotation, and their clear controls.
+    for action in start restart reset recreate recreate-clear retry fresh-update build build-clear activate rotate activate-clear rotate-clear; do
         tmp="$(mktemp -d)"
         cat > "$tmp/script.sh" <<'SCRIPT'
 
@@ -3928,6 +4102,11 @@ ENV_FILE="$PWD/fixture.env"
 action="$2"
 mkdir update-gate
 if [[ "$action" != *-clear ]]; then touch update-gate/release-unknown; fi
+if [[ "$action" == activate* || "$action" == rotate* ]]; then
+    touch update-gate/work-node-launch.closed
+    get_running_version() { echo 2026.12.36; }
+    wait_for_backend_ready() { return 0; }
+fi
 if [[ "$action" == build* ]]; then
     touch update-gate/work-node-launch.closed
     get_current_version() { echo 2026.12.37; }
@@ -3965,6 +4144,7 @@ simulated_compose() {
     case "$1" in
         ps) echo running ;;
         stop|up) echo "$*" >> calls; if [ "$action" = retry ]; then return 1; fi ;;
+        run) echo "run ${*: -1}" >> calls ;;
         exec) echo "$4" >> calls ;;
         *) return 1 ;;
     esac
@@ -3981,6 +4161,8 @@ set +e
         reset) cmd_reset_db <<< yes ;;
         recreate*) cmd_recreate backend ;;
         build*) cmd_build ;;
+        activate*) cmd_activate_encryption_keys ;;
+        rotate*) cmd_rotate_encryption_keys ;;
         retry) cmd_update 2026.12.36 --yes ;;
         fresh-update) cmd_update 2026.12.37 --yes ;;
     esac
@@ -3992,6 +4174,8 @@ SCRIPT
         case "$action" in
             recreate-clear)
                 [ "$(cat "$tmp/calls")" = "up -d --no-deps --force-recreate backend" ] && [[ "$output" == *"result 0"* ]] ;;
+            activate-clear | rotate-clear)
+                grep -qx 'up -d --no-deps --force-recreate backend notebook-gateway' "$tmp/calls" && [[ "$output" == *"result 0"* ]] ;;
             build-clear)
                 [ "$(cat "$tmp/calls")" = "$(printf 'candidate\nstage\nbuild')" ] && [ "$pin" = BIOAF_IMAGE_TAG=v2026.12.37 ] ;;
             build) [ ! -s "$tmp/calls" ] && [ -z "$pin" ] ;;
@@ -4011,7 +4195,10 @@ SCRIPT
 @test "an image pin that would change the verified log delivery is refused before anything starts" {
     command -v docker >/dev/null && docker compose version >/dev/null 2>&1 || skip "docker compose renders the route"
     for cloud in gce ec2; do
-        for setting in literal tag-dependent restart setup retry restore-flag readonly project retry-same-tag retry-same-project retry-stable restart-unpinned restart-pinned recreate-unpinned recreate-pinned setup-unknown restart-readonly reset-unpinned reset-pinned start-inherited-pinned setup-same-tag; do
+        # Owner-approved change (review round 16, findings 2 and 3): the quoted and commented pin forms, a pin edited
+        # during the stop, a pin that cannot be read, a project changed during the start, and a fresh update whose
+        # keyring hook changes the project or the delivery.
+        for setting in literal tag-dependent restart setup retry restore-flag readonly project retry-same-tag retry-same-project retry-stable restart-unpinned restart-pinned recreate-unpinned recreate-pinned setup-unknown restart-readonly reset-unpinned reset-pinned start-inherited-pinned setup-same-tag restart-quoted-pinned restart-comment-pinned restart-edited-pinned restart-read-error-pinned restart-late-pinned fresh-init-stable fresh-init-project fresh-init-delivery; do
             tmp="$(mktemp -d)"; mkdir -p "$tmp/docker"
             cp "$BATS_TEST_DIRNAME/../../docker/docker-compose.yml" "$BATS_TEST_DIRNAME/../../docker/docker-compose.logging-$cloud.yml" "$tmp/docker/"
             case "$setting" in
@@ -4021,8 +4208,10 @@ SCRIPT
             printf 'BIOAF_LOG_DELIVERY=%s\n' "$value" > "$tmp/docker/.env"
             case "$setting" in project | retry-same-project) printf 'COMPOSE_PROJECT_NAME=${BIOAF_IMAGE_TAG:+different}\n' >> "$tmp/docker/.env" ;; esac
             case "$setting" in
-                retry-same-tag | retry-same-project | retry-stable | restart-pinned | recreate-pinned | reset-pinned | start-inherited-pinned | setup-same-tag)
+                retry-same-tag | retry-same-project | retry-stable | restart-pinned | recreate-pinned | reset-pinned | start-inherited-pinned | setup-same-tag | restart-edited-pinned | restart-read-error-pinned | restart-late-pinned | fresh-init-*)
                     printf 'BIOAF_IMAGE_TAG=v2026.12.36\n' >> "$tmp/docker/.env" ;;
+                restart-quoted-pinned) printf 'BIOAF_IMAGE_TAG="v2026.12.36"\n' >> "$tmp/docker/.env" ;;
+                restart-comment-pinned) printf 'BIOAF_IMAGE_TAG=v2026.12.36 # installed release\n' >> "$tmp/docker/.env" ;;
             esac
             case "$setting" in readonly | restart-readonly) chmod 400 "$tmp/docker/.env" ;; esac
             cat > "$tmp/script.sh" <<'SCRIPT'
@@ -4063,6 +4252,20 @@ release_unknown_marker() { echo "$PWD/missing"; }
 cloud_identity_host() { echo "$review_host"; }
 if [ "$review_action" = setup-unknown ]; then touch missing; fi
 if [ "$review_action" = start-inherited-pinned ]; then export BIOAF_IMAGE_TAG=v2026.12.37; fi
+if [[ "$review_action" == fresh-init-* ]]; then
+    verify_release_images() { return 0; }
+    deploy_retention_before_staging() { return 0; }
+    has_backend_init() { return 0; }
+    bash() {
+        [ "$1" = "$SCRIPT_DIR/install.sh" ] && [ "$2" = ensure-encryption-key ] || return 1
+        echo hook >> calls
+        case "$review_action" in
+            fresh-init-project) echo COMPOSE_PROJECT_NAME=another >> "$ENV_FILE" ;;
+            fresh-init-delivery) sed 's/BIOAF_LOG_DELIVERY=stdout/BIOAF_LOG_DELIVERY=direct/' "$ENV_FILE" > changed; mv changed "$ENV_FILE" ;;
+        esac
+        return 0
+    }
+fi
 if [[ "$review_action" == reset-* ]]; then
     has_backend_init() { return 0; }
     maintenance_op() { echo "$1" >> calls; }
@@ -4082,6 +4285,9 @@ ensure_backups_dir() { return 0; }
 ensure_update_gate_dir() { return 0; }
 ensure_update_agent() { return 0; }
 prepare_backend_init() { return 0; }
+if [ "$review_action" = restart-late-pinned ]; then
+    ensure_update_agent() { echo "COMPOSE_PROJECT_NAME=another" >> "$ENV_FILE"; }
+fi
 wait_for_db() { return 0; }
 sudo() { return 1; }
 curl() { return 1; }
@@ -4098,7 +4304,15 @@ docker() {
         "inspect oldid --format "*) echo ghcr.io/bioaf/bioaf-backend:v2026.12.36 ;;
         "compose "*" down -v") echo down >> calls ;;
         "compose "*" exec -T db "*) echo "exec $*" >> calls; return 0 ;;
-        "compose "*" stop "*) echo "stop ${*: -1}" >> calls; if [ "${*: -1}" = backend ]; then touch stopped; fi ;;
+        "compose "*" stop "*)
+            echo "stop ${*: -1}" >> calls
+            if [ "${*: -1}" = backend ]; then touch stopped; fi
+            if [ "${*: -1}" = db ] && [ "$review_action" = restart-edited-pinned ]; then
+                sed 's/v2026.12.36/v2026.12.37/' "$ENV_FILE" > changed; mv changed "$ENV_FILE"
+            fi ;;
+        "compose "*" up -d --no-recreate db")
+            echo "init $(effective_log_delivery) $(compose_project)" >> calls
+            return 9 ;;
         "compose "*" up -d")
             if [[ "$review_action" == retry-* ]]; then echo "run $(effective_log_delivery) $(compose_project)" >> calls; fi
             if [[ "$review_action" == reset-* ]]; then echo "image $(rendered_image)" >> calls; fi
@@ -4117,6 +4331,14 @@ docker() {
 }
 before=$(effective_log_delivery) || exit 91
 echo "before $before" >> calls
+if [[ "$review_action" == restart-*-pinned ]]; then
+    echo "initial $(rendered_image)" >> calls
+fi
+if [ "$review_action" = restart-read-error-pinned ]; then
+    # Every read of docker/.env by bioAF itself fails (Compose still reads it).
+    cat() { if [ "$1" = "$ENV_FILE" ]; then echo read-failed >> calls; return 2; fi; command cat "$@"; }
+    get_running_version() { echo 2026.12.37; }
+fi
 set +e
 (
     set -e
@@ -4125,6 +4347,7 @@ set +e
         recreate-*) cmd_recreate backend ;;
         setup|setup-unknown|setup-same-tag) cmd_setup --version 2026.12.36 ;;
         reset-*) cmd_reset_db <<< yes ;;
+        fresh-init-*) cmd_update 2026.12.37 --yes ;;
         retry|retry-*) cmd_update 2026.12.36 --yes ;;
         *) cmd_start ;;
     esac
@@ -4136,6 +4359,17 @@ SCRIPT
             head -1 "$tmp/calls" | grep -qx 'before stdout' && ! grep -qx unexpected "$tmp/calls" || { echo "$cloud $setting: $output"; cat "$tmp/calls"; false; }
             case "$setting" in
                 literal) [ "$(tail -n +2 "$tmp/calls")" = "$(printf 'reconciled\nbackend stdout')" ] ;;
+                fresh-init-stable) grep -qx hook "$tmp/calls" && grep -qx 'init stdout docker' "$tmp/calls" ;;
+                fresh-init-*) grep -qx hook "$tmp/calls" && ! grep -q '^init ' "$tmp/calls" ;;
+                restart-quoted-pinned | restart-comment-pinned)
+                    grep -qx 'initial v2026.12.36' "$tmp/calls" && grep -qx 'image v2026.12.36' "$tmp/calls" ;;
+                restart-edited-pinned | restart-read-error-pinned | restart-late-pinned)
+                    grep -qx 'initial v2026.12.36' "$tmp/calls" && ! grep -qx 'image v2026.12.37' "$tmp/calls" \
+                        && ! grep -q '^backend ' "$tmp/calls" \
+                        && case "$setting" in
+                            restart-read-error-pinned) grep -qx read-failed "$tmp/calls" && ! grep -qx 'stop backend' "$tmp/calls" ;;
+                            *) [[ "$output" == *"configuration changed"* ]] ;;
+                        esac ;;
                 retry-stable) grep -qx 'run stdout docker' "$tmp/calls" && grep -qx up "$tmp/calls" ;;
                 retry-same-*) ! grep -qx up "$tmp/calls" || grep -qx 'run stdout docker' "$tmp/calls" ;;
                 start-inherited-pinned) grep -qx 'image v2026.12.36' "$tmp/calls" || { [[ "$output" != *"result 0"* ]] && ! grep -q '^backend ' "$tmp/calls"; } ;;

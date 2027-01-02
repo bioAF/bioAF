@@ -356,7 +356,8 @@ SCRIPT
 # owner reads back unchanged and was a known owner before; "unknown", even read twice, is never confirmation; a changed
 # snapshot is never restored; a partial restoration is reported once, as such.
 @test "a handoff reports the owner it persisted and restores only verified snapshots" {
-    for failure in not-written lost-ack incomplete-restore changed-snapshot lost-ack-no-read lost-ack-unknown lost-ack-both-unknown; do
+    # Owner-approved change (review round 16, finding 7): a conflicting owner never authorizes a restore.
+    for failure in not-written lost-ack incomplete-restore changed-snapshot lost-ack-no-read lost-ack-unknown lost-ack-both-unknown conflicting-owner; do
         tmp="$(mktemp -d)"
         cat > "$tmp/script.sh" <<'SCRIPT'
 
@@ -392,7 +393,11 @@ sudo() {
 }
 echo enabled > template
 for f in first middle last; do managed_file_render "$f/v1" template > "$f"; cp "$f" "original-$f"; done
-_host_state set-owner bioaf || exit 2
+if [ "$review_failure" = conflicting-owner ]; then
+    _host_state set-owner conflict || exit 2
+else
+    _host_state set-owner bioaf || exit 2
+fi
 host_os_set_owner() {
     if [ "$1" = organization ]; then
         echo "$HOST_POLICY_RELEASE_WORK" > work-path
@@ -413,6 +418,10 @@ SCRIPT
         present=""; for f in first middle last; do [ -e "$tmp/$f" ] && present="$present $f"; done
         if [ "$owner" = organization ]; then
             [ -z "$present" ] || { echo "$failure: $present $output"; false; }
+        elif [ "$failure" = conflicting-owner ]; then
+            # Nothing is put back; the snapshots are kept as evidence.
+            [ "$owner" = conflict ] && [ -z "$present" ] && [ -d "$(cat "$tmp/work-path")" ] && [[ "$output" != *"result 0"* ]] \
+                || { echo "$failure: $owner [$present] $output"; false; }
         else
             [ "$owner" = bioaf ] && [[ "$output" != *"result 0"* ]] || { echo "$failure: $owner $output"; false; }
             for f in first middle last; do

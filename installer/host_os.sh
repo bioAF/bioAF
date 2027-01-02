@@ -420,9 +420,10 @@ _host_policy_release_undo() {
     # Restoring is only right when bioAF is affirmatively still the owner (review round 14, finding 6): an owner record
     # that cannot be read back, or reads as anything else, leaves every file as it is now, keeps the saved copies and
     # says the ownership is unresolved.
-    # "unknown" (a missing or unrecognized record) is never confirmation, even read twice (review round 15, finding 6).
-    case "$before" in bioaf | organization | conflict) ;; *) persisted="" ;; esac
-    if [ -z "$persisted" ] || [ "$persisted" != "$before" ]; then
+    # Only bioAF's own ownership, read before the handoff and read back unchanged, authorizes putting its files back:
+    # "unknown" is never confirmation, even read twice (review round 15, finding 6), and "conflict" means an operator's
+    # settings were found, which the normal reconcile defers to (review round 16, finding 7).
+    if [ "$before" != bioaf ] || [ "$persisted" != bioaf ]; then
         red "The update owner could not be confirmed after the handoff failed, so bioAF restored nothing. Check Settings > Host Maintenance and choose the owner again."
         _host_policy_release_done keep
         return 1

@@ -38,6 +38,84 @@ declare -F red >/dev/null || red() { printf '%s\n' "$*" >&2; }
 declare -F yellow >/dev/null || yellow() { printf '%s\n' "$*" >&2; }
 
 DEPLOY_BUSY=75
+
+# The image pin (review round 16, findings 1 and 3): BIOAF_IMAGE_TAG in docker/.env is the release this host runs,
+# read and rewritten only through deploy_pin_scan, so every reader (lifecycle commands, retention, keyring recovery,
+# host maintenance) and the writer (./bioaf's _write_image_pin) see the same fact. An assignment is a line
+# "BIOAF_IMAGE_TAG=<value>" (spaces around "=" and a leading "export " allowed); its value is read as Compose reads an
+# env file: unquoted with an optional " # comment", or whole in double or single quotes.
+_deploy_pin_value() {
+    # _deploy_pin_value <text after "=">: sets _DEPLOY_PIN_VALUE; fails for a form not read here (an unmatched quote, a
+    # variable reference, an escape, a "#" inside an unquoted value) or a value that is no image tag.
+    local v="${1#"${1%%[![:space:]]*}"}"
+    local dq='^"([^"\\$]*)"[[:space:]]*(#.*)?$' sq="^'([^']*)'[[:space:]]*(#.*)?\$"
+    local plain='^([^[:space:]#"'"'"'$\\]*)([[:space:]]+#.*)?[[:space:]]*$'
+    if [[ $v =~ $dq ]] || [[ $v =~ $sq ]] || [[ $v =~ $plain ]]; then
+        _DEPLOY_PIN_VALUE="${BASH_REMATCH[1]}"
+        [ -z "$_DEPLOY_PIN_VALUE" ] || [[ $_DEPLOY_PIN_VALUE =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]
+        return
+    fi
+    return 1
+}
+
+deploy_pin_scan() {
+    # deploy_pin_scan <content> [<tag>]: read the pin in the env-file content given (held in memory, never copied
+    # to a file). Sets DEPLOY_PIN_STATE: "set" (DEPLOY_PIN is the tag; repeated assignments agree), "missing" (no
+    # assignment, or only empty ones) or "ambiguous" (assignments disagree, or one cannot be read); DEPLOY_PIN_REST,
+    # every other line in order, each ending in a newline; and with <tag>, DEPLOY_PIN_WITH: the content with the
+    # first assignment replaced by BIOAF_IMAGE_TAG=<tag> in place, later ones removed, appended when there is none.
+    local rest="$1" tag="${2:-}" line nl placed=false assignment='^[[:space:]]*(export[[:space:]]+)?BIOAF_IMAGE_TAG[[:space:]]*=(.*)$'
+    DEPLOY_PIN="" DEPLOY_PIN_STATE=missing DEPLOY_PIN_REST="" DEPLOY_PIN_WITH=""
+    while [ -n "$rest" ]; do
+        if [[ $rest == *$'\n'* ]]; then
+            line="${rest%%$'\n'*}" rest="${rest#*$'\n'}" nl=$'\n'
+        else
+            line="$rest" rest="" nl=""
+        fi
+        if [[ $line =~ $assignment ]]; then
+            if ! _deploy_pin_value "${BASH_REMATCH[2]}"; then
+                DEPLOY_PIN_STATE=ambiguous
+            elif [ -n "$_DEPLOY_PIN_VALUE" ] && [ "$DEPLOY_PIN_STATE" != ambiguous ]; then
+                if [ -z "$DEPLOY_PIN" ]; then
+                    DEPLOY_PIN="$_DEPLOY_PIN_VALUE" DEPLOY_PIN_STATE=set
+                elif [ "$DEPLOY_PIN" != "$_DEPLOY_PIN_VALUE" ]; then
+                    DEPLOY_PIN_STATE=ambiguous
+                fi
+            fi
+            if [ -n "$tag" ] && [ "$placed" = false ]; then
+                DEPLOY_PIN_WITH+="BIOAF_IMAGE_TAG=$tag"$'\n'
+                placed=true
+            fi
+        else
+            DEPLOY_PIN_REST+="$line"$'\n'
+            DEPLOY_PIN_WITH+="$line$nl"
+        fi
+    done
+    [ "$DEPLOY_PIN_STATE" = ambiguous ] && DEPLOY_PIN=""
+    if [ -n "$tag" ] && [ "$placed" = false ]; then
+        [ -z "$DEPLOY_PIN_WITH" ] || [[ $DEPLOY_PIN_WITH == *$'\n' ]] || DEPLOY_PIN_WITH+=$'\n'
+        DEPLOY_PIN_WITH+="BIOAF_IMAGE_TAG=$tag"$'\n'
+    fi
+    return 0
+}
+
+deploy_read_pin() {
+    # deploy_read_pin: the pin docker/.env holds now, read once (ENV_FILE, else $SCRIPT_DIR/docker/.env). Sets
+    # DEPLOY_PIN_STATE as deploy_pin_scan does, or "unreadable" when the file exists and could not be read, and
+    # DEPLOY_PIN_CONTENT to what was read. Never fails, so callers under errexit can ask.
+    local file="${ENV_FILE:-$SCRIPT_DIR/docker/.env}" content
+    DEPLOY_PIN_CONTENT=""
+    if [ ! -e "$file" ]; then
+        deploy_pin_scan ""
+        return 0
+    fi
+    if ! content=$(cat "$file" 2>/dev/null && printf x); then
+        DEPLOY_PIN="" DEPLOY_PIN_STATE=unreadable DEPLOY_PIN_REST="" DEPLOY_PIN_WITH=""
+        return 0
+    fi
+    DEPLOY_PIN_CONTENT="${content%x}"
+    deploy_pin_scan "$DEPLOY_PIN_CONTENT"
+}
 DEPLOY_LOCK_WAIT="${BIOAF_DEPLOY_LOCK_WAIT:-0}"   # seconds to wait for another operation; 0 refuses at once
 DEPLOY_SERVICES="backend frontend"
 
@@ -399,7 +477,12 @@ PY
             || yellow "The $gen generation's images ($tag) are no longer on this host, so bioAF cannot roll back to them."
     done <<< "$generations"
     [ "${#presence[@]}" -eq 0 ] || _deploy_update presence "${presence[@]}" || return 1
-    pinned="$(grep '^BIOAF_IMAGE_TAG=' "${ENV_FILE:-$SCRIPT_DIR/docker/.env}" 2>/dev/null | tail -n 1 | cut -d= -f2-)" || pinned=""
+    # The pinned release keeps its tag; a pin that cannot be read keeps every generation tag (review round 16).
+    deploy_read_pin
+    case "$DEPLOY_PIN_STATE" in
+        set | missing) pinned="$DEPLOY_PIN" ;;
+        *) yellow "docker/.env's image pin could not be read, so no generation image tag was removed."; return 0 ;;
+    esac
     for ref in $(_deploy_docker images --filter "label=$DEPLOY_IMAGE_LABEL" --format '{{.Repository}}:{{.Tag}}' 2>/dev/null); do
         case "$ref" in "${DEPLOY_IMAGE_REPO_PREFIX}"*:gen-*) ;; *) continue ;; esac
         tag="${ref##*:}"

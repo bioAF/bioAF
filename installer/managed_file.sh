@@ -559,3 +559,54 @@ _mf_activate_set() {
     [ "$MF_OUTCOME" = rolled_back_safe ] || MF_OUTCOME=activation_failed
     return 1
 }
+
+managed_file_publish() {
+    # managed_file_publish <dest> <expected> <new>: replace the file <dest> with the content <new>, only while it still
+    # holds exactly <expected> (review round 16, findings 1 and 6). Contents are passed and compared in memory; the one
+    # copy written is a private (0600) file beside <dest>, removed on every path, including TERM, INT and HUP, after
+    # which the signal is delivered again (to this shell too, so the caller's own traps run). Whatever a step reports,
+    # the outcome is what <dest> then holds. Sets MF_OUTCOME and returns 0 only for "published":
+    #   published  <dest> holds <new> (when <new> is <expected>, nothing was written and <dest> was confirmed unchanged)
+    #   unchanged  <dest> still holds <expected>: the new content could not be staged or did not land
+    #   changed    <dest> holds something else (it changed meanwhile and was left as it is)
+    #   unknown    <dest> could not be read back
+    local dest="$1" expected="$2" new="$3" rc=0 now
+    if [ "$new" != "$expected" ]; then
+        (
+            tmp=""
+            _mf_publish_cleanup() { [ -z "$tmp" ] || rm -f "$tmp" 2>/dev/null; tmp=""; }
+            trap '_mf_publish_cleanup; trap - TERM; kill -TERM "$BASHPID"' TERM
+            trap '_mf_publish_cleanup; trap - INT; kill -INT "$BASHPID"' INT
+            trap '_mf_publish_cleanup; trap - HUP; kill -HUP "$BASHPID"' HUP
+            tmp="$dest.publish.$BASHPID"
+            if ! (umask 077; set -C; : > "$tmp") 2>/dev/null; then tmp=""; exit 3; fi
+            printf '%s' "$new" > "$tmp" 2>/dev/null || { _mf_publish_cleanup; exit 3; }
+            if ! readback=$(cat "$tmp" 2>/dev/null && printf x) || [ "${readback%x}" != "$new" ]; then
+                _mf_publish_cleanup
+                exit 3
+            fi
+            # The last look before the rename: a file changed since the caller read it is left as it is.
+            current=$(cat "$dest" 2>/dev/null && printf x) || { _mf_publish_cleanup; exit 4; }
+            [ "${current%x}" = "$expected" ] || { _mf_publish_cleanup; exit 5; }
+            mv -f "$tmp" "$dest" 2>/dev/null  # the outcome is read back below, whatever mv reports
+            _mf_publish_cleanup
+            exit 0
+        ) || rc=$?
+        case "$rc" in
+            129) kill -HUP "$BASHPID" ;;
+            130) kill -INT "$BASHPID" ;;
+            143) kill -TERM "$BASHPID" ;;
+        esac
+    fi
+    if ! now=$(cat "$dest" 2>/dev/null && printf x); then
+        MF_OUTCOME=unknown
+        return 1
+    fi
+    now="${now%x}"
+    if [ "$now" = "$new" ] && [ "$rc" = 0 ]; then
+        MF_OUTCOME=published
+        return 0
+    fi
+    if [ "$now" = "$expected" ]; then MF_OUTCOME=unchanged; else MF_OUTCOME=changed; fi
+    return 1
+}

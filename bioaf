@@ -280,22 +280,46 @@ ops_agent_healthy() {
         && sudo systemctl is-active --quiet google-cloud-ops-agent-fluent-bit
 }
 
-effective_log_delivery() {
-    # The BIOAF_LOG_DELIVERY Compose will give the backend (selected Compose and env files and the caller's
-    # environment, resolved by Compose itself), normalized by the application's own rule
-    # (backend/app/log_delivery_rule.py): stdout, direct, or "invalid". Fails when Compose cannot render.
+compose_facts() {
+    # compose_facts: the one reading of the effective Compose configuration (review round 16, finding 2). Compose
+    # renders the selected Compose and env files with the caller's environment once, and one parse prints
+    # "<delivery> <project> <backend image tag> <first volume>": BIOAF_LOG_DELIVERY normalized by the application's
+    # own rule (backend/app/log_delivery_rule.py: stdout, direct or invalid), the project name, the tag of the
+    # backend's image and the first named volume, "-" for what the configuration does not name. Fails when Compose
+    # cannot render or the render cannot be read.
     local rendered
     rendered=$($DC config --format json 2>/dev/null) || return 1
     printf '%s' "$rendered" | python3 -I -c '
 import json, runpy, sys
 normalize = runpy.run_path(sys.argv[1])["normalize"]
-env = json.load(sys.stdin).get("services", {}).get("backend", {}).get("environment") or {}
-print(normalize(env.get("BIOAF_LOG_DELIVERY", "stdout")) or "invalid")
+config = json.load(sys.stdin)
+backend = (config.get("services") or {}).get("backend") or {}
+env = backend.get("environment") or {}
+name, _, tag = str(backend.get("image") or "").split("@")[0].rpartition(":")
+volume = next(iter((config.get("volumes") or {}).values()), None) or {}
+fields = [
+    normalize(env.get("BIOAF_LOG_DELIVERY", "stdout")) or "invalid",
+    str(config.get("name") or ""),
+    tag if name and "/" not in tag else "",
+    str(volume.get("name") or ""),
+]
+print(" ".join(f if f and not any(c.isspace() for c in f) else "-" for f in fields))
 ' "$SCRIPT_DIR/backend/app/log_delivery_rule.py"
 }
 
+effective_log_delivery() {
+    # The BIOAF_LOG_DELIVERY Compose will give the backend (compose_facts): stdout, direct, or "invalid".
+    local facts
+    facts=$(compose_facts) || return 1
+    printf '%s\n' "${facts%% *}"
+}
+
 compose_project() {
-    $DC config --format json 2>/dev/null | python3 -I -c 'import json, sys; print(json.load(sys.stdin).get("name", ""))'
+    # The Compose project name (compose_facts), "-" when the configuration names none.
+    local facts
+    facts=$(compose_facts) || return 1
+    facts="${facts#* }"
+    printf '%s\n' "${facts%% *}"
 }
 
 # The line an operator adds to their own agent config to declare that it reads no container logs.
@@ -783,12 +807,14 @@ ensure_cloud_logging() {
     export BIOAF_LOG_INSTALLATION="$installation"
     COMPOSE_LOGGING_FILE="$SCRIPT_DIR/docker/docker-compose.logging-${cloud}.yml"
     compose_commands
-    if [ "$(effective_log_delivery 2>/dev/null)" != stdout ]; then
+    local facts delivery
+    facts=$(compose_facts 2>/dev/null) || facts="unreadable - - -"
+    read -r delivery actual _ <<< "$facts"
+    if [ "$delivery" != stdout ]; then
         red "The Compose logging override changed the delivery; host log collection was not changed."
         COMPOSE_LOGGING_FILE=""; compose_commands
         return 1
     fi
-    actual=$(compose_project 2>/dev/null) || actual=""
     if [ "$actual" != "$project" ]; then
         red "This installation's Compose project is '${actual:-unknown}', but bioAF's host collector admits only project '${project}'."
         red "Remove COMPOSE_PROJECT_NAME (or a name: override) so the project is '${project}', then retry; host log collection was not changed."
@@ -824,7 +850,7 @@ compose_up() {
         existing=$(_project_containers ${listing[@]+"${listing[@]}"}) || return 1
         existing=" $(printf '%s' "$existing" | tr '\n' ' ') "  # one id per word; never empty
     fi
-    _lifecycle_render_unchanged || return 1
+    lifecycle_still_bound || return 1
     $DC up "$@" || return
     verify_container_logging "$existing" "$@"
 }
@@ -1371,19 +1397,17 @@ cmd_setup() {
     # stack that ships no logs.
     step "Configure host log collection (idempotent)" -- ensure_cloud_logging
     # The configuration setup will run, with the release it installs, before anything is removed (review round 14).
-    step "Check the configuration for this host" -- lifecycle_decide --check "v${setup_version:-$(get_current_version)}"
+    step "Check the configuration for this host" -- lifecycle_decide --no-export "v${setup_version:-$(get_current_version)}"
 
     # Remove stale database volume if it exists. The volume holds the
     # old password from a previous install, which won't match the newly
     # generated credentials.
-    local vol_name
-    vol_name=$($DC config --format json 2>/dev/null | python3 -c "
-import sys, json
-cfg = json.load(sys.stdin)
-for v in cfg.get('volumes', {}).values():
-    print(v.get('name', ''))
-    break
-" 2>/dev/null || echo "")
+    # The volume is read from the one Compose reading (compose_facts; review round 16).
+    local vol_name="" facts
+    if facts=$(compose_facts 2>/dev/null); then
+        read -r _ _ _ vol_name <<< "$facts"
+        [ "$vol_name" != - ] || vol_name=""
+    fi
 
     if [ -n "$vol_name" ] && docker volume inspect "$vol_name" > /dev/null 2>&1; then
         maybe_step "Remove stale database volume ($vol_name) to avoid password mismatch" -- \
@@ -1591,9 +1615,11 @@ lifecycle_preconditions() {
     # lifecycle_preconditions <verb>: the one set of checks every command that can stop, replace or recreate bioAF's
     # services passes first (start, restart, reset-db, recreate; review rounds 13 to 15), before anything is stopped,
     # dropped, pinned or started: host python3, the deployment lock, no key recovery or host maintenance in progress,
-    # no release left unknown by an interrupted update, a verified host log route, and the lifecycle decision for the
-    # installed release (lifecycle_decide). An installation from before pinning gets its pin from the running backend
-    # here, before anything stops; a pin that cannot be written stops the command. Intentional recovery commands
+    # no release left unknown by an interrupted update, a verified host log route, and the one lifecycle decision for
+    # the installed release (lifecycle_decide), which the rest of the command runs (review round 16, finding 2). The
+    # installed release is docker/.env's pin, read once (deploy_read_pin); a pin that cannot be read, or reads two
+    # ways, stops the command. An installation from before pinning gets its pin from the running backend here, before
+    # anything stops; a pin that cannot be written stops the command. Intentional recovery commands
     # (recover-encryption-keys, release-stale-update-gate) keep their own paths.
     host_python_require || return 1
     lifecycle_lock "$1" || return 1
@@ -1604,17 +1630,30 @@ lifecycle_preconditions() {
         red "ERROR: Could not configure host log collection; nothing was $1."
         return 1
     fi
-    local pinned
-    pinned=$(_pinned_image_tag)
-    if [ -n "$pinned" ]; then
-        lifecycle_decide "$pinned" || { red "ERROR: nothing was $1."; return 1; }
-    else
-        pin_image_tag "$(_intended_image_tag)" || { red "ERROR: nothing was $1."; return 1; }
-    fi
+    deploy_read_pin
+    case "$DEPLOY_PIN_STATE" in
+        set)
+            lifecycle_decide "$DEPLOY_PIN" || { red "ERROR: nothing was $1."; return 1; }
+            LIFECYCLE_PIN="$DEPLOY_PIN" ;;
+        missing) pin_image_tag "v$(get_running_version)" || { red "ERROR: nothing was $1."; return 1; } ;;
+        unreadable)
+            red "ERROR: $ENV_FILE could not be read, so the installed release is not known; nothing was $1."
+            return 1 ;;
+        *)
+            red "ERROR: $ENV_FILE sets BIOAF_IMAGE_TAG in more than one way, or in a form bioAF does not read, so the installed release is not known; nothing was $1."
+            red "Leave one line BIOAF_IMAGE_TAG=<release> (the value may be quoted, with an optional # comment), then retry."
+            return 1 ;;
+    esac
 }
 
 cmd_start() {
     lifecycle_preconditions started || exit 1
+    start_services
+}
+
+start_services() {
+    # The services of the release lifecycle_preconditions decided (start, and restart after its stop: one decision,
+    # review round 16, finding 2).
     bold "=== Starting Services ==="
     # Use whatever version is pinned in docker/.env. Never derive the image
     # tag from the worktree -- a `git pull` followed by `bioaf restart` must
@@ -1656,11 +1695,9 @@ cmd_start() {
         fi
     done
 
-    # A build's images become the current generation once they run. This start holds the deployment lock, so no
-    # update, build or setup is recording its own generation.
-    local pinned
-    pinned="$(grep '^BIOAF_IMAGE_TAG=' "$ENV_FILE" 2>/dev/null | tail -n 1 | cut -d= -f2-)" || pinned=""
-    ( deploy_finish "${pinned:-unpinned}" ) || true
+    # A build's images become the current generation once they run, under the release this start decided. This start
+    # holds the deployment lock, so no update, build or setup is recording its own generation.
+    ( deploy_finish "${BIOAF_IMAGE_TAG:-unpinned}" ) || true
     # No update holds the lock, so a Work Node launch gate marker left by an interrupted one is stale.
     ( reopen_work_node_launches ) || true
 
@@ -1739,11 +1776,12 @@ cmd_recreate() {
 }
 
 cmd_restart() {
-    # Every precondition of start holds before anything stops (cmd_start reuses the lock and the route).
+    # Every precondition of start holds before anything stops, and the services start on that one decision: an edit
+    # of docker/.env during the stop does not change the release (review round 16, finding 2).
     lifecycle_preconditions restarted || exit 1
     cmd_stop
     echo ""
-    cmd_start
+    start_services
 }
 
 cmd_status() {
@@ -2173,121 +2211,86 @@ pin_image_tag() {
         red "ERROR: pin_image_tag requires a tag argument"
         return 1
     fi
-    local previous="${LIFECYCLE_RENDER:-}"
     if ! lifecycle_decide --no-export "$tag"; then
         red "The image pin $tag was not written: with it, the configuration would not be the one verified for this host."
         return 1
     fi
-    if ! _write_image_pin "$tag"; then
-        LIFECYCLE_RENDER="$previous"
-        return 1
-    fi
+    _write_image_pin "$tag"
 }
 
 _write_image_pin() {
-    # _write_image_pin <tag>: make docker/.env pin exactly <tag> (review rounds 14 and 15, finding 2 and 4). The file is
-    # read once (a read that fails changes nothing); the new content keeps every other line and has exactly one
-    # BIOAF_IMAGE_TAG line (the first assignment replaced, later duplicates dropped, appended when there is none); it
-    # is written beside docker/.env and renamed over it, refusing a read-only file. The outcome is what the file then
-    # holds, whatever the rename reported: the new content is success, the old content is a failure that changed
-    # nothing, and anything else is reported as changed meanwhile. The tag is exported only on success.
-    local tag="$1" before after tmp outcome
-    if ! { [ -f "$ENV_FILE" ] || : > "$ENV_FILE"; } 2>/dev/null; then
+    # _write_image_pin <tag>: make docker/.env pin exactly <tag> (review rounds 14 to 16). The file is read once, into
+    # memory (deploy_read_pin); the proposed content is that content with its one BIOAF_IMAGE_TAG line set to <tag>
+    # (deploy_pin_scan), and is checked to keep every other line and to pin <tag> before it is published through the
+    # installer's file owner (managed_file_publish: only while the file still holds what was read, confirmed by
+    # reading it back, with no copy left behind). The tag is exported only once docker/.env holds it.
+    local tag="$1" current proposed rest
+    if [ ! -e "$ENV_FILE" ] && ! (umask 077; set -C; : > "$ENV_FILE") 2>/dev/null && [ ! -e "$ENV_FILE" ]; then
         red "ERROR: $ENV_FILE could not be created, so the image pin $tag was not written."
         return 1
     fi
-    if ! before=$( (umask 077; mktemp) ) || ! after=$( (umask 077; mktemp) ); then
-        red "ERROR: no temporary space to write the image pin."
-        return 1
-    fi
-    if ! cat "$ENV_FILE" > "$before" 2>/dev/null; then
-        rm -f "$before" "$after"
+    deploy_read_pin
+    if [ "$DEPLOY_PIN_STATE" = unreadable ]; then
         red "ERROR: $ENV_FILE could not be read, so the image pin $tag was not written."
         return 1
     fi
-    awk -v tag="$tag" '/^BIOAF_IMAGE_TAG=/ { if (!done) { print "BIOAF_IMAGE_TAG=" tag; done = 1 } next } { print } END { if (!done) print "BIOAF_IMAGE_TAG=" tag }' \
-        "$before" > "$after"
-    if [ ! -w "$ENV_FILE" ]; then
-        rm -f "$before" "$after"
+    current="$DEPLOY_PIN_CONTENT"
+    deploy_pin_scan "$current" "$tag"
+    proposed="$DEPLOY_PIN_WITH" rest="$DEPLOY_PIN_REST"
+    deploy_pin_scan "$proposed"
+    if [ "$DEPLOY_PIN_STATE" != set ] || [ "$DEPLOY_PIN" != "$tag" ] || [ "$DEPLOY_PIN_REST" != "$rest" ]; then
+        red "ERROR: The image pin $tag could not be prepared for $ENV_FILE; it is unchanged."
+        return 1
+    fi
+    if [ "$proposed" != "$current" ] && [ ! -w "$ENV_FILE" ]; then
         red "ERROR: $ENV_FILE is not writable, so the image pin $tag was not written."
         return 1
     fi
-    if cmp -s "$before" "$after"; then
-        outcome=new
-    else
-        tmp=$( (umask 077; mktemp "$ENV_FILE.pin.XXXXXX") 2>/dev/null ) || tmp=""
-        if [ -n "$tmp" ] && cp "$after" "$tmp" 2>/dev/null; then
-            mv -f "$tmp" "$ENV_FILE" 2>/dev/null
-        fi
-        [ -z "$tmp" ] || rm -f "$tmp" 2>/dev/null
-        if cmp -s "$ENV_FILE" "$after" 2>/dev/null; then outcome=new
-        elif cmp -s "$ENV_FILE" "$before" 2>/dev/null; then outcome=old
-        else outcome=changed; fi
+    if ! managed_file_publish "$ENV_FILE" "$current" "$proposed"; then
+        case "$MF_OUTCOME" in
+            unchanged) red "ERROR: The image pin $tag could not be written to $ENV_FILE; it is unchanged." ;;
+            changed) red "ERROR: $ENV_FILE changed while the image pin $tag was being written, so it was left as it is; check it, then retry." ;;
+            *) red "ERROR: $ENV_FILE could not be read back after writing the image pin $tag; check it, then retry." ;;
+        esac
+        return 1
     fi
-    rm -f "$before" "$after"
-    case "$outcome" in
-        new) ;;
-        old) red "ERROR: The image pin $tag could not be written to $ENV_FILE; it is unchanged."; return 1 ;;
-        *) red "ERROR: $ENV_FILE changed while the image pin $tag was being written, or could not be read back; check it, then retry."; return 1 ;;
-    esac
     # Also export so the current process (e.g. an immediately-following $DC up
     # call within the same script) sees the new value without re-reading the file.
     export BIOAF_IMAGE_TAG="$tag"
+    LIFECYCLE_PIN="$tag"
 }
 
 lifecycle_decide() {
-    # lifecycle_decide [--check] <tag>: the one lifecycle decision of this operation (review round 15), taken under the
-    # deployment lock once the host log route is verified and before anything disruptive. The Compose configuration is
-    # rendered once, exactly as the operation will run it (with BIOAF_IMAGE_TAG=<tag>); from that one render the log
-    # delivery and the Compose project are read and must be the verified route's (stdout and the project the collector
-    # admits on a managed route, direct on a direct one). Then <tag> is exported for every later Compose command of
-    # this process, and the render's fingerprint is recorded: compose_up starts nothing unless the configuration
-    # still renders identically. With --check only the verification is done (update and setup, before they pin).
-    # With --no-export the decision is recorded but the tag is not exported (pin_image_tag exports it only once the pin
-    # is persisted).
-    local check=false export_tag=true
-    case "${1:-}" in
-        --check) check=true; shift ;;
-        --no-export) export_tag=false; shift ;;
-    esac
-    local tag="${1:-}" rendered facts delivery project
+    # lifecycle_decide [--no-export] <tag>: the one lifecycle decision of this operation (review rounds 15 and 16),
+    # taken under the deployment lock once the host log route is verified and before anything disruptive. Compose
+    # renders the configuration once with BIOAF_IMAGE_TAG=<tag> (compose_facts): its backend must run <tag>, and its
+    # log delivery and project must be the verified route's (stdout and the project the collector admits on a managed
+    # route, direct on a direct one). Then <tag> is exported for every later Compose command of this process, so no
+    # later edit of docker/.env changes the release this operation runs. With --no-export only the decision is taken:
+    # update and setup check their target before they pin it, and pin_image_tag exports only once the pin is
+    # persisted. compose_up checks the same facts again before every start (lifecycle_still_bound), and that the pin
+    # the operation read or wrote (LIFECYCLE_PIN) is still docker/.env's.
+    local export_tag=true
+    if [ "${1:-}" = --no-export ]; then export_tag=false; shift; fi
+    local tag="${1:-}" facts delivery project image
     [ -n "$tag" ] || { red "ERROR: no image was decided for this operation; nothing was changed."; return 1; }
-    if [ "${HOST_LOG_VERIFIED:-0}" != 1 ]; then
-        # No route was verified in this process: there is nothing to bind the configuration to.
-        [ "$check" = false ] && [ "$export_tag" = true ] && export BIOAF_IMAGE_TAG="$tag"
+    if [ "${HOST_LOG_VERIFIED:-0}" != 1 ] || [ "$HOST_LOG_COLLECTION" = none ]; then
+        # No route was verified in this process, or this host has none (no cloud identity): there is no route to bind
+        # the configuration to, and the exported tag is the release every later Compose command runs.
+        if [ "$export_tag" = true ]; then export BIOAF_IMAGE_TAG="$tag"; fi
         return 0
     fi
-    if [ "$check" = true ]; then
-        # The verification alone reads through the existing render owners.
-        delivery=$(BIOAF_IMAGE_TAG="$tag" effective_log_delivery 2>/dev/null) || delivery=unreadable
-        project=$(BIOAF_IMAGE_TAG="$tag" compose_project 2>/dev/null) || project=-
-        _lifecycle_matches_route "$tag" "$delivery" "$project"
-        return
-    fi
-    if ! rendered=$(BIOAF_IMAGE_TAG="$tag" $DC config --format json 2>/dev/null); then
+    if ! facts=$(BIOAF_IMAGE_TAG="$tag" compose_facts 2>/dev/null); then
         red "The Compose configuration for $tag could not be rendered; nothing was changed." >&2
         return 1
     fi
-    if [ "$HOST_LOG_COLLECTION" = none ]; then
-        # A local host has no route to compare; the render is still the one compose_up must find unchanged.
-        [ "$export_tag" = true ] && export BIOAF_IMAGE_TAG="$tag"
-        LIFECYCLE_RENDER="$(printf '%s' "$rendered" | _mf_sha256)"
-        return 0
-    fi
-    if ! facts=$(printf '%s' "$rendered" | python3 -I -c '
-import json, runpy, sys
-normalize = runpy.run_path(sys.argv[1])["normalize"]
-config = json.load(sys.stdin)
-env = config.get("services", {}).get("backend", {}).get("environment") or {}
-print(normalize(env.get("BIOAF_LOG_DELIVERY", "stdout")) or "invalid", config.get("name") or "-")
-' "$SCRIPT_DIR/backend/app/log_delivery_rule.py" 2>/dev/null); then
-        red "The Compose configuration for $tag could not be read; nothing was changed." >&2
+    read -r delivery project image _ <<< "$facts"
+    if [ "$image" != "$tag" ]; then
+        red "With image $tag, Compose would run the backend image tag '$image'; nothing was changed." >&2
         return 1
     fi
-    delivery="${facts%% *}"; project="${facts#* }"
     _lifecycle_matches_route "$tag" "$delivery" "$project" || return 1
-    [ "$export_tag" = true ] && export BIOAF_IMAGE_TAG="$tag"
-    LIFECYCLE_RENDER="$(printf '%s' "$rendered" | _mf_sha256)"
+    if [ "$export_tag" = true ]; then export BIOAF_IMAGE_TAG="$tag"; fi
 }
 
 _lifecycle_matches_route() {
@@ -2304,29 +2307,36 @@ _lifecycle_matches_route() {
     esac
 }
 
-_lifecycle_render_unchanged() {
-    # Whether the Compose configuration still renders exactly as the lifecycle decision verified it (nothing to compare
-    # before a decision).
-    [ -n "${LIFECYCLE_RENDER:-}" ] || return 0
-    local now
-    now=$($DC config --format json 2>/dev/null | _mf_sha256) || now=""
-    if [ "$now" != "$LIFECYCLE_RENDER" ]; then
-        red "The Compose configuration changed after this operation verified it, so nothing was started. Retry." >&2
+lifecycle_still_bound() {
+    # Before every start (compose_up; review round 16, finding 2): the configuration Compose would run now still has
+    # the verified route's log delivery and project, and runs the image tag this process decided. Expected changes
+    # during an operation (a new setting, a prepared keyring) pass; a changed route, project or release is refused
+    # before the start, whichever phase (setup, start, update, retry, keyring preparation, the Work Node gate).
+    # The pin this operation read or wrote is still the one docker/.env holds: an edit in between would leave the file
+    # naming another release than the one running (review round 16, finding 2).
+    if [ -n "${LIFECYCLE_PIN:-}" ]; then
+        deploy_read_pin
+        if [ "$DEPLOY_PIN_STATE" != set ] || [ "$DEPLOY_PIN" != "$LIFECYCLE_PIN" ]; then
+            red "The Compose configuration changed after this operation verified it: $ENV_FILE no longer pins $LIFECYCLE_PIN, so nothing was started. Check it, then retry." >&2
+            return 1
+        fi
+    fi
+    # Nothing was bound on a host without a route (lifecycle_decide).
+    [ "${HOST_LOG_VERIFIED:-0}" = 1 ] && [ "$HOST_LOG_COLLECTION" != none ] || return 0
+    local facts delivery project image
+    if ! facts=$(compose_facts 2>/dev/null); then
+        red "The Compose configuration could not be read again before starting, so nothing was started." >&2
         return 1
     fi
-}
-
-_intended_image_tag() {
-    # The image an operation on the installed release will run: the pin in docker/.env, or for an installation from
-    # before pinning the release the running backend reports (never the checkout's version or latest).
-    local pinned
-    pinned=$(_pinned_image_tag)
-    if [ -n "$pinned" ]; then printf '%s' "$pinned"; else printf 'v%s' "$(get_running_version)"; fi
-}
-
-_pinned_image_tag() {
-    # The BIOAF_IMAGE_TAG docker/.env pins, or nothing (never a failure, so callers under errexit can ask).
-    { grep -E '^BIOAF_IMAGE_TAG=' "$ENV_FILE" 2>/dev/null || true; } | tail -1 | cut -d= -f2-
+    read -r delivery project image _ <<< "$facts"
+    if [ -n "${BIOAF_IMAGE_TAG:-}" ] && [ "$image" != "$BIOAF_IMAGE_TAG" ]; then
+        red "The Compose configuration changed after this operation verified it: the backend would run '$image', not $BIOAF_IMAGE_TAG, so nothing was started. Retry." >&2
+        return 1
+    fi
+    if ! _lifecycle_matches_route "${BIOAF_IMAGE_TAG:-the pinned image}" "$delivery" "$project"; then
+        red "The Compose configuration changed after this operation verified it (above), so nothing was started. Retry." >&2
+        return 1
+    fi
 }
 
 _refuse_unresolved_release() {
@@ -2531,6 +2541,8 @@ STALE_GATE_MESSAGE="The update stopped before it finished. bioAF is running agai
 STALE_GATE_RESTARTED="The update stopped before it finished. bioAF has been restarted. Retry the update."
 STALE_GATE_DOWN="The update stopped before it finished and bioAF did not start again. On the bioAF server run ./bioaf start, or contact support."
 STALE_GATE_RELEASE_UNKNOWN="The update stopped before it finished. bioAF is running, but it could not tell which release to keep. Contact support before updating or restarting bioAF."
+STALE_GATE_RESUME_FAILED="The update stopped before it finished, and bioAF could not be resumed yet. It is retried automatically; if bioAF stays unavailable, contact support."
+STALE_GATE_UNKNOWN_DOWN="The update stopped before it finished, and bioAF could not tell which release to keep, so it is not serving yet. Do not start or update bioAF; contact support."
 
 release_unknown_marker() { echo "$SCRIPT_DIR/update-gate/release-unknown"; }
 
@@ -2543,9 +2555,11 @@ cmd_release_stale_update_gate() {
     #   running (its replacement had started) -> left as it is.
     # Launches reopen and the status says bioAF is running only once the backend reports ready. Otherwise
     # the pause stays, the status says so plainly, and the next attempt waits (no restart every round).
+    # Each attempt records what actually happened (review round 16, finding 5). When the release to keep is unknown
+    # (the pin could not be written back, now or in an earlier attempt), launches stay paused and only support clears
+    # it, but the same frozen backend is still resumed (it keeps its memory and any older nodes' keys): resuming it
+    # replaces nothing. A backend that is not running is then never started or replaced.
     [ -e "$(launch_gate_marker)" ] || return 0
-    # A frozen backend was resumed without knowing its release: only support resolves that.
-    if [ -e "$(release_unknown_marker)" ]; then return 0; fi
     # An unfinished keyring recovery stopped the backend on purpose; only ./bioaf recover-encryption-keys restarts it.
     if [ -e "$(key_recovery_marker)" ]; then return 0; fi
     # A maintenance operation stopped the services on purpose and restarts them itself (dec-sec step 00).
@@ -2578,43 +2592,60 @@ print(ok(d.get("from_version")) or "-", ok(d.get("to_version")) or "-")
             if [ "$_update_to" = "-" ]; then _update_to=""; fi
         fi
 
-        local state message
-        state="$($DC ps -a --format '{{.State}}' backend 2>/dev/null | head -n 1)"
+        local state message unknown=false resumed=true
+        [ ! -e "$(release_unknown_marker)" ] || unknown=true
+        state="$($DC ps -a --format '{{.State}}' backend 2>/dev/null | head -n 1)" || state=""
         case "$state" in
             paused)
                 # The old backend never stopped: the release it runs (its container's image tag, else the
                 # updater's record) is pinned again, so no later start replaces it without the gate.
-                local image keep=""
-                image="$($DC ps -a --format '{{.Image}}' backend 2>/dev/null | head -n 1)"
-                if [[ "${image##*:}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] && [[ "$image" == *:* ]]; then
-                    keep="${image##*:}"
-                elif [ -n "${_update_from:-}" ]; then
-                    keep="v${_update_from}"
+                if [ "$unknown" = false ]; then
+                    local image keep=""
+                    image="$($DC ps -a --format '{{.Image}}' backend 2>/dev/null | head -n 1)" || image=""
+                    if [[ "${image##*:}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] && [[ "$image" == *:* ]]; then
+                        keep="${image##*:}"
+                    elif [ -n "${_update_from:-}" ]; then
+                        keep="v${_update_from}"
+                    fi
+                    if [ -n "$keep" ] && _write_image_pin "$keep" >/dev/null 2>&1; then
+                        _update_from="${keep#v}"
+                    else
+                        # No release to keep, or its pin could not be written back (review rounds 15 and 16, finding
+                        # 5): launches stay paused and the release is recorded as unknown for support.
+                        unknown=true
+                        : > "$(release_unknown_marker)" 2>/dev/null || true
+                    fi
                 fi
-                if [ -n "$keep" ] && _write_image_pin "$keep" >/dev/null 2>&1; then
-                    _update_from="${keep#v}"
-                    message="$STALE_GATE_MESSAGE"
+                if $DC unpause backend >/dev/null 2>&1; then
+                    if [ "$unknown" = true ]; then message="$STALE_GATE_RELEASE_UNKNOWN"; else message="$STALE_GATE_MESSAGE"; fi
                 else
-                    # No release to keep, or its pin could not be written back (review round 15, finding 5): the
-                    # backend resumes, but launches stay paused and the release is recorded as unknown for support.
-                    : > "$(release_unknown_marker)"
-                    message="$STALE_GATE_RELEASE_UNKNOWN"
-                fi
-                $DC unpause backend >/dev/null 2>&1 ;;
+                    resumed=false
+                    if [ "$unknown" = true ]; then message="$STALE_GATE_UNKNOWN_DOWN"; else message="$STALE_GATE_RESUME_FAILED"; fi
+                fi ;;
             running)
-                message="$STALE_GATE_RESTARTED" ;;
+                if [ "$unknown" = true ]; then message="$STALE_GATE_RELEASE_UNKNOWN"; else message="$STALE_GATE_RESTARTED"; fi ;;
             *)
-                compose_up -d backend >/dev/null || true
-                message="$STALE_GATE_RESTARTED" ;;
+                if [ "$unknown" = true ]; then
+                    # Starting would choose a release; only support does that.
+                    resumed=false
+                    message="$STALE_GATE_UNKNOWN_DOWN"
+                else
+                    compose_up -d backend >/dev/null || true
+                    message="$STALE_GATE_RESTARTED"
+                fi ;;
         esac
 
-        if wait_for_backend_ready; then
+        if [ "$resumed" = true ] && wait_for_backend_ready; then
             # Launches stay paused while the release to keep is unknown.
-            if [ ! -e "$(release_unknown_marker)" ]; then reopen_work_node_launches; fi
+            if [ "$unknown" = false ]; then reopen_work_node_launches; fi
             rm -f "$stamp"
         else
-            echo "$now" > "$stamp"
-            message="$STALE_GATE_DOWN"
+            echo "$now" > "$stamp" 2>/dev/null || true
+            if [ "$unknown" = true ]; then
+                message="$STALE_GATE_UNKNOWN_DOWN"
+            elif [ "$resumed" = true ]; then
+                message="$STALE_GATE_DOWN"
+            fi
         fi
         if [ -n "$versions" ]; then
             write_update_status failed interrupted "$message" >/dev/null 2>&1 || true
@@ -2809,20 +2840,36 @@ cmd_update() {
             || update_failed disk_space "Not enough free disk space for the v${target_version} images and the pre-update backup. Free space on the host, then run ./bioaf update ${target_version} again."
     fi
 
-    # Retrying an installed target: check its configuration before anything else. A backend restarting
-    # on a bad mode cannot answer exec, but this one-off container can.
+    if [ "$retry_only" = false ]; then
+        # Fetch and checkout the target version
+        write_update_status in_progress checkout
+        echo ""
+        bold "Fetching version $target_version..."
+        git -C "$SCRIPT_DIR" fetch --tags --force
+        if ! git -C "$SCRIPT_DIR" rev-parse "v${target_version}" >/dev/null 2>&1; then
+            update_failed checkout "Tag v${target_version} not found in the repository."
+        fi
+        git -C "$SCRIPT_DIR" checkout "v${target_version}"
+    fi
+
+    # The update's one lifecycle decision (review rounds 14 to 16), for a fresh update (with the target's templates,
+    # after the checkout) and a retry alike: host log collection, then the configuration the target will run,
+    # before the hook, the Work Node gate or the restart replace any service (the gate recreates nginx). Every later
+    # start in this update is checked against it (compose_up). A refusal stops the update with every service, the
+    # image pin and docker/.env unchanged, and is recorded by the failure owner.
+    write_update_status in_progress cloud_logging
+    ensure_cloud_logging || update_failed cloud_logging "Host log collection could not be configured for v${target_version}, so nothing was replaced. Run ./bioaf start on the host to see why, fix it, then run ./bioaf update ${target_version} again."
+    lifecycle_decide --no-export "v${target_version}" || update_failed cloud_logging "The configuration for v${target_version} does not match this host's verified log route (above), so nothing was replaced."
+
     if [ "$retry_only" = true ]; then
-        # The route and the configuration the retry will run are verified first, and a refusal is recorded by the
-        # failure owner (review round 14, finding 1).
-        write_update_status in_progress cloud_logging
-        ensure_cloud_logging || update_failed cloud_logging "Host log collection could not be configured for v${target_version}, so nothing was replaced. Run ./bioaf start on the host to see why, fix it, then run ./bioaf update ${target_version} again."
-        lifecycle_decide --check "v${target_version}" || update_failed cloud_logging "The configuration for v${target_version} does not match this host's verified log route (above), so nothing was replaced."
+        # Retrying an installed target: its settings are checked before anything is replaced. A backend restarting on
+        # a bad mode cannot answer exec, but this one-off container can.
         update_settings_preflight "$target_version"
     fi
 
-    # Back up the database before updating. A failed backup stops the update: nothing has been
-    # changed yet, and an update without recovery material is not safe to continue (the backend
-    # also makes its own verified backup before migrating).
+    # Back up the database before updating (after the decision, so a refused configuration stops first). A failed
+    # backup stops the update: no service, pin or setting has been changed yet, and an update without recovery
+    # material is not safe to continue (the backend also makes its own verified backup before migrating).
     write_update_status in_progress backup
     echo ""
     bold "Backing up database..."
@@ -2835,29 +2882,12 @@ cmd_update() {
     green "Backup saved: $backup_file"
 
     if [ "$retry_only" = false ]; then
-        # Fetch and checkout the target version
-        write_update_status in_progress checkout
-        echo ""
-        bold "Fetching version $target_version..."
-        git -C "$SCRIPT_DIR" fetch --tags --force
-        if ! git -C "$SCRIPT_DIR" rev-parse "v${target_version}" >/dev/null 2>&1; then
-            update_failed checkout "Tag v${target_version} not found in the repository."
-        fi
-        git -C "$SCRIPT_DIR" checkout "v${target_version}"
-
         # Upgrade-path: installs that predate v0.13.0 have no BIOAF_ENCRYPTION_KEYS
         # in docker/.env. The backend's startup validator would refuse to come up
         # without it. Append the variable to the existing .env (leaving every
         # other line untouched) before the container restart so the backend sees
         # it on first boot of the new image. No-op on installs that already have
         # the value.
-        # Host log collection from the target's templates, before the hook, the Work Node gate or the restart
-        # replace any service (the gate recreates nginx): a rejected collector or overlap stops the update
-        # with every service, the image pin and docker/.env unchanged.
-        write_update_status in_progress cloud_logging
-        ensure_cloud_logging || update_failed cloud_logging "Host log collection could not be configured for v${target_version}, so nothing was replaced. Run ./bioaf start on the host to see why, fix it, then run ./bioaf update ${target_version} again."
-        lifecycle_decide --check "v${target_version}" || update_failed cloud_logging "The configuration for v${target_version} does not match this host's verified log route (above), so nothing was replaced."
-
         write_update_status in_progress ensure_encryption_key
         # This updater reconciles host log collection itself (above), so the install.sh hook that does it for
         # older updaters is skipped: caller-v2 declares a caller that selects the target's Compose logging
@@ -2889,13 +2919,6 @@ cmd_update() {
         # The Work Node gate, before the pin: nothing below runs while older nodes may need this backend.
         update_work_node_gate "$target_version"
     fi
-
-    # The target's host log collection is active before the pin is written and before the new services start
-    # writing (a retry, which skips the checkout, reconciles it here; a fresh update did above and this is a
-    # no-op). A failure stops here with the old services, the image pin and docker/.env unchanged (review round
-    # 11, finding 1). Details stay on the host (host-only/), never in the status file.
-    write_update_status in_progress cloud_logging
-    ensure_cloud_logging || update_failed cloud_logging "Host log collection could not be configured for v${target_version}, so the services were not restarted. Run ./bioaf start on the host to see why, fix it, then run ./bioaf update ${target_version} again."
 
     # Pin the target in docker/.env (and this process) only now that its settings and host log route passed, so
     # this version sticks for any future start/restart and the up below uses it.
@@ -3140,6 +3163,8 @@ cmd_activate_encryption_keys() {
     host_python_require || exit 1
     bold "=== Activate the keyring in docker/.env ==="
     encryption_keys_lock || exit 1
+    # Under the lock, before the keyring is projected or anything is recreated (review round 16, finding 4).
+    _refuse_unresolved_release changed || exit 1
     activate_encryption_keys || exit 1
     green "The backend and notebook gateway now use the keyring in docker/.env."
 }
@@ -3161,6 +3186,8 @@ cmd_rotate_encryption_keys() {
     done
     bold "=== Re-encrypt sensitive columns under the current primary key ==="
     encryption_keys_lock || exit 1
+    # Under the lock, before the keyring is projected or anything is recreated (review round 16, finding 4).
+    _refuse_unresolved_release changed || exit 1
     if [ "$dry_run" = true ]; then
         wait_for_db
         has_backend_init && { maintenance_op prepare || exit 1; }
@@ -3284,8 +3311,13 @@ cmd_recover_encryption_keys() {
         exit 1
     fi
     rtag="v${version}"
-    pinned="$(grep '^BIOAF_IMAGE_TAG=' "$ENV_FILE" 2>/dev/null | tail -n 1 | cut -d= -f2-)" || pinned=""
-    [ -n "$pinned" ] || pinned="$rtag"
+    # The pinned release, from the one pin reader (review round 16, finding 3); without a pin, the checked-out one.
+    deploy_read_pin
+    case "$DEPLOY_PIN_STATE" in
+        set) pinned="$DEPLOY_PIN" ;;
+        missing) pinned="$rtag" ;;
+        *) red "The image pin in $ENV_FILE could not be read unambiguously; nothing was changed. Leave one line BIOAF_IMAGE_TAG=<release>, then retry."; exit 1 ;;
+    esac
 
     wait_for_db
     echo "Checking that the $rtag images can recover the keyring..."
