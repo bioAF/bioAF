@@ -306,25 +306,30 @@ host_os_policy_release() {
         rm -rf "$work"
         return 1
     fi
-    local status=0
+    # Every file is observed before any is removed (review round 10, finding 4): one that cannot be inspected stops
+    # the handoff with all of them in place and the owner unchanged. Only then are bioAF's own files removed; a
+    # removal that fails keeps bioAF the owner, and choosing bioAF again writes every file back from its template.
+    local status=0 removable=()
     while IFS=$'\t' read -r identity template dest validate; do
         rendered="$work/$identity.rendered"
         managed_file_render "$identity/v1" "$template" > "$rendered"
         state="$(MF_PRIV="sudo -n" _mf_state "$dest" "$rendered" "")"
         case "$state" in
-            current | known)
-                if ! sudo -n rm -f "$dest" 2>/dev/null || [ "$(MF_PRIV="sudo -n" _mf_presence "$dest")" != absent ]; then
-                    red "bioAF's update settings file $dest could not be removed."
-                    status=1
-                fi
-                ;;
+            current | known) removable+=("$dest") ;;
             unreadable)
-                # Not known to be anyone's (review round 9, finding 4): the handoff stops and the owner stays as it is.
-                red "bioAF's update settings file $dest could not be inspected, so updates were not handed over."
+                red "bioAF's update settings file $dest could not be inspected, so updates were not handed over and no file was removed."
                 status=1
                 ;;
         esac
     done < "$work/targets"
+    if [ "$status" -eq 0 ]; then
+        for dest in ${removable[@]+"${removable[@]}"}; do
+            if ! sudo -n rm -f "$dest" 2>/dev/null || [ "$(MF_PRIV="sudo -n" _mf_presence "$dest")" != absent ]; then
+                red "bioAF's update settings file $dest could not be removed."
+                status=1
+            fi
+        done
+    fi
     rm -rf "$work"
     return "$status"
 }

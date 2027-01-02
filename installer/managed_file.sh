@@ -511,7 +511,15 @@ _mf_activate_set() {
         fi
         # Verified: marked committed before the record is retired, so a retirement that fails is reported and the
         # next pass retires the record instead of undoing a verified activation (review round 8, finding 6).
-        if ! { ${MF_PRIV:-} touch "$marker.committed" && _mf_retire_record; }; then
+        # Two distinct failures (review round 10, finding 6): a commit mark that cannot be written, or confirmed, leaves
+        # an uncommitted record, which the next pass must undo (commit_failed); a confirmed commit whose record cannot be
+        # retired is kept committed and retired by the next pass without any restart (record_kept).
+        if ! ${MF_PRIV:-} touch "$marker.committed" || [ "$(_mf_presence "$marker.committed")" != present ]; then
+            MF_OUTCOME=commit_failed
+            echo "The new ${dests[0]} is active and verified, but bioAF could not mark its update complete ($marker.committed). The next run restores and restarts the previous version, then installs this one again."
+            return 1
+        fi
+        if ! _mf_retire_record; then
             MF_OUTCOME=record_kept
             return 1
         fi

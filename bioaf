@@ -305,14 +305,22 @@ ops_agent_container_collection() {
     # cannot be inspected). Deliberately an allowlist: whether an arbitrary agent config reads
     # container logs is not decided here, so only an absent or comment-only config, or one the
     # operator marked, counts as none.
-    local dir config
+    # Presence and content from the shared observation (review round 10, finding 1): only a confirmed absence is none.
+    local dir config snap identity
     dir=$(dirname "$OPS_AGENT_CONFIG")
-    if [ ! -e "$dir" ] && [ -x "$(dirname "$dir")" ]; then echo none; return; fi
-    if [ ! -d "$dir" ] || [ ! -x "$dir" ]; then echo unknown; return; fi
-    if [ ! -e "$OPS_AGENT_CONFIG" ] && [ ! -L "$OPS_AGENT_CONFIG" ]; then echo none; return; fi
-    if ! config=$(sudo cat "$OPS_AGENT_CONFIG"); then echo unknown; return; fi
-    if printf '%s\n' "$config" | grep -q '^# bioaf-managed: ops-agent-config/' \
-        || [ "$(sudo cat "$OPS_AGENT_CONFIG" | _mf_sha256)" = "$OPS_AGENT_LEGACY_SHA256" ]; then
+    case "$(MF_PRIV=sudo _mf_presence "$dir")" in
+        absent) echo none; return ;;
+        unknown) echo unknown; return ;;
+    esac
+    if [ ! -d "$dir" ]; then echo unknown; return; fi
+    snap=$( (umask 077; mktemp) ) || { echo unknown; return; }
+    identity=$(MF_PRIV=sudo _mf_observe "$OPS_AGENT_CONFIG" "$snap")
+    config=$(cat "$snap"); rm -f "$snap"
+    case "$identity" in
+        absent) if sudo test -L "$OPS_AGENT_CONFIG"; then echo unknown; else echo none; fi; return ;;  # a dangling link is not absence
+        unreadable) echo unknown; return ;;
+    esac
+    if printf '%s\n' "$config" | grep -q '^# bioaf-managed: ops-agent-config/' || [ "$identity" = "$OPS_AGENT_LEGACY_SHA256" ]; then
         echo overlap; return
     fi
     if printf '%s\n' "$config" | grep -qxF "$OPS_AGENT_NO_CONTAINER_LOGS_MARKER"; then echo none; return; fi
@@ -324,9 +332,12 @@ log_collector_container_collection() {
     # The EC2 counterpart: overlap when bioAF's collector (its unit or config) is present, or when the CloudWatch
     # agent's configuration reads Docker's container logs; unknown when either cannot be inspected or the
     # collector directory holds anything bioAF did not write; none otherwise.
-    local file
-    if [ -e "$LOG_COLLECTOR_UNIT" ] || [ -e "$LOG_COLLECTOR_DIR" ]; then
-        if [ -e "$LOG_COLLECTOR_DIR" ]; then
+    local file unit dir
+    unit=$(MF_PRIV=sudo _mf_presence "$LOG_COLLECTOR_UNIT")
+    dir=$(MF_PRIV=sudo _mf_presence "$LOG_COLLECTOR_DIR")
+    if [ "$unit" = unknown ] || [ "$dir" = unknown ]; then echo unknown; return; fi  # review round 10, finding 1
+    if [ "$unit" = present ] || [ "$dir" = present ]; then
+        if [ "$dir" = present ]; then
             for file in "$LOG_COLLECTOR_DIR"/* "$LOG_COLLECTOR_DIR"/.[!.]*; do
                 [ -e "$file" ] || continue
                 case "${file##*/}" in fluent-bit.conf | fluent-bit-host.lua | *.bioaf-previous) ;; *) echo unknown; return ;; esac
@@ -343,8 +354,11 @@ cloudwatch_agent_container_collection() {
     # inspection owner for both delivery modes (review round 9, finding 2): every file under the agent's
     # configuration directory (the main file and every fragment) is read with a checked privileged read and decoded
     # by installer/cloudwatch_inputs.py. A listing or read that fails, or a file that cannot be decoded, is unknown.
-    local work listing line file i=0 status=0 verdict
-    [ -e "$CLOUDWATCH_AGENT_CONFIG_DIR" ] || { echo none; return; }
+    local work listing line file relative i=0 status=0 verdict
+    case "$(MF_PRIV=sudo _mf_presence "$CLOUDWATCH_AGENT_CONFIG_DIR")" in
+        absent) echo none; return ;;
+        unknown) echo unknown; return ;;
+    esac
     if ! sudo test -r "$CLOUDWATCH_AGENT_CONFIG_DIR"; then echo unknown; return; fi
     # grep -c reports every file it read: the listing is affirmative, and a failed sudo lists nothing.
     listing=$(sudo grep -rc '' "$CLOUDWATCH_AGENT_CONFIG_DIR" 2>/dev/null) || status=$?
@@ -352,8 +366,11 @@ cloudwatch_agent_container_collection() {
     work=$( (umask 077; mktemp -d) ) || { echo unknown; return; }
     while IFS= read -r line; do
         file="${line%:*}"
+        # Each copy is named after its path relative to the configuration directory (/ as __), so the decoder knows
+        # which files are JSON inputs (review round 10, finding 2).
+        relative="${file#"$CLOUDWATCH_AGENT_CONFIG_DIR"/}"
         # shellcheck disable=SC2024  # only the read is privileged; the copy goes to this process's private directory
-        if ! sudo cat "$file" > "$work/$i" 2>/dev/null; then rm -rf "$work"; echo unknown; return; fi
+        if ! sudo cat "$file" > "$work/${i}__${relative//\//__}" 2>/dev/null; then rm -rf "$work"; echo unknown; return; fi
         i=$((i + 1))
     done <<< "$listing"
     verdict=$(python3 "$SCRIPT_DIR/installer/cloudwatch_inputs.py" "$work" 2>/dev/null) || verdict=unknown
@@ -440,8 +457,15 @@ _mf_report() {
 _reconcile_gce_collection() {
     local installation="$1" detail="$2" rendered status=0
     if [ ! -x "$OPS_AGENT_ENGINE" ] && ! command -v google_cloud_ops_agent_engine &>/dev/null; then
-        local had_config=false
-        sudo test -e "$OPS_AGENT_CONFIG" && had_config=true
+        # Whether a config predates the install, from the shared presence decision (review round 10, finding 1):
+        # only a confirmed absence lets the package's own config be set aside afterwards; a check that fails stops
+        # before anything is installed, so an operator's config is never moved or replaced.
+        local before after
+        before=$(MF_PRIV=sudo _mf_presence "$OPS_AGENT_CONFIG")
+        if [ "$before" = unknown ]; then
+            red "Could not check for an existing $OPS_AGENT_CONFIG, so the Ops Agent was not installed. Rerun once it can be read."
+            return 1
+        fi
         bold "Installing Google Cloud Ops Agent..."
         curl -sSO https://dl.google.com/cloudagents/add-google-cloud-ops-agent-repo.sh
         sudo bash add-google-cloud-ops-agent-repo.sh --also-install
@@ -449,8 +473,13 @@ _reconcile_gce_collection() {
         # The package writes its own default config. bioAF installed the agent just now, so a config
         # that was not there before is the package's, not the operator's: keep it aside and install
         # bioAF's. An operator's config that predates the install is still never replaced.
-        if [ "$had_config" = false ] && sudo test -e "$OPS_AGENT_CONFIG"; then
-            sudo mv "$OPS_AGENT_CONFIG" "$OPS_AGENT_CONFIG.package-default"
+        if [ "$before" = absent ]; then
+            after=$(MF_PRIV=sudo _mf_presence "$OPS_AGENT_CONFIG")
+            case "$after" in
+                present) sudo mv "$OPS_AGENT_CONFIG" "$OPS_AGENT_CONFIG.package-default" || return 1 ;;
+                absent) ;;
+                *) red "Could not check $OPS_AGENT_CONFIG after installing the Ops Agent, so nothing was changed."; return 1 ;;
+            esac
         fi
     fi
     rendered=$(mktemp)
@@ -530,11 +559,18 @@ HOST_LOG_COLLECTION=""
 host_has_managed_collection() {
     # True when a collector config or unit bioAF installed is here (its marker line), or one exists that cannot be
     # read to tell. Read without privileges, so a local development host is never asked for sudo.
-    local file
+    # One observation per file through the shared contract (_mf_observe, unprivileged; review round 10, finding 1):
+    # a file that cannot be observed or read is not evidence of a local host.
+    local file snap identity
     for file in "$OPS_AGENT_CONFIG" "$LOG_COLLECTOR_UNIT" "$LOG_COLLECTOR_DIR/fluent-bit.conf"; do
-        [ -e "$file" ] || continue
-        [ -r "$file" ] || return 0
-        head -1 "$file" 2>/dev/null | grep -q '^# bioaf-managed: [^[:space:]]* sha256=' && return 0
+        snap=$( (umask 077; mktemp) ) || return 0
+        identity=$(MF_PRIV='' _mf_observe "$file" "$snap")
+        case "$identity" in
+            absent) rm -f "$snap"; continue ;;
+            unreadable) rm -f "$snap"; return 0 ;;
+        esac
+        if grep -q '^# bioaf-managed: [^[:space:]]* sha256=' <(head -1 "$snap"); then rm -f "$snap"; return 0; fi
+        rm -f "$snap"
     done
     return 1
 }
@@ -646,26 +682,33 @@ compose_up() {
         return 1
     fi
     # --no-recreate keeps existing containers (and their logging configuration) but can still create a missing one
-    # (review round 9, finding 5): the containers that already exist are listed first, and only they are exempt.
+    # (review round 9, finding 5): on a managed route the containers that already exist, stopped ones included
+    # (review round 10, finding 5), are listed first, and only they are exempt. Local and direct routes check nothing.
     local preserved="" arg
-    for arg in "$@"; do
-        [ "$arg" = --no-recreate ] || continue
-        preserved=$(_logged_containers "$@") || return 1
-        preserved=" $(printf '%s' "$preserved" | tr '\n' ' ') "  # one id per word; never empty
-    done
+    case "$HOST_LOG_COLLECTION" in
+        gce\ * | ec2\ *)
+            for arg in "$@"; do
+                [ "$arg" = --no-recreate ] || continue
+                preserved=$(_logged_containers --all "$@") || return 1
+                preserved=" $(printf '%s' "$preserved" | tr '\n' ' ') "  # one id per word; never empty
+            done ;;
+    esac
     $DC up "$@" || return
     verify_container_logging "$preserved" "$@"
 }
 
 _logged_containers() {
-    # _logged_containers <up arguments>: the ids of the running containers of the services named (all when none is
-    # named). Fails, saying so, when they cannot be listed.
+    # _logged_containers [--all] <up arguments>: the ids of the running containers of the services named (all when
+    # none is named); with --all, stopped ones too (Compose ps lists only running containers by default). Fails,
+    # saying so on stderr, when they cannot be listed.
     local arg
-    local -a services=()
+    local -a services=() all=()
+    if [ "${1:-}" = --all ]; then all=(--all); shift; fi
     for arg in "$@"; do
         case "$arg" in -*) ;; *) services+=("$arg") ;; esac
     done
-    $DC ps -q "${services[@]}" || { red "The running containers could not be listed to check their log delivery."; return 1; }
+    $DC ps ${all[@]+"${all[@]}"} -q ${services[@]+"${services[@]}"} \
+        || { red "The containers could not be listed to check their log delivery." >&2; return 1; }
 }
 
 verify_container_logging() {
@@ -692,12 +735,12 @@ verify_container_logging() {
     # finding 6): a failed or incomplete inspection is unverified, never accepted.
     # shellcheck disable=SC2086  # one argument per container id
     if ! inspected=$(docker inspect $ids); then
-        red "The running containers could not be inspected to check their log delivery. Run ./bioaf restart, then check again."
+        red "The running containers could not be inspected to check their log delivery. Run ./bioaf restart, then check again." >&2
         return 1
     fi
     # shellcheck disable=SC2086
     if ! bad=$(printf '%s' "$inspected" | python3 -I "$SCRIPT_DIR/installer/host_log_policy.py" containers "$cloud" "$installation" $ids); then
-        red "These containers do not deliver their logs to the host collector: ${bad:-unknown}. Run ./bioaf restart, then check again."
+        red "These containers do not deliver their logs to the host collector: ${bad:-unknown}. Run ./bioaf restart, then check again." >&2
         return 1
     fi
 }

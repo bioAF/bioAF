@@ -241,3 +241,17 @@ PY
     run env PATH="$STUBS:/usr/bin:/bin" bash "$CHECKOUT/bioaf" host-updates-by-organization
     [ "$status" -eq 0 ] && [ "$(owner)" = organization ] && [ ! -e "$(uu_file)" ]
 }
+
+# Review round 10, finding 4: every policy file is observed before any is removed; one that cannot be inspected
+# leaves all of them in place.
+@test "a handoff that cannot inspect one policy file removes none of them" {
+    bioaf policy-reconcile
+    before=$(cd "$BIOAF_APT_CONF_DIR" && ls; cd "$BIOAF_NEEDRESTART_CONF_DIR" && ls)
+    for denied in "$(uu_file)" "$BIOAF_APT_CONF_DIR/52bioaf-auto-upgrades" "$BIOAF_NEEDRESTART_CONF_DIR/50-bioaf.conf"; do
+        [ -f "$denied" ] || continue
+        stub sudo 'if [ "$1" = -n ]; then shift; fi; if [ "$1" = cat ] && [ "$2" = "$FAKE_DENY" ]; then exit 1; fi; "$@"'
+        run env PATH="$STUBS:/usr/bin:/bin" FAKE_DENY="$denied" bash "$CHECKOUT/bioaf" host-updates-by-organization
+        [ "$status" -ne 0 ] && [ "$(owner)" = bioaf ] || { echo "$denied: $output"; false; }
+        [ "$(cd "$BIOAF_APT_CONF_DIR" && ls; cd "$BIOAF_NEEDRESTART_CONF_DIR" && ls)" = "$before" ] || { echo "$denied removed files"; false; }
+    done
+}

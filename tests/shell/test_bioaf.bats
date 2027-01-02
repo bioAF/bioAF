@@ -3076,27 +3076,32 @@ ec2_run() {  # ec2_run <tmp> [env...]: ensure_cloud_logging on the EC2 host, the
 # Review round 9, finding 2: overlap is decided from the CloudWatch agent's effective inputs, fragments included:
 # decoded JSON values (escaped slashes) and wildcard paths, through the one EC2 inspection for both delivery modes.
 @test "a CloudWatch fragment selecting container logs through escapes or wildcards is overlap in both modes" {
-    for rule in unrelated literal glob escaped; do
+    # Review round 10, finding 2: normalized paths, truncated JSON (unknown) and a log group named docker (unrelated).
+    for rule in unrelated literal glob escaped normalized truncated group; do
         tmp="$(mktemp -d)"; ec2_env "$tmp"
         etc="$tmp/opt/amazon-cloudwatch-agent/etc"
         mkdir -p "$etc/amazon-cloudwatch-agent.d"
         printf '{"logs": {}}\n' > "$etc/amazon-cloudwatch-agent.json"
+        group=application
         case "$rule" in
             unrelated) path='/var/log/mail/*.log' ;;
             literal) path='/var/lib/docker/containers/*/*.log' ;;
             glob) path='/var/lib/docker/*/*/*.log' ;;
             escaped) path='\/var\/lib\/docker\/containers\/*\/*.log' ;;
+            normalized) path='/var/lib/docker/./containers/*/*.log' ;;
+            truncated | group) path='/var/log/mail/*.log'; group=docker ;;
         esac
-        printf '{"logs": {"logs_collected": {"files": {"collect_list": [{"file_path": "%s"}]}}}}\n' "$path" \
-            > "$etc/amazon-cloudwatch-agent.d/file_extra.json"
+        printf '{"logs": {"logs_collected": {"files": {"collect_list": [{"file_path": "%s", "log_group_name": "%s"}]}}}}\n' \
+            "$path" "$group" > "$etc/amazon-cloudwatch-agent.d/file_extra.json"
+        [ "$rule" = truncated ] && printf '{"logs":{"logs_collected":' > "$etc/amazon-cloudwatch-agent.d/file_extra.json"
         run bash -c "source '$tmp/cloud.sh'; cloudwatch_agent_container_collection" </dev/null
-        expected=overlap; [ "$rule" = unrelated ] && expected=none
+        case "$rule" in unrelated | group) expected=none ;; truncated) expected=unknown ;; *) expected=overlap ;; esac
         [ "$output" = "$expected" ] || { echo "$rule: $output"; false; }
         ec2_run "$tmp" FAKE_DELIVERY=direct
-        if [ "$rule" = unrelated ]; then [ "$status" -eq 0 ] || { echo "$rule direct: $output"; false; }
+        if [ "$expected" = none ]; then [ "$status" -eq 0 ] || { echo "$rule direct: $output"; false; }
         else [ "$status" -ne 0 ] || { echo "$rule direct: $output"; false; }; fi
         ec2_run "$tmp"
-        if [ "$rule" = unrelated ]; then [ "$status" -eq 0 ] || { echo "$rule stdout: $output"; false; }
+        if [ "$expected" = none ]; then [ "$status" -eq 0 ] || { echo "$rule stdout: $output"; false; }
         else [ "$status" -ne 0 ] && [ ! -e "$tmp/etc/bioaf-log-collector/fluent-bit.conf" ] || { echo "$rule stdout: $output"; false; }; fi
     done
 }
@@ -3146,12 +3151,12 @@ ec2_run() {  # ec2_run <tmp> [env...]: ensure_cloud_logging on the EC2 host, the
 # by the shared verifier before keyring preparation continues, on both clouds.
 @test "keyring preparation checks a database it creates, and leaves an existing one as it is" {
     for host in gce ec2; do
-        for mode in normal-new prepare-existing prepare-new; do
+        for mode in normal-new prepare-existing prepare-stopped prepare-new; do
             tmp="$(mktemp -d)"
             cat > "$tmp/script.sh" <<'SCRIPT'
 source "$1" >/dev/null
 host="$2"; mode="$3"
-if [ "$mode" = prepare-existing ]; then echo preserved > db; fi
+if [ "$mode" = prepare-existing ] || [ "$mode" = prepare-stopped ]; then echo preserved > db; fi
 host_python_require() { return 0; }
 has_backend_init() { return 0; }
 ensure_host_dirs() { return 0; }
@@ -3160,8 +3165,10 @@ maintenance_op() { echo prepared >> calls; }
 fake_compose() {
     echo "$*" >> calls
     case "$1" in
-        ps) if [ -e db ]; then cat db; fi ;;
-        up) if [ ! -e db ]; then echo created > db; fi ;;
+        # Like Compose, ps lists a stopped container only with --all (review round 10, finding 5).
+        ps) if [ "$mode" = prepare-stopped ] && [ ! -e running ] && [ "$2" != --all ]; then return 0; fi
+            if [ -e db ]; then cat db; fi ;;
+        up) touch running; if [ ! -e db ]; then echo created > db; fi ;;
         *) return 1 ;;
     esac
 }
@@ -3175,12 +3182,109 @@ if [ "$mode" = normal-new ]; then compose_up -d db || rc=$?; else cmd_prepare_ba
 echo "result $rc"
 SCRIPT
             run bash -c 'cd "$1" && bash script.sh "$2" "$3" "$4"' _ "$tmp" "$BIOAF_SCRIPT" "$host" "$mode"
-            if [ "$mode" = prepare-existing ]; then
+            if [ "$mode" = prepare-existing ] || [ "$mode" = prepare-stopped ]; then
                 [ "$(cat "$tmp/db")" = preserved ] && grep -qx prepared "$tmp/calls" || { echo "$host $mode: $output"; cat "$tmp/calls"; false; }
                 grep -qx 'up -d --no-recreate db' "$tmp/calls" && ! grep -q '^inspect' "$tmp/calls"
             else
                 grep -qx 'inspect created' "$tmp/calls" && [[ "$output" != *"result 0"* ]] || { echo "$host $mode: $output"; cat "$tmp/calls"; false; }
                 ! grep -qx prepared "$tmp/calls"
+            fi
+        done
+    done
+}
+
+# Review round 10, finding 5: local and direct routes list nothing; a managed route that cannot list its containers
+# stops preparation and says why, even though preparation hides Compose's own output.
+@test "keyring preparation lists containers only on a managed route, and a listing failure is reported" {
+    for route in none direct "gce gcp-project-a" "ec2 aws-123456789012-us-west-1"; do
+        tmp="$(mktemp -d)"
+        cat > "$tmp/script.sh" <<'SCRIPT'
+source "$1" >/dev/null
+route="$2"
+host_python_require() { return 0; }
+has_backend_init() { return 0; }
+ensure_host_dirs() { return 0; }
+wait_for_db() { echo waited >> calls; }
+maintenance_op() { echo prepared >> calls; }
+fake_compose() { echo "$*" >> calls; case "$1" in ps) return 1 ;; up) return 0 ;; esac; }
+ensure_cloud_logging() { DC=fake_compose; HOST_LOG_COLLECTION="$route"; }
+rc=0; cmd_prepare_backend_init || rc=$?
+echo "result $rc"
+SCRIPT
+        run bash -c 'cd "$1" && bash script.sh "$2" "$3"' _ "$tmp" "$BIOAF_SCRIPT" "$route"
+        case "$route" in
+            none | direct) grep -qx prepared "$tmp/calls" && ! grep -q '^ps ' "$tmp/calls" || { echo "$route: $output"; cat "$tmp/calls"; false; } ;;
+            *) [[ "$output" != *"result 0"* && "$output" == *"could not be listed"* ]] && ! grep -qx prepared "$tmp/calls" \
+                || { echo "$route: $output"; cat "$tmp/calls"; false; } ;;
+        esac
+    done
+}
+
+# Review round 10, finding 1: presence and markers come from the shared observation. A failed check before the Ops
+# Agent install never lets an operator's config be set aside; a marker that cannot be read is not a local host.
+@test "a failed presence check before the Ops Agent install leaves the operator's config and installs nothing" {
+    for observe in readable unavailable; do
+        tmp="$(mktemp -d)"
+        cat > "$tmp/script.sh" <<'SCRIPT'
+source "$1" >/dev/null
+observe="$2"
+OPS_AGENT_ENGINE="$PWD/absent-engine"
+OPS_AGENT_CONFIG="$PWD/config"
+printf '# bioaf-managed: operator\n# keep my config\n' > config
+cp config original
+curl() { echo fetched >> calls; return 0; }
+sudo() {
+    if [ "$*" = "test -e $OPS_AGENT_CONFIG" ] && [ "$observe" = unavailable ] && [ ! -e seen ]; then touch seen; return 1; fi
+    case "$1" in
+        bash) echo installed >> calls; return 0 ;;
+        test|cat|mkdir|chmod|cp|mv|rm|tee|touch|head|grep) command "$@" ;;
+        *) return 1 ;;
+    esac
+}
+ops_agent_validate() { return 0; }
+ops_agent_activate() { echo started >> calls; }
+ops_agent_healthy() { return 0; }
+rc=0; _reconcile_gce_collection gcp-project-a "$PWD/detail" || rc=$?
+echo "result $rc"
+SCRIPT
+        run bash -c 'cd "$1" && bash script.sh "$2" "$3"' _ "$tmp" "$BIOAF_SCRIPT" "$observe"
+        cmp -s "$tmp/original" "$tmp/config" && [ ! -e "$tmp/config.package-default" ] || { echo "$observe: $output"; false; }
+        if [ "$observe" = unavailable ]; then
+            [[ "$output" == *"result 1"* ]] && ! grep -qx installed "$tmp/calls" 2>/dev/null || { echo "$output"; false; }
+        fi
+    done
+}
+
+@test "without metadata, a collector marker that cannot be read is never taken for a local host" {
+    for host in none gce ec2; do
+        for read in ok error; do
+            tmp="$(mktemp -d)"
+            cat > "$tmp/script.sh" <<'SCRIPT'
+source "$1" >/dev/null
+host="$2"; read="$3"
+OPS_AGENT_CONFIG="$PWD/ops"; LOG_COLLECTOR_DIR="$PWD/ec2"; LOG_COLLECTOR_UNIT="$PWD/unit"
+ENV_FILE="$PWD/env"; : > "$ENV_FILE"
+echo template > template
+case "$host" in
+    gce) managed_file_render ops-agent-config/v3 template > "$OPS_AGENT_CONFIG" ;;
+    ec2) managed_file_render log-collector-unit/v1 template > "$LOG_COLLECTOR_UNIT" ;;
+esac
+if [ "$read" = error ]; then  # every read of the marker fails, whatever reads it
+    cat() { case " $* " in *" $OPS_AGENT_CONFIG "* | *" $LOG_COLLECTOR_UNIT "*) return 1 ;; esac; command cat "$@"; }
+    head() { case " $* " in *" $OPS_AGENT_CONFIG "* | *" $LOG_COLLECTOR_UNIT "*) return 1 ;; esac; command head "$@"; }
+fi
+curl() { return 1; }
+sudo() { echo sudo >> calls; return 1; }
+mock_compose() { echo "$*" >> calls; }
+DC=mock_compose
+rc=0; compose_up -d db || rc=$?
+echo "result $rc $HOST_LOG_COLLECTION"
+SCRIPT
+            run bash -c 'cd "$1" && bash script.sh "$2" "$3" "$4"' _ "$tmp" "$BIOAF_SCRIPT" "$host" "$read"
+            if [ "$host" = none ]; then
+                [[ "$output" == *"result 0 none"* ]] && [ "$(cat "$tmp/calls")" = "up -d db" ] || { echo "$host $read: $output"; false; }
+            else
+                [[ "$output" != *"result 0"* ]] && [ ! -e "$tmp/calls" ] || { echo "$host $read: $output"; cat "$tmp/calls"; false; }
             fi
         done
     done

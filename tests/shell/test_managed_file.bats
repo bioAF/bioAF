@@ -649,6 +649,30 @@ SCRIPT
     [[ "$output" == *"retry 1 "* ]] || { echo "$output"; false; }
 }
 
+# Review round 10, finding 6: a commit mark that cannot be written is reported as commit_failed, never record_kept;
+# the next pass then undoes and reinstalls, as the guide says.
+@test "a verified activation whose commit mark cannot be written is commit_failed, and the retry reinstalls" {
+    cat > "$T/script.sh" <<'SCRIPT'
+source "$1"
+echo old > old; echo new > new
+managed_file_render conf/v1 old > conf
+fail=True
+privileged() { if [ "$fail" = True ] && [ "$*" = "touch conf.bioaf-activating.committed" ]; then return 1; fi; command "$@"; }
+validate() { return 0; }
+activate() { tail -1 "$1" >> starts; }
+rc=0; MF_PRIV=privileged managed_file_reconcile conf/v1 new conf "" validate activate detail || rc=$?
+echo "pass1 $rc $MF_OUTCOME $(test -e conf.bioaf-activating && echo kept) $(test -e conf.bioaf-activating.committed && echo committed)"
+fail=False
+rc=0; MF_PRIV=privileged managed_file_reconcile conf/v1 new conf "" validate activate detail || rc=$?
+echo "pass2 $rc $MF_OUTCOME"
+SCRIPT
+    run_script "$T/script.sh"
+    # The record is kept and no commit mark exists.
+    grep -qx 'pass1 1 commit_failed kept ' <<< "$output" || { echo "$output"; false; }
+    [[ "$output" == *"pass2 0 migrated"* ]] || { echo "$output"; false; }
+    [ "$(cat "$T/work/starts")" = "$(printf 'new\nold\nnew')" ] || { cat "$T/work/starts"; false; }
+}
+
 @test "a sealed file is not recognized as their own by releases before step 12" {
     run bash -c "source '$HELPER'; MF_SEALED=1 managed_file_render test-config/v3 '$T/template.yaml'"
     printf '%s\n' "$output" > "$DEST"
