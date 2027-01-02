@@ -514,6 +514,10 @@ the state it needs (a file, record or service status it cannot read), and report
 - `commit_failed`: the new files are active and verified, but bioAF could not mark the update complete. The next
   run treats it as unfinished: it restores and restarts the previous version, then installs this one again (a
   brief restart of the collector). Fix the permission problem the message names, then rerun.
+- `commit_unconfirmed`: the new files are active and verified, and bioAF tried to mark the update complete but
+  could not confirm the mark. The next run checks again: with the mark in place it finishes without restarting
+  anything; without it, it restores the previous version and installs this one again. Fix the read problem the
+  message names, then rerun.
 - `record_kept`: the update was verified and marked committed (`<file>.bioaf-activating.committed`), but the
   record could not be removed. The next run removes it without undoing or restarting anything, as long as the
   files are still the ones installed. If a file changed in between, or cannot be read, the record and its mark are
