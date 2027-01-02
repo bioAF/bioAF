@@ -756,8 +756,8 @@ the file), then:
   rollback is needed.
 - **Otherwise** (`./bioaf migrate`, a manual start): recreate the backend so
   it receives the new value (a restart keeps the old one), from the
-  repository root:
-  `docker compose -f docker/docker-compose.yml --env-file docker/.env up -d backend`
+  repository root: `./bioaf recreate backend` (through `./bioaf`, so the backend keeps this host's managed log
+  collection; plain `docker compose -f docker/docker-compose.yml` would start it without the logging override)
 
 An updater from an older release that is already running when it checks out
 this one keeps its old messages: it can pin the new release, start a backend
@@ -778,7 +778,7 @@ including its `v` (for example `BIOAF_IMAGE_TAG=v2026.11.20`), make sure no
 exported `BIOAF_IMAGE_TAG` overrides it, and recreate only the backend:
 
 ```bash
-docker compose -f docker/docker-compose.yml --env-file docker/.env up -d --no-deps --force-recreate backend
+./bioaf recreate backend
 ```
 
 A configuration-only rollback keeps this checkout's `docker/docker-compose.yml`, so it works only to a release
@@ -817,7 +817,7 @@ configuration failure.
    DUMP="backups/bioaf_pre_upgrade_TIMESTAMP.dump"
    if test -s "$DUMP"; then
        ./bioaf stop &&
-       docker compose -f docker/docker-compose.yml --env-file docker/.env up -d db &&
+       ./bioaf recreate db &&
        docker compose -f docker/docker-compose.yml --env-file docker/.env exec -T db \
            sh -c 'dropdb -U bioaf bioaf && createdb -U bioaf bioaf' &&
        docker compose -f docker/docker-compose.yml --env-file docker/.env exec -T db \
