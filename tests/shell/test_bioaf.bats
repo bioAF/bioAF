@@ -2987,6 +2987,8 @@ LOG_COLLECTOR_UNIT='$tmp/etc/systemd/bioaf-log-collector.service'
 LOG_COLLECTOR_SOCKET='$tmp/run/forward.sock'
 LOG_COLLECTOR_ACTIVE_WAIT=0
 CLOUDWATCH_AGENT_CONFIG_DIR='$tmp/opt/amazon-cloudwatch-agent/etc'
+# Owner-approved change (review round 11, finding 4): the agent's second documented location, isolated too.
+CLOUDWATCH_AGENT_ALT_CONFIG_DIR='$tmp/etc/amazon/amazon-cloudwatch-agent'
 HARNESS
 }
 
@@ -3287,6 +3289,322 @@ SCRIPT
                 [[ "$output" != *"result 0"* ]] && [ ! -e "$tmp/calls" ] || { echo "$host $read: $output"; cat "$tmp/calls"; false; }
             fi
         done
+    done
+}
+
+# Review round 11, finding 1: the deployment lock and the host log route come before any destructive or persistent
+# change (a volume removal, a database drop, an image pin), in setup, reset-db, start and update retries, on both
+# clouds. Every lifecycle operation is a recording double; nothing real is stopped, removed or written.
+@test "a rejected host log route stops every lifecycle command before anything is removed, dropped or pinned" {
+    for host in gce ec2; do
+        for action in restart start retry setup setup-busy reset; do
+            tmp="$(mktemp -d)"
+            cat > "$tmp/script.sh" <<'SCRIPT'
+
+source "$1" >/dev/null
+review_host="$2"
+review_action="$3"
+SCRIPT_DIR="$PWD"
+HOME="$PWD"
+ENV_FILE="$PWD/fixture.env"
+UPDATE_GATE_DIR="$PWD/update-gate"
+HOST_IO_PY=""
+DC=simulated_compose
+: > calls
+: > "$ENV_FILE"
+if [ "$review_action" = retry ]; then echo BIOAF_IMAGE_TAG=v1.0.0 > "$ENV_FILE"; fi
+cp "$ENV_FILE" before
+host_python_require() { return 0; }
+refuse_during_key_recovery() { return 0; }
+refuse_during_host_maintenance() { return 0; }
+release_unknown_marker() { echo "$PWD/unknown"; }
+deploy_lock() {
+    echo lock >> calls
+    if [ "$review_action" = setup-busy ]; then return "$DEPLOY_BUSY"; fi
+    return 0
+}
+deploy_interrupted() { return 1; }
+deploy_mark_candidate() { return 0; }
+deploy_operation_start() { return 1; }
+reopen_work_node_launches() { return 0; }
+write_update_status() { return 0; }
+get_running_version() { echo 2.0.0; }
+db_upgrade_settled() { return 1; }
+check_backend_settings() { return 0; }
+backup_database() { return 0; }
+wait_for_db() { return 0; }
+ensure_host_dirs() { return 0; }
+ensure_backups_dir() { return 0; }
+ensure_update_gate_dir() { return 0; }
+ensure_host_maintenance() { return 0; }
+ensure_update_agent() { return 0; }
+has_backend_init() { return 0; }
+maintenance_op() { echo "$1" >> calls; }
+host_log_collection_mode() { echo route >> calls; echo "direct $review_host"; }
+simulated_collection() { if [ "$review_action" = setup-busy ]; then echo none; else echo overlap; fi; }
+ops_agent_container_collection() { simulated_collection; }
+log_collector_container_collection() { simulated_collection; }
+resolve_and_pull_images() { exit 91; }
+simulated_compose() {
+    case "$1" in
+        config) echo '{"volumes":{"pgdata":{"name":"test-volume"}}}' ;;
+        ps) echo running ;;
+        exec) echo "$4" >> calls ;;
+        down) echo "$*" >> calls ;;
+        stop|up) echo "$1" >> calls ;;
+        *) echo unexpected >> calls; return 1 ;;
+    esac
+}
+docker() { case "$1" in info|volume) return 0 ;; *) return 1 ;; esac; }
+curl() { return 1; }
+sudo() { return 1; }
+uname() { echo Linux; }
+git() { if [ "$3" = checkout ]; then echo checkout >> calls; fi; return 0; }
+io_init() { return 0; }
+section() { return 0; }
+step() { shift 2; if [ "$1" = "$PWD/install.sh" ]; then return 0; fi; "$@"; }
+maybe_step() { step "$@"; }
+set +e
+(
+    set -e
+    case "$review_action" in
+        setup|setup-busy) cmd_setup --version 2.0.0 ;;
+        reset) cmd_reset_db <<< yes ;;
+        restart) cmd_restart ;;
+        start) cmd_start ;;
+        retry) cmd_update 2.0.0 --yes ;;
+    esac
+)
+echo "result $?"
+SCRIPT
+            run bash -c 'cd "$1" && bash script.sh "$2" "$3" "$4"' _ "$tmp" "$BIOAF_SCRIPT" "$host" "$action"
+            [[ "$output" != *"result 0"* ]] || { echo "$host $action: $output"; false; }
+            if [ "$action" = setup-busy ]; then
+                [ "$(cat "$tmp/calls")" = lock ] || { echo "$host $action"; cat "$tmp/calls"; false; }
+                continue
+            fi
+            grep -qx route "$tmp/calls" || { echo "$host $action: $output"; cat "$tmp/calls"; false; }
+            ! grep -qxE 'down -v|stop|up|dropdb|createdb|schema-upgrade' "$tmp/calls" || { echo "$host $action"; cat "$tmp/calls"; false; }
+            cmp -s "$tmp/before" "$tmp/fixture.env" || { echo "$host $action: the image pin changed"; false; }
+            if [ "$action" = setup ]; then
+                [ "$(grep -nx lock "$tmp/calls" | cut -d: -f1)" -lt "$(grep -nx checkout "$tmp/calls" | cut -d: -f1)" ] \
+                    && [ "$(grep -nx checkout "$tmp/calls" | cut -d: -f1)" -lt "$(grep -nx route "$tmp/calls" | cut -d: -f1)" ] \
+                    || { cat "$tmp/calls"; false; }
+            fi
+        done
+    done
+}
+
+# Review round 11, finding 2: each package command's own result decides, and a config the operator marked is never
+# moved, even one that appears during the install.
+@test "the Ops Agent install stops on a failed download or installation and keeps an operator's config" {
+    for case in package-default download-failed install-failed operator-arrives; do
+        tmp="$(mktemp -d)"
+        cat > "$tmp/script.sh" <<'SCRIPT'
+
+source "$1" >/dev/null
+review_case="$2"
+OPS_AGENT_ENGINE="$PWD/missing-engine"
+OPS_AGENT_CONFIG="$PWD/config"
+: > calls
+curl() {
+    echo download >> calls
+    if [ "$review_case" = download-failed ]; then return 22; fi
+    : > add-google-cloud-ops-agent-repo.sh
+}
+sudo() {
+    case "$1" in
+        bash)
+            echo installer >> calls
+            if [ "$review_case" = download-failed ]; then return 1; fi
+            if [ "$review_case" = operator-arrives ]; then
+                printf '# bioaf-managed: operator\n# local settings\n' > config
+            else
+                echo '# simulated package default' > config
+            fi
+            if [ "$review_case" = install-failed ]; then return 1; fi
+            return 0 ;;
+        test|cat|mkdir|chmod|cp|mv|rm|tee|touch|head|grep) command "$@" ;;
+        *) return 1 ;;
+    esac
+}
+ops_agent_validate() { echo validation >> calls; [ "$review_case" != download-failed ]; }
+ops_agent_activate() { echo activation >> calls; }
+ops_agent_healthy() { return 0; }
+rc=0
+_reconcile_gce_collection gcp-project-a "$PWD/detail" || rc=$?
+echo "result $rc"
+SCRIPT
+        run bash -c 'cd "$1" && bash script.sh "$2" "$3"' _ "$tmp" "$BIOAF_SCRIPT" "$case"
+        calls="$(cat "$tmp/calls")"
+        case "$case" in
+            package-default) [[ "$output" == *"result 0"* ]] && grep -qx activation "$tmp/calls" && grep -q 'ops-agent-config/v3' "$tmp/config" ;;
+            operator-arrives) grep -q 'local settings' "$tmp/config" && ! grep -qx activation "$tmp/calls" && [ ! -e "$tmp/config.package-default" ] ;;
+            download-failed) [ "$calls" = download ] && [[ "$output" != *"result 0"* ]] && [ ! -e "$tmp/config.package-default" ] ;;
+            install-failed) [ "$calls" = "$(printf 'download\ninstaller')" ] && [[ "$output" != *"result 0"* ]] && [ ! -e "$tmp/config.package-default" ] ;;
+        esac || { echo "$case: $output"; echo "$calls"; false; }
+    done
+}
+
+# Review round 11, finding 3: one classifier for collector files; the unmarked legacy config and a snapshot that
+# cannot be read back are never a local host.
+@test "without metadata, the legacy config or an unreadable snapshot is never taken for a local host" {
+    for host in none gce ec2 legacy; do
+        for read in ok error snapshot-error; do
+            tmp="$(mktemp -d)"
+            mkdir -p "$tmp/tests/shell/fixtures" && cp "$BATS_TEST_DIRNAME/fixtures/ops-agent-config.v0.6.3.yaml" "$tmp/tests/shell/fixtures/"
+            cat > "$tmp/script.sh" <<'SCRIPT'
+SCRIPT_DIR_OVERRIDE="$PWD"
+
+source "$1" >/dev/null
+review_host="$2"
+review_read="$3"
+OPS_AGENT_CONFIG="$PWD/ops"
+LOG_COLLECTOR_DIR="$PWD/ec2"
+LOG_COLLECTOR_UNIT="$PWD/unit"
+ENV_FILE="$PWD/env"
+: > "$ENV_FILE"
+echo template > template
+case "$review_host" in
+    gce) managed_file_render ops-agent-config/v3 template > "$OPS_AGENT_CONFIG" ;;
+    ec2) managed_file_render log-collector-unit/v1 template > "$LOG_COLLECTOR_UNIT" ;;
+    legacy) cp "$SCRIPT_DIR_OVERRIDE/tests/shell/fixtures/ops-agent-config.v0.6.3.yaml" "$OPS_AGENT_CONFIG"
+        [ "$(_mf_sha256 < "$OPS_AGENT_CONFIG")" = "$OPS_AGENT_LEGACY_SHA256" ] || exit 6 ;;
+esac
+head() {
+    if [ "$review_read" = error ] && { [ "$2" = "$OPS_AGENT_CONFIG" ] || [ "$2" = "$LOG_COLLECTOR_UNIT" ]; }; then return 1; fi
+    if [ "$review_read" = snapshot-error ] && [ "$1" = -1 ] && [ -f "$2" ]; then return 1; fi
+    command head "$@"
+}
+curl() { return 1; }
+sudo() { echo sudo >> calls; return 1; }
+mock_compose() { echo "$*" >> calls; }
+DC=mock_compose
+rc=0
+compose_up -d db || rc=$?
+echo "result $rc $HOST_LOG_COLLECTION"
+SCRIPT
+            run bash -c 'cd "$1" && bash script.sh "$2" "$3" "$4"' _ "$tmp" "$BIOAF_SCRIPT" "$host" "$read"
+            if [ "$host" = none ]; then
+                [[ "$output" == *"result 0 none"* ]] && [ "$(cat "$tmp/calls")" = "up -d db" ] || { echo "$host $read: $output"; false; }
+            else
+                [[ "$output" != *"result 0"* ]] && [ ! -e "$tmp/calls" ] || { echo "$host $read: $output"; cat "$tmp/calls"; false; }
+            fi
+        done
+    done
+}
+
+@test "direct delivery on GCE needs a snapshot that was read back completely" {
+    for config in managed comments; do
+        for read in ok failed; do
+            tmp="$(mktemp -d)"
+            cat > "$tmp/script.sh" <<'SCRIPT'
+
+source "$1" >/dev/null
+OPS_AGENT_CONFIG="$PWD/config"
+review_config="$2"
+review_read="$3"
+if [ "$review_config" = managed ]; then
+    managed_file_render ops-agent-config/v3 "$SCRIPT_DIR/docker/ops-agent-config.yaml" > config
+else
+    echo '# no collector' > config
+fi
+host_log_collection_mode() { echo 'direct gce'; }
+sudo() { case "$1" in test|cat|grep) command "$@" ;; *) return 1 ;; esac; }
+cat() {
+    if [ "$review_read" = failed ] && [ -f "$1" ] && [ "$1" != "$OPS_AGENT_CONFIG" ]; then
+        touch lost
+        return 1
+    fi
+    command cat "$@"
+}
+rc=0
+ensure_cloud_logging || rc=$?
+echo "result $rc $HOST_LOG_COLLECTION"
+SCRIPT
+            run bash -c 'cd "$1" && bash script.sh "$2" "$3" "$4"' _ "$tmp" "$BIOAF_SCRIPT" "$config" "$read"
+            if [ "$config" = comments ] && [ ! -e "$tmp/lost" ]; then
+                [[ "$output" == *"result 0 direct"* ]] || { echo "$config $read: $output"; false; }
+            else
+                [[ "$output" != *"result 0 direct"* ]] || { echo "$config $read: $output"; false; }
+            fi
+        done
+    done
+}
+
+# Review round 11, finding 6: a named start brings up its dependencies unless --no-deps is given, and every
+# container it can have started is checked.
+@test "container log verification covers the dependencies a named start brings up" {
+    for host in gce ec2; do
+        for deps in allowed disabled; do
+            tmp="$(mktemp -d)"
+            installation=gcp-fixture; [ "$host" = ec2 ] && installation=aws-123456789012-us-west-1
+            python3 -I - "$BATS_TEST_DIRNAME/../../installer/host_log_policy.py" "$tmp" "$host" "$installation" <<'PY'
+import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location("policy", sys.argv[1]); policy = importlib.util.module_from_spec(spec)
+sys.modules["policy"] = policy; spec.loader.exec_module(policy)
+directory, host, installation = sys.argv[2:5]
+for service in ("backend", "db"):
+    labels = {policy.LABEL_INSTALLATION: installation, policy.LABEL_PROJECT: policy.PROJECT,
+              policy.LABEL_SERVICE: service, policy.LABEL_ONEOFF: "False"}
+    driver = policy.DRIVERS[host]
+    options = policy.log_options(driver) if service == "backend" else {}  # the database's options are wrong
+    container = {"Id": service, "Name": "/" + service, "Config": {"Labels": labels},
+                 "HostConfig": {"LogConfig": {"Type": driver, "Config": options}}}
+    with open(f"{directory}/{service}.json", "w") as handle:
+        json.dump(container, handle)
+PY
+            cat > "$tmp/script.sh" <<'SCRIPT'
+
+source "$1" >/dev/null
+review_route="$2"
+review_deps="$3"
+ensure_cloud_logging() { HOST_LOG_COLLECTION="$review_route"; DC=simulated_compose; }
+simulated_compose() {
+    echo "$*" >> calls
+    case "$1" in
+        up) touch backend; if [[ " $* " != *" --no-deps "* ]]; then touch db; fi ;;
+        ps)
+            if [ -e backend ] && [[ " $* " != *" db "* || " $* " = *" backend "* ]]; then echo backend; fi
+            if [ -e db ] && [[ " $* " != *" backend "* || " $* " = *" db "* ]]; then echo db; fi ;;
+        *) return 1 ;;
+    esac
+}
+docker() {
+    echo "$*" >> calls
+    [ "$1" = inspect ] || return 1
+    shift
+    python3 -I -c 'import json,sys; print(json.dumps([json.load(open(x+".json")) for x in sys.argv[1:]]))' "$@"
+}
+rc=0
+if [ "$review_deps" = disabled ]; then compose_up -d --no-deps backend || rc=$?
+else compose_up -d backend || rc=$?; fi
+echo "result $rc"
+SCRIPT
+            run bash -c 'cd "$1" && bash script.sh "$2" "$3" "$4"' _ "$tmp" "$BIOAF_SCRIPT" "$host $installation" "$deps"
+            if [ "$deps" = allowed ]; then
+                [ -e "$tmp/db" ] && [[ "$output" != *"result 0"* ]] || { echo "$host $deps: $output"; false; }
+            else
+                [ ! -e "$tmp/db" ] && [[ "$output" == *"result 0"* ]] || { echo "$host $deps: $output"; false; }
+            fi
+        done
+    done
+}
+
+# Review round 11, finding 4: the CloudWatch agent's second documented Linux location is inspected too, in both
+# delivery modes.
+@test "an overlapping CloudWatch input under either documented location is refused in both modes" {
+    for location in default alternate; do
+        tmp="$(mktemp -d)"; ec2_env "$tmp"
+        if [ "$location" = default ]; then etc="$tmp/opt/amazon-cloudwatch-agent/etc"; else etc="$tmp/etc/amazon/amazon-cloudwatch-agent"; fi
+        mkdir -p "$etc"
+        printf '[[inputs.logfile.file_config]]\nfile_path = "/var/lib/docker/containers/*/*.log"\n' > "$etc/amazon-cloudwatch-agent.toml"
+        run bash -c "source '$tmp/cloud.sh'; cloudwatch_agent_container_collection" </dev/null
+        [ "$output" = overlap ] || { echo "$location: $output"; false; }
+        ec2_run "$tmp" FAKE_DELIVERY=direct
+        [ "$status" -ne 0 ] || { echo "$location direct: $output"; false; }
+        ec2_run "$tmp"
+        [ "$status" -ne 0 ] && [ ! -e "$tmp/etc/bioaf-log-collector/fluent-bit.conf" ] || { echo "$location stdout: $output"; false; }
     done
 }
 

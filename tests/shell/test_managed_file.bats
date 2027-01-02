@@ -673,6 +673,42 @@ SCRIPT
     [ "$(cat "$T/work/starts")" = "$(printf 'new\nold\nnew')" ] || { cat "$T/work/starts"; false; }
 }
 
+# Review round 11, finding 7: the outcome says what the next pass will do. A commit mark that was written but cannot be
+# confirmed is commit_unconfirmed (the next pass finishes without restarting once it can read the mark); a mark left
+# without its record is removed, so no orphan survives a successful retry.
+@test "an unconfirmed commit mark is reported as such, and an orphan commit mark is removed by the next pass" {
+    cat > "$T/script.sh" <<'SCRIPT'
+source "$1"
+for case in lost-confirmation retire-mark; do
+    rm -rf "$case"; mkdir "$case"; cd "$case"
+    echo old > old; echo new > new
+    managed_file_render conf/v1 old > conf
+    fail="$case"
+    privileged() {
+        if [ -f conf.bioaf-activating.committed ]; then
+            if [ "$fail" = lost-confirmation ] && [ "$*" = "test -e conf.bioaf-activating.committed" ]; then return 1; fi
+            if [ "$fail" = retire-mark ] && [ "$*" = "rm -f conf.bioaf-activating.committed" ]; then return 1; fi
+        fi
+        command "$@"
+    }
+    validate() { return 0; }
+    activate() { tail -1 "$1" >> starts; }
+    rc=0; MF_PRIV=privileged managed_file_reconcile conf/v1 new conf "" validate activate detail || rc=$?
+    echo "$case pass1 $rc $MF_OUTCOME"
+    fail=none
+    rc=0; MF_PRIV=privileged managed_file_reconcile conf/v1 new conf "" validate activate detail || rc=$?
+    echo "$case pass2 $rc $MF_OUTCOME $(cat starts | tr '\n' ' ')$(test -e conf.bioaf-activating.committed && echo orphan)"
+    cd ..
+done
+SCRIPT
+    run_script "$T/script.sh"
+    [[ "$output" == *"lost-confirmation pass1 1 commit_unconfirmed"* ]] || { echo "$output"; false; }
+    [[ "$output" == *"lost-confirmation pass2 0 unchanged new "* ]] || { echo "$output"; false; }
+    [[ "$output" == *"retire-mark pass1 1 record_kept"* ]] || { echo "$output"; false; }
+    [[ "$output" == *"retire-mark pass2 0 unchanged new "* ]] || { echo "$output"; false; }
+    [[ "$output" != *orphan* ]] || { echo "$output"; false; }
+}
+
 @test "a sealed file is not recognized as their own by releases before step 12" {
     run bash -c "source '$HELPER'; MF_SEALED=1 managed_file_render test-config/v3 '$T/template.yaml'"
     printf '%s\n' "$output" > "$DEST"

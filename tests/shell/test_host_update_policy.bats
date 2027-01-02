@@ -255,3 +255,40 @@ PY
         [ "$(cd "$BIOAF_APT_CONF_DIR" && ls; cd "$BIOAF_NEEDRESTART_CONF_DIR" && ls)" = "$before" ] || { echo "$denied removed files"; false; }
     done
 }
+
+# Review round 11, finding 5: ownership holds throughout the handoff. An edit made during the preflight is never
+# deleted; a removal or an owner record that fails puts back every file already removed and keeps bioAF the owner.
+@test "a handoff never deletes an edit made meanwhile, and a failed removal or owner record restores every file" {
+    for failure in takeover remove owner; do
+        bioaf policy-reconcile
+        files="$(uu_file) $BIOAF_APT_CONF_DIR/52bioaf-auto-upgrades"
+        [ -f "$BIOAF_NEEDRESTART_CONF_DIR/50-bioaf.conf" ] && files="$files $BIOAF_NEEDRESTART_CONF_DIR/50-bioaf.conf"
+        first="${files%% *}"; last="${files##* }"
+        before=""; for f in $files; do before="$before $(shasum -a 256 < "$f")"; done
+        case "$failure" in
+            # An operator marks the first file while the last one is being observed.
+            takeover) stub sudo 'if [ "$1" = -n ]; then shift; fi; if [ "$1" = cat ] && [ "$2" = "$FAKE_LAST" ] && [ ! -e "$FAKE_DONE" ]; then printf "# bioaf-managed: operator\nlocal\n" > "$FAKE_FIRST"; touch "$FAKE_DONE"; fi; "$@"' ;;
+            remove) stub sudo 'if [ "$1" = -n ]; then shift; fi; if [ "$*" = "rm -f $FAKE_LAST" ]; then exit 1; fi; "$@"' ;;
+            owner) stub sudo 'if [ "$1" = -n ]; then shift; fi; "$@"' ;;
+        esac
+        if [ "$failure" = owner ]; then
+            [ "$(id -u)" -ne 0 ] || skip "file permissions do not bind root"
+            chmod 555 "$CHECKOUT/host-state"  # the owner record cannot be written
+        fi
+        run env PATH="$STUBS:/usr/bin:/bin" FAKE_FIRST="$first" FAKE_LAST="$last" FAKE_DONE="$TEST_DIR/done-$failure" \
+            bash "$CHECKOUT/bioaf" host-updates-by-organization
+        [ "$failure" != owner ] || chmod 755 "$CHECKOUT/host-state"
+        [ "$status" -ne 0 ] || { echo "$failure: $output"; false; }
+        if [ "$failure" = owner ]; then
+            [[ "$output" == *"owner could not be recorded"* ]] || { echo "$output"; false; }
+        fi
+        if [ "$failure" = takeover ]; then
+            grep -q '^local$' "$first" || { echo "the operator's edit was deleted"; false; }
+        else
+            after=""; for f in $files; do after="$after $(shasum -a 256 < "$f" 2>/dev/null || echo missing)"; done
+            [ "$after" = "$before" ] || { echo "$failure: files not restored: $output"; false; }
+        fi
+        [ "$(owner)" = bioaf ] || { echo "$failure: owner $(owner)"; false; }
+        stub sudo 'if [ "$1" = -n ]; then shift; [ "${FAKE_SUDO:-ok}" = ok ] || exit 1; fi; "$@"'
+    done
+}

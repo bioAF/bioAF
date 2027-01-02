@@ -210,8 +210,10 @@ LOG_COLLECTOR_DIR="/etc/bioaf-log-collector"
 LOG_COLLECTOR_UNIT="/etc/systemd/system/bioaf-log-collector.service"
 LOG_COLLECTOR_SOCKET="/run/bioaf-log-collector/forward.sock"
 LOG_COLLECTOR_ACTIVE_WAIT=30  # seconds to wait for the collector's socket after a restart
-# Another agent on EC2 that may already read container logs (the CloudWatch agent's config directory).
+# Another agent on EC2 that may already read container logs: the CloudWatch agent's configuration, in either
+# documented Linux location (review round 11, finding 4).
 CLOUDWATCH_AGENT_CONFIG_DIR="/opt/aws/amazon-cloudwatch-agent/etc"
+CLOUDWATCH_AGENT_ALT_CONFIG_DIR="/etc/amazon/amazon-cloudwatch-agent"
 
 ops_agent_validate() {
     # Generate the agent's subagent configs from the candidate, as its services do at start (logs route to
@@ -306,7 +308,7 @@ ops_agent_container_collection() {
     # container logs is not decided here, so only an absent or comment-only config, or one the
     # operator marked, counts as none.
     # Presence and content from the shared observation (review round 10, finding 1): only a confirmed absence is none.
-    local dir config snap identity
+    local dir config snap
     dir=$(dirname "$OPS_AGENT_CONFIG")
     case "$(MF_PRIV=sudo _mf_presence "$dir")" in
         absent) echo none; return ;;
@@ -314,13 +316,15 @@ ops_agent_container_collection() {
     esac
     if [ ! -d "$dir" ]; then echo unknown; return; fi
     snap=$( (umask 077; mktemp) ) || { echo unknown; return; }
-    identity=$(MF_PRIV=sudo _mf_observe "$OPS_AGENT_CONFIG" "$snap")
-    config=$(cat "$snap"); rm -f "$snap"
-    case "$identity" in
-        absent) if sudo test -L "$OPS_AGENT_CONFIG"; then echo unknown; else echo none; fi; return ;;  # a dangling link is not absence
-        unreadable) echo unknown; return ;;
+    case "$(_collector_file_kind "$OPS_AGENT_CONFIG" sudo "$snap")" in
+        absent) rm -f "$snap"; if sudo test -L "$OPS_AGENT_CONFIG"; then echo unknown; else echo none; fi; return ;;  # a dangling link is not absence
+        unknown) rm -f "$snap"; echo unknown; return ;;
+        legacy) rm -f "$snap"; echo overlap; return ;;
     esac
-    if printf '%s\n' "$config" | grep -q '^# bioaf-managed: ops-agent-config/' || [ "$identity" = "$OPS_AGENT_LEGACY_SHA256" ]; then
+    # The snapshot is read back checked: a read that fails is unknown, never an empty (comment-only) config.
+    config=$(cat "$snap") || { rm -f "$snap"; echo unknown; return; }
+    rm -f "$snap"
+    if printf '%s\n' "$config" | grep -q '^# bioaf-managed: ops-agent-config/'; then
         echo overlap; return
     fi
     if printf '%s\n' "$config" | grep -qxF "$OPS_AGENT_NO_CONTAINER_LOGS_MARKER"; then echo none; return; fi
@@ -351,24 +355,42 @@ log_collector_container_collection() {
 cloudwatch_agent_container_collection() {
     # The CloudWatch agent, when installed: overlap when any effective input it reads can select Docker's container
     # logs, unknown when that cannot be established, none otherwise. bioAF never changes or disables it. The one EC2
-    # inspection owner for both delivery modes (review round 9, finding 2): every file under the agent's
-    # configuration directory (the main file and every fragment) is read with a checked privileged read and decoded
-    # by installer/cloudwatch_inputs.py. A listing or read that fails, or a file that cannot be decoded, is unknown.
+    # inspection owner for both delivery modes (review round 9, finding 2), over both documented configuration
+    # locations (review round 11, finding 4): any unknown is unknown, then any overlap is overlap.
+    local dir verdict result=none
+    for dir in "$CLOUDWATCH_AGENT_CONFIG_DIR" "$CLOUDWATCH_AGENT_ALT_CONFIG_DIR"; do
+        [ -n "$dir" ] || continue
+        verdict=$(_cloudwatch_config_collection "$dir")
+        case "$verdict" in
+            unknown) echo unknown; return ;;
+            overlap) result=overlap ;;
+            none) ;;
+            *) echo unknown; return ;;
+        esac
+    done
+    echo "$result"
+}
+
+_cloudwatch_config_collection() {
+    # _cloudwatch_config_collection <dir>: one configuration location. Every file under it (the main file and every
+    # fragment) is read with a checked privileged read and decoded by installer/cloudwatch_inputs.py. A listing or
+    # read that fails, or a file that cannot be decoded, is unknown.
+    local config_dir="$1"
     local work listing line file relative i=0 status=0 verdict
-    case "$(MF_PRIV=sudo _mf_presence "$CLOUDWATCH_AGENT_CONFIG_DIR")" in
+    case "$(MF_PRIV=sudo _mf_presence "$config_dir")" in
         absent) echo none; return ;;
         unknown) echo unknown; return ;;
     esac
-    if ! sudo test -r "$CLOUDWATCH_AGENT_CONFIG_DIR"; then echo unknown; return; fi
+    if ! sudo test -r "$config_dir"; then echo unknown; return; fi
     # grep -c reports every file it read: the listing is affirmative, and a failed sudo lists nothing.
-    listing=$(sudo grep -rc '' "$CLOUDWATCH_AGENT_CONFIG_DIR" 2>/dev/null) || status=$?
+    listing=$(sudo grep -rc '' "$config_dir" 2>/dev/null) || status=$?
     if [ "$status" -gt 1 ] || [ -z "$listing" ]; then echo unknown; return; fi
     work=$( (umask 077; mktemp -d) ) || { echo unknown; return; }
     while IFS= read -r line; do
         file="${line%:*}"
         # Each copy is named after its path relative to the configuration directory (/ as __), so the decoder knows
         # which files are JSON inputs (review round 10, finding 2).
-        relative="${file#"$CLOUDWATCH_AGENT_CONFIG_DIR"/}"
+        relative="${file#"$config_dir"/}"
         # shellcheck disable=SC2024  # only the read is privileged; the copy goes to this process's private directory
         if ! sudo cat "$file" > "$work/${i}__${relative//\//__}" 2>/dev/null; then rm -rf "$work"; echo unknown; return; fi
         i=$((i + 1))
@@ -460,25 +482,35 @@ _reconcile_gce_collection() {
         # Whether a config predates the install, from the shared presence decision (review round 10, finding 1):
         # only a confirmed absence lets the package's own config be set aside afterwards; a check that fails stops
         # before anything is installed, so an operator's config is never moved or replaced.
-        local before after
+        local before
         before=$(MF_PRIV=sudo _mf_presence "$OPS_AGENT_CONFIG")
         if [ "$before" = unknown ]; then
             red "Could not check for an existing $OPS_AGENT_CONFIG, so the Ops Agent was not installed. Rerun once it can be read."
             return 1
         fi
         bold "Installing Google Cloud Ops Agent..."
-        curl -sSO https://dl.google.com/cloudagents/add-google-cloud-ops-agent-repo.sh
-        sudo bash add-google-cloud-ops-agent-repo.sh --also-install
+        # Each command's own result decides (review round 11, finding 2): a failed download runs no installer, and a
+        # failed installation stops before any config is set aside, installed or activated.
+        if ! curl -fsSO https://dl.google.com/cloudagents/add-google-cloud-ops-agent-repo.sh; then
+            rm -f add-google-cloud-ops-agent-repo.sh
+            red "The Ops Agent installer could not be downloaded, so nothing was installed or changed."
+            return 1
+        fi
+        if ! sudo bash add-google-cloud-ops-agent-repo.sh --also-install; then
+            rm -f add-google-cloud-ops-agent-repo.sh
+            red "The Ops Agent could not be installed (above), so its config was not changed. Fix the cause, then rerun."
+            return 1
+        fi
         rm -f add-google-cloud-ops-agent-repo.sh
-        # The package writes its own default config. bioAF installed the agent just now, so a config
-        # that was not there before is the package's, not the operator's: keep it aside and install
-        # bioAF's. An operator's config that predates the install is still never replaced.
+        # The package writes its own default config. bioAF installed the agent just now, so a config that was not
+        # there before is the package's: keep it aside and install bioAF's. A config the operator marked (even one
+        # that appeared during the install), or one that cannot be read, is never moved; one that predates the
+        # install is never replaced.
         if [ "$before" = absent ]; then
-            after=$(MF_PRIV=sudo _mf_presence "$OPS_AGENT_CONFIG")
-            case "$after" in
-                present) sudo mv "$OPS_AGENT_CONFIG" "$OPS_AGENT_CONFIG.package-default" || return 1 ;;
-                absent) ;;
-                *) red "Could not check $OPS_AGENT_CONFIG after installing the Ops Agent, so nothing was changed."; return 1 ;;
+            case "$(MF_PRIV=sudo _mf_state "$OPS_AGENT_CONFIG" /dev/null "")" in
+                absent | operator) ;;
+                unreadable) red "Could not read $OPS_AGENT_CONFIG after installing the Ops Agent, so nothing was changed."; return 1 ;;
+                *) sudo mv "$OPS_AGENT_CONFIG" "$OPS_AGENT_CONFIG.package-default" || return 1 ;;
             esac
         fi
     fi
@@ -556,21 +588,32 @@ _reconcile_ec2_collection() {
 # each reconcile once, before anything is replaced).
 HOST_LOG_COLLECTION=""
 
+_collector_file_kind() {
+    # _collector_file_kind <file> [priv] <snapshot>: one observation of a collector file (_mf_observe, as [priv]),
+    # classified for every caller that decides from it (review round 11, finding 3): absent, managed (a bioAF marker),
+    # legacy (the unmarked config earlier releases installed), other, or unknown (it cannot be observed, or its
+    # snapshot cannot be read back). The snapshot keeps the file's bytes for a caller that needs them.
+    local file="$1" priv="$2" snap="$3" identity first
+    identity=$(MF_PRIV="$priv" _mf_observe "$file" "$snap")
+    case "$identity" in
+        absent) echo absent; return ;;
+        unreadable) echo unknown; return ;;
+    esac
+    if [ "$identity" = "$OPS_AGENT_LEGACY_SHA256" ]; then echo legacy; return; fi
+    first=$(head -n 1 "$snap") || { echo unknown; return; }
+    if [[ "$first" =~ ^\#\ bioaf-managed:\ [^[:space:]]+\ sha256= ]]; then echo managed; else echo other; fi
+}
+
 host_has_managed_collection() {
-    # True when a collector config or unit bioAF installed is here (its marker line), or one exists that cannot be
-    # read to tell. Read without privileges, so a local development host is never asked for sudo.
-    # One observation per file through the shared contract (_mf_observe, unprivileged; review round 10, finding 1):
-    # a file that cannot be observed or read is not evidence of a local host.
-    local file snap identity
+    # True when a collector config or unit bioAF installed (its marker line, or the unmarked config earlier releases
+    # installed) is here, or one exists that cannot be observed to tell. Read without privileges, so a local
+    # development host is never asked for sudo. One rule for every file (_collector_file_kind).
+    local file snap kind
     for file in "$OPS_AGENT_CONFIG" "$LOG_COLLECTOR_UNIT" "$LOG_COLLECTOR_DIR/fluent-bit.conf"; do
         snap=$( (umask 077; mktemp) ) || return 0
-        identity=$(MF_PRIV='' _mf_observe "$file" "$snap")
-        case "$identity" in
-            absent) rm -f "$snap"; continue ;;
-            unreadable) rm -f "$snap"; return 0 ;;
-        esac
-        if grep -q '^# bioaf-managed: [^[:space:]]* sha256=' <(head -1 "$snap"); then rm -f "$snap"; return 0; fi
+        kind=$(_collector_file_kind "$file" '' "$snap")
         rm -f "$snap"
+        case "$kind" in absent | other) ;; *) return 0 ;; esac
     done
     return 1
 }
@@ -685,40 +728,48 @@ compose_up() {
     # (review round 9, finding 5): on a managed route the containers that already exist, stopped ones included
     # (review round 10, finding 5), are listed first, and only they are exempt. Local and direct routes check nothing.
     local preserved="" arg
-    case "$HOST_LOG_COLLECTION" in
-        gce\ * | ec2\ *)
-            for arg in "$@"; do
-                [ "$arg" = --no-recreate ] || continue
-                preserved=$(_logged_containers --all "$@") || return 1
-                preserved=" $(printf '%s' "$preserved" | tr '\n' ' ') "  # one id per word; never empty
-            done ;;
-    esac
+    if _managed_route; then
+        for arg in "$@"; do
+            [ "$arg" = --no-recreate ] || continue
+            preserved=$(_logged_containers --all "$@") || return 1
+            preserved=" $(printf '%s' "$preserved" | tr '\n' ' ') "  # one id per word; never empty
+        done
+    fi
     $DC up "$@" || return
     verify_container_logging "$preserved" "$@"
 }
 
+_managed_route() {
+    # Whether this process's host log route is a managed collector (GCE or EC2): the one decision compose_up and
+    # verify_container_logging share (review round 11, finding 6).
+    case "$HOST_LOG_COLLECTION" in gce\ * | ec2\ *) return 0 ;; esac
+    return 1
+}
+
 _logged_containers() {
-    # _logged_containers [--all] <up arguments>: the ids of the running containers of the services named (all when
-    # none is named); with --all, stopped ones too (Compose ps lists only running containers by default). Fails,
-    # saying so on stderr, when they cannot be listed.
-    local arg
+    # _logged_containers [--all] <up arguments>: the ids of the running containers the start can have touched: the
+    # services named with --no-deps, otherwise every service (a named service's dependencies start with it; review
+    # round 11, finding 6). With --all, stopped ones too (Compose ps lists only running containers by default).
+    # Fails, saying so on stderr, when they cannot be listed.
+    local arg no_deps=false
     local -a services=() all=()
     if [ "${1:-}" = --all ]; then all=(--all); shift; fi
     for arg in "$@"; do
-        case "$arg" in -*) ;; *) services+=("$arg") ;; esac
+        case "$arg" in --no-deps) no_deps=true ;; -*) ;; *) services+=("$arg") ;; esac
     done
+    [ "$no_deps" = true ] || services=()
     $DC ps ${all[@]+"${all[@]}"} -q ${services[@]+"${services[@]}"} \
         || { red "The containers could not be listed to check their log delivery." >&2; return 1; }
 }
 
 verify_container_logging() {
-    # verify_container_logging <preserved ids> <up arguments>: on a managed route, every running container of the
-    # services named (all when none is named) uses the policy's logging driver, this installation's label and the
-    # admitted project, except the ones listed as preserved (those --no-recreate kept as they were; empty when
+    # verify_container_logging <preserved ids> <up arguments>: on a managed route, every running container the start
+    # can have touched (_logged_containers: the named services with --no-deps, otherwise all) uses the policy's
+    # logging driver, this installation's label and the admitted project, except the ones listed as preserved (those --no-recreate kept as they were; empty when
     # nothing is preserved). A container created by this start is always checked.
     local preserved="$1"
     shift
-    case "$HOST_LOG_COLLECTION" in gce\ * | ec2\ *) ;; *) return 0 ;; esac
+    _managed_route || return 0
     local cloud="${HOST_LOG_COLLECTION%% *}" installation="${HOST_LOG_COLLECTION#* }" id
     local ids inspected bad
     ids=$(_logged_containers "$@") || return 1
@@ -1179,6 +1230,22 @@ cmd_setup() {
 
     section "bioAF First-Run Setup"
 
+    # One deployment operation at a time, from here until setup exits (installer/deployments.sh): taken before any
+    # persistent or destructive change (review round 11, finding 1).
+    deploy_begin setup "${setup_version:+v$setup_version}" || exit $?
+
+    # If a specific version was requested, check out that tag first, so every later step (the installer, the host
+    # log route, the update agent) is the checked-out release's own.
+    if [ -n "$setup_version" ]; then
+        step "Fetch tags from origin" -- git -C "$SCRIPT_DIR" fetch --tags --force
+        if ! git -C "$SCRIPT_DIR" rev-parse "v${setup_version}" >/dev/null 2>&1; then
+            fail_line "Version ${setup_version} not found."
+            io_finish
+            exit 1
+        fi
+        step "Checkout v${setup_version}" -- git -C "$SCRIPT_DIR" checkout "v${setup_version}"
+    fi
+
     # Auto-run install.sh if it hasn't been run yet
     if [ ! -f "$ENV_FILE" ] || [ ! -f "$SCRIPT_DIR/docker/certs/tls.crt" ]; then
         step "Run first-time installer (generate .env, TLS certs)" -- \
@@ -1201,6 +1268,12 @@ cmd_setup() {
         step "Stage cloud identity from the prefill" -- stage_setup_cloud_identity "$prefill_path"
     fi
 
+    # Host log collection (idempotent), from the checked-out release's templates, once docker/.env names this host's
+    # cloud identity and before anything is removed, pinned or started (review round 11, finding 1). Critical for
+    # production observability: abort the install if it fails rather than letting the user end up with a running
+    # stack that ships no logs.
+    step "Configure host log collection (idempotent)" -- ensure_cloud_logging
+
     # Remove stale database volume if it exists. The volume holds the
     # old password from a previous install, which won't match the newly
     # generated credentials.
@@ -1218,22 +1291,6 @@ for v in cfg.get('volumes', {}).values():
             $DC down -v
     fi
 
-    # If a specific version was requested, checkout that tag
-    if [ -n "$setup_version" ]; then
-        step "Fetch tags from origin" -- git -C "$SCRIPT_DIR" fetch --tags --force
-        if ! git -C "$SCRIPT_DIR" rev-parse "v${setup_version}" >/dev/null 2>&1; then
-            fail_line "Version ${setup_version} not found."
-            io_finish
-            exit 1
-        fi
-        step "Checkout v${setup_version}" -- git -C "$SCRIPT_DIR" checkout "v${setup_version}"
-    fi
-
-    # Host log collection (idempotent), from the checked-out release's templates and before any service starts.
-    # Critical for production observability: abort the install if it fails rather than letting the user end up
-    # with a running stack that ships no logs.
-    step "Configure host log collection (idempotent)" -- ensure_cloud_logging
-
     # Update agent (idempotent). Required for the in-app self-update
     # feature to work; without it, backend-triggered updates are a no-op.
     # After any checkout, so the unit and agent code installed are the ones
@@ -1243,9 +1300,6 @@ for v in cfg.get('volumes', {}).values():
     # Settings > Host Maintenance (dec-sec step 00). Serving does not depend on it.
     # A warning only: bioAF shows what is missing under Settings > Host Maintenance.
     maybe_step "Configure automatic security updates and host status (idempotent)" -- ensure_host_maintenance
-
-    # One deployment operation at a time, from here until setup exits (installer/deployments.sh).
-    deploy_begin setup "${setup_version:+v$setup_version}" || exit $?
 
     # Resolve and pull pre-built images (falls back to building from source).
     # --local-build short-circuits the registry lookup entirely.
@@ -1451,15 +1505,15 @@ cmd_start() {
     # tag from the worktree -- a `git pull` followed by `bioaf restart` must
     # not silently switch versions. Bootstrap the pin from the running
     # container (or disk, as a last resort) for legacy installs.
-    ensure_pinned_image_tag
-    ensure_backups_dir
-    ensure_update_gate_dir
-
-    # The managed collector must admit and project the services' output before they start (GCE and EC2).
+    # The managed collector must admit and project the services' output before they start (GCE and EC2), and the
+    # route is validated before anything is written, the image pin included (review round 11, finding 1).
     if ! ensure_cloud_logging; then
         red "ERROR: Could not configure host log collection; services were not started."
         exit 1
     fi
+    ensure_pinned_image_tag
+    ensure_backups_dir
+    ensure_update_gate_dir
 
     # Host maintenance (dec-sec step 00): update policy where bioAF owns it and a fresh host status. Never
     # waits on APT, never prompts, and a problem only warns: serving does not depend on it.
@@ -2567,8 +2621,15 @@ cmd_update() {
         update_work_node_gate "$target_version"
     fi
 
-    # Pin the target in docker/.env (and this process) only now that its settings passed, so this
-    # version sticks for any future start/restart and the up below uses it.
+    # The target's host log collection is active before the pin is written and before the new services start
+    # writing (a retry, which skips the checkout, reconciles it here; a fresh update did above and this is a
+    # no-op). A failure stops here with the old services, the image pin and docker/.env unchanged (review round
+    # 11, finding 1). Details stay on the host (host-only/), never in the status file.
+    write_update_status in_progress cloud_logging
+    ensure_cloud_logging || update_failed cloud_logging "Host log collection could not be configured for v${target_version}, so the services were not restarted. Run ./bioaf start on the host to see why, fix it, then run ./bioaf update ${target_version} again."
+
+    # Pin the target in docker/.env (and this process) only now that its settings and host log route passed, so
+    # this version sticks for any future start/restart and the up below uses it.
     pin_image_tag "v${target_version}"
 
     # (The restart warning is given inside the Work Node gate, before the old backend is frozen.)
@@ -2577,12 +2638,6 @@ cmd_update() {
     # retry alike: a backend restarting on bad settings keeps its old environment until Compose
     # recreates it. No --force-recreate: unchanged, running containers are left alone. backend-init runs
     # the database upgrade before the new backend starts; the backend answers 503 until it has completed.
-    # The target's host log collection is active before the new services start writing (a retry, which skips
-    # the checkout, reconciles it here; a fresh update did above and this is a no-op). Old services keep
-    # running while it is reconciled; a failure stops here with them unchanged. Details stay on the host
-    # (host-only/), never in the status file.
-    write_update_status in_progress cloud_logging
-    ensure_cloud_logging || update_failed cloud_logging "Host log collection could not be configured for v${target_version}, so the services were not restarted. Run ./bioaf start on the host to see why, fix it, then run ./bioaf update ${target_version} again."
 
     write_update_status in_progress restart
     stop_frozen_backend
@@ -2711,6 +2766,17 @@ cmd_reset_db() {
     if [ "$confirm" != "yes" ]; then
         echo "Aborted."
         exit 0
+    fi
+
+    # The same lifecycle preconditions as start, before anything is stopped, dropped or recreated (review round 11,
+    # finding 1): the deployment lock, no maintenance in progress, and a host log route that admits the services.
+    host_python_require || exit 1
+    lifecycle_lock reset || exit 1
+    refuse_during_key_recovery || exit 1
+    refuse_during_host_maintenance changed || exit 1
+    if ! ensure_cloud_logging; then
+        red "ERROR: Could not configure host log collection; the database was not reset."
+        exit 1
     fi
 
     echo "Stopping backend, notebook gateway and frontend..."

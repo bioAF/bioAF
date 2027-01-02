@@ -299,39 +299,81 @@ host_os_policy_release() {
     # When an administrator hands updates to the organization, bioAF's own files stop applying: each policy
     # file that is still exactly bioAF's (current or a known earlier version) is removed. A file anyone changed
     # is left as it is. Choosing bioAF again writes them back.
-    local work identity template dest validate rendered state
+    #
+    # One observation per file decides its ownership (review round 10, finding 4; round 11, finding 5): every file is
+    # observed, classified and kept as a private snapshot before any is removed, and one that cannot be inspected
+    # stops the handoff with all of them in place. Right before each removal the file must still be the one observed
+    # (an operator edit made meanwhile is never deleted). A removal that fails restores every file already removed
+    # from its snapshot. On success the snapshots stay in HOST_POLICY_RELEASE_WORK until the caller has recorded the
+    # new owner (_host_policy_release_restore puts them back if that fails; _host_policy_release_done discards them).
+    local work identity template dest validate rendered state snap observed n=0 status=0
     sudo -n true 2>/dev/null || return 1
-    work="$(mktemp -d)" || return 1
+    work="$( (umask 077; mktemp -d) )" || return 1
     if ! _host_policy_targets "$work" > "$work/targets"; then
         rm -rf "$work"
         return 1
     fi
-    # Every file is observed before any is removed (review round 10, finding 4): one that cannot be inspected stops
-    # the handoff with all of them in place and the owner unchanged. Only then are bioAF's own files removed; a
-    # removal that fails keeps bioAF the owner, and choosing bioAF again writes every file back from its template.
-    local status=0 removable=()
+    : > "$work/removable"
     while IFS=$'\t' read -r identity template dest validate; do
+        n=$((n + 1))
         rendered="$work/$identity.rendered"
+        snap="$work/snapshot.$n"
         managed_file_render "$identity/v1" "$template" > "$rendered"
-        state="$(MF_PRIV="sudo -n" _mf_state "$dest" "$rendered" "")"
+        observed=$(MF_PRIV="sudo -n" _mf_observe "$dest" "$snap")
+        state=$(_mf_classify "$snap" "$observed" "$rendered" "")
         case "$state" in
-            current | known) removable+=("$dest") ;;
+            current | known) printf '%s\t%s\t%s\n' "$dest" "$observed" "$snap" >> "$work/removable" ;;
             unreadable)
                 red "bioAF's update settings file $dest could not be inspected, so updates were not handed over and no file was removed."
                 status=1
                 ;;
         esac
     done < "$work/targets"
-    if [ "$status" -eq 0 ]; then
-        for dest in ${removable[@]+"${removable[@]}"}; do
-            if ! sudo -n rm -f "$dest" 2>/dev/null || [ "$(MF_PRIV="sudo -n" _mf_presence "$dest")" != absent ]; then
-                red "bioAF's update settings file $dest could not be removed."
-                status=1
-            fi
-        done
+    if [ "$status" -ne 0 ]; then
+        rm -rf "$work"
+        return 1
     fi
-    rm -rf "$work"
+    : > "$work/removed"
+    while IFS=$'\t' read -r dest observed snap; do
+        if [ "$(MF_PRIV="sudo -n" _mf_identity "$dest")" != "$observed" ]; then
+            red "$dest changed while updates were being handed over, so it was left as it is and nothing else was removed."
+            status=1
+        elif ! sudo -n rm -f "$dest" 2>/dev/null || [ "$(MF_PRIV="sudo -n" _mf_presence "$dest")" != absent ]; then
+            red "bioAF's update settings file $dest could not be removed."
+            status=1
+        else
+            printf '%s\t%s\t%s\n' "$dest" "$observed" "$snap" >> "$work/removed"
+            continue
+        fi
+        break
+    done < "$work/removable"
+    HOST_POLICY_RELEASE_WORK="$work"
+    if [ "$status" -ne 0 ]; then
+        _host_policy_release_restore || true
+        _host_policy_release_done
+        return 1
+    fi
+    return 0
+}
+
+_host_policy_release_restore() {
+    # Put back every policy file the last release removed, from its snapshot, confirmed by its identity. Fails,
+    # naming the file, when one cannot be restored (choosing bioAF again writes it from its template).
+    local dest observed snap status=0
+    [ -n "${HOST_POLICY_RELEASE_WORK:-}" ] && [ -f "$HOST_POLICY_RELEASE_WORK/removed" ] || return 0
+    while IFS=$'\t' read -r dest observed snap; do
+        if ! { sudo -n cp "$snap" "$dest" && sudo -n chmod 644 "$dest"; } 2>/dev/null \
+            || [ "$(MF_PRIV="sudo -n" _mf_identity "$dest")" != "$observed" ]; then
+            red "bioAF's update settings file $dest could not be restored; choose bioAF in Settings > Host Maintenance to write it again."
+            status=1
+        fi
+    done < "$HOST_POLICY_RELEASE_WORK/removed"
     return "$status"
+}
+
+_host_policy_release_done() {
+    [ -n "${HOST_POLICY_RELEASE_WORK:-}" ] && rm -rf "$HOST_POLICY_RELEASE_WORK"
+    HOST_POLICY_RELEASE_WORK=""
 }
 
 host_updates_by() {
@@ -342,7 +384,14 @@ host_updates_by() {
     local status=0
     if [ "$1" = organization ]; then
         if host_os_policy_release; then
-            host_os_set_owner organization || status=1
+            # The new owner is recorded only with bioAF's files gone; if it cannot be, they are put back and bioAF
+            # stays the owner (review round 11, finding 5).
+            if ! host_os_set_owner organization; then
+                red "The new update owner could not be recorded, so bioAF's update settings were put back."
+                _host_policy_release_restore || true
+                status=1
+            fi
+            _host_policy_release_done
         else
             status=1
         fi

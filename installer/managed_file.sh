@@ -172,6 +172,16 @@ managed_files_reconcile() {
     # A pass that verified its activation but could not retire the record marked it committed: with every file still
     # what it installed, the record is retired, never undone (review round 8, finding 6). A file that cannot be read,
     # or one changed since (for example taken over by an operator), keeps the record and its commit mark.
+    # A commit mark without its record is what a retirement that removed the record but not the mark leaves: it is
+    # removed (checked) before anything else (review round 11, finding 7).
+    if [ "$record" = absent ] && [ "$committed" = present ]; then
+        if ! ${MF_PRIV:-} rm -f "$marker.committed" || [ "$(_mf_presence "$marker.committed")" != absent ]; then
+            MF_OUTCOME=record_kept
+            echo "bioAF could not remove $marker.committed, left by an earlier update of ${dests[0]}. Remove it, then rerun."
+            return 1
+        fi
+        committed=absent
+    fi
     if [ "$record" = present ] && [ "$committed" = present ]; then
         if ! _mf_is_set news >/dev/null; then
             MF_OUTCOME=record_kept
@@ -514,11 +524,21 @@ _mf_activate_set() {
         # Two distinct failures (review round 10, finding 6): a commit mark that cannot be written, or confirmed, leaves
         # an uncommitted record, which the next pass must undo (commit_failed); a confirmed commit whose record cannot be
         # retired is kept committed and retired by the next pass without any restart (record_kept).
-        if ! ${MF_PRIV:-} touch "$marker.committed" || [ "$(_mf_presence "$marker.committed")" != present ]; then
-            MF_OUTCOME=commit_failed
-            echo "The new ${dests[0]} is active and verified, but bioAF could not mark its update complete ($marker.committed). The next run restores and restarts the previous version, then installs this one again."
-            return 1
-        fi
+        # What the next pass does follows from the commit mark alone, so the outcome says what it is (review round 11,
+        # finding 7): absent after the attempt, the record is uncommitted and will be undone (commit_failed); present,
+        # the record is retired below; unknown, the next pass decides once the mark can be read (commit_unconfirmed).
+        ${MF_PRIV:-} touch "$marker.committed" 2>/dev/null
+        case "$(_mf_presence "$marker.committed")" in
+            present) ;;
+            absent)
+                MF_OUTCOME=commit_failed
+                echo "The new ${dests[0]} is active and verified, but bioAF could not mark its update complete ($marker.committed). The next run restores and restarts the previous version, then installs this one again."
+                return 1 ;;
+            *)
+                MF_OUTCOME=commit_unconfirmed
+                echo "The new ${dests[0]} is active and verified, but bioAF could not confirm that it marked its update complete ($marker.committed). The next run checks again: with the mark in place it finishes without restarting anything; without it, it restores the previous version and installs this one again."
+                return 1 ;;
+        esac
         if ! _mf_retire_record; then
             MF_OUTCOME=record_kept
             return 1
