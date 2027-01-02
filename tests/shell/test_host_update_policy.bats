@@ -352,10 +352,11 @@ SCRIPT
     done
 }
 
-# Review rounds 13 and 14, findings 5 and 6: the persisted owner decides the outcome; files are restored only when the
-# owner reads back unchanged; a changed snapshot is never restored; a partial restoration is reported once, as such.
+# Review rounds 13 to 15, findings 5 and 6: the persisted owner decides the outcome; files are restored only when the
+# owner reads back unchanged and was a known owner before; "unknown", even read twice, is never confirmation; a changed
+# snapshot is never restored; a partial restoration is reported once, as such.
 @test "a handoff reports the owner it persisted and restores only verified snapshots" {
-    for failure in not-written lost-ack incomplete-restore changed-snapshot lost-ack-no-read lost-ack-unknown; do
+    for failure in not-written lost-ack incomplete-restore changed-snapshot lost-ack-no-read lost-ack-unknown lost-ack-both-unknown; do
         tmp="$(mktemp -d)"
         cat > "$tmp/script.sh" <<'SCRIPT'
 
@@ -369,6 +370,10 @@ host_python_require() { return 0; }
 deploy_state_dir() { echo "$PWD/state"; }
 host_os_publish_status() { return 0; }
 python3() {
+    if [ "$4" = get-owner ] && [ "$review_failure" = lost-ack-both-unknown ] && [ ! -f finished ]; then
+        echo unknown
+        return 0
+    fi
     if [ "$4" = get-owner ] && [ -f work-path ] && [ ! -f reread ]; then
         touch reread
         if [ "$review_failure" = lost-ack-no-read ]; then return 1; fi
@@ -400,6 +405,7 @@ host_os_set_owner() {
 rc=0
 host_updates_by organization || rc=$?
 echo "result $rc"
+touch finished
 _host_state get-owner > resulting-owner
 SCRIPT
         run bash -c 'cd "$1" && bash script.sh "$2" "$3"' _ "$tmp" "$BATS_TEST_DIRNAME/../../installer/host_os.sh" "$failure"
