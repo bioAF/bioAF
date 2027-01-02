@@ -808,11 +808,20 @@ configuration failure.
    from the same moment: the dump in `backups/`, `docker/.env` (its
    `BIOAF_ENCRYPTION_KEYS` decrypts the stored secrets; the manifest lists
    fingerprints of the keys that were in use), and the release the dump came
-   from. Verify the dump against its manifest before stopping services. Restore it while the current checkout is
-   still in place, so the database starts through this release's `./bioaf recreate db` (with this host's managed
-   log collection; earlier releases do not have the command, and plain `docker compose` would start it without the
-   logging override). Both releases use the same database image. Then check out the dump's release, pin its tag,
-   and start it with that release's own `./bioaf start`, which reconciles its own host log collection.
+   from. Verify the dump against its manifest before stopping services. On GCE, first make the Ops Agent config
+   usable by the earlier release: it refuses this release's sealed config, so mark
+   `/etc/google-cloud-ops-agent/config.yaml` operator-managed as described in [Rollback](#rollback) before anything
+   is stopped. Restore the dump while the current checkout is still in place, so the database starts through this
+   release's `./bioaf recreate db` (with this host's managed log collection; earlier releases do not have the
+   command, and plain `docker compose` would start it without the logging override). Then check out the dump's
+   release, pin its tag, and start it with that release's own `./bioaf start`, which reconciles its own host log
+   collection.
+
+   Compare the `db` image of the two releases first (`git show vPREVIOUS:docker/docker-compose.yml | grep -A1
+   '^  db:'` and the same for this checkout). A dump restores into another minor version of the same PostgreSQL
+   major version: for example `v2026.11.20` uses `postgres:16-alpine` and this release a digest-pinned
+   `postgres:16.16`, both PostgreSQL 16. If the major versions differ, do not restore with this checkout's
+   database: check out the dump's release first and restore with its own Compose file instead.
    The example uses the default `bioaf` database/user names; adapt these if your installation changed them.
    Replace `TIMESTAMP` and `PREVIOUS` (the dump's release, for example `2026.11.20`) and check the file exists
    before proceeding:
