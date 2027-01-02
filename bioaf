@@ -307,17 +307,6 @@ print(" ".join(f if f and not any(c.isspace() for c in f) else "-" for f in fiel
 ' "$SCRIPT_DIR/backend/app/log_delivery_rule.py"
 }
 
-compose_selected_facts() {
-    # compose_selected_facts [<tag>]: compose_facts for what the installation's own files select now, with the
-    # project this operation bound (an exported COMPOSE_PROJECT_NAME) set aside, and with BIOAF_IMAGE_TAG=<tag> when
-    # given (review round 17, findings 1 and 4). Every lifecycle decision and every check before an effect reads this.
-    (
-        unset COMPOSE_PROJECT_NAME
-        if [ -n "${1:-}" ]; then export BIOAF_IMAGE_TAG="$1"; fi
-        compose_facts
-    )
-}
-
 effective_log_delivery() {
     # The BIOAF_LOG_DELIVERY Compose will give the backend (compose_facts): stdout, direct, or "invalid".
     local facts
@@ -1642,7 +1631,6 @@ lifecycle_preconditions() {
         return 1
     fi
     deploy_read_pin
-    _pin_agrees_with_compose || DEPLOY_PIN_STATE=ambiguous
     case "$DEPLOY_PIN_STATE" in
         set)
             lifecycle_decide "$DEPLOY_PIN" || { red "ERROR: nothing was $1."; return 1; }
@@ -1656,18 +1644,6 @@ lifecycle_preconditions() {
             red "Leave one line BIOAF_IMAGE_TAG=<release> (the value may be quoted, with an optional # comment), then retry."
             return 1 ;;
     esac
-}
-
-_pin_agrees_with_compose() {
-    # Whether Compose reads docker/.env's pin as deploy_read_pin did (review round 17, finding 4): with no inherited
-    # BIOAF_IMAGE_TAG or project, the backend image's tag is the pin, or "latest" when there is none. Checked where a
-    # route was verified (a host without one renders nothing); a configuration that cannot be rendered disagrees.
-    [ "${HOST_LOG_VERIFIED:-0}" = 1 ] && [ "$HOST_LOG_COLLECTION" != none ] || return 0
-    case "$DEPLOY_PIN_STATE" in set | missing) ;; *) return 0 ;; esac
-    local facts image
-    facts=$(unset BIOAF_IMAGE_TAG; compose_selected_facts 2>/dev/null) || return 1
-    read -r _ _ image _ <<< "$facts"
-    [ "$image" = "${DEPLOY_PIN:-latest}" ]
 }
 
 cmd_start() {
@@ -2245,49 +2221,85 @@ pin_image_tag() {
 }
 
 _write_image_pin() {
-    # _write_image_pin <tag>: make docker/.env pin exactly <tag> (review rounds 14 to 16). The file is read once, into
-    # memory (deploy_read_pin); the proposed content is that content with its one BIOAF_IMAGE_TAG line set to <tag>
-    # (deploy_pin_scan), and is checked to keep every other line and to pin <tag> before it is published through the
-    # installer's file owner (managed_file_publish: only while the file still holds what was read, confirmed by
-    # reading it back, with no copy left behind). The tag is exported only once docker/.env holds it.
-    local tag="$1" current proposed rest
+    # _write_image_pin <tag>: make docker/.env pin exactly <tag> (review rounds 14 to 18). The file is read once into
+    # memory and Compose's reading of it is taken from that same file (deploy_read_pin, confirmed unchanged by a second
+    # read). The proposed content (deploy_pin_propose) is published through the installer's file owner
+    # (managed_file_publish) only once Compose reads the staged file as exactly the current settings with
+    # BIOAF_IMAGE_TAG=<tag> (_pin_candidate_reads_as): a form that edit cannot change safely is refused before
+    # anything changes. A publication that did not complete and left a different pin in place (or one Compose cannot
+    # read) marks the release unknown, so no later command accepts that unverified candidate until it is resolved.
+    # The tag is exported only once docker/.env holds it.
+    local tag="$1" current again previous
     if [ ! -e "$ENV_FILE" ] && ! (umask 077; set -C; : > "$ENV_FILE") 2>/dev/null && [ ! -e "$ENV_FILE" ]; then
         red "ERROR: $ENV_FILE could not be created, so the image pin $tag was not written."
         return 1
     fi
-    deploy_read_pin
-    if [ "$DEPLOY_PIN_STATE" = unreadable ]; then
+    if ! current=$(cat "$ENV_FILE" 2>/dev/null && printf x); then
         red "ERROR: $ENV_FILE could not be read, so the image pin $tag was not written."
         return 1
     fi
-    current="$DEPLOY_PIN_CONTENT"
-    if [ "$DEPLOY_PIN_UNSUPPORTED" = 1 ]; then
-        red "ERROR: $ENV_FILE has a quoted value that never closes, so bioAF cannot tell its settings apart; the image pin $tag was not written. Close the quote, then retry."
+    current="${current%x}"
+    deploy_read_pin
+    case "$DEPLOY_PIN_STATE" in
+        unreadable)
+            red "ERROR: Compose could not read $ENV_FILE (check it with: docker compose config), so the image pin $tag was not written."
+            return 1 ;;
+    esac
+    previous="$DEPLOY_PIN"
+    _PIN_BEFORE="$DEPLOY_PIN_SETTINGS" _PIN_TAG="$tag"
+    if ! again=$(cat "$ENV_FILE" 2>/dev/null && printf x) || [ "${again%x}" != "$current" ]; then
+        red "ERROR: $ENV_FILE changed while the image pin $tag was being prepared, so it was left as it is; check it, then retry."
         return 1
     fi
-    deploy_pin_scan "$current" "$tag"
-    proposed="$DEPLOY_PIN_WITH" rest="$DEPLOY_PIN_REST"
-    deploy_pin_scan "$proposed"
-    if [ "$DEPLOY_PIN_STATE" != set ] || [ "$DEPLOY_PIN" != "$tag" ] || [ "$DEPLOY_PIN_REST" != "$rest" ]; then
-        red "ERROR: The image pin $tag could not be prepared for $ENV_FILE; it is unchanged."
+    deploy_pin_propose "$current" "$tag"
+    if [ "$DEPLOY_PIN_PROPOSED" = "$current" ] && [ "$previous" != "$tag" ]; then
+        red "ERROR: $ENV_FILE sets BIOAF_IMAGE_TAG in a form bioAF cannot change safely, so the image pin $tag was not written. Put BIOAF_IMAGE_TAG=$tag on a line of its own, then retry."
         return 1
     fi
-    if [ "$proposed" != "$current" ] && [ ! -w "$ENV_FILE" ]; then
+    if [ "$DEPLOY_PIN_PROPOSED" != "$current" ] && [ ! -w "$ENV_FILE" ]; then
         red "ERROR: $ENV_FILE is not writable, so the image pin $tag was not written."
         return 1
     fi
-    if ! managed_file_publish "$ENV_FILE" "$current" "$proposed"; then
+    if ! managed_file_publish "$ENV_FILE" "$current" "$DEPLOY_PIN_PROPOSED" _pin_candidate_reads_as; then
         case "$MF_OUTCOME" in
+            invalid) red "ERROR: $ENV_FILE sets BIOAF_IMAGE_TAG in a form bioAF cannot change safely (Compose would read the change differently), so the image pin $tag was not written. Put BIOAF_IMAGE_TAG=$tag on a line of its own, then retry." ;;
             unchanged) red "ERROR: The image pin $tag could not be written to $ENV_FILE; it is unchanged." ;;
-            changed) red "ERROR: $ENV_FILE changed while the image pin $tag was being written, so it was left as it is; check it, then retry." ;;
+            changed) red "ERROR: $ENV_FILE changed while the image pin $tag was being written; every version is kept (above). Check it, then retry." ;;
             *) red "ERROR: $ENV_FILE could not be read back after writing the image pin $tag; check it, then retry." ;;
         esac
+        _pin_publication_unresolved "$previous"
         return 1
     fi
     # Also export so the current process (e.g. an immediately-following $DC up
     # call within the same script) sees the new value without re-reading the file.
     export BIOAF_IMAGE_TAG="$tag"
     LIFECYCLE_PIN="$tag"
+}
+
+_pin_candidate_reads_as() {
+    # _pin_candidate_reads_as <staged file>: whether Compose reads the staged file as exactly the settings it read from
+    # docker/.env (_PIN_BEFORE) with BIOAF_IMAGE_TAG=<tag> (_PIN_TAG). Settings pass through a pipe only.
+    local after
+    after=$(deploy_env_probe "$1") || return 1
+    printf '%s\n%s\n' "$_PIN_BEFORE" "$after" | python3 -I -c '
+import json, sys
+before, after = (json.loads(line) for line in sys.stdin.read().splitlines()[:2])
+before["BIOAF_IMAGE_TAG"] = sys.argv[1]
+sys.exit(0 if before == after else 1)' "$_PIN_TAG"
+}
+
+_pin_publication_unresolved() {
+    # _pin_publication_unresolved <previous pin>: after a publication that did not complete, the release stays known
+    # only if Compose still reads the previous pin; otherwise the existing unknown-release safeguard stops every later
+    # command that would run, replace or repin bioAF until support confirms the release (review round 18, finding 3).
+    deploy_read_pin
+    if [ "$DEPLOY_PIN_STATE" = unreadable ] || [ "$DEPLOY_PIN" != "$1" ]; then
+        if : > "$(release_unknown_marker)" 2>/dev/null; then
+            red "The release bioAF runs is now unresolved, so later commands refuse until support confirms it."
+        else
+            red "The release bioAF runs is now unresolved, and $(release_unknown_marker) could not be written; do not start or update bioAF; contact support."
+        fi
+    fi
 }
 
 lifecycle_decide() {
@@ -2298,12 +2310,12 @@ lifecycle_decide() {
     # route, direct on a direct one). Then <tag> is exported for every later Compose command of this process, so no
     # later edit of docker/.env changes the release this operation runs. With --no-export only the decision is taken:
     # update and setup check their target before they pin it, and pin_image_tag exports only once the pin is
-    # persisted. The render's Compose project is then this operation's (both delivery modes; on a managed route it
-    # must be the one the collector admits): it is exported as COMPOSE_PROJECT_NAME, so every later Compose command of
-    # the operation, and the install.sh hook it runs, targets that installation whatever docker/.env says later, and a
-    # later decision that would select another project is refused (review round 17, finding 1). compose_up and the
-    # other effects check the same facts again first (lifecycle_still_bound), and that the pin the operation read or
-    # wrote (LIFECYCLE_PIN) is still docker/.env's.
+    # persisted. The render is made in the exact environment the operation's commands run in (review round 18, finding
+    # 1): an operator's COMPOSE_PROJECT_NAME is neither cleared nor replaced. Its Compose project is this operation's
+    # (both delivery modes; on a managed route it must be the one the collector admits), and a later decision that
+    # would select another project is refused. Every start and every other effect renders that same environment again
+    # first and must find the same project, delivery and image (lifecycle_still_bound), and the pin the operation read
+    # or wrote (LIFECYCLE_PIN) must still be docker/.env's.
     local export_tag=true
     if [ "${1:-}" = --no-export ]; then export_tag=false; shift; fi
     local tag="${1:-}" facts delivery project image
@@ -2314,7 +2326,7 @@ lifecycle_decide() {
         if [ "$export_tag" = true ]; then export BIOAF_IMAGE_TAG="$tag"; fi
         return 0
     fi
-    if ! facts=$(compose_selected_facts "$tag" 2>/dev/null); then
+    if ! facts=$(BIOAF_IMAGE_TAG="$tag" compose_facts 2>/dev/null); then
         red "The Compose configuration for $tag could not be rendered; nothing was changed." >&2
         return 1
     fi
@@ -2333,7 +2345,6 @@ lifecycle_decide() {
         return 1
     fi
     LIFECYCLE_PROJECT="$project"
-    export COMPOSE_PROJECT_NAME="$project"
     if [ "$export_tag" = true ]; then export BIOAF_IMAGE_TAG="$tag"; fi
 }
 
@@ -2368,7 +2379,7 @@ lifecycle_still_bound() {
     # Nothing was bound on a host without a route (lifecycle_decide).
     [ "${HOST_LOG_VERIFIED:-0}" = 1 ] && [ "$HOST_LOG_COLLECTION" != none ] || return 0
     local facts delivery project image
-    if ! facts=$(compose_selected_facts 2>/dev/null); then
+    if ! facts=$(compose_facts 2>/dev/null); then
         red "The Compose configuration could not be read again before starting, so nothing was started." >&2
         return 1
     fi
@@ -2648,36 +2659,34 @@ print(ok(d.get("from_version")) or "-", ok(d.get("to_version")) or "-")
             if [ "$_update_to" = "-" ]; then _update_to=""; fi
         fi
 
-        local state message unknown=false resumed=true listing facts project
+        local state=unobserved image="" message unknown=false resumed=true listing facts project rows
         [ ! -e "$(release_unknown_marker)" ] || unknown=true
-        # One installation for the whole recovery (review round 17, finding 1): the project docker/.env selects now,
-        # bound for every command below (unrendered, the commands keep Compose's own selection).
-        if facts=$(compose_selected_facts 2>/dev/null); then
+        # One installation and one backend (review rounds 17 and 18, findings 1 and 2): the project the commands' own
+        # environment renders is recorded first (every start checks it again), then the backend is observed once,
+        # its container, state and image together. Without a project, or with anything but exactly one container
+        # (or confirmed none), nothing is pinned, resumed, started or reopened.
+        if facts=$(compose_facts 2>/dev/null); then
             read -r _ project _ <<< "$facts"
-            if [ "$project" != - ]; then
-                LIFECYCLE_PROJECT="$project"
-                export COMPOSE_PROJECT_NAME="$project"
-            fi
+            [ "$project" = - ] || LIFECYCLE_PROJECT="$project"
         fi
-        # What the backend is (review round 17, finding 2): a failed query, or one that answers more than one state,
-        # is not an observation, and nothing is started, resumed or reopened on it.
-        if ! listing="$($DC ps -a --format '{{.State}}' backend 2>/dev/null)"; then
-            state=unobserved
-        else
-            listing="$(printf '%s\n' "$listing" | sed '/^[[:space:]]*$/d' | sort -u)"
-            case "$(printf '%s' "$listing" | grep -c .)" in
-                0) state=absent ;;
-                1) state="$listing" ;;
-                *) state=ambiguous ;;
-            esac
+        if [ -n "${LIFECYCLE_PROJECT:-}" ] \
+            && listing="$($DC ps -a --format '{{.ID}} {{.State}} {{.Image}}' backend 2>/dev/null)"; then
+            listing="$(printf '%s\n' "$listing" | sed '/^[[:space:]]*$/d')"
+            rows="$(printf '%s' "$listing" | grep -c . || true)"
+            if [ "$rows" = 0 ]; then
+                state=absent
+            elif [ "$rows" = 1 ] && [[ $listing =~ ^[0-9a-f]{12,64}\ ([a-z]+)\ ([^[:space:]]+)$ ]]; then
+                state="${BASH_REMATCH[1]}" image="${BASH_REMATCH[2]}"
+            else
+                state=ambiguous
+            fi
         fi
         case "$state" in
             paused)
                 # The old backend never stopped: the release it runs (its container's image tag, else the
                 # updater's record) is pinned again, so no later start replaces it without the gate.
                 if [ "$unknown" = false ]; then
-                    local image keep=""
-                    image="$($DC ps -a --format '{{.Image}}' backend 2>/dev/null | head -n 1)" || image=""
+                    local keep=""
                     if [[ "${image##*:}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] && [[ "$image" == *:* ]]; then
                         keep="${image##*:}"
                     elif [ -n "${_update_from:-}" ]; then
@@ -3165,13 +3174,15 @@ cmd_reset_db() {
     fi
     wait_for_db
 
-    # Terminate any lingering connections before dropping
+    # Terminate any lingering connections before dropping, in the installation this reset verified (review round 18,
+    # finding 1): each statement checks the configuration again first.
     echo "Dropping and recreating database..."
+    lifecycle_still_bound || exit 1
     $DC exec -T db psql -U bioaf -d postgres -c \
         "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = 'bioaf' AND pid <> pg_backend_pid();" \
         > /dev/null 2>&1 || true
-    $DC exec -T db dropdb -U bioaf --if-exists bioaf
-    $DC exec -T db createdb -U bioaf bioaf
+    compose_bound exec -T db dropdb -U bioaf --if-exists bioaf
+    compose_bound exec -T db createdb -U bioaf bioaf
 
     ensure_backups_dir
     if has_backend_init; then

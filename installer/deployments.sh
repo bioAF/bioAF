@@ -39,53 +39,65 @@ declare -F yellow >/dev/null || yellow() { printf '%s\n' "$*" >&2; }
 
 DEPLOY_BUSY=75
 
-# The image pin (review rounds 16 and 17, findings 1, 3 and 4): BIOAF_IMAGE_TAG in docker/.env is the release this
-# host runs, read and rewritten only through deploy_pin_scan, so every reader (lifecycle commands, retention, keyring
-# recovery, host maintenance) and the writer (./bioaf's _write_image_pin) see the same fact. The file is read as
-# Compose reads an env file: a leading UTF-8 byte order mark is not part of the first line; a value in single or
-# double quotes may span lines, and those lines are part of that value, never assignments; an assignment is
-# "BIOAF_IMAGE_TAG=<value>" (spaces around "=" and a leading "export " allowed), its value unquoted with an optional
-# " # comment", or whole in quotes. An empty assignment counts: Compose then runs "latest". On a cloud host the
-# lifecycle also confirms the pin with Compose itself (lifecycle_preconditions).
-_deploy_pin_value() {
-    # _deploy_pin_value <text after "=">: sets _DEPLOY_PIN_VALUE; fails for a form not read here (an unmatched quote, a
-    # variable reference, an escape, a "#" inside an unquoted value) or a value that is no image tag.
-    local v="${1#"${1%%[![:space:]]*}"}"
-    local dq='^"([^"\\$]*)"[[:space:]]*(#.*)?$' sq="^'([^']*)'[[:space:]]*(#.*)?\$"
-    local plain='^([^[:space:]#"'"'"'$\\]*)([[:space:]]+#.*)?[[:space:]]*$'
-    if [[ $v =~ $dq ]] || [[ $v =~ $sq ]] || [[ $v =~ $plain ]]; then
-        _DEPLOY_PIN_VALUE="${BASH_REMATCH[1]}"
-        [ -z "$_DEPLOY_PIN_VALUE" ] || [[ $_DEPLOY_PIN_VALUE =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]
-        return
+# The image pin (review rounds 16 to 18): BIOAF_IMAGE_TAG in docker/.env is the release this host runs. Its value is
+# always Compose's own reading of the file (deploy_env_probe), never a parser of bioAF's: every reader (lifecycle
+# commands, retention, keyring recovery, host maintenance) and the writer (./bioaf's _write_image_pin, which publishes
+# a change only once Compose reads it as intended) see the same fact, and no exported or inherited value masks it.
+deploy_env_probe() {
+    # deploy_env_probe <file>: every setting Compose reads from <file>, as one JSON object with sorted keys, on stdout.
+    # Compose parses the file as the one env_file of a throwaway project (no compose file, no project .env, nothing
+    # started), in an isolated environment. Fails when the file cannot be read or Compose rejects it (an unclosed
+    # quote). Values pass only through pipes; the file path is the only argument.
+    local file="$1" dir path rc=0
+    path=$(python3 -I -c 'import json, sys; print(json.dumps(sys.argv[1]))' "$file") || return 1
+    dir=$(mktemp -d) || return 1
+    printf 'services:\n  probe:\n    image: scratch\n    env_file:\n      - path: %s\n        required: true\n' "$path" \
+        | /usr/bin/env -i PATH="$PATH" HOME="${HOME:-/}" ${DOCKER_CONFIG:+DOCKER_CONFIG="$DOCKER_CONFIG"} \
+            docker compose --project-directory "$dir" --env-file /dev/null -p bioaf-env-probe -f - config --format json \
+            2>/dev/null \
+        | python3 -I -c '
+import json, sys
+print(json.dumps(json.load(sys.stdin)["services"]["probe"].get("environment") or {}, sort_keys=True))' 2>/dev/null || rc=1
+    rm -rf "$dir"
+    return "$rc"
+}
+
+deploy_read_pin() {
+    # deploy_read_pin: the pin docker/.env holds now (ENV_FILE, else $SCRIPT_DIR/docker/.env), as Compose reads it.
+    # Sets DEPLOY_PIN_STATE: "set" (DEPLOY_PIN is the tag), "missing" (no file, no BIOAF_IMAGE_TAG, or an empty one:
+    # Compose then runs latest), "unreadable" (the file, or Compose's reading of it, failed) or "ambiguous" (a value
+    # that is no image tag); and DEPLOY_PIN_SETTINGS, Compose's reading of the whole file. Never fails, so callers
+    # under errexit can ask.
+    local file="${ENV_FILE:-$SCRIPT_DIR/docker/.env}" value
+    DEPLOY_PIN="" DEPLOY_PIN_STATE=missing DEPLOY_PIN_SETTINGS=""
+    [ -e "$file" ] || return 0
+    if ! DEPLOY_PIN_SETTINGS=$(deploy_env_probe "$file") \
+        || ! value=$(printf '%s' "$DEPLOY_PIN_SETTINGS" | python3 -I -c '
+import json, sys
+value = json.load(sys.stdin).get("BIOAF_IMAGE_TAG")
+print("" if value is None else value, end="")' 2>/dev/null); then
+        DEPLOY_PIN_STATE=unreadable
+        return 0
     fi
-    return 1
+    [ -n "$value" ] || return 0
+    if [[ $value =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
+        DEPLOY_PIN="$value" DEPLOY_PIN_STATE=set
+    else
+        DEPLOY_PIN_STATE=ambiguous
+    fi
 }
 
-_deploy_opens_multiline() {
-    # _deploy_opens_multiline <value text>: prints the quote character when the value opens a quoted value that does
-    # not close on this line.
-    local v="${1#"${1%%[![:space:]]*}"}" dq_closed='^"([^"\\]|\\.)*"'
-    case "$v" in
-        \'*) [[ ${v:1} == *\'* ]] || printf "'" ;;
-        \"*) [[ $v =~ $dq_closed ]] || printf '"' ;;
-    esac
-}
-
-deploy_pin_scan() {
-    # deploy_pin_scan <content> [<tag>]: read the pin in the env-file content given (held in memory, never copied
-    # to a file). Sets DEPLOY_PIN_STATE: "set" (DEPLOY_PIN is the tag; repeated assignments agree), "missing" (no
-    # assignment) or "ambiguous" (assignments disagree, an empty one among them, or one cannot be read);
-    # DEPLOY_PIN_UNSUPPORTED=1 when a quoted value never closes (nothing may then be rewritten); DEPLOY_PIN_REST,
-    # every other line in order, each ending in a newline; and with <tag>, DEPLOY_PIN_WITH: the content with the
-    # first assignment replaced by BIOAF_IMAGE_TAG=<tag> in place, later ones removed, appended when there is none.
-    local rest="$1" tag="${2:-}" line nl placed=false quote="" open values=0 bom=$'\xef\xbb\xbf'
-    local assignment='^[[:space:]]*(export[[:space:]]+)?BIOAF_IMAGE_TAG[[:space:]]*=(.*)$'
-    local other='^[[:space:]]*(export[[:space:]]+)?[A-Za-z_][A-Za-z0-9_.]*[[:space:]]*=(.*)$'
-    local dq_close='^([^"\\]|\\.)*"[[:space:]]*(#.*)?$'
-    DEPLOY_PIN="" DEPLOY_PIN_STATE=missing DEPLOY_PIN_REST="" DEPLOY_PIN_WITH="" DEPLOY_PIN_UNSUPPORTED=0
+deploy_pin_propose() {
+    # deploy_pin_propose <content> <tag>: a candidate for docker/.env that pins <tag> (DEPLOY_PIN_PROPOSED): the content
+    # with its first line "BIOAF_IMAGE_TAG=..." (or "export BIOAF_IMAGE_TAG=...") replaced in place, later such lines
+    # removed, and the line appended when there is none; a leading byte order mark is kept. Only a proposal, made in
+    # memory: the writer publishes it only once Compose reads it as the same settings with <tag> pinned, since such a
+    # line may sit inside a quoted value, or the pin may use a form this does not edit.
+    local rest="$1" tag="$2" line nl placed=false bom=$'\xef\xbb\xbf'
+    DEPLOY_PIN_PROPOSED=""
     if [[ $rest == "$bom"* ]]; then
         rest="${rest#"$bom"}"
-        DEPLOY_PIN_WITH="$bom"
+        DEPLOY_PIN_PROPOSED="$bom"
     fi
     while [ -n "$rest" ]; do
         if [[ $rest == *$'\n'* ]]; then
@@ -93,72 +105,17 @@ deploy_pin_scan() {
         else
             line="$rest" rest="" nl=""
         fi
-        if [ -n "$quote" ]; then
-            # Inside a quoted value that spans lines: part of that value.
-            if { [ "$quote" = "'" ] && [[ $line == *"'"* ]] && [[ ${line#*\'} =~ ^[[:space:]]*(#.*)?$ ]]; } \
-                || { [ "$quote" = '"' ] && [[ $line =~ $dq_close ]]; }; then
-                quote=""
-            fi
-            DEPLOY_PIN_REST+="$line"$'\n'
-            DEPLOY_PIN_WITH+="$line$nl"
-            continue
+        if [[ $line =~ ^(export[[:space:]]+)?BIOAF_IMAGE_TAG= ]]; then
+            [ "$placed" = true ] || DEPLOY_PIN_PROPOSED+="BIOAF_IMAGE_TAG=$tag"$'\n'
+            placed=true
+        else
+            DEPLOY_PIN_PROPOSED+="$line$nl"
         fi
-        if [[ $line =~ $assignment ]]; then
-            open=$(_deploy_opens_multiline "${BASH_REMATCH[2]}")
-            values=$((values + 1))
-            if [ -n "$open" ] || ! _deploy_pin_value "${BASH_REMATCH[2]}"; then
-                DEPLOY_PIN_STATE=ambiguous
-                quote="$open"
-            elif [ "$DEPLOY_PIN_STATE" != ambiguous ]; then
-                if [ "$values" = 1 ]; then
-                    DEPLOY_PIN="$_DEPLOY_PIN_VALUE" DEPLOY_PIN_STATE=set
-                elif [ "$DEPLOY_PIN" != "$_DEPLOY_PIN_VALUE" ]; then
-                    DEPLOY_PIN_STATE=ambiguous
-                fi
-            fi
-            if [ -n "$tag" ] && [ "$placed" = false ]; then
-                DEPLOY_PIN_WITH+="BIOAF_IMAGE_TAG=$tag"$'\n'
-                placed=true
-            fi
-            continue
-        fi
-        if [[ $line =~ $other ]]; then
-            quote=$(_deploy_opens_multiline "${BASH_REMATCH[2]}")
-        fi
-        DEPLOY_PIN_REST+="$line"$'\n'
-        DEPLOY_PIN_WITH+="$line$nl"
     done
-    if [ -n "$quote" ]; then
-        # shellcheck disable=SC2034  # read by ./bioaf's _write_image_pin
-        DEPLOY_PIN_UNSUPPORTED=1
-        DEPLOY_PIN_STATE=ambiguous
+    if [ "$placed" = false ]; then
+        [ -z "${DEPLOY_PIN_PROPOSED#"$bom"}" ] || [[ $DEPLOY_PIN_PROPOSED == *$'\n' ]] || DEPLOY_PIN_PROPOSED+=$'\n'
+        DEPLOY_PIN_PROPOSED+="BIOAF_IMAGE_TAG=$tag"$'\n'
     fi
-    # One empty assignment alone runs "latest", like no pin.
-    if [ "$DEPLOY_PIN_STATE" = set ] && [ -z "$DEPLOY_PIN" ]; then DEPLOY_PIN_STATE=missing; fi
-    [ "$DEPLOY_PIN_STATE" = set ] || DEPLOY_PIN=""
-    if [ -n "$tag" ] && [ "$placed" = false ]; then
-        [ -z "${DEPLOY_PIN_WITH#"$bom"}" ] || [[ $DEPLOY_PIN_WITH == *$'\n' ]] || DEPLOY_PIN_WITH+=$'\n'
-        DEPLOY_PIN_WITH+="BIOAF_IMAGE_TAG=$tag"$'\n'
-    fi
-    return 0
-}
-
-deploy_read_pin() {
-    # deploy_read_pin: the pin docker/.env holds now, read once (ENV_FILE, else $SCRIPT_DIR/docker/.env). Sets
-    # DEPLOY_PIN_STATE as deploy_pin_scan does, or "unreadable" when the file exists and could not be read, and
-    # DEPLOY_PIN_CONTENT to what was read. Never fails, so callers under errexit can ask.
-    local file="${ENV_FILE:-$SCRIPT_DIR/docker/.env}" content
-    DEPLOY_PIN_CONTENT=""
-    if [ ! -e "$file" ]; then
-        deploy_pin_scan ""
-        return 0
-    fi
-    if ! content=$(cat "$file" 2>/dev/null && printf x); then
-        DEPLOY_PIN="" DEPLOY_PIN_STATE=unreadable DEPLOY_PIN_REST="" DEPLOY_PIN_WITH=""
-        return 0
-    fi
-    DEPLOY_PIN_CONTENT="${content%x}"
-    deploy_pin_scan "$DEPLOY_PIN_CONTENT"
 }
 DEPLOY_LOCK_WAIT="${BIOAF_DEPLOY_LOCK_WAIT:-0}"   # seconds to wait for another operation; 0 refuses at once
 DEPLOY_SERVICES="backend frontend"

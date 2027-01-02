@@ -53,6 +53,10 @@ setup() {
         *"ps -q --status running "*) [ -z "${FAKE_PS_FAIL:-}" ] || exit 1; args="$*"; svc="${args##* }"; [[ " ${FAKE_STILL_RUNNING:-} " == *" $svc "* ]] && echo "cid-$svc" || true ;;
         *) : ;;
     esac'
+    # Owner-approved change (review round 18, findings 3 and 5): the pin is Compose's own reading of docker/.env
+    # (deploy_env_probe), which the docker stub passes to the real Docker CLI.
+    { head -n 1 "$STUBS/docker"; printf 'case "$*" in *"-p bioaf-env-probe "*) exec env DOCKER_CONFIG="%s" "%s" "$@" ;; esac\n' "${DOCKER_CONFIG:-$HOME/.docker}" "$(command -v docker)"; tail -n +2 "$STUBS/docker"; } > "$STUBS/docker.new"
+    mv "$STUBS/docker.new" "$STUBS/docker"; chmod +x "$STUBS/docker"
     printf '%s\n' '{"ServerVersion":"29.1.2","Driver":"overlayfs","DriverStatus":[["driver-type","io.containerd.snapshotter.v1"]],"DockerRootDir":"/var/lib/docker"}' > "$FAKE_STATE/docker-info"
     stub do-release-upgrade 'echo "upgrading" >> "$FAKE_STATE/upgrade.log"; [ "${FAKE_UPGRADE_SLEEP:-0}" = 0 ] || sleep "$FAKE_UPGRADE_SLEEP"; [ -z "${FAKE_UPGRADE_PROMPT:-}" ] || echo "Configuration file /etc/ssh/sshd_config ==> Modified (by you or by a script) since installation." ; exit "${FAKE_UPGRADE_STATUS:-0}"'
 
