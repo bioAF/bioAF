@@ -351,3 +351,61 @@ SCRIPT
         fi
     done
 }
+
+# Review round 13, finding 5: the persisted owner decides the outcome; a changed snapshot is never restored; a
+# partial restoration is reported once, as such, and keeps its snapshots.
+@test "a handoff reports the owner it persisted and restores only verified snapshots" {
+    for failure in not-written lost-ack incomplete-restore changed-snapshot; do
+        tmp="$(mktemp -d)"
+        cat > "$tmp/script.sh" <<'SCRIPT'
+
+source "$(dirname "$1")/managed_file.sh"
+source "$1"
+review_failure="$2"
+red() { printf '%s\n' "$*"; }
+export TMPDIR="$PWD"
+host_python_require() { return 0; }
+deploy_state_dir() { echo "$PWD/state"; }
+host_os_publish_status() { return 0; }
+_host_policy_targets() {
+    local item
+    for item in first middle last; do printf '%s\t%s/template\t%s/%s\tcheck\n' "$item" "$PWD" "$PWD" "$item"; done
+}
+sudo() {
+    [ "$1" != "-n" ] || shift
+    if [ "$review_failure" = incomplete-restore ] && [ "$1" = cp ] && [ "$3" = "$PWD/middle" ]; then return 1; fi
+    case "$1" in true|test|rm|cat|cmp|head|tail|grep|cp|chmod) command "$@" ;; *) return 1 ;; esac
+}
+echo enabled > template
+for f in first middle last; do managed_file_render "$f/v1" template > "$f"; cp "$f" "original-$f"; done
+_host_state set-owner bioaf || exit 2
+host_os_set_owner() {
+    if [ "$1" = organization ]; then
+        echo "$HOST_POLICY_RELEASE_WORK" > work-path
+        if [ "$review_failure" = lost-ack ]; then _host_state set-owner organization || exit 3; fi
+        if [ "$review_failure" = changed-snapshot ]; then echo invalid > "$HOST_POLICY_RELEASE_WORK/snapshot.2"; fi
+        return 1
+    fi
+    _host_state set-owner "$1"
+}
+rc=0
+host_updates_by organization || rc=$?
+echo "result $rc"
+_host_state get-owner > resulting-owner
+SCRIPT
+        run bash -c 'cd "$1" && bash script.sh "$2" "$3"' _ "$tmp" "$BATS_TEST_DIRNAME/../../installer/host_os.sh" "$failure"
+        owner="$(cat "$tmp/resulting-owner")"
+        present=""; for f in first middle last; do [ -e "$tmp/$f" ] && present="$present $f"; done
+        if [ "$owner" = organization ]; then
+            [ -z "$present" ] || { echo "$failure: $present $output"; false; }
+        else
+            [ "$owner" = bioaf ] && [[ "$output" != *"result 0"* ]] || { echo "$failure: $owner $output"; false; }
+            for f in first middle last; do
+                [ ! -e "$tmp/$f" ] || cmp -s "$tmp/$f" "$tmp/original-$f" || { echo "$failure: $f differs"; false; }
+            done
+            if [ "$present" != " first middle last" ]; then
+                [[ "$output" != *"settings were put back"* && "$output" == *"could not be restored"* ]] || { echo "$failure: $output"; false; }
+            fi
+        fi
+    done
+}

@@ -308,7 +308,7 @@ ops_agent_container_collection() {
     # container logs is not decided here, so only an absent or comment-only config, or one the
     # operator marked, counts as none.
     # Presence and content from the shared observation (review round 10, finding 1): only a confirmed absence is none.
-    local dir config snap
+    local dir snap
     dir=$(dirname "$OPS_AGENT_CONFIG")
     case "$(MF_PRIV=sudo _mf_presence "$dir")" in
         absent) echo none; return ;;
@@ -321,15 +321,39 @@ ops_agent_container_collection() {
         unknown) rm -f "$snap"; echo unknown; return ;;
         legacy) rm -f "$snap"; echo overlap; return ;;
     esac
-    # The snapshot is read back checked: a read that fails is unknown, never an empty (comment-only) config.
-    config=$(cat "$snap") || { rm -f "$snap"; echo unknown; return; }
+    # One checked classification of the snapshot (review round 13, finding 2), shared with the package install.
+    local kind
+    kind=$(_ops_agent_config_kind "$snap")
     rm -f "$snap"
-    if printf '%s\n' "$config" | grep -q '^# bioaf-managed: ops-agent-config/'; then
-        echo overlap; return
-    fi
-    if printf '%s\n' "$config" | grep -qxF "$OPS_AGENT_NO_CONTAINER_LOGS_MARKER"; then echo none; return; fi
-    if ! printf '%s\n' "$config" | grep -qvE '^[[:space:]]*(#.*)?$'; then echo none; return; fi
-    echo unknown
+    case "$kind" in
+        managed) echo overlap ;;
+        no-container-logs | comments) echo none ;;
+        *) echo unknown ;;
+    esac
+}
+
+_grep_status() {
+    # _grep_status <grep arguments>: grep's own exit status (0 a match, 1 none, anything else an error), printed.
+    local rc=0
+    grep "$@" || rc=$?
+    echo "$rc"
+}
+
+_ops_agent_config_kind() {
+    # _ops_agent_config_kind <snapshot>: what one Ops Agent config snapshot is, read directly from the file with each
+    # check's status checked (no pipelines, so an early match can never turn into a failure or the reverse; review
+    # round 13, finding 2): managed (a bioAF config of any version), operator (marked operator-managed),
+    # no-container-logs (the operator's marker that it reads none), comments (comment-only, which is what the
+    # package installs), settings (anything else), or unknown (a check that did not complete).
+    local snap="$1" status
+    status=$(_grep_status -q '^# bioaf-managed: ops-agent-config/' "$snap")
+    case "$status" in 0) echo managed; return ;; 1) ;; *) echo unknown; return ;; esac
+    status=$(_grep_status -qx '# bioaf-managed: operator' "$snap")
+    case "$status" in 0) echo operator; return ;; 1) ;; *) echo unknown; return ;; esac
+    status=$(_grep_status -qxF "$OPS_AGENT_NO_CONTAINER_LOGS_MARKER" "$snap")
+    case "$status" in 0) echo no-container-logs; return ;; 1) ;; *) echo unknown; return ;; esac
+    status=$(_grep_status -qvE '^[[:space:]]*(#.*)?$' "$snap")
+    case "$status" in 0) echo settings ;; 1) echo comments ;; *) echo unknown ;; esac
 }
 
 log_collector_container_collection() {
@@ -515,15 +539,27 @@ _reconcile_gce_collection() {
             local snap identity
             snap=$( (umask 077; mktemp) ) || return 1
             identity=$(MF_PRIV=sudo _mf_observe "$OPS_AGENT_CONFIG" "$snap")
+            local kind="" keep n=0
             case "$identity" in
                 absent) ;;
-                unreadable) rm -f "$snap"; red "Could not read $OPS_AGENT_CONFIG after installing the Ops Agent, so nothing was changed."; return 1 ;;
-                *)
-                    if ! grep -qvE '^[[:space:]]*(#.*)?$' "$snap" && ! grep -qx '# bioaf-managed: operator' "$snap"; then
-                        sudo mv "$OPS_AGENT_CONFIG" "$OPS_AGENT_CONFIG.package-default" || { rm -f "$snap"; return 1; }
-                    fi ;;
+                unreadable) kind=unknown ;;
+                *) kind=$(_ops_agent_config_kind "$snap") ;;
             esac
             rm -f "$snap"
+            case "$kind" in
+                "" | operator | no-container-logs | settings | managed) ;;
+                comments)
+                    # Set aside without replacing anything kept earlier (review round 13, finding 2): the first free
+                    # .package-default name, confirmed absent.
+                    keep="$OPS_AGENT_CONFIG.package-default"
+                    while [ "$(MF_PRIV=sudo _mf_presence "$keep")" != absent ]; do
+                        n=$((n + 1))
+                        [ "$n" -le 20 ] || { red "No free name to keep the package's $OPS_AGENT_CONFIG aside; nothing was changed."; return 1; }
+                        keep="$OPS_AGENT_CONFIG.package-default.$n"
+                    done
+                    sudo mv "$OPS_AGENT_CONFIG" "$keep" || return 1 ;;
+                *) red "Could not read $OPS_AGENT_CONFIG after installing the Ops Agent, so nothing was changed."; return 1 ;;
+            esac
         fi
     fi
     rendered=$(mktemp)
@@ -665,15 +701,13 @@ ensure_cloud_logging() {
     # already reads container logs. Elsewhere do nothing. Fails (non-zero) when the host or the route cannot be
     # verified, a config could not be brought to this release (a custom file, a rejected candidate, a collector
     # that did not come back, after which the previous config is restored), or collection would overlap. Never
-    # disables another collector. Reconciles once per operation: a child process of the bioaf that decided (the
-    # update's install.sh hook and its keyring preparation) adopts that decision (_adopt_log_route; review round 12,
-    # finding 1) instead of resolving and reconciling again.
+    # disables another collector. Reconciles once per process; an update keeps its keyring preparation inside its
+    # own process (review round 13, finding 1), so one verified route serves the whole operation.
     [ -n "$HOST_LOG_COLLECTION" ] && return 0
-    _adopt_log_route && return 0
     local mode cloud installation detail="${OPS_AGENT_DETAIL_DIR:-$SCRIPT_DIR/host-only}" collection
     mode=$(host_log_collection_mode) || return 1
     case "$mode" in
-        none) _decide_log_route none; return 0 ;;
+        none) HOST_LOG_COLLECTION=none; return 0 ;;
         direct\ *)
             # One centralized path (plan 22, D1): the backend ships its own records, so the host must not also
             # collect its stdout.
@@ -682,7 +716,7 @@ ensure_cloud_logging() {
                 *) collection=$(log_collector_container_collection) ;;
             esac
             case "$collection" in
-                none) _decide_log_route direct; return 0 ;;
+                none) HOST_LOG_COLLECTION=direct; return 0 ;;
                 overlap)
                     red "BIOAF_LOG_DELIVERY=direct, but a collector on this host also collects container logs, so every backend record would be ingested twice."
                     red "Use BIOAF_LOG_DELIVERY=stdout, or remove container collection from that collector (see the deployment guide)." ;;
@@ -741,42 +775,7 @@ ensure_cloud_logging() {
         gce) _reconcile_gce_collection "$installation" "$detail" || return 1 ;;
         ec2) _reconcile_ec2_collection "$installation" "$detail" || return 1 ;;
     esac
-    _decide_log_route "$mode"
-}
-
-_decide_log_route() {
-    # _decide_log_route <route>: this operation's one host log route (none, direct, or "<cloud> <installation>"),
-    # recorded for this process and exported for its children with the deciding process's id (review round 12,
-    # finding 1).
-    HOST_LOG_COLLECTION="$1"
-    export BIOAF_LOG_ROUTE_DECISION="$$|$1"
-}
-
-_adopt_log_route() {
-    # Adopt the route an ancestor bioaf decided for this operation: the same route, installation label and Compose
-    # logging override, with no identity lookup and no reconciliation. Only a decision whose process is one of this
-    # process's ancestors counts; a stale or hand-set BIOAF_LOG_ROUTE_DECISION is ignored (the route is resolved).
-    local decision="${BIOAF_LOG_ROUTE_DECISION:-}" owner route pid hops=0
-    [ -n "$decision" ] || return 1
-    owner="${decision%%|*}"; route="${decision#*|}"
-    [[ "$owner" =~ ^[0-9]+$ ]] && [ "$owner" != "$$" ] || return 1
-    pid=$$
-    while [ "$hops" -lt 16 ]; do
-        pid=$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ') || return 1
-        [[ "$pid" =~ ^[0-9]+$ ]] && [ "$pid" -gt 1 ] || return 1
-        [ "$pid" = "$owner" ] && break
-        hops=$((hops + 1))
-    done
-    [ "$pid" = "$owner" ] || return 1
-    case "$route" in
-        none | direct) ;;
-        gce\ * | ec2\ *)
-            [ "${BIOAF_LOG_INSTALLATION:-}" = "${route#* }" ] || return 1
-            COMPOSE_LOGGING_FILE="$SCRIPT_DIR/docker/docker-compose.logging-${route%% *}.yml"
-            compose_commands ;;
-        *) return 1 ;;
-    esac
-    HOST_LOG_COLLECTION="$route"
+    HOST_LOG_COLLECTION="$mode"
 }
 
 compose_up() {
@@ -791,13 +790,37 @@ compose_up() {
     fi
     # On a managed route every container that exists before the start is listed first, stopped ones included, so the
     # check afterwards knows which ones this start created or recreated (review rounds 9 to 12).
-    local existing=""
+    # Without --no-recreate only the containers already running are exempt: a stopped one that resumes under its
+    # old id is checked like a new one (review round 13, finding 6). With --no-recreate (keyring preparation) every
+    # existing container, running or stopped, is kept as it was and is exempt.
+    local existing="" arg listing=()
+    for arg in "$@"; do [ "$arg" = --no-recreate ] && listing=(--all); done
     if _managed_route; then
-        existing=$(_project_containers --all) || return 1
+        existing=$(_project_containers ${listing[@]+"${listing[@]}"}) || return 1
         existing=" $(printf '%s' "$existing" | tr '\n' ' ') "  # one id per word; never empty
     fi
     $DC up "$@" || return
     verify_container_logging "$existing" "$@"
+}
+
+_delivery_matches_route() {
+    # Whether BIOAF_LOG_DELIVERY, as Compose renders it now (with any BIOAF_IMAGE_TAG in the environment), is the
+    # delivery this process's verified route was decided for: stdout on a managed route, direct on a direct one. A
+    # local host (none) or a process that has not decided a route has nothing to compare.
+    local expected actual
+    case "$HOST_LOG_COLLECTION" in
+        direct) expected=direct ;;
+        gce\ * | ec2\ *) expected=stdout ;;
+        *) return 0 ;;
+    esac
+    if ! actual=$(effective_log_delivery 2>/dev/null); then
+        red "Could not read the Compose configuration to confirm BIOAF_LOG_DELIVERY; nothing was changed." >&2
+        return 1
+    fi
+    if [ "$actual" != "$expected" ]; then
+        red "BIOAF_LOG_DELIVERY now resolves to '${actual}', but this operation verified the host log route for '${expected}'; nothing was changed. Keep the setting independent of the image tag, then retry." >&2
+        return 1
+    fi
 }
 
 _managed_route() {
@@ -818,7 +841,7 @@ _project_containers() {
 }
 
 verify_container_logging() {
-    # verify_container_logging <ids that existed before> <up arguments>: on a managed route, every container this
+    # verify_container_logging <ids exempt> <up arguments>: on a managed route, every container this
     # start can have brought up uses the policy's logging driver, this installation's label and the admitted
     # project. That is every container it created or recreated (not among the ids that existed before: a named
     # service's dependencies included; round 11, finding 6), plus the services named unless --no-recreate kept
@@ -1556,30 +1579,39 @@ refuse_during_host_maintenance() {
     return 1
 }
 
-cmd_start() {
-    host_python_require || exit 1
-    lifecycle_lock started || exit 1
-    refuse_during_key_recovery || exit 1
-    refuse_during_host_maintenance started || exit 1
+lifecycle_preconditions() {
+    # lifecycle_preconditions <verb>: the one set of checks every command that can stop, replace or recreate bioAF's
+    # services passes first (start, restart, reset-db, recreate; review round 13, finding 4), before anything is
+    # stopped, dropped, pinned or started: host python3, the deployment lock, no key recovery or host maintenance in
+    # progress, no release left unknown by an interrupted update, and a verified host log route. Intentional
+    # recovery commands (recover-encryption-keys, release-stale-update-gate) keep their own paths.
+    host_python_require || return 1
+    lifecycle_lock "$1" || return 1
+    refuse_during_key_recovery || return 1
+    refuse_during_host_maintenance "$1" || return 1
     if [ -e "$(release_unknown_marker)" ]; then
-        # An interrupted update resumed a backend whose release could not be read; starting with the
-        # pinned release could replace it, and any older work node keys it holds, without the update gate.
-        red "ERROR: After an interrupted update bioAF could not tell which release to keep, so nothing was started."
+        # An interrupted update resumed a backend whose release could not be read; replacing it with the pinned
+        # release could drop it, and any older work node keys it holds, without the update gate.
+        red "ERROR: After an interrupted update bioAF could not tell which release to keep, so nothing was $1."
         red "Contact support. They remove $(release_unknown_marker) once the release is confirmed."
-        exit 1
+        return 1
     fi
+    if ! ensure_cloud_logging; then
+        red "ERROR: Could not configure host log collection; nothing was $1."
+        return 1
+    fi
+}
+
+cmd_start() {
+    lifecycle_preconditions started || exit 1
     bold "=== Starting Services ==="
     # Use whatever version is pinned in docker/.env. Never derive the image
     # tag from the worktree -- a `git pull` followed by `bioaf restart` must
     # not silently switch versions. Bootstrap the pin from the running
     # container (or disk, as a last resort) for legacy installs.
-    # The managed collector must admit and project the services' output before they start (GCE and EC2), and the
-    # route is validated before anything is written, the image pin included (review round 11, finding 1).
-    if ! ensure_cloud_logging; then
-        red "ERROR: Could not configure host log collection; services were not started."
-        exit 1
-    fi
-    ensure_pinned_image_tag
+    # The managed collector admits and projects the services' output before they start (GCE and EC2): the route was
+    # validated by lifecycle_preconditions before anything is written, the image pin included (round 11, finding 1).
+    ensure_pinned_image_tag || exit 1
     ensure_backups_dir
     ensure_update_gate_dir
 
@@ -1686,7 +1718,6 @@ cmd_recreate() {
     # else, through compose_up, so they get this host's logging override, installation label and the check that
     # follows (review round 12, finding 6). The recovery steps in the deployment guide use it instead of plain
     # docker compose, which would start them without the managed collection.
-    host_python_require || exit 1
     [ "$#" -gt 0 ] || { red "Name the services to recreate (db, backend, notebook-gateway, frontend, nginx)."; exit 1; }
     local svc
     for svc in "$@"; do
@@ -1694,26 +1725,13 @@ cmd_recreate() {
             *) red "Unknown service '$svc'; use db, backend, notebook-gateway, frontend or nginx."; exit 1 ;;
         esac
     done
-    lifecycle_lock recreated || exit 1
-    refuse_during_key_recovery || exit 1
-    refuse_during_host_maintenance changed || exit 1
-    if ! ensure_cloud_logging; then
-        red "ERROR: Could not configure host log collection; nothing was recreated."
-        exit 1
-    fi
+    lifecycle_preconditions recreated || exit 1
     compose_up -d --no-deps --force-recreate "$@" || exit 1
 }
 
 cmd_restart() {
-    host_python_require || exit 1
-    lifecycle_lock restarted || exit 1
-    refuse_during_key_recovery || exit 1
-    refuse_during_host_maintenance restarted || exit 1
-    # Validate and reconcile host log collection before anything stops (cmd_start reuses the result).
-    if ! ensure_cloud_logging; then
-        red "ERROR: Could not configure host log collection; nothing was stopped."
-        exit 1
-    fi
+    # Every precondition of start holds before anything stops (cmd_start reuses the lock and the route).
+    lifecycle_preconditions restarted || exit 1
     cmd_stop
     echo ""
     cmd_start
@@ -2141,6 +2159,14 @@ pin_image_tag() {
         red "ERROR: pin_image_tag requires a tag argument"
         return 1
     fi
+    # The pin is committed only when the configuration it produces still resolves to the verified host log route
+    # (review round 13, finding 3): BIOAF_LOG_DELIVERY is rendered with the tag being pinned, so a setting that
+    # depends on the tag cannot switch the route after verification. Restoring the pin of a backend that is still
+    # running (BIOAF_PIN_RESTORE=1) returns to what already runs and is not re-judged.
+    if [ "${BIOAF_PIN_RESTORE:-0}" != 1 ] && ! BIOAF_IMAGE_TAG="$tag" _delivery_matches_route; then
+        red "The image pin $tag was not written: with it, the log delivery would no longer match the verified route."
+        return 1
+    fi
 
     [ -f "$ENV_FILE" ] || touch "$ENV_FILE"
 
@@ -2427,7 +2453,7 @@ print(ok(d.get("from_version")) or "-", ok(d.get("to_version")) or "-")
                     keep="v${_update_from}"
                 fi
                 if [ -n "$keep" ]; then
-                    pin_image_tag "$keep" >/dev/null 2>&1
+                    BIOAF_PIN_RESTORE=1 pin_image_tag "$keep" >/dev/null 2>&1
                     _update_from="${keep#v}"
                     message="$STALE_GATE_MESSAGE"
                 else
@@ -2694,6 +2720,12 @@ cmd_update() {
         # stop it for the one-time preparation an older updater gets.
         BIOAF_UPDATE_GATE=caller BIOAF_HOST_LOG_COLLECTION=caller-v2 bash "$SCRIPT_DIR/install.sh" ensure-encryption-key || \
             update_failed ensure_encryption_key "encryption key bootstrap failed"
+        # The keyring is projected with the target's backend-init inside this operation (review round 13, finding 1):
+        # a subshell of this process, so the host log route and installation verified above are the ones it uses
+        # (no second lookup or reconciliation), and its target image tag stays scoped to it. The install.sh hook
+        # leaves this to a caller-v2 updater.
+        ( cmd_prepare_backend_init "v${target_version}" ) || \
+            update_failed ensure_encryption_key "The keyring could not be prepared for v${target_version} (above); nothing was replaced."
 
         # Pull pre-built images while old containers are still running,
         # so the only downtime is the restart + migrate window. The target tag is scoped to the
@@ -2859,16 +2891,9 @@ cmd_reset_db() {
         exit 0
     fi
 
-    # The same lifecycle preconditions as start, before anything is stopped, dropped or recreated (review round 11,
-    # finding 1): the deployment lock, no maintenance in progress, and a host log route that admits the services.
-    host_python_require || exit 1
-    lifecycle_lock reset || exit 1
-    refuse_during_key_recovery || exit 1
-    refuse_during_host_maintenance changed || exit 1
-    if ! ensure_cloud_logging; then
-        red "ERROR: Could not configure host log collection; the database was not reset."
-        exit 1
-    fi
+    # The same lifecycle preconditions as start, before anything is stopped, dropped or recreated (review rounds 11
+    # and 13).
+    lifecycle_preconditions reset || exit 1
 
     echo "Stopping backend, notebook gateway and frontend..."
     $DC stop backend notebook-gateway frontend nginx 2>/dev/null || true

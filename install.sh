@@ -661,6 +661,10 @@ prepare_backend_init_for_update() {
     # During an update (every updater runs this hook after checking out the target and before its one-off
     # backend checks), project the keyring with the target's backend-init, so those checks and the new backend
     # read it. Outside an update this does nothing: ./bioaf start prepares before it starts services.
+    # This release's updater (caller-v2) prepares the keyring itself, inside its own verified operation, so the
+    # host log route and installation it verified are the ones preparation uses (review round 13, finding 1); an
+    # older updater still gets its preparation here.
+    [ "${BIOAF_HOST_LOG_COLLECTION:-}" = caller-v2 ] && return 0
     [ -f "$SCRIPT_DIR/bioaf" ] && [ -f "$SCRIPT_DIR/scripts/update_host_io.py" ] || return 0
     local fields status step target
     fields=$(python3 -I "$SCRIPT_DIR/scripts/update_host_io.py" read-status-fields "$SCRIPT_DIR" 2>/dev/null) || return 0

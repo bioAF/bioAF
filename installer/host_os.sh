@@ -351,8 +351,7 @@ host_os_policy_release() {
     done < "$work/removable"
     HOST_POLICY_RELEASE_WORK="$work"
     if [ "$status" -ne 0 ]; then
-        _host_policy_release_restore || true
-        _host_policy_release_done
+        if _host_policy_release_restore; then _host_policy_release_done; else _host_policy_release_done keep; fi
         return 1
     fi
     return 0
@@ -379,6 +378,12 @@ _host_policy_release_restore() {
                 red "$dest was replaced while updates were being handed over, so bioAF left the new file as it is."
                 status=1; continue ;;
         esac
+        # The snapshot must still be the bytes observed before anything is copied from it (review round 13, finding
+        # 5); a changed one is never put in place.
+        if [ "$(_mf_sha256 < "$snap" 2>/dev/null)" != "$observed" ]; then
+            red "The saved copy of $dest changed, so it was not restored; choose bioAF in Settings > Host Maintenance to write it again."
+            status=1; continue
+        fi
         if ! { sudo -n cp "$snap" "$dest" && sudo -n chmod 644 "$dest"; } 2>/dev/null \
             || [ "$(MF_PRIV="sudo -n" _mf_identity "$dest")" != "$observed" ]; then
             red "bioAF's update settings file $dest could not be restored; choose bioAF in Settings > Host Maintenance to write it again."
@@ -389,8 +394,35 @@ _host_policy_release_restore() {
 }
 
 _host_policy_release_done() {
-    [ -n "${HOST_POLICY_RELEASE_WORK:-}" ] && rm -rf "$HOST_POLICY_RELEASE_WORK"
+    # Discard the snapshots once the outcome is settled; with "keep", an unresolved restore keeps them as evidence and
+    # says where (review round 13, finding 5).
+    if [ "${1:-}" = keep ] && [ -n "${HOST_POLICY_RELEASE_WORK:-}" ]; then
+        yellow "The saved copies of bioAF's update settings are kept in $HOST_POLICY_RELEASE_WORK."
+    elif [ -n "${HOST_POLICY_RELEASE_WORK:-}" ]; then
+        rm -rf "$HOST_POLICY_RELEASE_WORK"
+    fi
     HOST_POLICY_RELEASE_WORK=""
+}
+
+_host_policy_release_undo() {
+    # The handoff did not complete: the persisted owner decides (review round 13, finding 5). An owner record that
+    # reads back as the organization stands (its write landed though its acknowledgement was lost), and bioAF's files
+    # stay removed; otherwise every removed file is restored and the verified outcome is reported once.
+    local persisted
+    persisted=$(_host_state get-owner 2>/dev/null) || persisted=unknown
+    if [ "$persisted" = organization ]; then
+        yellow "The new update owner was recorded though its confirmation was lost; the organization now manages updates."
+        _host_policy_release_done
+        return 0
+    fi
+    if _host_policy_release_restore; then
+        red "The new update owner could not be recorded, so bioAF's update settings were put back."
+        _host_policy_release_done
+    else
+        red "The new update owner could not be recorded, and some of bioAF's update settings could not be restored (above)."
+        _host_policy_release_done keep
+    fi
+    return 1
 }
 
 host_updates_by() {
@@ -403,12 +435,11 @@ host_updates_by() {
         if host_os_policy_release; then
             # The new owner is recorded only with bioAF's files gone; if it cannot be, they are put back and bioAF
             # stays the owner (review round 11, finding 5).
-            if ! host_os_set_owner organization; then
-                red "The new update owner could not be recorded, so bioAF's update settings were put back."
-                _host_policy_release_restore || true
-                status=1
+            if host_os_set_owner organization; then
+                _host_policy_release_done
+            else
+                _host_policy_release_undo || status=1
             fi
-            _host_policy_release_done
         else
             status=1
         fi
