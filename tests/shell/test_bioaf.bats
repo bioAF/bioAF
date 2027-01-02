@@ -1040,7 +1040,8 @@ f = open(sys.argv[1], "a"); fcntl.flock(f, fcntl.LOCK_EX); open(sys.argv[2], "w"
     grep -q '^check ' "$tmp/log"
     ! grep -qE '^(wait_for_db|schema_upgrade)' "$tmp/log"
     [[ "$output" == *"BIOAF_COMPUTE_MODE"* ]]
-    [[ "$output" == *"up -d backend"* ]]
+    # Owner-approved change (review round 12, finding 6): the backend is recreated through ./bioaf (managed logging).
+    [[ "$output" == *"./bioaf recreate backend"* ]]
     [[ "$output" != *"Database upgrade failed"* ]]
     [ ! -e "$tmp/update-status/current.json" ]
 }
@@ -1164,19 +1165,24 @@ HARNESS
     # The agent package writes its own default config.yaml. bioAF installed the agent in this run, so
     # that file is the package's, not the operator's: it is kept aside and the parser config installed.
     tmp="$(mktemp -d)"; cloud_env "$tmp"
+    # Owner-approved change (review round 12, finding 4): the download honors -o (bioAF downloads into a private
+    # directory), and the package writes the default google-cloud-ops-agent 2.76.0 ships: comments only.
     cat > "$tmp/bin/curl" <<STUB
 #!/bin/sh
 echo "curl \$*" >> "\$FAKE_LOG"
-cat > add-google-cloud-ops-agent-repo.sh <<'INSTALL'
+out=add-google-cloud-ops-agent-repo.sh
+while [ "\$#" -gt 0 ]; do [ "\$1" = -o ] && out="\$2"; shift; done
+cat > "\$out" <<'INSTALL'
 cp '$tmp/engine' '$tmp/installed-engine'
-printf 'logging:\\n  receivers:\\n    syslog: {type: files, include_paths: [/var/log/messages, /var/log/syslog]}\\n' > '$tmp/etc/config.yaml'
+printf '# Copyright 2020 Google LLC\\n\\n# <== Enter custom agent configurations in this file.\\n# See https://cloud.google.com/stackdriver/docs/solutions/agents/ops-agent/configuration\\n# for more details.\\n' > '$tmp/etc/config.yaml'
 INSTALL
 STUB
     chmod +x "$tmp/bin/curl"
     run env FAKE_LOG="$tmp/log" bash -c "cd '$tmp' && source '$tmp/cloud.sh'; OPS_AGENT_ENGINE='$tmp/installed-engine'; ensure_cloud_logging" </dev/null
-    [ "$status" -eq 0 ]
+    [ "$status" -eq 0 ] || { echo "$output"; false; }
     head -1 "$tmp/etc/config.yaml" | grep -q '^# bioaf-managed: ops-agent-config/v3 sha256='
-    grep -q 'syslog' "$tmp/etc/config.yaml.package-default"
+    grep -q 'Enter custom agent configurations' "$tmp/etc/config.yaml.package-default"
+    [ ! -e "$tmp/add-google-cloud-ops-agent-repo.sh" ]
     grep -q '^systemctl restart google-cloud-ops-agent$' "$tmp/log"
 }
 
@@ -3168,7 +3174,7 @@ fake_compose() {
     echo "$*" >> calls
     case "$1" in
         # Like Compose, ps lists a stopped container only with --all (review round 10, finding 5).
-        ps) if [ "$mode" = prepare-stopped ] && [ ! -e running ] && [ "$2" != --all ]; then return 0; fi
+        ps) if [ "$mode" = prepare-stopped ] && [ ! -e running ] && [[ " $* " != *" --all "* ]]; then return 0; fi
             if [ -e db ]; then cat db; fi ;;
         up) touch running; if [ ! -e db ]; then echo created > db; fi ;;
         *) return 1 ;;
@@ -3605,6 +3611,265 @@ SCRIPT
         [ "$status" -ne 0 ] || { echo "$location direct: $output"; false; }
         ec2_run "$tmp"
         [ "$status" -ne 0 ] && [ ! -e "$tmp/etc/bioaf-log-collector/fluent-bit.conf" ] || { echo "$location stdout: $output"; false; }
+    done
+}
+
+# Review round 12, finding 2: the real generate-env keeps every setting it does not manage exactly as written, so a
+# refresh never changes the delivery route (or hides an invalid value) and never drops the image pin. Rendered by the
+# real Compose file through effective_log_delivery.
+@test "an environment refresh keeps the effective log delivery and the image pin" {
+    command -v docker >/dev/null && docker compose version >/dev/null 2>&1 || skip "docker compose renders the route"
+    for setting in unset direct "  DiReCt  " invalid pinned; do
+        tmp="$(mktemp -d)"
+        cat > "$tmp/script.sh" <<'SCRIPT'
+
+unset BIOAF_LOG_DELIVERY BIOAF_IMAGE_TAG BIOAF_COMPOSE_FILE BIOAF_ENV_FILE
+source "$1" >/dev/null
+review_setting="$2"
+mkdir -p docker backend/app/platform
+cp "$SCRIPT_DIR/install.sh" .
+cp "$SCRIPT_DIR/backend/app/platform/keyring_file.py" backend/app/platform/
+cp "$SCRIPT_DIR/docker/docker-compose.yml" docker/
+ENV_FILE="$PWD/docker/.env"
+COMPOSE_FILE="$PWD/docker/docker-compose.yml"
+compose_commands
+bash ./install.sh generate-env --non-interactive >/dev/null || exit 31
+case "$review_setting" in
+    unset) ;;
+    pinned) echo 'BIOAF_IMAGE_TAG=v2026.12.36' >> "$ENV_FILE" ;;
+    *) printf 'BIOAF_LOG_DELIVERY="%s"\n' "$review_setting" >> "$ENV_FILE" ;;
+esac
+before=$(effective_log_delivery) || exit 32
+bash ./install.sh generate-env --non-interactive >/dev/null || exit 33
+after=$(effective_log_delivery) || exit 34
+echo "$before $after"
+SCRIPT
+        run bash -c 'cd "$1" && bash script.sh "$2" "$3"' _ "$tmp" "$BIOAF_SCRIPT" "$setting"
+        case "$setting" in unset | pinned) expected=stdout ;; invalid) expected=invalid ;; *) expected=direct ;; esac
+        [ "$output" = "$expected $expected" ] || { echo "[$setting]: $output"; false; }
+        if [ "$setting" = pinned ]; then grep -qx 'BIOAF_IMAGE_TAG=v2026.12.36' "$tmp/docker/.env" || { cat "$tmp/docker/.env"; false; }; fi
+    done
+}
+
+# Review round 12, finding 4: the installer is downloaded privately, and only the package's own (comment-only)
+# default is set aside; a customized config that appears during the install is never moved.
+@test "the Ops Agent install never moves a customized config or touches a same-named file where it runs" {
+    for case in package-default custom-arrives unrelated-download; do
+        tmp="$(mktemp -d)"
+        cat > "$tmp/script.sh" <<'SCRIPT'
+
+source "$1" >/dev/null
+review_case="$2"
+OPS_AGENT_ENGINE="$PWD/missing-engine"
+OPS_AGENT_CONFIG="$PWD/config"
+: > calls
+if [ "$review_case" = unrelated-download ]; then echo existing-file > add-google-cloud-ops-agent-repo.sh; fi
+curl() {
+    echo download >> calls
+    if [ "$review_case" = download-failed ] || [ "$review_case" = unrelated-download ]; then return 22; fi
+    : > add-google-cloud-ops-agent-repo.sh
+}
+sudo() {
+    case "$1" in
+        bash)
+            echo installer >> calls
+            if [ "$review_case" = download-failed ]; then return 1; fi
+            if [ "$review_case" = operator-arrives ]; then
+                printf '# bioaf-managed: operator\n# local settings\n' > config
+            elif [ "$review_case" = custom-arrives ]; then
+                printf '# local settings\nlogging:\n  receivers:\n    localonly: {type: files, include_paths: [/var/log/team.log]}\n' > config
+            else
+                echo '# simulated package default' > config
+            fi
+            if [ "$review_case" = install-failed ]; then return 1; fi
+            return 0 ;;
+        test|cat|mkdir|chmod|cp|mv|rm|tee|touch|head|grep) command "$@" ;;
+        *) return 1 ;;
+    esac
+}
+ops_agent_validate() { echo validation >> calls; [ "$review_case" != download-failed ]; }
+ops_agent_activate() { echo activation >> calls; }
+ops_agent_healthy() { return 0; }
+rc=0
+_reconcile_gce_collection gcp-project-a "$PWD/detail" || rc=$?
+echo "result $rc"
+SCRIPT
+        run bash -c 'cd "$1" && bash script.sh "$2" "$3"' _ "$tmp" "$BIOAF_SCRIPT" "$case"
+        case "$case" in
+            package-default) [[ "$output" == *"result 0"* ]] && grep -q 'ops-agent-config/v3' "$tmp/config" ;;
+            custom-arrives) grep -q 'local settings' "$tmp/config" && ! grep -qx activation "$tmp/calls" && [ ! -e "$tmp/config.package-default" ] ;;
+            unrelated-download) [ "$(cat "$tmp/add-google-cloud-ops-agent-repo.sh")" = existing-file ] ;;
+        esac || { echo "$case: $output"; cat "$tmp/calls"; false; }
+    done
+}
+
+# Review round 12, finding 5: ./bioaf start brings services up in order; each start checks what it created,
+# recreated or named, so an older backend waiting for its own turn does not stop the database's start.
+@test "an ordered start finishes upgrading containers that still have the previous logging" {
+    for cloud in gce ec2; do
+        for state in current mixed; do
+            tmp="$(mktemp -d)"
+            installation=gcp-fixture; [ "$cloud" = ec2 ] && installation=aws-123456789012-us-west-1
+            python3 -I - "$BATS_TEST_DIRNAME/../../installer/host_log_policy.py" "$tmp" "$cloud" "$installation" <<'PY'
+import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location("policy", sys.argv[1]); policy = importlib.util.module_from_spec(spec)
+sys.modules["policy"] = policy; spec.loader.exec_module(policy)
+directory, cloud, installation = sys.argv[2:5]
+driver = policy.DRIVERS[cloud]
+for service in ("db", "backend", "notebook-gateway", "frontend", "nginx"):
+    labels = {policy.LABEL_INSTALLATION: installation, policy.LABEL_PROJECT: policy.PROJECT,
+              policy.LABEL_SERVICE: service, policy.LABEL_ONEOFF: "False"}
+    with open(f"{directory}/{service}.json", "w") as handle:
+        json.dump({"Id": service, "Name": "/" + service, "Config": {"Labels": labels},
+                   "HostConfig": {"LogConfig": {"Type": driver, "Config": policy.log_options(driver)}}}, handle)
+with open(f"{directory}/old.json", "w") as handle:
+    json.dump({"Id": "old", "Name": "/backend", "Config": {"Labels": {}},
+               "HostConfig": {"LogConfig": {"Type": "json-file", "Config": {}}}}, handle)
+PY
+            cat > "$tmp/script.sh" <<'SCRIPT'
+
+source "$1" >/dev/null
+review_route="$2"
+if [ "$3" = mixed ]; then echo old > backend; else echo backend > backend; fi
+ENV_FILE="$PWD/.env"
+echo BIOAF_IMAGE_TAG=v2.0.0 > "$ENV_FILE"
+host_python_require() { return 0; }
+lifecycle_lock() { return 0; }
+refuse_during_key_recovery() { return 0; }
+refuse_during_host_maintenance() { return 0; }
+release_unknown_marker() { echo "$PWD/no-marker"; }
+ensure_cloud_logging() { HOST_LOG_COLLECTION="$review_route"; DC=simulated_compose; }
+ensure_backups_dir() { return 0; }
+ensure_update_gate_dir() { return 0; }
+ensure_host_maintenance() { return 0; }
+ensure_update_agent() { return 0; }
+wait_for_db() { return 0; }
+prepare_backend_init() { return 0; }
+sleep() { return 0; }
+deploy_finish() { return 0; }
+reopen_work_node_launches() { return 0; }
+cmd_ssh_recovery_diagnostics() { return 0; }
+cmd_status() { return 0; }
+simulated_compose() {
+    local s selected=false
+    echo "$*" >> calls
+    case "$1" in
+        unpause) return 0 ;;
+        up) for s in db backend notebook-gateway frontend nginx; do
+                if [[ " $* " = *" $s "* ]]; then echo "$s" > "$s"; fi
+            done ;;
+        ps)
+            for s in db backend notebook-gateway frontend nginx; do
+                if [[ " $* " = *" $s "* ]]; then selected=true; fi
+            done
+            for s in db backend notebook-gateway frontend nginx; do
+                if [ -f "$s" ] && { [ "$selected" = false ] || [[ " $* " = *" $s "* ]]; }; then cat "$s"; fi
+            done ;;
+        *) return 1 ;;
+    esac
+}
+docker() {
+    echo "$*" >> calls
+    [ "$1" = inspect ] || return 1
+    shift
+    python3 -I -c 'import json,sys; print(json.dumps([json.load(open(x+".json")) for x in sys.argv[1:]]))' "$@"
+}
+set +e
+( set -e; cmd_start )
+echo "result $?"
+SCRIPT
+            run bash -c 'cd "$1" && bash script.sh "$2" "$3" "$4"' _ "$tmp" "$BIOAF_SCRIPT" "$cloud $installation" "$state"
+            [[ "$output" == *"result 0"* ]] && [ "$(cat "$tmp/backend")" = backend ] || { echo "$cloud $state: $output"; cat "$tmp/calls"; false; }
+            grep -qE '^inspect( .*)? backend( |$)' "$tmp/calls" || { cat "$tmp/calls"; false; }
+        done
+    done
+}
+
+# Review round 12, finding 6: recovery steps go through ./bioaf (compose_up), never plain docker compose, which
+# would start the services without the managed logging driver and installation label.
+@test "migration and recovery guidance recreate services through bioaf, with managed log collection" {
+    run bash -c "source '$BIOAF_SCRIPT' >/dev/null; check_backend_settings() { return 78; }; cmd_migrate" </dev/null
+    [[ "$output" == *"./bioaf recreate backend"* ]] && [[ "$output" != *"docker compose -f docker/docker-compose.yml"* ]] || { echo "$output"; false; }
+    ! grep -qE 'docker compose -f docker/docker-compose\.yml[^`]* up( |$)' "$BATS_TEST_DIRNAME/../../docs/deployment-guide.md"
+    # recreate takes the lifecycle lock, resolves the route and starts only what it names through compose_up.
+    tmp="$(mktemp -d)"
+    cat > "$tmp/script.sh" <<'SCRIPT'
+source "$1" >/dev/null
+host_python_require() { return 0; }
+lifecycle_lock() { echo lock >> calls; }
+refuse_during_key_recovery() { return 0; }
+refuse_during_host_maintenance() { return 0; }
+ensure_cloud_logging() { echo route >> calls; HOST_LOG_COLLECTION=none; }
+compose_up() { echo "compose_up $*" >> calls; }
+( cmd_recreate frontend-typo ) && echo accepted-typo
+cmd_recreate backend
+SCRIPT
+    run bash -c 'cd "$1" && bash script.sh "$2"' _ "$tmp" "$BIOAF_SCRIPT"
+    [[ "$output" != *accepted-typo* ]] || { echo "$output"; false; }
+    [ "$(cat "$tmp/calls")" = "$(printf 'lock
+route
+compose_up -d --no-deps --force-recreate backend')" ] || { cat "$tmp/calls"; false; }
+}
+
+# Review round 12, finding 1: one host log decision for the whole update, child processes included. The real
+# install.sh hook starts keyring preparation in another ./bioaf; it adopts the updater's decision instead of looking
+# the host up and reconciling again, even when the simulated identity would answer differently the second time.
+@test "an update and its keyring hook reconcile host log collection once, for one installation" {
+    for cloud in gce ec2; do
+        for change in stable different; do
+            tmp="$(mktemp -d)"
+            mkdir -p "$tmp/scripts" "$tmp/installer" "$tmp/docker" "$tmp/update-status"
+            root="$BATS_TEST_DIRNAME/../.."
+            cp "$root/install.sh" "$tmp/"; cp "$root/scripts/update_host_io.py" "$tmp/scripts/"; cp "$root/installer/host_prereqs.sh" "$tmp/installer/"
+            awk '/^# Allow this script to be sourced by tests without triggering the dispatch\./ { print "source \"$SCRIPT_DIR/fixture.sh\"" } { print }' "$root/bioaf" > "$tmp/bioaf"
+            grep -q 'source "$SCRIPT_DIR/fixture.sh"' "$tmp/bioaf"
+            cat > "$tmp/fixture.sh" <<'FIXTURE'
+
+git() { return 0; }
+curl() { return 1; }
+sudo() { return 1; }
+docker() { return 1; }
+get_running_version() { echo 1.0.0; }
+deploy_begin() { return 0; }
+deploy_operation_start() { return 1; }
+refuse_during_host_maintenance() { return 0; }
+reopen_work_node_launches() { return 0; }
+verify_release_images() { return 0; }
+deploy_retention_before_staging() { return 0; }
+backup_database() { return 0; }
+ensure_update_agent() { return 0; }
+ensure_host_maintenance() { return 0; }
+has_backend_init() { return 0; }
+ensure_host_dirs() { return 0; }
+wait_for_db() { return 0; }
+effective_log_delivery() { echo stdout; }
+compose_project() { echo docker; }
+log_policy_binding() { echo 'docker driver label'; }
+cloudwatch_agent_container_collection() { echo none; }
+cloud_identity_host() {
+    if [ -e first_lookup ]; then echo "$REVIEW_CLOUD $REVIEW_SECOND"
+    else touch first_lookup; echo "$REVIEW_CLOUD $REVIEW_FIRST"; fi
+}
+_reconcile_gce_collection() { echo "collector $1" >> calls; }
+_reconcile_ec2_collection() { echo "collector $1" >> calls; }
+compose_commands() { DC=sim_compose; DC_PULL=sim_pull; }
+sim_compose() {
+    case "$1" in
+        ps) echo preserved ;;
+        up) echo "db $BIOAF_LOG_INSTALLATION" >> calls ;;
+        run) echo prepare >> calls ;;
+        *) return 1 ;;
+    esac
+}
+sim_pull() { echo pull >> calls; return 1; }
+compose_commands
+FIXTURE
+            if [ "$cloud" = gce ]; then first=gcp-project-a; second=gcp-project-b; else first=aws-123456789012-us-west-1; second=aws-234567890123-us-west-1; fi
+            [ "$change" = different ] || second="$first"
+            run env REVIEW_CLOUD="$cloud" REVIEW_FIRST="$first" REVIEW_SECOND="$second" bash -c 'cd "$1" && bash ./bioaf update 2.0.0 --yes' _ "$tmp"
+            [ "$status" -ne 0 ] || { echo "$cloud $change: $output"; false; }
+            [ "$(cat "$tmp/calls")" = "$(printf 'collector %s\ndb %s\nprepare\npull' "$first" "$first")" ] || { echo "$cloud $change"; cat "$tmp/calls"; false; }
+        done
     done
 }
 

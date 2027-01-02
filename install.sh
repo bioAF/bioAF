@@ -351,6 +351,23 @@ generate_env() {
         [ -n "$existing_aws_region" ] && identity_section+=$'\n'"BIOAF_AWS_REGION=$existing_aws_region"
     fi
 
+    # Every other setting in the existing file (BIOAF_LOG_DELIVERY, the BIOAF_IMAGE_TAG pin, anything the operator
+    # added) is kept verbatim, exactly as written (review round 12, finding 2): a refresh never changes the delivery
+    # route, normalizes or discards a value the backend or ./bioaf still has to judge, or drops the image pin.
+    local kept_section="" kept_line kept_key
+    if [ -f "$ENV_FILE" ]; then
+        while IFS= read -r kept_line || [ -n "$kept_line" ]; do
+            case "$kept_line" in '' | '#'*) continue ;; esac
+            kept_key="${kept_line%%=*}"; kept_key="${kept_key#export }"; kept_key="${kept_key//[[:space:]]/}"
+            case "$kept_key" in
+                POSTGRES_USER | POSTGRES_PASSWORD | POSTGRES_DB | DATABASE_URL | SECRET_KEY | BIOAF_ENCRYPTION_KEYS \
+                    | BIOAF_EDGE_TOKEN | BIOAF_ENVIRONMENT | BIOAF_CLOUD_PROVIDER | BIOAF_AWS_ACCOUNT_ID | BIOAF_AWS_REGION) ;;
+                *) kept_section+=$'\n'"$kept_line" ;;
+            esac
+        done < "$ENV_FILE"
+        [ -z "$kept_section" ] || kept_section=$'\n# Kept from the previous docker/.env'"$kept_section"
+    fi
+
     # Determine values: keep existing unless --force or missing
     local pg_user pg_password pg_db secret_key environment encryption_keys
 
@@ -459,6 +476,9 @@ BIOAF_ENVIRONMENT=$environment
 ENVEOF
     if [ -n "$identity_section" ]; then
         printf '%s\n' "$identity_section" >> "$ENV_FILE"
+    fi
+    if [ -n "$kept_section" ]; then
+        printf '%s\n' "$kept_section" >> "$ENV_FILE"
     fi
 
     green "Environment file written to docker/.env"

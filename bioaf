@@ -490,28 +490,40 @@ _reconcile_gce_collection() {
         fi
         bold "Installing Google Cloud Ops Agent..."
         # Each command's own result decides (review round 11, finding 2): a failed download runs no installer, and a
-        # failed installation stops before any config is set aside, installed or activated.
-        if ! curl -fsSO https://dl.google.com/cloudagents/add-google-cloud-ops-agent-repo.sh; then
-            rm -f add-google-cloud-ops-agent-repo.sh
+        # failed installation stops before any config is set aside, installed or activated. The installer is
+        # downloaded into a private directory (review round 12, finding 4), so a same-named file where ./bioaf runs
+        # is never read or removed.
+        local download
+        download=$( (umask 077; mktemp -d) ) || return 1
+        if ! curl -fsS -o "$download/add-google-cloud-ops-agent-repo.sh" \
+            https://dl.google.com/cloudagents/add-google-cloud-ops-agent-repo.sh; then
+            rm -rf "$download"
             red "The Ops Agent installer could not be downloaded, so nothing was installed or changed."
             return 1
         fi
-        if ! sudo bash add-google-cloud-ops-agent-repo.sh --also-install; then
-            rm -f add-google-cloud-ops-agent-repo.sh
+        if ! sudo bash "$download/add-google-cloud-ops-agent-repo.sh" --also-install; then
+            rm -rf "$download"
             red "The Ops Agent could not be installed (above), so its config was not changed. Fix the cause, then rerun."
             return 1
         fi
-        rm -f add-google-cloud-ops-agent-repo.sh
-        # The package writes its own default config. bioAF installed the agent just now, so a config that was not
-        # there before is the package's: keep it aside and install bioAF's. A config the operator marked (even one
-        # that appeared during the install), or one that cannot be read, is never moved; one that predates the
-        # install is never replaced.
+        rm -rf "$download"
+        # The package writes its own default config, which configures nothing (comments only). A config that was not
+        # there before is set aside only when it is provably that default (review round 12, finding 4): one the
+        # operator marked, one with any settings (even one that appeared during the install) or one that cannot be
+        # read is never moved, and the reconcile below then reports it instead of replacing it.
         if [ "$before" = absent ]; then
-            case "$(MF_PRIV=sudo _mf_state "$OPS_AGENT_CONFIG" /dev/null "")" in
-                absent | operator) ;;
-                unreadable) red "Could not read $OPS_AGENT_CONFIG after installing the Ops Agent, so nothing was changed."; return 1 ;;
-                *) sudo mv "$OPS_AGENT_CONFIG" "$OPS_AGENT_CONFIG.package-default" || return 1 ;;
+            local snap identity
+            snap=$( (umask 077; mktemp) ) || return 1
+            identity=$(MF_PRIV=sudo _mf_observe "$OPS_AGENT_CONFIG" "$snap")
+            case "$identity" in
+                absent) ;;
+                unreadable) rm -f "$snap"; red "Could not read $OPS_AGENT_CONFIG after installing the Ops Agent, so nothing was changed."; return 1 ;;
+                *)
+                    if ! grep -qvE '^[[:space:]]*(#.*)?$' "$snap" && ! grep -qx '# bioaf-managed: operator' "$snap"; then
+                        sudo mv "$OPS_AGENT_CONFIG" "$OPS_AGENT_CONFIG.package-default" || { rm -f "$snap"; return 1; }
+                    fi ;;
             esac
+            rm -f "$snap"
         fi
     fi
     rendered=$(mktemp)
@@ -653,12 +665,15 @@ ensure_cloud_logging() {
     # already reads container logs. Elsewhere do nothing. Fails (non-zero) when the host or the route cannot be
     # verified, a config could not be brought to this release (a custom file, a rejected candidate, a collector
     # that did not come back, after which the previous config is restored), or collection would overlap. Never
-    # disables another collector. Reconciles once per process.
+    # disables another collector. Reconciles once per operation: a child process of the bioaf that decided (the
+    # update's install.sh hook and its keyring preparation) adopts that decision (_adopt_log_route; review round 12,
+    # finding 1) instead of resolving and reconciling again.
     [ -n "$HOST_LOG_COLLECTION" ] && return 0
+    _adopt_log_route && return 0
     local mode cloud installation detail="${OPS_AGENT_DETAIL_DIR:-$SCRIPT_DIR/host-only}" collection
     mode=$(host_log_collection_mode) || return 1
     case "$mode" in
-        none) HOST_LOG_COLLECTION=none; return 0 ;;
+        none) _decide_log_route none; return 0 ;;
         direct\ *)
             # One centralized path (plan 22, D1): the backend ships its own records, so the host must not also
             # collect its stdout.
@@ -667,13 +682,18 @@ ensure_cloud_logging() {
                 *) collection=$(log_collector_container_collection) ;;
             esac
             case "$collection" in
-                none) HOST_LOG_COLLECTION=direct; return 0 ;;
+                none) _decide_log_route direct; return 0 ;;
                 overlap)
                     red "BIOAF_LOG_DELIVERY=direct, but a collector on this host also collects container logs, so every backend record would be ingested twice."
                     red "Use BIOAF_LOG_DELIVERY=stdout, or remove container collection from that collector (see the deployment guide)." ;;
                 *)
                     red "BIOAF_LOG_DELIVERY=direct, but this host's collector configuration is not recognized or could not be inspected, so direct delivery was not accepted."
-                    red "If the Ops Agent config reads no container logs, add the line '$OPS_AGENT_NO_CONTAINER_LOGS_MARKER' to it; otherwise use BIOAF_LOG_DELIVERY=stdout." ;;
+                    # The remediation is the host's own (review round 12, finding 6).
+                    if [ "$mode" = "direct gce" ]; then
+                        red "If the Ops Agent config reads no container logs, add the line '$OPS_AGENT_NO_CONTAINER_LOGS_MARKER' to it; otherwise use BIOAF_LOG_DELIVERY=stdout."
+                    else
+                        red "Make sure bioAF's collector is not installed and the CloudWatch agent's configuration (/opt/aws/amazon-cloudwatch-agent/etc or /etc/amazon/amazon-cloudwatch-agent) can be read and reads no container logs; otherwise use BIOAF_LOG_DELIVERY=stdout."
+                    fi ;;
             esac
             return 1 ;;
     esac
@@ -683,10 +703,20 @@ ensure_cloud_logging() {
         red "The verified host installation is not valid; host log collection was not changed."
         return 1
     fi
-    if [ "$cloud" = ec2 ] && [ "$(cloudwatch_agent_container_collection)" != none ]; then
-        red "Another agent on this host already reads container logs, so bioAF's collector was not installed."
-        red "Remove container collection from that agent (see the deployment guide), then retry."
-        return 1
+    if [ "$cloud" = ec2 ]; then
+        # Confirmed overlap and an inspection that could not finish are different facts, reported as such (review
+        # round 12, finding 6).
+        case "$(cloudwatch_agent_container_collection)" in
+            none) ;;
+            overlap)
+                red "The CloudWatch agent on this host already reads container logs, so bioAF's collector was not installed."
+                red "Remove container collection from that agent (see the deployment guide), then retry."
+                return 1 ;;
+            *)
+                red "The CloudWatch agent's configuration on this host could not be inspected, so bioAF's collector was not installed."
+                red "Make /opt/aws/amazon-cloudwatch-agent/etc and /etc/amazon/amazon-cloudwatch-agent readable with sudo (and their JSON valid), then retry."
+                return 1 ;;
+        esac
     fi
     # The override and the marker label, then the same route, and the project the collectors admit.
     local binding project actual
@@ -711,7 +741,42 @@ ensure_cloud_logging() {
         gce) _reconcile_gce_collection "$installation" "$detail" || return 1 ;;
         ec2) _reconcile_ec2_collection "$installation" "$detail" || return 1 ;;
     esac
-    HOST_LOG_COLLECTION="$mode"
+    _decide_log_route "$mode"
+}
+
+_decide_log_route() {
+    # _decide_log_route <route>: this operation's one host log route (none, direct, or "<cloud> <installation>"),
+    # recorded for this process and exported for its children with the deciding process's id (review round 12,
+    # finding 1).
+    HOST_LOG_COLLECTION="$1"
+    export BIOAF_LOG_ROUTE_DECISION="$$|$1"
+}
+
+_adopt_log_route() {
+    # Adopt the route an ancestor bioaf decided for this operation: the same route, installation label and Compose
+    # logging override, with no identity lookup and no reconciliation. Only a decision whose process is one of this
+    # process's ancestors counts; a stale or hand-set BIOAF_LOG_ROUTE_DECISION is ignored (the route is resolved).
+    local decision="${BIOAF_LOG_ROUTE_DECISION:-}" owner route pid hops=0
+    [ -n "$decision" ] || return 1
+    owner="${decision%%|*}"; route="${decision#*|}"
+    [[ "$owner" =~ ^[0-9]+$ ]] && [ "$owner" != "$$" ] || return 1
+    pid=$$
+    while [ "$hops" -lt 16 ]; do
+        pid=$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ') || return 1
+        [[ "$pid" =~ ^[0-9]+$ ]] && [ "$pid" -gt 1 ] || return 1
+        [ "$pid" = "$owner" ] && break
+        hops=$((hops + 1))
+    done
+    [ "$pid" = "$owner" ] || return 1
+    case "$route" in
+        none | direct) ;;
+        gce\ * | ec2\ *)
+            [ "${BIOAF_LOG_INSTALLATION:-}" = "${route#* }" ] || return 1
+            COMPOSE_LOGGING_FILE="$SCRIPT_DIR/docker/docker-compose.logging-${route%% *}.yml"
+            compose_commands ;;
+        *) return 1 ;;
+    esac
+    HOST_LOG_COLLECTION="$route"
 }
 
 compose_up() {
@@ -724,19 +789,15 @@ compose_up() {
         red "Host log collection could not be resolved (above), so no container was started or recreated." >&2
         return 1
     fi
-    # --no-recreate keeps existing containers (and their logging configuration) but can still create a missing one
-    # (review round 9, finding 5): on a managed route the containers that already exist, stopped ones included
-    # (review round 10, finding 5), are listed first, and only they are exempt. Local and direct routes check nothing.
-    local preserved="" arg
+    # On a managed route every container that exists before the start is listed first, stopped ones included, so the
+    # check afterwards knows which ones this start created or recreated (review rounds 9 to 12).
+    local existing=""
     if _managed_route; then
-        for arg in "$@"; do
-            [ "$arg" = --no-recreate ] || continue
-            preserved=$(_logged_containers --all "$@") || return 1
-            preserved=" $(printf '%s' "$preserved" | tr '\n' ' ') "  # one id per word; never empty
-        done
+        existing=$(_project_containers --all) || return 1
+        existing=" $(printf '%s' "$existing" | tr '\n' ' ') "  # one id per word; never empty
     fi
     $DC up "$@" || return
-    verify_container_logging "$preserved" "$@"
+    verify_container_logging "$existing" "$@"
 }
 
 _managed_route() {
@@ -746,40 +807,47 @@ _managed_route() {
     return 1
 }
 
-_logged_containers() {
-    # _logged_containers [--all] <up arguments>: the ids of the running containers the start can have touched: the
-    # services named with --no-deps, otherwise every service (a named service's dependencies start with it; review
-    # round 11, finding 6). With --all, stopped ones too (Compose ps lists only running containers by default).
-    # Fails, saying so on stderr, when they cannot be listed.
-    local arg no_deps=false
-    local -a services=() all=()
+_project_containers() {
+    # _project_containers [--all] [service...]: the ids of the project's running containers (all of them, or those of
+    # the services named); with --all, stopped ones too (Compose ps lists only running containers by default). Fails,
+    # saying so on stderr, when they cannot be listed.
+    local -a all=()
     if [ "${1:-}" = --all ]; then all=(--all); shift; fi
-    for arg in "$@"; do
-        case "$arg" in --no-deps) no_deps=true ;; -*) ;; *) services+=("$arg") ;; esac
-    done
-    [ "$no_deps" = true ] || services=()
-    $DC ps ${all[@]+"${all[@]}"} -q ${services[@]+"${services[@]}"} \
+    $DC ps -q ${all[@]+"${all[@]}"} "$@" \
         || { red "The containers could not be listed to check their log delivery." >&2; return 1; }
 }
 
 verify_container_logging() {
-    # verify_container_logging <preserved ids> <up arguments>: on a managed route, every running container the start
-    # can have touched (_logged_containers: the named services with --no-deps, otherwise all) uses the policy's
-    # logging driver, this installation's label and the admitted project, except the ones listed as preserved (those --no-recreate kept as they were; empty when
-    # nothing is preserved). A container created by this start is always checked.
-    local preserved="$1"
+    # verify_container_logging <ids that existed before> <up arguments>: on a managed route, every container this
+    # start can have brought up uses the policy's logging driver, this installation's label and the admitted
+    # project. That is every container it created or recreated (not among the ids that existed before: a named
+    # service's dependencies included; round 11, finding 6), plus the services named unless --no-recreate kept
+    # them as they were, or every running container for a start that names none. A container this start left
+    # alone and did not name (a service ./bioaf start brings up in its own turn) waits for that turn (review round
+    # 12, finding 5).
+    local existing="$1" arg id no_recreate=false
     shift
     _managed_route || return 0
-    local cloud="${HOST_LOG_COLLECTION%% *}" installation="${HOST_LOG_COLLECTION#* }" id
-    local ids inspected bad
-    ids=$(_logged_containers "$@") || return 1
-    if [ -n "$preserved" ]; then
-        local kept=""
-        for id in $ids; do
-            [[ "$preserved" == *" $id "* ]] || kept="$kept $id"
-        done
-        ids="${kept# }"
+    local -a services=()
+    for arg in "$@"; do
+        case "$arg" in --no-recreate) no_recreate=true ;; -*) ;; *) services+=("$arg") ;; esac
+    done
+    local cloud="${HOST_LOG_COLLECTION%% *}" installation="${HOST_LOG_COLLECTION#* }"
+    local running named="" ids="" inspected bad
+    running=$(_project_containers) || return 1
+    if [ "$no_recreate" = false ]; then
+        if [ "${#services[@]}" -eq 0 ]; then
+            named="$running"
+        else
+            named=$(_project_containers "${services[@]}") || return 1
+        fi
     fi
+    for id in $running; do
+        if [[ "$existing" != *" $id "* ]] || [[ " $(printf '%s' "$named" | tr '\n' ' ') " == *" $id "* ]]; then
+            ids="$ids $id"
+        fi
+    done
+    ids="${ids# }"
     # Nothing running for the services named (a one-off that already exited) is a genuine empty selection.
     [ -n "$ids" ] || return 0
     # Every listed container must be inspected and match the policy's driver, options and labels (review round 2,
@@ -1613,6 +1681,29 @@ cmd_stop() {
     green "All services stopped."
 }
 
+cmd_recreate() {
+    # recreate <service...>: recreate the services named (db, backend, notebook-gateway, frontend, nginx) and nothing
+    # else, through compose_up, so they get this host's logging override, installation label and the check that
+    # follows (review round 12, finding 6). The recovery steps in the deployment guide use it instead of plain
+    # docker compose, which would start them without the managed collection.
+    host_python_require || exit 1
+    [ "$#" -gt 0 ] || { red "Name the services to recreate (db, backend, notebook-gateway, frontend, nginx)."; exit 1; }
+    local svc
+    for svc in "$@"; do
+        case "$svc" in db | backend | notebook-gateway | frontend | nginx) ;;
+            *) red "Unknown service '$svc'; use db, backend, notebook-gateway, frontend or nginx."; exit 1 ;;
+        esac
+    done
+    lifecycle_lock recreated || exit 1
+    refuse_during_key_recovery || exit 1
+    refuse_during_host_maintenance changed || exit 1
+    if ! ensure_cloud_logging; then
+        red "ERROR: Could not configure host log collection; nothing was recreated."
+        exit 1
+    fi
+    compose_up -d --no-deps --force-recreate "$@" || exit 1
+}
+
 cmd_restart() {
     host_python_require || exit 1
     lifecycle_lock restarted || exit 1
@@ -1763,7 +1854,7 @@ cmd_migrate() {
             red "The backend's settings could not be checked (Docker failed, or this image predates the check). Nothing was migrated."
             echo "  For an older release, use that release's ./bioaf. Otherwise fix Docker, then recreate the backend and retry:"
         fi
-        echo "  docker compose -f docker/docker-compose.yml --env-file docker/.env up -d backend"
+        echo "  ./bioaf recreate backend"
         return 1
     fi
     wait_for_db
@@ -3299,6 +3390,7 @@ cmd_help() {
     echo "  start               Start all services"
     echo "  stop                Stop all services"
     echo "  restart             Restart all services"
+    echo "  recreate <service>  Recreate only the services named, with this host's log collection"
     echo "  status              Show status of all services"
     echo "  logs [service] [-n N]  Tail logs (default 100 lines, use -n to change)"
     echo "  build [service]     Build container images locally (development only)"
@@ -3388,6 +3480,7 @@ case "$command" in
     ensure-update-agent) ensure_update_agent ;;
     stop)     cmd_stop ;;
     restart)  cmd_restart ;;
+    recreate) cmd_recreate "$@" ;;
     status)   cmd_status ;;
     logs)     cmd_logs "$@" ;;
     build)    cmd_build "$@" ;;

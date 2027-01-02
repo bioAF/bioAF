@@ -292,3 +292,62 @@ PY
         stub sudo 'if [ "$1" = -n ]; then shift; [ "${FAKE_SUDO:-ok}" = ok ] || exit 1; fi; "$@"'
     done
 }
+
+# Review round 12, finding 3: the rollback keeps the ownership rule. A file replaced while the owner record failed is
+# never overwritten, and a removal whose acknowledgement or readback failed is still restored.
+@test "a handoff rollback never overwrites a replaced file and restores one whose removal was not acknowledged" {
+    for blocked in late-takeover readback-failure lost-ack; do
+        tmp="$(mktemp -d)"
+        cat > "$tmp/script.sh" <<'SCRIPT'
+source "$(dirname "$1")/managed_file.sh"
+source "$1"
+review_block="$2"
+echo bioaf > owner
+echo enabled > template
+for f in first middle last; do managed_file_render "$f/v1" template > "$f"; done
+host_python_require() { return 0; }
+host_os_set_owner() {
+    if [ "$review_block" = late-takeover ] && [ "$1" = organization ]; then
+        printf '# bioaf-managed: operator\nlocal settings\n' > first
+        touch changed
+        return 1
+    fi
+    if [ "$review_block" = owner-failure ] && [ "$1" = organization ]; then return 1; fi
+    echo "$1" > owner
+}
+host_os_publish_status() { return 0; }
+_host_policy_targets() {
+    local item
+    for item in first middle last; do printf '%s\t%s/template\t%s/%s\tcheck\n' "$item" "$PWD" "$PWD" "$item"; done
+}
+sudo() {
+    [ "$1" != "-n" ] || shift
+    if [ "$1" = cat ] && [ "$2" = "$PWD/$review_block" ]; then return 1; fi
+    if [ "$review_block" = takeover ] && [ "$*" = "cat $PWD/last" ]; then
+        printf '# bioaf-managed: operator\nlocal settings\n' > first
+        touch changed
+    fi
+    if [ "$review_block" = remove-failure ] && [ "$*" = "rm -f $PWD/middle" ]; then return 1; fi
+    if [ "$*" = "rm -f $PWD/middle" ] && [ "$review_block" = lost-ack ]; then
+        command "$@" || return 1
+        return 1
+    fi
+    if [ "$review_block" = readback-failure ] && [ "$*" = "test ! -e $PWD/middle" ] && [ ! -e missed ]; then
+        touch missed
+        return 1
+    fi
+    case "$1" in true|test|rm|cat|cmp|head|tail|grep|cp|chmod) command "$@" ;; *) return 1 ;; esac
+}
+rc=0
+host_updates_by organization || rc=$?
+echo "result $rc"
+SCRIPT
+        run bash -c 'cd "$1" && bash script.sh "$2" "$3"' _ "$tmp" "$BATS_TEST_DIRNAME/../../installer/host_os.sh" "$blocked"
+        present=""; for f in first middle last; do [ -e "$tmp/$f" ] && present="$present $f"; done
+        if [ "$blocked" = late-takeover ]; then
+            [ -e "$tmp/changed" ] && grep -q 'local settings' "$tmp/first" || { echo "$blocked: $output"; false; }
+        else
+            [ "$(cat "$tmp/owner")" = bioaf ] && [ "$present" = " first middle last" ] && [[ "$output" != *"result 0"* ]]                 || { echo "$blocked: owner=$(cat "$tmp/owner") present=$present $output"; false; }
+        fi
+    done
+}

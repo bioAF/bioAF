@@ -338,14 +338,16 @@ host_os_policy_release() {
         if [ "$(MF_PRIV="sudo -n" _mf_identity "$dest")" != "$observed" ]; then
             red "$dest changed while updates were being handed over, so it was left as it is and nothing else was removed."
             status=1
-        elif ! sudo -n rm -f "$dest" 2>/dev/null || [ "$(MF_PRIV="sudo -n" _mf_presence "$dest")" != absent ]; then
+            break
+        fi
+        # Recorded before the removal: a removal whose acknowledgement or readback fails may still have removed the
+        # file, so the restore considers it too (review round 12, finding 3).
+        printf '%s\t%s\t%s\n' "$dest" "$observed" "$snap" >> "$work/removed"
+        if ! sudo -n rm -f "$dest" 2>/dev/null || [ "$(MF_PRIV="sudo -n" _mf_presence "$dest")" != absent ]; then
             red "bioAF's update settings file $dest could not be removed."
             status=1
-        else
-            printf '%s\t%s\t%s\n' "$dest" "$observed" "$snap" >> "$work/removed"
-            continue
+            break
         fi
-        break
     done < "$work/removable"
     HOST_POLICY_RELEASE_WORK="$work"
     if [ "$status" -ne 0 ]; then
@@ -361,7 +363,22 @@ _host_policy_release_restore() {
     # naming the file, when one cannot be restored (choosing bioAF again writes it from its template).
     local dest observed snap status=0
     [ -n "${HOST_POLICY_RELEASE_WORK:-}" ] && [ -f "$HOST_POLICY_RELEASE_WORK/removed" ] || return 0
+    # The restore keeps the same ownership rule as the removal (review round 12, finding 3): a file is written back
+    # only where the destination is confirmed absent; one still holding bioAF's file needs nothing; one anyone
+    # replaced meanwhile is never overwritten; one that cannot be observed is reported.
+    local current
     while IFS=$'\t' read -r dest observed snap; do
+        current=$(MF_PRIV="sudo -n" _mf_identity "$dest")
+        case "$current" in
+            "$observed") continue ;;
+            absent) ;;
+            unreadable)
+                red "bioAF's update settings file $dest could not be checked, so it was not restored; choose bioAF in Settings > Host Maintenance to write it again."
+                status=1; continue ;;
+            *)
+                red "$dest was replaced while updates were being handed over, so bioAF left the new file as it is."
+                status=1; continue ;;
+        esac
         if ! { sudo -n cp "$snap" "$dest" && sudo -n chmod 644 "$dest"; } 2>/dev/null \
             || [ "$(MF_PRIV="sudo -n" _mf_identity "$dest")" != "$observed" ]; then
             red "bioAF's update settings file $dest could not be restored; choose bioAF in Settings > Host Maintenance to write it again."
