@@ -325,9 +325,13 @@ ops_agent_container_collection() {
     local kind
     kind=$(_ops_agent_config_kind "$snap")
     rm -f "$snap"
+    # Ownership and collection are decided separately (review round 14, finding 4): a bioAF config collects
+    # container logs; otherwise a config that declares no container collection, or has no settings at all, is none,
+    # whoever manages it; anything else, or a check that did not complete, is unknown.
     case "$kind" in
-        managed) echo overlap ;;
-        no-container-logs | comments) echo none ;;
+        bioaf\ *) echo overlap ;;
+        unknown\ *) echo unknown ;;
+        *\ declared-none | *\ comments) echo none ;;
         *) echo unknown ;;
     esac
 }
@@ -340,20 +344,28 @@ _grep_status() {
 }
 
 _ops_agent_config_kind() {
-    # _ops_agent_config_kind <snapshot>: what one Ops Agent config snapshot is, read directly from the file with each
-    # check's status checked (no pipelines, so an early match can never turn into a failure or the reverse; review
-    # round 13, finding 2): managed (a bioAF config of any version), operator (marked operator-managed),
-    # no-container-logs (the operator's marker that it reads none), comments (comment-only, which is what the
-    # package installs), settings (anything else), or unknown (a check that did not complete).
-    local snap="$1" status
+    # _ops_agent_config_kind <snapshot>: two independent facts about one Ops Agent config snapshot, read directly
+    # from the file with each check's status checked (no pipelines; review round 13, finding 2), printed as
+    # "<owner> <collection>" (review round 14, finding 4):
+    #   owner       bioaf (a bioAF config of any version), operator (marked operator-managed), none, or unknown
+    #   collection  declared-none (the operator declares it reads no container logs), comments (comment-only, which is
+    #               what the package installs), settings (anything else), or unknown (a check did not complete)
+    local snap="$1" status owner collection
     status=$(_grep_status -q '^# bioaf-managed: ops-agent-config/' "$snap")
-    case "$status" in 0) echo managed; return ;; 1) ;; *) echo unknown; return ;; esac
-    status=$(_grep_status -qx '# bioaf-managed: operator' "$snap")
-    case "$status" in 0) echo operator; return ;; 1) ;; *) echo unknown; return ;; esac
+    case "$status" in
+        0) owner=bioaf ;;
+        1) status=$(_grep_status -qx '# bioaf-managed: operator' "$snap")
+           case "$status" in 0) owner=operator ;; 1) owner=none ;; *) owner=unknown ;; esac ;;
+        *) owner=unknown ;;
+    esac
     status=$(_grep_status -qxF "$OPS_AGENT_NO_CONTAINER_LOGS_MARKER" "$snap")
-    case "$status" in 0) echo no-container-logs; return ;; 1) ;; *) echo unknown; return ;; esac
-    status=$(_grep_status -qvE '^[[:space:]]*(#.*)?$' "$snap")
-    case "$status" in 0) echo settings ;; 1) echo comments ;; *) echo unknown ;; esac
+    case "$status" in
+        0) collection=declared-none ;;
+        1) status=$(_grep_status -qvE '^[[:space:]]*(#.*)?$' "$snap")
+           case "$status" in 0) collection=settings ;; 1) collection=comments ;; *) collection=unknown ;; esac ;;
+        *) collection=unknown ;;
+    esac
+    echo "$owner $collection"
 }
 
 log_collector_container_collection() {
@@ -547,8 +559,8 @@ _reconcile_gce_collection() {
             esac
             rm -f "$snap"
             case "$kind" in
-                "" | operator | no-container-logs | settings | managed) ;;
-                comments)
+                "" | bioaf\ * | operator\ * | *\ declared-none | *\ settings) ;;
+                none\ comments)
                     # Set aside without replacing anything kept earlier (review round 13, finding 2): the first free
                     # .package-default name, confirmed absent.
                     keep="$OPS_AGENT_CONFIG.package-default"
@@ -557,7 +569,19 @@ _reconcile_gce_collection() {
                         [ "$n" -le 20 ] || { red "No free name to keep the package's $OPS_AGENT_CONFIG aside; nothing was changed."; return 1; }
                         keep="$OPS_AGENT_CONFIG.package-default.$n"
                     done
-                    sudo mv "$OPS_AGENT_CONFIG" "$keep" || return 1 ;;
+                    # The config must still be the one inspected, the move never replaces a file that appeared at the
+                    # chosen name meanwhile (mv -n), and the result is confirmed: the saved copy holds exactly the
+                    # inspected bytes and the config is gone (review round 14, finding 5).
+                    if [ "$(MF_PRIV=sudo _mf_identity "$OPS_AGENT_CONFIG")" != "$identity" ]; then
+                        red "$OPS_AGENT_CONFIG changed while the Ops Agent was being installed, so bioAF left it as it is."
+                        return 1
+                    fi
+                    sudo mv -n "$OPS_AGENT_CONFIG" "$keep" 2>/dev/null
+                    if [ "$(MF_PRIV=sudo _mf_identity "$keep")" != "$identity" ] \
+                        || [ "$(MF_PRIV=sudo _mf_presence "$OPS_AGENT_CONFIG")" != absent ]; then
+                        red "The package's $OPS_AGENT_CONFIG could not be set aside as $keep without replacing another file, so bioAF left both as they are."
+                        return 1
+                    fi ;;
                 *) red "Could not read $OPS_AGENT_CONFIG after installing the Ops Agent, so nothing was changed."; return 1 ;;
             esac
         fi
@@ -1364,6 +1388,8 @@ cmd_setup() {
     # production observability: abort the install if it fails rather than letting the user end up with a running
     # stack that ships no logs.
     step "Configure host log collection (idempotent)" -- ensure_cloud_logging
+    # The configuration setup will run, with the release it installs, before anything is removed (review round 14).
+    step "Check the configuration for this host" -- bind_intended_configuration "v${setup_version:-$(get_current_version)}"
 
     # Remove stale database volume if it exists. The volume holds the
     # old password from a previous install, which won't match the newly
@@ -1402,7 +1428,7 @@ for v in cfg.get('volumes', {}).values():
     fi
     # Pin whichever tag we ended up with so future start/restart commands
     # always use this exact version, independent of the worktree.
-    pin_image_tag "${BIOAF_IMAGE_TAG:-v$(get_current_version)}"
+    step "Pin the installed release" -- pin_image_tag "${BIOAF_IMAGE_TAG:-v$(get_current_version)}"
     deploy_mark_candidate setup "$BIOAF_IMAGE_TAG" || yellow "WARNING: The deployment record (host-state/deployments.json) could not be updated."
     ensure_backups_dir
     ensure_host_dirs
@@ -1598,6 +1624,12 @@ lifecycle_preconditions() {
     fi
     if ! ensure_cloud_logging; then
         red "ERROR: Could not configure host log collection; nothing was $1."
+        return 1
+    fi
+    # The configuration the command will run, with the image it will use (a legacy installation's bootstrap pin
+    # included), before anything is stopped or started (review round 14, finding 1).
+    if [ "$HOST_LOG_COLLECTION" != none ] && ! bind_intended_configuration "$(_intended_image_tag)"; then
+        red "ERROR: nothing was $1."
         return 1
     fi
 }
@@ -2154,37 +2186,96 @@ pin_image_tag() {
     # is on. This is the source of truth for which image is currently deployed.
     # Only operations that intentionally change the deployed version (setup,
     # update, build) should call this -- start/restart must NOT.
+    #
+    # The pin is committed only when the configuration it produces is the one the operation verified (review rounds
+    # 13 and 14, finding 1): bind_intended_configuration renders it with this tag. There is no exemption; the one
+    # recovery that puts back the pin of a backend still running calls _write_image_pin itself.
     local tag="${1:-}"
     if [ -z "$tag" ]; then
         red "ERROR: pin_image_tag requires a tag argument"
         return 1
     fi
-    # The pin is committed only when the configuration it produces still resolves to the verified host log route
-    # (review round 13, finding 3): BIOAF_LOG_DELIVERY is rendered with the tag being pinned, so a setting that
-    # depends on the tag cannot switch the route after verification. Restoring the pin of a backend that is still
-    # running (BIOAF_PIN_RESTORE=1) returns to what already runs and is not re-judged.
-    if [ "${BIOAF_PIN_RESTORE:-0}" != 1 ] && ! BIOAF_IMAGE_TAG="$tag" _delivery_matches_route; then
-        red "The image pin $tag was not written: with it, the log delivery would no longer match the verified route."
+    if ! bind_intended_configuration "$tag"; then
+        red "The image pin $tag was not written: with it, the configuration would not be the one verified for this host."
         return 1
     fi
+    _write_image_pin "$tag"
+}
 
-    [ -f "$ENV_FILE" ] || touch "$ENV_FILE"
-
+_write_image_pin() {
+    # _write_image_pin <tag>: write BIOAF_IMAGE_TAG=<tag> into docker/.env and confirm it (review round 14, finding 2):
+    # every write and the rename are checked, and the file must read back the one pin before the tag is exported for
+    # this process. Fails, changing nothing in this process, when the pin could not be persisted.
+    local tag="$1" tmp
+    if ! { [ -f "$ENV_FILE" ] || touch "$ENV_FILE"; } 2>/dev/null; then
+        red "ERROR: $ENV_FILE could not be created, so the image pin $tag was not written."
+        return 1
+    fi
     if grep -q '^BIOAF_IMAGE_TAG=' "$ENV_FILE" 2>/dev/null; then
-        local tmp
-        tmp=$(mktemp)
-        awk -v tag="$tag" '/^BIOAF_IMAGE_TAG=/ { print "BIOAF_IMAGE_TAG=" tag; next } { print }' "$ENV_FILE" > "$tmp"
-        mv "$tmp" "$ENV_FILE"
+        # The new file is written beside docker/.env (mode 600, the file's own mode) and renamed over it, each step
+        # checked; a file that cannot be written (read-only, no space) leaves the pin unchanged.
+        local written=false
+        if tmp=$( (umask 077; mktemp "$ENV_FILE.pin.XXXXXX") 2>/dev/null ) \
+            && awk -v tag="$tag" '/^BIOAF_IMAGE_TAG=/ { print "BIOAF_IMAGE_TAG=" tag; next } { print }' "$ENV_FILE" > "$tmp" \
+            && [ -w "$ENV_FILE" ] && mv -f "$tmp" "$ENV_FILE" 2>/dev/null; then
+            written=true
+        fi
+        if [ "$written" != true ]; then
+            [ -z "${tmp:-}" ] || rm -f "$tmp"
+            red "ERROR: The image pin $tag could not be written to $ENV_FILE."
+            return 1
+        fi
     else
         # Ensure trailing newline before appending so we don't merge with the prior line.
         if [ -s "$ENV_FILE" ] && [ "$(tail -c 1 "$ENV_FILE" | wc -l)" -eq 0 ]; then
-            echo "" >> "$ENV_FILE"
+            { echo "" >> "$ENV_FILE"; } 2>/dev/null || { red "ERROR: The image pin $tag could not be written to $ENV_FILE."; return 1; }
         fi
-        echo "BIOAF_IMAGE_TAG=$tag" >> "$ENV_FILE"
+        { echo "BIOAF_IMAGE_TAG=$tag" >> "$ENV_FILE"; } 2>/dev/null \
+            || { red "ERROR: The image pin $tag could not be written to $ENV_FILE."; return 1; }
+    fi
+    if [ "$(grep -c '^BIOAF_IMAGE_TAG=' "$ENV_FILE" 2>/dev/null)" != 1 ] || ! grep -qx "BIOAF_IMAGE_TAG=$tag" "$ENV_FILE"; then
+        red "ERROR: $ENV_FILE does not read back the image pin $tag, so it was not used."
+        return 1
     fi
     # Also export so the current process (e.g. an immediately-following $DC up
     # call within the same script) sees the new value without re-reading the file.
     export BIOAF_IMAGE_TAG="$tag"
+}
+
+bind_intended_configuration() {
+    # bind_intended_configuration <tag>: the configuration this operation will run, rendered by Compose with <tag>, is
+    # the one verified for this host (review round 14, finding 1): BIOAF_LOG_DELIVERY resolves to the verified route's
+    # delivery, and on a managed route the Compose project is the one bioAF's collector admits. Every lifecycle
+    # command calls it before anything is stopped, removed, pinned or started. Says why and fails otherwise.
+    local tag="$1" binding project actual current
+    # The configuration as rendered now is the one the route decision verified; only another image tag can change it.
+    current="${BIOAF_IMAGE_TAG:-$(_pinned_image_tag)}"
+    [ -n "$tag" ] && [ "$tag" = "$current" ] && return 0
+    BIOAF_IMAGE_TAG="$tag" _delivery_matches_route || return 1
+    _managed_route || return 0
+    if ! binding=$(log_policy_binding "${HOST_LOG_COLLECTION%% *}"); then
+        red "The host log policy could not be read; nothing was changed." >&2
+        return 1
+    fi
+    project="${binding%% *}"
+    actual=$(BIOAF_IMAGE_TAG="$tag" compose_project 2>/dev/null) || actual=""
+    if [ "$actual" != "$project" ]; then
+        red "With image $tag the Compose project would be '${actual:-unknown}', but bioAF's host collector admits only '${project}'; nothing was changed." >&2
+        return 1
+    fi
+}
+
+_intended_image_tag() {
+    # The image a start will run: the pin in docker/.env, or for an installation from before pinning the release the
+    # running backend reports (what ensure_pinned_image_tag will pin).
+    local pinned
+    pinned=$(_pinned_image_tag)
+    if [ -n "$pinned" ]; then printf '%s' "$pinned"; else printf 'v%s' "$(get_running_version)"; fi
+}
+
+_pinned_image_tag() {
+    # The BIOAF_IMAGE_TAG docker/.env pins, or nothing (never a failure, so callers under errexit can ask).
+    { grep -E '^BIOAF_IMAGE_TAG=' "$ENV_FILE" 2>/dev/null || true; } | tail -1 | cut -d= -f2-
 }
 
 ensure_pinned_image_tag() {
@@ -2453,7 +2544,7 @@ print(ok(d.get("from_version")) or "-", ok(d.get("to_version")) or "-")
                     keep="v${_update_from}"
                 fi
                 if [ -n "$keep" ]; then
-                    BIOAF_PIN_RESTORE=1 pin_image_tag "$keep" >/dev/null 2>&1
+                    _write_image_pin "$keep" >/dev/null 2>&1
                     _update_from="${keep#v}"
                     message="$STALE_GATE_MESSAGE"
                 else
@@ -2601,6 +2692,13 @@ cmd_update() {
     local lock_status=0
     deploy_begin update "v${target_version}" || lock_status=$?
     [ "$lock_status" = 0 ] || exit "$lock_status"
+    # The same unknown-release safeguard as the other lifecycle commands, under the lock and before launches reopen
+    # or anything is replaced (review round 14, finding 3).
+    if [ -e "$(release_unknown_marker)" ]; then
+        red "ERROR: After an interrupted update bioAF could not tell which release to keep, so nothing was updated."
+        red "Contact support. They remove $(release_unknown_marker) once the release is confirmed."
+        exit 1
+    fi
 
     # This update holds the deployment lock, so a launch gate marker or a one-time preparation record
     # left by an interrupted or older update is stale: reopen launches and forget the record.
@@ -2672,6 +2770,11 @@ cmd_update() {
     # Retrying an installed target: check its configuration before anything else. A backend restarting
     # on a bad mode cannot answer exec, but this one-off container can.
     if [ "$retry_only" = true ]; then
+        # The route and the configuration the retry will run are verified first, and a refusal is recorded by the
+        # failure owner (review round 14, finding 1).
+        write_update_status in_progress cloud_logging
+        ensure_cloud_logging || update_failed cloud_logging "Host log collection could not be configured for v${target_version}, so nothing was replaced. Run ./bioaf start on the host to see why, fix it, then run ./bioaf update ${target_version} again."
+        bind_intended_configuration "v${target_version}" || update_failed cloud_logging "The configuration for v${target_version} does not match this host's verified log route (above), so nothing was replaced."
         update_settings_preflight "$target_version"
     fi
 
@@ -2711,6 +2814,7 @@ cmd_update() {
         # with every service, the image pin and docker/.env unchanged.
         write_update_status in_progress cloud_logging
         ensure_cloud_logging || update_failed cloud_logging "Host log collection could not be configured for v${target_version}, so nothing was replaced. Run ./bioaf start on the host to see why, fix it, then run ./bioaf update ${target_version} again."
+        bind_intended_configuration "v${target_version}" || update_failed cloud_logging "The configuration for v${target_version} does not match this host's verified log route (above), so nothing was replaced."
 
         write_update_status in_progress ensure_encryption_key
         # This updater reconciles host log collection itself (above), so the install.sh hook that does it for
@@ -2753,7 +2857,7 @@ cmd_update() {
 
     # Pin the target in docker/.env (and this process) only now that its settings and host log route passed, so
     # this version sticks for any future start/restart and the up below uses it.
-    pin_image_tag "v${target_version}"
+    pin_image_tag "v${target_version}" || update_failed restart "The v${target_version} image pin could not be written (above), so the services were not restarted."
 
     # (The restart warning is given inside the Work Node gate, before the old backend is frozen.)
 
@@ -2832,7 +2936,7 @@ cmd_build() {
         BIOAF_IMAGE_TAG="$tag" dc_build
         green "All services built."
     fi
-    pin_image_tag "$tag"
+    pin_image_tag "$tag" || return 1
 }
 
 cmd_shell() {

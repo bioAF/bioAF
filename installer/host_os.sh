@@ -405,15 +405,25 @@ _host_policy_release_done() {
 }
 
 _host_policy_release_undo() {
-    # The handoff did not complete: the persisted owner decides (review round 13, finding 5). An owner record that
-    # reads back as the organization stands (its write landed though its acknowledgement was lost), and bioAF's files
-    # stay removed; otherwise every removed file is restored and the verified outcome is reported once.
-    local persisted
-    persisted=$(_host_state get-owner 2>/dev/null) || persisted=unknown
+    # _host_policy_release_undo <owner read before the handoff>: the handoff did not complete, and the persisted owner
+    # decides (review round 13, finding 5; round 14, finding 6). An owner record that reads back as the organization
+    # stands (its write landed though its acknowledgement was lost), and bioAF's files stay removed. The files are
+    # restored only when the record reads back successfully and unchanged from before the handoff, which shows the
+    # write did not land. Anything else leaves every file as it is now, keeps the saved copies, and says so.
+    local before="$1" persisted
+    if ! persisted=$(_host_state get-owner 2>/dev/null); then persisted=""; fi
     if [ "$persisted" = organization ]; then
         yellow "The new update owner was recorded though its confirmation was lost; the organization now manages updates."
         _host_policy_release_done
         return 0
+    fi
+    # Restoring is only right when bioAF is affirmatively still the owner (review round 14, finding 6): an owner record
+    # that cannot be read back, or reads as anything else, leaves every file as it is now, keeps the saved copies and
+    # says the ownership is unresolved.
+    if [ -z "$persisted" ] || [ "$persisted" != "$before" ]; then
+        red "The update owner could not be confirmed after the handoff failed, so bioAF restored nothing. Check Settings > Host Maintenance and choose the owner again."
+        _host_policy_release_done keep
+        return 1
     fi
     if _host_policy_release_restore; then
         red "The new update owner could not be recorded, so bioAF's update settings were put back."
@@ -432,13 +442,15 @@ host_updates_by() {
     # bioAF stays the owner (its settings are still in effect) and the failure is reported.
     local status=0
     if [ "$1" = organization ]; then
+        local before_owner
+        before_owner=$(_host_state get-owner 2>/dev/null) || before_owner=""
         if host_os_policy_release; then
             # The new owner is recorded only with bioAF's files gone; if it cannot be, they are put back and bioAF
             # stays the owner (review round 11, finding 5).
             if host_os_set_owner organization; then
                 _host_policy_release_done
             else
-                _host_policy_release_undo || status=1
+                _host_policy_release_undo "$before_owner" || status=1
             fi
         else
             status=1

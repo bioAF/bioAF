@@ -3666,10 +3666,12 @@ SCRIPT
     done
 }
 
-# Review rounds 12 and 13: the installer is downloaded privately; only the package's comment-only default is set
-# aside, never over an earlier saved copy; a config whose classification fails is never moved.
+# Review rounds 12 to 14: the installer is downloaded privately; only the package's comment-only default is set aside,
+# never over an earlier saved copy, never when the config changed after inspection or a copy appeared meanwhile; a
+# config whose classification fails is never moved.
 @test "the Ops Agent install never moves a customized config or touches a same-named file where it runs" {
-    for case in package-default custom-arrives unrelated-download config-read-error marker-read-error prior-backup; do
+    for case in package-default custom-arrives unrelated-download config-read-error marker-read-error prior-backup \
+        operator-during-backup backup-during-move; do
         tmp="$(mktemp -d)"
         cat > "$tmp/script.sh" <<'SCRIPT'
 
@@ -3696,6 +3698,16 @@ curl() {
     if [ "$2" = -o ]; then : > "$3"; else : > add-google-cloud-ops-agent-repo.sh; fi
 }
 sudo() {
+    if [ "$*" = "test -e $OPS_AGENT_CONFIG.package-default" ] && [ "$review_case" = operator-during-backup ]; then
+        printf '# bioaf-managed: operator\n# local settings\n' > config
+        touch takeover
+    fi
+    if [ "$*" = "test ! -e $OPS_AGENT_CONFIG.package-default" ] && [ "$review_case" = backup-during-move ]; then
+        command "$@" || return 1
+        echo saved-settings > config.package-default
+        touch takeover
+        return 0
+    fi
     case "$1" in
         bash)
             echo installer >> calls
@@ -3723,10 +3735,10 @@ SCRIPT
         run bash -c 'cd "$1" && bash script.sh "$2" "$3"' _ "$tmp" "$BIOAF_SCRIPT" "$case"
         case "$case" in
             package-default) [[ "$output" == *"result 0"* ]] && grep -q 'ops-agent-config/v3' "$tmp/config" ;;
-            custom-arrives | config-read-error | marker-read-error)
+            custom-arrives | config-read-error | marker-read-error | operator-during-backup)
                 grep -q 'local settings' "$tmp/config" && ! grep -qx activation "$tmp/calls" && [ ! -e "$tmp/config.package-default" ] ;;
             unrelated-download) [ "$(cat "$tmp/add-google-cloud-ops-agent-repo.sh")" = existing-file ] ;;
-            prior-backup) [ "$(cat "$tmp/config.package-default")" = saved-settings ] ;;
+            prior-backup | backup-during-move) [ "$(cat "$tmp/config.package-default")" = saved-settings ] ;;
         esac || { echo "$case: $output"; cat "$tmp/calls"; false; }
     done
 }
@@ -3901,10 +3913,10 @@ FIXTURE
     done
 }
 
-# Review round 13, finding 4: every command that can stop, replace or recreate services passes the same lifecycle
-# preconditions, so a release left unknown by an interrupted update stops them before anything changes.
+# Review rounds 13 and 14, finding 4 and 3: every command that can stop, replace or recreate services, update and its
+# retry included, refuses a release left unknown by an interrupted update before anything changes.
 @test "a release left unknown stops start, restart, reset-db and recreate before anything changes" {
-    for action in start restart reset recreate recreate-clear; do
+    for action in start restart reset recreate recreate-clear retry fresh-update; do
         tmp="$(mktemp -d)"
         cat > "$tmp/script.sh" <<'SCRIPT'
 
@@ -3914,6 +3926,19 @@ ENV_FILE="$PWD/fixture.env"
 action="$2"
 mkdir update-gate
 if [ "$action" != recreate-clear ]; then touch update-gate/release-unknown; fi
+if [ "$action" = retry ] || [ "$action" = fresh-update ]; then
+    touch update-gate/work-node-launch.closed
+    HOST_IO_PY=""
+    get_current_version() { echo 2026.12.36; }
+    db_upgrade_settled() { return 1; }
+    deploy_mark_candidate() { return 0; }
+    deploy_interrupted() { return 1; }
+    deploy_operation_start() { return 1; }
+    verify_release_images() { return 1; }
+    check_backend_settings() { return 0; }
+    backup_database() { return 0; }
+    write_update_status() { return 0; }
+fi
 : > calls
 : > "$ENV_FILE"
 host_python_require() { return 0; }
@@ -3929,7 +3954,7 @@ maintenance_op() { echo "$1" >> calls; }
 simulated_compose() {
     case "$1" in
         ps) echo running ;;
-        stop|up) echo "$*" >> calls ;;
+        stop|up) echo "$*" >> calls; if [ "$action" = retry ]; then return 1; fi ;;
         exec) echo "$4" >> calls ;;
         *) return 1 ;;
     esac
@@ -3945,38 +3970,68 @@ set +e
         restart) cmd_restart ;;
         reset) cmd_reset_db <<< yes ;;
         recreate*) cmd_recreate backend ;;
+        retry) cmd_update 2026.12.36 --yes ;;
+        fresh-update) cmd_update 2026.12.37 --yes ;;
     esac
 )
 echo "result $?"
 SCRIPT
         run bash -c 'cd "$1" && bash script.sh "$2" "$3"' _ "$tmp" "$BIOAF_SCRIPT" "$action"
-        if [ "$action" = recreate-clear ]; then
-            [ "$(cat "$tmp/calls")" = "up -d --no-deps --force-recreate backend" ] && [[ "$output" == *"result 0"* ]] || { echo "$action: $output"; cat "$tmp/calls"; false; }
-        else
-            [ ! -s "$tmp/calls" ] && [[ "$output" != *"result 0"* ]] || { echo "$action: $output"; cat "$tmp/calls"; false; }
-        fi
+        case "$action" in
+            recreate-clear)
+                [ "$(cat "$tmp/calls")" = "up -d --no-deps --force-recreate backend" ] && [[ "$output" == *"result 0"* ]] ;;
+            retry | fresh-update)
+                # Launches stay closed, nothing is started and no pin is written.
+                [ -e "$tmp/update-gate/work-node-launch.closed" ] && [ ! -s "$tmp/calls" ] && [ ! -s "$tmp/fixture.env" ] \
+                    && [[ "$output" != *"result 0"* ]] ;;
+            *) [ ! -s "$tmp/calls" ] && [[ "$output" != *"result 0"* ]] ;;
+        esac || { echo "$action: $output"; cat "$tmp/calls"; false; }
     done
 }
 
-# Review round 13, finding 3: a pin is written only when the configuration it produces still resolves to the
-# verified route; a delivery setting that depends on the tag cannot switch the route after verification.
+# Review rounds 13 and 14, finding 1 and 2: the configuration each command will run is bound before anything is
+# stopped, removed, pinned or started (delivery and Compose project rendered with the tag it will use), a refused update
+# is recorded by the failure owner, there is no environment exemption, and a pin that cannot be persisted is never used.
 @test "an image pin that would change the verified log delivery is refused before anything starts" {
     command -v docker >/dev/null && docker compose version >/dev/null 2>&1 || skip "docker compose renders the route"
     for cloud in gce ec2; do
-        for setting in literal tag-dependent; do
+        for setting in literal tag-dependent restart setup retry restore-flag readonly project; do
             tmp="$(mktemp -d)"; mkdir -p "$tmp/docker"
             cp "$BATS_TEST_DIRNAME/../../docker/docker-compose.yml" "$BATS_TEST_DIRNAME/../../docker/docker-compose.logging-$cloud.yml" "$tmp/docker/"
-            if [ "$setting" = literal ]; then value=stdout; else value='${BIOAF_IMAGE_TAG:+direct}'; fi
+            case "$setting" in literal | readonly | project) value=stdout ;; *) value='${BIOAF_IMAGE_TAG:+direct}' ;; esac
             printf 'BIOAF_LOG_DELIVERY=%s\n' "$value" > "$tmp/docker/.env"
+            [ "$setting" != project ] || printf 'COMPOSE_PROJECT_NAME=${BIOAF_IMAGE_TAG:+different}\n' >> "$tmp/docker/.env"
+            [ "$setting" != readonly ] || chmod 400 "$tmp/docker/.env"
             cat > "$tmp/script.sh" <<'SCRIPT'
 
-unset BIOAF_LOG_DELIVERY BIOAF_IMAGE_TAG BIOAF_LOG_ROUTE_DECISION COMPOSE_PROJECT_NAME
+unset BIOAF_LOG_DELIVERY BIOAF_IMAGE_TAG BIOAF_LOG_ROUTE_DECISION COMPOSE_PROJECT_NAME BIOAF_PIN_RESTORE
 source "$1" >/dev/null
 review_host="$2"
+review_action="$3"
+if [ "$review_action" = restore-flag ]; then export BIOAF_PIN_RESTORE=1; fi
+export DOCKER_CONFIG="${DOCKER_CONFIG:-$HOME/.docker}"
+HOME="$PWD"
+HOST_IO_PY=""
 : > calls
 ENV_FILE="$PWD/docker/.env"
 COMPOSE_FILE="$PWD/docker/docker-compose.yml"
 compose_commands
+deploy_interrupted() { return 1; }
+deploy_mark_candidate() { return 0; }
+deploy_operation_start() { return 1; }
+reopen_work_node_launches() { return 0; }
+write_update_status() { echo "$1 $2" > last_status; }
+db_upgrade_settled() { return 1; }
+check_backend_settings() { return 0; }
+backup_database() { return 0; }
+ensure_host_dirs() { return 0; }
+resolve_and_pull_images() { export BIOAF_IMAGE_TAG=v2026.12.36; }
+io_init() { return 0; }
+section() { return 0; }
+step() { shift 2; if [ "$1" = "$SCRIPT_DIR/install.sh" ]; then return 0; fi; "$@"; }
+maybe_step() { step "$@"; }
+git() { return 0; }
+uname() { echo Linux; }
 host_python_require() { return 0; }
 deploy_lock() { return 0; }
 refuse_during_key_recovery() { return 0; }
@@ -4000,9 +4055,14 @@ curl() { return 1; }
 docker() {
     case "$*" in
         "compose "*" config --format json") command docker "$@" ;;
+        info|"volume inspect "*) return 0 ;;
+        "compose "*" down -v") echo down >> calls ;;
+        "compose "*" stop "*) echo "stop ${*: -1}" >> calls ;;
+        "compose "*" up -d") echo up >> calls; return 9 ;;
         "compose "*" up -d backend")
             local mode
             mode=$(effective_log_delivery) || exit 93
+            if [ "$review_action" = project ]; then echo "project $(compose_project)" >> calls; fi
             echo "backend $mode" >> calls
             return 9 ;;
         "compose "*" ps "*|"compose "*" unpause backend"|"compose "*" up -d db") return 0 ;;
@@ -4012,17 +4072,29 @@ docker() {
 before=$(effective_log_delivery) || exit 91
 echo "before $before" >> calls
 set +e
-( set -e; cmd_start )
+(
+    set -e
+    case "$review_action" in
+        restart) cmd_restart ;;
+        setup) cmd_setup --version 2026.12.36 ;;
+        retry) cmd_update 2026.12.36 --yes ;;
+        *) cmd_start ;;
+    esac
+)
 echo "result $?"
 SCRIPT
             host="gce gcp-fixture"; [ "$cloud" = ec2 ] && host="ec2 aws-123456789012-us-west-1"
-            run bash -c 'cd "$1" && bash script.sh "$2" "$3"' _ "$tmp" "$BIOAF_SCRIPT" "$host"
+            run bash -c 'cd "$1" && bash script.sh "$2" "$3" "$4"' _ "$tmp" "$BIOAF_SCRIPT" "$host" "$setting"
             head -1 "$tmp/calls" | grep -qx 'before stdout' && ! grep -qx unexpected "$tmp/calls" || { echo "$cloud $setting: $output"; cat "$tmp/calls"; false; }
-            if [ "$setting" = literal ]; then
-                [ "$(tail -n +2 "$tmp/calls")" = "$(printf 'reconciled\nbackend stdout')" ] || { echo "$cloud $setting"; cat "$tmp/calls"; false; }
-            else
-                ! grep -qx 'backend direct' "$tmp/calls" && ! grep -q '^BIOAF_IMAGE_TAG=' "$tmp/docker/.env" || { echo "$cloud $setting"; cat "$tmp/calls" "$tmp/docker/.env"; false; }
-            fi
+            case "$setting" in
+                literal) [ "$(tail -n +2 "$tmp/calls")" = "$(printf 'reconciled\nbackend stdout')" ] ;;
+                retry) grep -q '^failed ' "$tmp/last_status" && ! grep -qx up "$tmp/calls" ;;
+                setup | restart) ! grep -qE '^(down|stop )' "$tmp/calls" ;;
+                project) ! grep -qx 'project different' "$tmp/calls" ;;
+                readonly) ! grep -q '^backend ' "$tmp/calls" ;;
+                *) ! { grep -qx reconciled "$tmp/calls" && grep -qx 'backend direct' "$tmp/calls"; } ;;
+            esac || { echo "$cloud $setting: $output"; cat "$tmp/calls"; false; }
+            chmod 600 "$tmp/docker/.env"
         done
     done
 }
@@ -4042,11 +4114,13 @@ SCRIPT
     [ "$(cat "$tmp/calls" 2>/dev/null)" = "prepare prepare-backend-init v2.0.0" ] || { echo "$output"; cat "$tmp/calls"; false; }
 }
 
-# Review round 13, finding 7: the documented restore runs each ./bioaf command in a checkout that has it, waits for
-# the database, and the previous release starts with its own ./bioaf start.
+# Review rounds 13 and 14, finding 7: the documented restore runs each ./bioaf command in a checkout that has it,
+# waits for the database, points to the sealed GCE config's rollback step before anything stops, and does not claim
+# both releases share a database image.
 @test "the documented restore uses only commands the checkout running them provides" {
     root="$BATS_TEST_DIRNAME/../.."
-    block="$(awk '/^### If an update fails/{f=1; next} /^### /{f=0} f' "$root/docs/deployment-guide.md" | awk '/^ *```bash/{f=1; next} /^ *```/{if(f) exit} f')"
+    section="$(awk '/^### If an update fails/{f=1; next} /^### /{f=0} f' "$root/docs/deployment-guide.md")"
+    block="$(printf '%s\n' "$section" | awk '/^ *```bash/{f=1; next} /^ *```/{if(f) exit} f')"
     [ -n "$block" ]
     before="$(printf '%s\n' "$block" | sed -n '1,/git checkout/p')"
     after="$(printf '%s\n' "$block" | sed -n '/git checkout/,$p')"
@@ -4059,6 +4133,62 @@ SCRIPT
     done
     printf '%s\n' "$before" | grep -q 'pg_isready'
     ! printf '%s\n' "$block" | grep -qE 'docker-compose\.yml[^`]* up( |$)'
+    printf '%s\n' "$section" | awk '/\.\/bioaf stop/{exit} {print}' | grep -q '(#rollback)'
+    ! printf '%s\n' "$section" | grep -q 'Both releases use the same database image'
+}
+
+# Review round 14, finding 4: ownership and collection are independent facts; an operator-managed Ops Agent config
+# that is comment-only or declares no container collection is accepted for direct delivery, as in 703b76ac.
+@test "direct delivery keeps the GCE operator contract: ownership does not decide collection" {
+    for config in plain owner-comments owner-declared owner-unknown bioaf-declared; do
+        tmp="$(mktemp -d)"
+        owner='# bioaf-managed: operator'; declared='# bioaf-log-delivery: no-container-logs'
+        settings='logging:
+  receivers:
+    sys: {type: files, include_paths: [/var/log/syslog]}'
+        case "$config" in
+            plain) printf '%s\n%s\n' "$declared" "$settings" ;;
+            owner-comments) printf '%s\n# no sources\n' "$owner" ;;
+            owner-declared) printf '%s\n%s\n%s\n' "$owner" "$declared" "$settings" ;;
+            owner-unknown) printf '%s\n%s\n' "$owner" "$settings" ;;
+            bioaf-declared) printf '# bioaf-managed: ops-agent-config/v3 sha256=old\n%s\n%s\n' "$declared" "$settings" ;;
+        esac > "$tmp/config"
+        run bash -c 'source "$1" >/dev/null; OPS_AGENT_CONFIG="$2"; sudo() { "$@"; }; ops_agent_container_collection' _ "$BIOAF_SCRIPT" "$tmp/config"
+        case "$config" in
+            plain | owner-comments | owner-declared) expected=none ;;
+            owner-unknown) expected=unknown ;;
+            bioaf-declared) expected=overlap ;;
+        esac
+        [ "$output" = "$expected" ] || { echo "$config: $output"; false; }
+    done
+}
+
+# Review round 14, finding 2: a pin is exported only once docker/.env reads it back; a failed write, a failed rename
+# or a read-only file leaves the pin and this process unchanged, and a later pass writes it.
+@test "an image pin is used only once docker/.env holds it: failed writes and renames, then recovery" {
+    for failure in readonly rename append; do
+        tmp="$(mktemp -d)"
+        case "$failure" in append) : > "$tmp/env" ;; *) printf 'BIOAF_IMAGE_TAG=v1.0.0\nOTHER=1\n' > "$tmp/env" ;; esac
+        cp "$tmp/env" "$tmp/before"
+        [ "$failure" = readonly ] && chmod 400 "$tmp/env"
+        [ "$failure" = append ] && chmod 400 "$tmp/env"
+        cat > "$tmp/script.sh" <<'SCRIPT'
+source "$1" >/dev/null
+ENV_FILE="$PWD/env"
+unset BIOAF_IMAGE_TAG
+if [ "$2" = rename ]; then mv() { return 1; }; fi
+rc=0; _write_image_pin v2.0.0 || rc=$?
+echo "first $rc ${BIOAF_IMAGE_TAG:-unset}"
+unset -f mv; chmod 600 env
+rc=0; _write_image_pin v2.0.0 || rc=$?
+echo "second $rc ${BIOAF_IMAGE_TAG:-unset}"
+SCRIPT
+        run bash -c 'cd "$1" && bash script.sh "$2" "$3"' _ "$tmp" "$BIOAF_SCRIPT" "$failure"
+        [[ "$output" == *"first 1 unset"* && "$output" == *"second 0 v2.0.0"* ]] || { echo "$failure: $output"; false; }
+        grep -qx 'BIOAF_IMAGE_TAG=v2.0.0' "$tmp/env" && [ "$(grep -c '^BIOAF_IMAGE_TAG=' "$tmp/env")" = 1 ]
+        [ "$failure" = append ] || grep -qx 'OTHER=1' "$tmp/env"
+        ! ls "$tmp"/env.pin.* >/dev/null 2>&1
+    done
 }
 
 @test "an unverified host changes nothing" {

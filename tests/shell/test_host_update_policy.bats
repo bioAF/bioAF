@@ -352,10 +352,10 @@ SCRIPT
     done
 }
 
-# Review round 13, finding 5: the persisted owner decides the outcome; a changed snapshot is never restored; a
-# partial restoration is reported once, as such, and keeps its snapshots.
+# Review rounds 13 and 14, findings 5 and 6: the persisted owner decides the outcome; files are restored only when the
+# owner reads back unchanged; a changed snapshot is never restored; a partial restoration is reported once, as such.
 @test "a handoff reports the owner it persisted and restores only verified snapshots" {
-    for failure in not-written lost-ack incomplete-restore changed-snapshot; do
+    for failure in not-written lost-ack incomplete-restore changed-snapshot lost-ack-no-read lost-ack-unknown; do
         tmp="$(mktemp -d)"
         cat > "$tmp/script.sh" <<'SCRIPT'
 
@@ -363,10 +363,19 @@ source "$(dirname "$1")/managed_file.sh"
 source "$1"
 review_failure="$2"
 red() { printf '%s\n' "$*"; }
+yellow() { printf '%s\n' "$*"; }
 export TMPDIR="$PWD"
 host_python_require() { return 0; }
 deploy_state_dir() { echo "$PWD/state"; }
 host_os_publish_status() { return 0; }
+python3() {
+    if [ "$4" = get-owner ] && [ -f work-path ] && [ ! -f reread ]; then
+        touch reread
+        if [ "$review_failure" = lost-ack-no-read ]; then return 1; fi
+        if [ "$review_failure" = lost-ack-unknown ]; then echo unknown; return 0; fi
+    fi
+    command python3 "$@"
+}
 _host_policy_targets() {
     local item
     for item in first middle last; do printf '%s\t%s/template\t%s/%s\tcheck\n' "$item" "$PWD" "$PWD" "$item"; done
@@ -382,7 +391,7 @@ _host_state set-owner bioaf || exit 2
 host_os_set_owner() {
     if [ "$1" = organization ]; then
         echo "$HOST_POLICY_RELEASE_WORK" > work-path
-        if [ "$review_failure" = lost-ack ]; then _host_state set-owner organization || exit 3; fi
+        if [[ "$review_failure" == lost-ack* ]]; then _host_state set-owner organization || exit 3; fi
         if [ "$review_failure" = changed-snapshot ]; then echo invalid > "$HOST_POLICY_RELEASE_WORK/snapshot.2"; fi
         return 1
     fi
